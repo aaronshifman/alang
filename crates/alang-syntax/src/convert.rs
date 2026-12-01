@@ -1415,6 +1415,13 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
 /// `(h a ...)` becomes `(h a ... acc)`, any other step `f` becomes `(f acc)`. The expansion
 /// is converted once, as written, so its paths, depth and errors are the calls'.
 fn thread_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    expr_at(&thread_expand(rest, path)?, path, d)
+}
+
+/// The Sexpr `(->> x s1 ... sn)` stands for, validated. Out of line so `thread_from`, which
+/// sits on the `expr_at` recursion path, keeps a small frame.
+#[inline(never)]
+fn thread_expand(rest: &[Sexpr], path: &AstPath) -> Result<Sexpr, Diagnostic> {
     let Some((x, steps)) = rest.split_first() else {
         return Err(bad_form("->>", "(->> EXPR STEP ...)", path));
     };
@@ -1431,24 +1438,28 @@ fn thread_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
         }
         acc = match s {
             Sexpr::List(items) => {
-                let mut call = items.clone();
+                let mut call = Vec::with_capacity(items.len() + 1);
+                call.extend_from_slice(items);
                 call.push(acc);
                 Sexpr::List(call)
             }
             f => Sexpr::List(vec![f.clone(), acc]),
         };
     }
-    expr_at(&acc, path, d)
+    Ok(acc)
 }
 
 /// Why `s` cannot be a `->>` step, if it cannot.
 #[inline(never)]
 fn step_problem(s: &Sexpr) -> Option<String> {
-    let Sexpr::List(items) = s else { return None };
-    match items.first() {
-        None => Some("is ()".to_string()),
-        Some(Sexpr::Symbol(h)) if is_keyword(h) || h == "_" => Some(format!("is a `{h}` form")),
-        Some(_) => None,
+    match s {
+        Sexpr::Symbol(h) if is_keyword(h) || h == "_" => Some(format!("is the keyword `{h}`")),
+        Sexpr::List(items) => match items.first() {
+            None => Some("is ()".to_string()),
+            Some(Sexpr::Symbol(h)) if is_keyword(h) || h == "_" => Some(format!("is a `{h}` form")),
+            Some(_) => None,
+        },
+        _ => None,
     }
 }
 
@@ -1462,6 +1473,6 @@ fn bad_step(i: usize, what: &str, path: &AstPath) -> Diagnostic {
     .expected("(->> EXPR STEP ...)")
     .hint(
         "a step is a function or a call missing its last argument; to use a lambda, call \
-             it: ((fn (y) …))",
+         it: ((fn (y) …))",
     )
 }

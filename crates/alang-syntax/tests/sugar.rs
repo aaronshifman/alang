@@ -270,21 +270,40 @@ fn thread_last_paths_are_the_expansions() {
 
 #[test]
 fn thread_last_refuses_special_form_steps() {
-    for (src, says) in [
-        ("(->>)", "(->> EXPR STEP ...)"),
-        ("(->> x ())", "step 1"),
-        ("(->> x (fn (y) y))", "((fn (y) …))"),
-        ("(->> x f (let ((a 1)) a))", "step 2"),
-        ("(->> x (let ((a 1)) a))", "`let`"),
-        ("(->> x (if a b))", "`if`"),
-        ("(->> x (->> f))", "`->>`"),
+    for (src, tail) in [
+        ("(->> x ())", "step 1 is ()"),
+        ("(->> x (fn (y) y))", "step 1 is a `fn` form"),
+        ("(->> x f (let ((a 1)) a))", "step 2 is a `let` form"),
+        ("(->> x (if a b))", "step 1 is a `if` form"),
+        ("(->> x (->> f))", "step 1 is a `->>` form"),
+        ("(->> x (_ 1))", "step 1 is a `_` form"),
+        ("(->> x do)", "step 1 is the keyword `do`"),
+        ("(->> x ->>)", "step 1 is the keyword `->>`"),
+        ("(->> x quote)", "step 1 is the keyword `quote`"),
+        ("(->> x f let)", "step 2 is the keyword `let`"),
+        ("(->> x true)", "step 1 is the keyword `true`"),
+        ("(->> x _)", "step 1 is the keyword `_`"),
     ] {
         let d = ex(src).unwrap_err();
         assert_eq!(d.code, "parse.bad_form", "{src}");
         assert_eq!(d.path.as_deref(), Some("e"), "{src}");
-        let text = format!("{} {:?} {:?}", d.message, d.expected, d.hint);
-        assert!(text.contains(says), "{src}: {text}");
+        assert_eq!(d.message, format!("malformed `->>`: {tail}"), "{src}");
+        assert_eq!(d.expected.as_deref(), Some("(->> EXPR STEP ...)"), "{src}");
+        let hint = d.hint.unwrap_or_default();
+        assert!(hint.contains("((fn (y) …))"), "{src}: {hint}");
     }
+    let d = ex("(->>)").unwrap_err();
+    assert_eq!(d.code, "parse.bad_form");
+    assert_eq!(d.expected.as_deref(), Some("(->> EXPR STEP ...)"));
+    assert_eq!(d.path.as_deref(), Some("e"));
+}
+
+#[test]
+fn thread_last_errors_nested_in_a_call_have_that_calls_path() {
+    assert_eq!(
+        err("(f (->> x ()))"),
+        ("parse.bad_form".into(), Some("e/arg[0]".into()))
+    );
 }
 
 #[test]
@@ -298,4 +317,71 @@ fn thread_last_refuses_a_step_list_wider_than_the_limit() {
     let d = expr_from(&pipe(1025), &AstPath::root("e")).unwrap_err();
     assert_eq!(d.code, "parse.too_large");
     assert_eq!(d.path.as_deref(), Some("e"));
+}
+
+fn pipe_sexpr(steps: usize) -> Sexpr {
+    let sym = |n: &str| Sexpr::Symbol(n.into());
+    let mut items = vec![sym("->>"), sym("x")];
+    items.extend((0..steps).map(|_| sym("f")));
+    Sexpr::List(items)
+}
+
+fn nested_apps(k: usize) -> Sexpr {
+    let sym = |n: &str| Sexpr::Symbol(n.into());
+    let mut e = sym("x");
+    for _ in 0..k {
+        e = Sexpr::List(vec![sym("f"), e]);
+    }
+    e
+}
+
+#[test]
+fn thread_last_counts_depth_like_its_nested_applications() {
+    let conv = |e: &Sexpr| expr_from(e, &AstPath::root("e"));
+    // MAX_DEPTH steps over a base `m` calls deep: the same tree as `m + MAX_DEPTH` nested
+    // calls. The width cap allows MAX_DEPTH steps, so the boundary is depth's alone.
+    let pipe_over = |m: usize, steps: usize| {
+        let mut e = pipe_sexpr(steps);
+        if let Sexpr::List(items) = &mut e {
+            items[1] = nested_apps(m);
+        }
+        e
+    };
+    for m in [0, 1, 2] {
+        assert_eq!(
+            conv(&pipe_over(m, MAX_DEPTH)).is_ok(),
+            conv(&nested_apps(m + MAX_DEPTH)).is_ok(),
+            "->> and nested calls disagree at base {m}"
+        );
+    }
+    assert!(conv(&pipe_over(0, MAX_DEPTH)).is_ok());
+    let d = conv(&pipe_over(1, MAX_DEPTH)).unwrap_err();
+    assert_eq!(d.code, "parse.too_deep");
+    assert!(d.path.is_some(), "{d:?}");
+}
+
+#[test]
+fn thread_last_width_limit_wins_over_depth() {
+    // MAX_WIDTH steps pass the width cap (it refuses only more than MAX_WIDTH), and a
+    // pipeline that long is exactly MAX_DEPTH calls deep, which is allowed. One more step
+    // would be too deep as well, but the width cap is checked first, so `too_large` wins,
+    // before any expansion is built.
+    let conv = |e: &Sexpr| expr_from(e, &AstPath::root("e"));
+    assert!(conv(&pipe_sexpr(1024)).is_ok());
+    assert!(conv(&nested_apps(1025)).is_err());
+    assert_eq!(conv(&pipe_sexpr(1025)).unwrap_err().code, "parse.too_large");
+}
+
+#[test]
+fn thread_last_nested_deep_in_an_argument_errors_without_overflowing() {
+    // 2000 levels is 4000 Sexpr levels, past the reader's MAX_DEPTH, so only a hand-built
+    // tree gets here. Each `->>` clones its subtree, which sits on top of the converter's
+    // frames, so this also keeps that clone-and-drop recursion honest.
+    let sym = |n: &str| Sexpr::Symbol(n.into());
+    let mut e = sym("x");
+    for _ in 0..2000 {
+        e = Sexpr::List(vec![sym("f"), Sexpr::List(vec![sym("->>"), e, sym("g")])]);
+    }
+    let d = expr_from(&e, &AstPath::root("e")).unwrap_err();
+    assert_eq!(d.code, "parse.too_deep");
 }

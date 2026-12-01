@@ -1103,9 +1103,11 @@
 (def internal.get (fn (p) (make-request "GET" p (Nil) #x"")))
 ; Test-only: middleware adding the header x-W: 1, W the generated word w as internal.word makes it.
 (def internal.add (fn (w) (fn (h) (fn (req) (with-header (string-append "x-" (internal.word w)) "1" (h req))))))
-; Test-only: the identity middleware, eta-expanded: (fn (h) h) shares its hash with every
-; identity function, and a codebase keeps one source per hash, so a user's (def id (fn (x) x))
-; would show h for x in debug frames (alang-mcp's a_mismatch_on_a_polymorphic_local_says_why).
+; Test-only: the identity middleware, eta-expanded. The store keeps one source per member hash,
+; so a user's definition with the same hash shows this one's parameter names in debug frames:
+; (fn (h) h) would collide with every identity function (alang-mcp's
+; a_mismatch_on_a_polymorphic_local_says_why). Eta-expansion only narrows that: a user's own
+; (fn (f) (fn (x) (f x))) still collides (a store follow-up).
 (def internal.ident (fn (h) (fn (req) (h req))))
 ; Test-only: what handler h answers req, as data: status, headers and body bytes.
 (def internal.seen (fn (h req) (match (h req) ((SrvResponse s hs b) (Pair s (Pair hs (internal.body-bytes (SrvResponse s hs b))))))))
@@ -1124,14 +1126,35 @@
 (def wrap : (forall (e1 e2 e3) (-> (-> (-> ServerRequest (! [div exn | e2] (ServerResponse e2))) (! [] (-> ServerRequest (! [div exn | e3] (ServerResponse e3))))) (-> (-> ServerRequest (! [div exn | e1] (ServerResponse e1))) (! [] (-> ServerRequest (! [div exn | e2] (ServerResponse e2))))) (! [] (-> (-> ServerRequest (! [div exn | e1] (ServerResponse e1))) (! [] (-> ServerRequest (! [div exn | e3] (ServerResponse e3))))))))
   (fn (outer inner) (fn (h) (outer (inner h)))))
 
-(spec internal.fault-line : (-> String String String String (! [] String))
+(spec internal.escape-controls : (-> String (! [exn] String))
+  (prop clean (fn (s) (let ((t (internal.as-value s))) (eq (internal.escape-controls t) t))))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (eq (internal.escape-controls "a\nb") "a\\x0ab")
+    (Cons (eq (internal.escape-controls "\r") "\\x0d")
+    (Cons (eq (internal.escape-controls "a\tb é") "a\tb é")
+    (Cons (eq (internal.escape-controls (from-chars (Cons (int->char 0) (Cons (int->char 31) (Cons (int->char 127) (Cons (int->char 32) (Nil))))))) "\\x00\\x1f\\x7f ")
+    (Cons (eq (internal.escape-controls (from-chars (Cons (int->char 16) (Cons (int->char 25) (Cons (int->char 27) (Nil)))))) "\\x10\\x19\\x1b")
+    (Nil))))))))))
+; s with each control character but tab (each char internal.value-char? refuses: below 32, or
+; 127) written as \xNN, two lower-case hex digits, so a logged line stays one line.
+(def internal.escape-controls : (-> String (! [exn] String)) (fn (s)
+  (let ((digit (fn (d) (char->string (int->char (if (< d 10) (+ 48 d) (+ 87 d)))))))
+    (join "" (map (fn (c) (if (internal.value-char? c) (char->string c)
+                            (let ((k (char->int c))) (string-append "\\x" (string-append (digit (/ k 16)) (digit (% k 16)))))))
+                  (chars s))))))
+
+(spec internal.fault-line : (-> String String String String (! [exn] String))
   (prop examples (fn () (all (fn (x) x)
     (Cons (eq (internal.fault-line "GET" "/a" "eval.panic" "boom") "500 GET /a: eval.panic: boom")
     (Cons (eq (internal.fault-line "POST" "*" "eval.div_by_zero" "") "500 POST *: eval.div_by_zero: ")
-    (Nil)))))))
-; "500 METHOD PATH: CODE: MESSAGE" (plan A15).
-(def internal.fault-line : (-> String String String String (! [] String)) (fn (method path code message)
-  (join "" (Cons "500 " (Cons method (Cons " " (Cons path (Cons ": " (Cons code (Cons ": " (Cons message (Nil))))))))))))
+    (Cons (eq (internal.fault-line "GET" "/a" "eval.panic" "a\nb") "500 GET /a: eval.panic: a\\x0ab")
+    (Cons (eq (internal.fault-line "GET" "/a\r" "eval.panic" "\r") "500 GET /a\\x0d: eval.panic: \\x0d")
+    (Cons (eq (internal.fault-line "GET" "/" "eval.panic" "a\tb") "500 GET /: eval.panic: a\tb")
+    (Nil))))))))))
+; "500 METHOD PATH: CODE: MESSAGE" (plan A15), with control characters in the path and message
+; escaped (internal.escape-controls): a panic message holding "\n" cannot forge a log line.
+(def internal.fault-line : (-> String String String String (! [exn] String)) (fn (method path code message)
+  (join "" (Cons "500 " (Cons method (Cons " " (Cons (internal.escape-controls path) (Cons ": " (Cons code (Cons ": " (Cons (internal.escape-controls message) (Nil))))))))))))
 
 (spec internal.log-line : (-> String String Int Int (! [] String))
   (prop examples (fn () (all (fn (x) x)
@@ -1217,8 +1240,8 @@
 ; The methods a CORS preflight answer allows.
 (def internal.cors-methods "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 
-(spec internal.vary-origin : (forall (e) (-> (ServerResponse e) (! [exn] (ServerResponse e))))
-  (prop examples (fn () (let ((vary (fn (hs) (resp-headers (internal.vary-origin (SrvResponse 200 hs (BodyFull #x"")))))))
+(spec internal.vary-add : (forall (e) (-> String (ServerResponse e) (! [exn] (ServerResponse e))))
+  (prop examples (fn () (let ((vary (fn (hs) (resp-headers (internal.vary-add "Origin" (SrvResponse 200 hs (BodyFull #x"")))))))
     (all (fn (x) x)
       (Cons (eq (vary (Nil)) (Cons (Pair "Vary" "Origin") (Nil)))
       (Cons (eq (vary (Cons (Pair "vary" "Accept-Encoding") (Cons (Pair "A" "1") (Nil)))) (Cons (Pair "A" "1") (Cons (Pair "Vary" "Accept-Encoding, Origin") (Nil))))
@@ -1226,14 +1249,16 @@
       (Cons (eq (vary (Cons (Pair "Vary" "Accept, origin") (Nil))) (Cons (Pair "Vary" "Accept, origin") (Nil)))
       (Cons (eq (vary (Cons (Pair "Vary" "*") (Nil))) (Cons (Pair "Vary" "*") (Nil)))
       (Cons (eq (vary (Cons (Pair "Vary" "") (Nil))) (Cons (Pair "Vary" "Origin") (Nil)))
-      (Nil))))))))))))
-; r with Origin added to its Vary: every Vary header's values joined with ", ", then Origin, as
-; one Vary header, last; r as it is when one of the values (each trimmed, any case) is origin or *.
-(def internal.vary-origin : (forall (e) (-> (ServerResponse e) (! [exn] (ServerResponse e)))) (fn (r)
+      (Cons (eq (resp-headers (internal.vary-add "X-Y" (SrvResponse 200 (Cons (Pair "Vary" "origin, x-y") (Nil)) (BodyFull #x"")))) (Cons (Pair "Vary" "origin, x-y") (Nil)))
+      (Cons (eq (resp-headers (internal.vary-add "X-Y" (SrvResponse 200 (Cons (Pair "Vary" "Origin") (Nil)) (BodyFull #x"")))) (Cons (Pair "Vary" "Origin, X-Y") (Nil)))
+      (Nil))))))))))))))
+; r with name added to its Vary: every Vary header's values joined with ", ", then name, as one
+; Vary header, last; r as it is when one of the values (each trimmed) is name (in any case) or *.
+(def internal.vary-add : (forall (e) (-> String (ServerResponse e) (! [exn] (ServerResponse e)))) (fn (name r)
   (let ((vs (filter (fn (v) (not (eq v ""))) (concat-map (fn (p) (match p ((Pair k v) (if (eq (internal.lower k) "vary") (map internal.trim-ows (split "," v)) (Nil)))))
                                                          (resp-headers r)))))
-    (if (any (fn (v) (any (fn (x) (eq (internal.lower v) x)) (Cons "origin" (Cons "*" (Nil))))) vs) r
-      (with-header "Vary" (join ", " (append vs (Cons "Origin" (Nil)))) r)))))
+    (if (any (fn (v) (any (fn (x) (eq (internal.lower v) x)) (Cons (internal.lower name) (Cons "*" (Nil))))) vs) r
+      (with-header "Vary" (join ", " (append vs (Cons name (Nil)))) r)))))
 
 ; Test-only: an OPTIONS request with the headers hs.
 (def internal.options (fn (hs) (make-request "OPTIONS" "/" hs #x"")))
@@ -1246,7 +1271,7 @@
   (prop preflight (fn (w) (let ((o (string-append "https://" (internal.word w))) (m (internal.word w)))
     (internal.resp-is ((cors o (fn (req) (text 500 "called"))) (internal.options (Cons (Pair "Origin" o) (Cons (Pair "Access-Control-Request-Method" m) (Nil))))) 204
       (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Max-Age" "600")
-      (Cons (Pair "Access-Control-Allow-Origin" o) (Cons (Pair "Vary" "Origin") (Nil)))))
+      (Cons (Pair "Access-Control-Allow-Origin" o) (Cons (Pair "Vary" "Origin, Access-Control-Request-Headers") (Nil)))))
       #x""))))
   (prop examples (fn () (let ((star (cors "*" internal.echo)) (one (cors "https://a.example" internal.echo))
                               (hdr (fn (h r) (resp-headers (h r)))))
@@ -1254,10 +1279,10 @@
       (Cons (eq (hdr star (internal.get "/")) (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "Access-Control-Allow-Origin" "*") (Nil))))
       (Cons (internal.resp-is (star (internal.options (Cons (Pair "access-control-request-method" "PUT") (Cons (Pair "Access-Control-Request-Headers" "x-a, content-type") (Nil))))) 204
               (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Allow-Headers" "x-a, content-type")
-              (Cons (Pair "Access-Control-Max-Age" "600") (Cons (Pair "Access-Control-Allow-Origin" "*") (Nil))))) #x"")
+              (Cons (Pair "Access-Control-Max-Age" "600") (Cons (Pair "Access-Control-Allow-Origin" "*") (Cons (Pair "Vary" "Access-Control-Request-Headers") (Nil)))))) #x"")
       (Cons (eq (hdr one (internal.options (Cons (Pair "Access-Control-Request-Method" "GET") (Nil))))
                 (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Max-Age" "600")
-                (Cons (Pair "Access-Control-Allow-Origin" "https://a.example") (Cons (Pair "Vary" "Origin") (Nil))))))
+                (Cons (Pair "Access-Control-Allow-Origin" "https://a.example") (Cons (Pair "Vary" "Origin, Access-Control-Request-Headers") (Nil))))))
       ; an OPTIONS request without Access-Control-Request-Method is not a preflight: the handler answers
       (Cons (internal.resp-is (one (internal.options (Cons (Pair "Origin" "https://a.example") (Nil)))) 200
               (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "Access-Control-Allow-Origin" "https://a.example") (Cons (Pair "Vary" "Origin") (Nil))))
@@ -1269,20 +1294,21 @@
                 (Cons (Pair "Access-Control-Allow-Origin" "https://a.example") (Cons (Pair "Vary" "Accept, Origin") (Nil))))
       ; a requested header list with a control byte (one the parser lets through) is not echoed
       (Cons (eq (hdr star (internal.options (Cons (Pair "Access-Control-Request-Method" "GET") (Cons (Pair "Access-Control-Request-Headers" (string-append "a" (char->string (int->char 1)))) (Nil)))))
-                (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Max-Age" "600") (Cons (Pair "Access-Control-Allow-Origin" "*") (Nil)))))
+                (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Max-Age" "600") (Cons (Pair "Access-Control-Allow-Origin" "*") (Cons (Pair "Vary" "Access-Control-Request-Headers") (Nil))))))
       (Nil)))))))))))))
 ; (cors origin h): h with CORS headers (plan spec §8.4): Access-Control-Allow-Origin: origin on
 ; every response (replacing h's own), and Origin added to Vary unless origin is "*"; a preflight
 ; (an OPTIONS request with Access-Control-Request-Method) is answered here with 204, Allow-Methods,
-; Allow-Headers echoing Access-Control-Request-Headers (when sent) and Max-Age 600, h not called.
+; Allow-Headers echoing Access-Control-Request-Headers (when sent) and Max-Age 600, h not called,
+; and Access-Control-Request-Headers added to Vary (after Origin).
 (def cors : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e)))))) (fn (origin h) (fn (req)
-  (let ((allow (fn (r) (let ((a (with-header "Access-Control-Allow-Origin" origin r))) (if (eq origin "*") a (internal.vary-origin a))))))
+  (let ((allow (fn (r) (let ((a (with-header "Access-Control-Allow-Origin" origin r))) (if (eq origin "*") a (internal.vary-add "Origin" a))))))
     (if (if (eq (req-method req) "OPTIONS") (is-some (req-header "Access-Control-Request-Method" req)) false)
       (let ((base (with-header "Access-Control-Allow-Methods" internal.cors-methods (status 204))))
-        (allow (with-header "Access-Control-Max-Age" "600"
+        (internal.vary-add "Access-Control-Request-Headers" (allow (with-header "Access-Control-Max-Age" "600"
           (match (req-header "Access-Control-Request-Headers" req)
             ((Some hs) (if (internal.clean-value? hs) (with-header "Access-Control-Allow-Headers" hs base) base))
-            ((None) base)))))
+            ((None) base))))))
       (allow (h req)))))))
 
 ; (log-requests h): h, printing a line per request to stderr (eprintln) once h has answered:
@@ -1664,8 +1690,9 @@
       (let ((bad (resp-status ((internal.recover-with log internal.boom) (internal.get p)))))
         (if (eq good 200) (if (eq bad 500) (eq (ref-get lines) (Cons (string-append "500 GET " (string-append p ": eval.panic: boom")) (Nil))) false) false)))))))
 
-; timeout-each passes a Chunks body through: its producer, holding a Ref, gives every piece.
-(law internal.timeout-keeps-chunks (fn (xs) (internal.resp-is ((timeout-each 1000 (fn (req) (stream 200 "x/y" (internal.pieces xs)))) (internal.get "/"))
+; timeout-each passes a Chunks body through, and does not time it (plan A17): the producer, holding
+; a Ref, sleeps 50 ms before each piece under a 10 ms limit, and still gives every piece.
+(law internal.timeout-keeps-chunks (fn (xs) (internal.resp-is ((timeout-each 10 (fn (req) (stream 200 "x/y" (let ((p (internal.pieces xs))) (fn () (let ((u (sleep 50))) (p unit))))))) (internal.get "/"))
                                                               200 (Cons (Pair "Content-Type" "x/y") (Nil)) (fold bytes-append #x"" xs))))
 
 ; timeout-each answers 504 for a handler slower than its limit and passes a fast enough one's

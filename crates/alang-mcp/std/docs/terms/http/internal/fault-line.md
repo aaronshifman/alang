@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @d4c493d58b52751e44b533fec44b4900417f22441bb124cf6c40e24a187dba8c.0
-(internal.fault-line method path code message) is "500 METHOD PATH: CODE: MESSAGE", recover's line (plan A15): "500 GET /a: eval.panic: boom".
+## #1 2026-11-25T00:00:00Z @359622efeeac4845ec3cc45d222dc33b8f39b37e3464ae0ff32f2bdb34fd9117.0
+(internal.fault-line method path code message) is "500 METHOD PATH: CODE: MESSAGE", recover's line (plan A15): "500 GET /a: eval.panic: boom". Control characters other than tab in path and message (a panic message may hold any text) are written as \xNN (internal.escape-controls), so the line stays one line: "a\nb" is logged as a\x0ab.

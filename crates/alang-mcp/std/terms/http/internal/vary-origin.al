@@ -1,2 +1,0 @@
-(namespace http.internal)
-(def vary-origin : (forall (e) (-> (ServerResponse e) (! [exn] (ServerResponse e)))) (fn (r) (let ((vs (filter (fn (v) (not (eq v ""))) (concat-map (fn (p) (match p ((Pair k v) (if (eq (lower k) "vary") (map trim-ows (split "," v)) (Nil))))) (resp-headers r))))) (if (any (fn (v) (any (fn (x) (eq (lower v) x)) (Cons "origin" (Cons "*" (Nil))))) vs) r (with-header "Vary" (join ", " (append vs (Cons "Origin" (Nil)))) r)))))

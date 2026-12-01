@@ -155,6 +155,8 @@ fn files_refuses_dot_dot_and_directories() {
         "/static/nope.txt",
         "/static/img%5Ca.png",
         "/static/ok.txt%00",
+        // A path through a regular file (ENOTDIR).
+        "/static/ok.txt/x",
     ] {
         assert_eq!(value(&c, &get(STATIC, &root, path)), NOT_FOUND, "{path}");
     }
@@ -171,4 +173,27 @@ fn files_refuses_dot_dot_and_directories() {
         ),
         NOT_FOUND
     );
+}
+
+/// A file the process may not read is 403 Forbidden (file-info succeeds, read-file-bytes gives
+/// PermissionDenied). Skipped when running as root, which reads it anyway.
+#[cfg(unix)]
+#[test]
+fn files_answers_403_for_an_unreadable_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = image();
+    let t = TempDir::new("forbidden");
+    let root = t.0.join("public");
+    t.write("public/locked.txt", b"x");
+    let locked = root.join("locked.txt");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&locked).is_ok() {
+        return; // root
+    }
+    assert_eq!(
+        value(&c, &get(STATIC, &root, "/static/locked.txt")),
+        "(Pair 403 (Pair (Cons (Pair \"Content-Type\" \"text/plain; charset=utf-8\") (Nil)) \
+         #x\"466f7262696464656e\"))"
+    );
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
 }

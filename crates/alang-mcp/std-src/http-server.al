@@ -404,12 +404,14 @@
 ; ---------------------------------------------------------------- responses
 
 ; Test-only: a response body's bytes: Full's, or the pieces a Chunks producer gives, joined,
-; until it gives None (at most 1000 calls).
-(def internal.body-bytes (fn (r) (match r ((SrvResponse _ _ body) (match body
+; until it gives None or has been called n times.
+(def internal.first-pieces (fn (n r) (match r ((SrvResponse _ _ body) (match body
   ((BodyFull b) b)
   ((BodyChunks f) (match (fold (fn (acc i) (match acc ((Pair done b) (if done acc (match (f unit) ((None) (Pair true b)) ((Some x) (Pair false (bytes-append b x))))))))
-                               (Pair false #x"") (range 0 1000))
+                               (Pair false #x"") (range 0 n))
                     ((Pair _ b) b))))))))
+; Test-only: a response body's bytes (internal.first-pieces, at most 1000 calls).
+(def internal.body-bytes (fn (r) (internal.first-pieces 1000 r)))
 ; Test-only: whether response r has status c, headers hs and body bytes b.
 (def internal.resp-is (fn (r c hs b) (all (fn (x) x) (Cons (eq (resp-status r) c) (Cons (eq (resp-headers r) hs) (Cons (eq (internal.body-bytes r) b) (Nil)))))))
 ; Test-only: a producer giving the pieces xs in order, then None, through a Ref.
@@ -454,13 +456,14 @@
 (def bytes : (forall (e) (-> Int String Bytes (! [] (ServerResponse e)))) (fn (code ctype b)
   (SrvResponse code (Cons (Pair "Content-Type" ctype) (Nil)) (BodyFull b))))
 
-; A spec's properties see e at [], so their producers are pure: pieces drains one that never
-; ends up to internal.body-bytes' 1000 calls; internal.stream-pieces (a law) gives stream a
-; producer that keeps its place in a Ref.
+; A spec's properties see e at [], so their producers are pure: pieces takes the first 3 pieces
+; of one that never ends, none empty; internal.stream-pieces (a law) gives stream a producer
+; that keeps its place in a Ref.
 (spec stream : (forall (e) (-> Int String (-> Unit (! [div exn | e] (Option Bytes))) (! [] (ServerResponse e))))
   (prop empty (fn (c t) (internal.resp-is (stream c t (fn () (None))) c (Cons (Pair "Content-Type" t) (Nil)) #x"")))
-  (prop pieces (fn (c b) (internal.resp-is (stream c "x/y" (fn () (Some b))) c (Cons (Pair "Content-Type" "x/y") (Nil))
-                                           (fold (fn (acc i) (bytes-append acc b)) #x"" (range 0 1000)))))
+  (prop pieces (fn (c b) (let ((p (bytes-append #x"00" b)))
+    (let ((r (stream c "x/y" (fn () (Some p)))))
+      (if (eq (resp-status r) c) (if (eq (resp-headers r) (Cons (Pair "Content-Type" "x/y") (Nil))) (eq (internal.first-pieces 3 r) (bytes-append p (bytes-append p p))) false) false)))))
   (prop examples (fn () (internal.resp-is (stream 200 "text/event-stream" (fn () (None))) 200 (Cons (Pair "Content-Type" "text/event-stream") (Nil)) #x""))))
 (def stream : (forall (e) (-> Int String (-> Unit (! [div exn | e] (Option Bytes))) (! [] (ServerResponse e)))) (fn (code ctype producer)
   (SrvResponse code (Cons (Pair "Content-Type" ctype) (Nil)) (BodyChunks producer))))
@@ -719,18 +722,20 @@
       (Cons (eq (internal.pattern "/a/:b/*c") (Cons (internal.Lit "a") (Cons (internal.Param "b") (Cons (internal.Rest "c") (Nil)))))
       (Cons (eq (internal.pattern "/a/") (Cons (internal.Lit "a") (Cons (internal.Lit "") (Nil))))
       (Cons (eq (internal.pattern "/*r") (Cons (internal.Rest "r") (Nil)))
-      (Cons (eq (internal.pattern "/a%20b/x:y/:é") (Cons (internal.Lit "a%20b") (Cons (internal.Lit "x:y") (Cons (internal.Param "é") (Nil)))))
+      (Cons (eq (internal.pattern "/a%20b/x:y/:é") (Cons (internal.Lit "a b") (Cons (internal.Lit "x:y") (Cons (internal.Param "é") (Nil)))))
+      (Cons (eq (internal.pattern "/caf%C3%A9/a+b%zz/%3Ax") (Cons (internal.Lit "café") (Cons (internal.Lit "a+b%zz") (Cons (internal.Lit ":x") (Nil)))))
       (Cons (bad "a" "it does not start with /") (Cons (bad "" "it does not start with /")
       (Cons (bad "/:" "a parameter has no name") (Cons (bad "/a/*" "a parameter has no name")
       (Cons (bad "/*r/x" "*r is not the last segment") (Cons (bad "/:a/:a" "two parameters are named a")
       (Cons (bad "/:a/*a" "two parameters are named a")
-      (Nil))))))))))))))))))
+      (Nil)))))))))))))))))))
 ; A route pattern's segments (plan A9): it starts with /; a segment :name is a parameter, *name
-; a rest parameter (the last segment only), anything else a literal, kept as written. A bad
-; pattern panics with "bad route pattern `P`: why" (internal.seg-problem's why).
+; a rest parameter (the last segment only), anything else a literal, percent-decoded once here
+; as path segments are (internal.path-segs), so "/caf%C3%A9" matches a request for that path. A
+; bad pattern panics with "bad route pattern `P`: why" (internal.seg-problem's why).
 (def internal.pattern : (-> String (! [exn] (List internal.Seg))) (fn (p)
   (let ((segs (map (fn (s) (if (starts-with ":" s) (internal.Param (substring 1 (string-length s) s))
-                             (if (starts-with "*" s) (internal.Rest (substring 1 (string-length s) s)) (internal.Lit s))))
+                             (if (starts-with "*" s) (internal.Rest (substring 1 (string-length s) s)) (internal.Lit (internal.percent-decode false s)))))
                    (internal.segments p))))
     (match (if (starts-with "/" p) (internal.seg-problem segs) (Some "it does not start with /"))
       ((Some why) (panic (string-append "bad route pattern `" (string-append p (string-append "`: " why)))))
@@ -892,7 +897,9 @@
     (Cons (eq (internal.select "GET" "/" (routes (Nil))) (internal.NoRoute))
     (Cons (eq (internal.select "GET" "/b" (routes (Cons (route-get "/a" (internal.tag 1)) (Cons (route-get "/b" (internal.tag 2)) (Cons (route-get "/b" (internal.tag 3)) (Nil))))))
               (internal.Chose 1 (Nil)))
-    (Nil)))))))
+    (Cons (eq (internal.select "GET" "/caf%c3%a9" (routes (Cons (route-get "/caf%C3%A9" (internal.tag 1)) (Nil)))) (internal.Chose 0 (Nil)))
+    (Cons (eq (internal.select "GET" "/café" (routes (Cons (route-get "/caf%C3%A9" (internal.tag 1)) (Nil)))) (internal.Chose 0 (Nil)))
+    (Nil)))))))))
 ; (routes rs): a router of rs, in declaration order (ties go to the earlier route).
 (def routes : (forall (e) (-> (List (Route e)) (! [] (Router e)))) (fn (rs) (HttpRouter rs)))
 
@@ -913,22 +920,24 @@
         (Cons (eq (internal.select "GET" "/a/b" (mount "/a" (mount "/b" sub (routes (Nil))) top)) (internal.Chose 1 (Nil)))
         (Cons (eq (resp-status ((router-handler (mount "/u/:id" sub top)) (make-request "POST" "/u/7/p/8" (Nil) #x""))) 2)
         (Cons (bad "/a/*r" sub "it has a *rest segment")
+        (Cons (bad "/a/" sub "it ends with /") (Cons (bad "/u/:id/" sub "it ends with /")
         (Cons (bad "/:pid" sub "two parameters are named pid")
         (Cons (internal.panic-is "bad route pattern `a`: it does not start with /" (catch-fault (fn () (internal.select "GET" "/" (mount "a" sub top)))))
         (Cons (eq (internal.select "GET" "/:pid" (mount "/:pid" (routes (Nil)) top)) (internal.NoRoute))
-        (Nil))))))))))))))))))))
+        (Nil))))))))))))))))))))))
 ; (mount prefix sub parent): parent's routes, then sub's, each with prefix's segments in front
-; (plan A6). A bad prefix panics as a pattern does; so do a *rest in it and a parameter name it
-; shares with one of sub's routes ("bad mount prefix `P`: why").
+; (plan A6). A bad prefix panics as a pattern does; so do a *rest in it, a trailing / (but "/"),
+; and a parameter name it shares with one of sub's routes ("bad mount prefix `P`: why").
 (def mount : (forall (e) (-> String (Router e) (Router e) (! [exn] (Router e)))) (fn (prefix sub parent)
   (let ((pre (internal.pattern prefix))
         (bad (fn (why) (panic (string-append "bad mount prefix `" (string-append prefix (string-append "`: " why)))))))
     (if (any (fn (s) (match s ((internal.Rest _) true) (_ false))) pre) (bad "it has a *rest segment")
+      (if (if (ends-with "/" prefix) (not (eq prefix "/")) false) (bad "it ends with /")
       (match sub ((HttpRouter rs) (match parent ((HttpRouter ps)
         (HttpRouter (append ps (map (fn (rt) (match rt ((HttpRoute m segs h)
                                   (let ((all-segs (append pre segs)))
                                     (match (internal.seg-problem all-segs) ((Some why) (bad why)) ((None) (HttpRoute m all-segs h)))))))
-                                rs)))))))))))
+                                rs))))))))))))
 
 ; Test-only: middleware adding header X-W: v.
 (def internal.add-x (fn (v) (fn (h) (fn (req) (with-header "X-W" v (h req))))))
@@ -984,6 +993,7 @@
   (match (internal.select (req-method req) (req-path req) r)
     ((internal.Chose i ps) (match r ((HttpRouter rs) (match (nth i rs)
       ((Some (HttpRoute _ _ h)) (h (match req ((SrvRequest m p q qs hs b peer v _) (SrvRequest m p q qs hs b peer v ps)))))
+      ; unreachable: i comes from rs (internal.select numbers them with enumerate)
       ((None) not-found)))))
     ((internal.Wrong ms) (with-header "Allow" (join ", " ms) (text 405 "Method Not Allowed")))
     ((internal.NoRoute) not-found)))))
@@ -1006,8 +1016,17 @@
     (if (any (fn (s) (any (fn (x) (eq s x)) (Cons "" (Cons "." (Cons ".." (Nil)))))) (split "/" rel)) (None)
       (Some rel)))))
 
-(spec internal.content-type : (-> String (! [exn] String))
-  (prop examples (fn () (all (fn (x) (match x ((Pair s r) (eq (internal.content-type s) r))))
+; The extensions files knows, in lower case, with their Content-Types (internal.content-type).
+(def internal.content-types (let ((text (fn (t) (string-append t "; charset=utf-8"))))
+  (Cons (Pair "html" (text "text/html")) (Cons (Pair "htm" (text "text/html")) (Cons (Pair "css" (text "text/css"))
+  (Cons (Pair "js" (text "text/javascript")) (Cons (Pair "mjs" (text "text/javascript")) (Cons (Pair "json" "application/json")
+  (Cons (Pair "txt" (text "text/plain")) (Cons (Pair "svg" "image/svg+xml") (Cons (Pair "png" "image/png")
+  (Cons (Pair "jpg" "image/jpeg") (Cons (Pair "jpeg" "image/jpeg") (Cons (Pair "gif" "image/gif")
+  (Cons (Pair "webp" "image/webp") (Cons (Pair "ico" "image/x-icon") (Cons (Pair "wasm" "application/wasm")
+  (Nil))))))))))))))))))
+
+; Test-only: whether content-type function ct gives each path its Content-Type.
+(def internal.content-type-examples (fn (ct) (all (fn (x) (match x ((Pair s r) (eq (ct s) r))))
     (Cons (Pair "a.html" "text/html; charset=utf-8") (Cons (Pair "a.htm" "text/html; charset=utf-8")
     (Cons (Pair "d/s.css" "text/css; charset=utf-8") (Cons (Pair "a.js" "text/javascript; charset=utf-8") (Cons (Pair "a.mjs" "text/javascript; charset=utf-8")
     (Cons (Pair "a.json" "application/json") (Cons (Pair "a.txt" "text/plain; charset=utf-8") (Cons (Pair "a.svg" "image/svg+xml")
@@ -1016,37 +1035,44 @@
     (Cons (Pair "A.HTML" "text/html; charset=utf-8") (Cons (Pair "x.tar.gz" "application/octet-stream") (Cons (Pair "html" "application/octet-stream")
     (Cons (Pair ".css" "application/octet-stream") (Cons (Pair "css.d/x" "application/octet-stream") (Cons (Pair "a.png.txt" "text/plain; charset=utf-8")
     (Cons (Pair "a." "application/octet-stream")
-    (Nil)))))))))))))))))))))))))))
+    (Nil))))))))))))))))))))))))))
+(spec internal.content-types : (List (Pair String String))
+  (prop table (fn () (eq internal.content-types
+    (Cons (Pair "html" "text/html; charset=utf-8") (Cons (Pair "htm" "text/html; charset=utf-8") (Cons (Pair "css" "text/css; charset=utf-8")
+    (Cons (Pair "js" "text/javascript; charset=utf-8") (Cons (Pair "mjs" "text/javascript; charset=utf-8") (Cons (Pair "json" "application/json")
+    (Cons (Pair "txt" "text/plain; charset=utf-8") (Cons (Pair "svg" "image/svg+xml") (Cons (Pair "png" "image/png")
+    (Cons (Pair "jpg" "image/jpeg") (Cons (Pair "jpeg" "image/jpeg") (Cons (Pair "gif" "image/gif")
+    (Cons (Pair "webp" "image/webp") (Cons (Pair "ico" "image/x-icon") (Cons (Pair "wasm" "application/wasm")
+    (Nil))))))))))))))))))))
+(spec internal.content-type : (-> String (! [exn] String))
+  (prop examples (fn () (internal.content-type-examples internal.content-type))))
 ; The Content-Type files sends for path p, by the extension of its last segment (path-ext, in
-; any case): html htm css js mjs json txt svg png jpg jpeg gif webp ico wasm, else
-; application/octet-stream. Text types say charset=utf-8.
+; any case): one of internal.content-types, else application/octet-stream.
 (def internal.content-type : (-> String (! [exn] String)) (fn (p)
-  (let ((text (fn (t) (string-append t "; charset=utf-8"))))
-    (match (option-map internal.lower (path-ext p))
-      ((Some x) (unwrap-or "application/octet-stream" (option-map (fn (e) (match e ((Pair _ t) t))) (find (fn (e) (match e ((Pair k _) (eq k x))))
-        (Cons (Pair "html" (text "text/html")) (Cons (Pair "htm" (text "text/html")) (Cons (Pair "css" (text "text/css"))
-        (Cons (Pair "js" (text "text/javascript")) (Cons (Pair "mjs" (text "text/javascript")) (Cons (Pair "json" "application/json")
-        (Cons (Pair "txt" (text "text/plain")) (Cons (Pair "svg" "image/svg+xml") (Cons (Pair "png" "image/png")
-        (Cons (Pair "jpg" "image/jpeg") (Cons (Pair "jpeg" "image/jpeg") (Cons (Pair "gif" "image/gif")
-        (Cons (Pair "webp" "image/webp") (Cons (Pair "ico" "image/x-icon") (Cons (Pair "wasm" "application/wasm")
-        (Nil))))))))))))))))))))
-      ((None) "application/octet-stream")))))
+  (match (option-map internal.lower (path-ext p))
+    ((Some x) (unwrap-or "application/octet-stream"
+                (option-map (fn (e) (match e ((Pair _ t) t))) (find (fn (e) (match e ((Pair k _) (eq k x)))) internal.content-types))))
+    ((None) "application/octet-stream"))))
 
 ; (files root): a handler serving the file root/REST, REST being the request's rest param
-; (route it as (route-get "/static/*rest" (files "public"))). See its notes.
+; (route it as (route-get "/static/*rest" (files "public"))). file-info decides: a directory,
+; or any error but PermissionDenied (not found, a path through a regular file, a name too
+; long, a symlink loop, a refused path), is 404; PermissionDenied is 403 there and from
+; read-file-bytes; read-file-bytes' other errors are 500. See its notes.
 (def files : (forall (e) (-> String (! [] (-> ServerRequest (! [div exn io | e] (ServerResponse [io | e])))))) (fn (root) (fn (req)
   (match (option-bind internal.safe-rel (req-param "rest" req))
     ((None) not-found)
-    ((Some rel) (let ((p (path-join root rel)) (failed (text 500 "Internal Server Error")))
+    ((Some rel) (let ((p (path-join root rel)) (forbidden (text 403 "Forbidden")))
       (match (file-info p)
         ((Ok (FileInfo _ dir _)) (if dir not-found
           (match (read-file-bytes p)
             ((Ok b) (bytes 200 (internal.content-type rel) b))
             ((Err (NotFound)) not-found)
             ((Err (IsDirectory)) not-found)
-            ((Err _) failed))))
-        ((Err (NotFound)) not-found)
-        ((Err _) failed))))))))
+            ((Err (PermissionDenied)) forbidden)
+            ((Err _) (text 500 "Internal Server Error")))))
+        ((Err (PermissionDenied)) forbidden)
+        ((Err _) not-found))))))))
 
 
 ; ---------------------------------------------------------------- request parser properties

@@ -3102,8 +3102,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // ServerRequest, ReqPhase, ReqParser and ReqStep types, 39 terms, 25 spec properties, 3
         // laws and req-run's assumption); then 71 for the server's request and response types,
         // builders and accessors (the Body and ServerResponse types, 32 terms, 36 spec properties
-        // and the stream-pieces law); then 86 for the router, files and internal.with-authority
-        // (the Seg, Route, Router and Choice types, 34 terms, 32 spec properties, stream's pieces
+        // and the stream-pieces law); then 90 for the router, files and internal.with-authority
+        // (the Seg, Route, Router and Choice types, 37 terms, 33 spec properties, stream's pieces
         // among them, and 16 laws).
         assert_eq!(
             (
@@ -3113,7 +3113,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1795, 0, 1, 0),
+            (1, 1799, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

@@ -1,5 +1,5 @@
-## #1 2026-11-25T00:00:00Z @a261aba0f9357ba8aec929389473d1ec3145f4201323dad9a2db8bd0185ca839.0
+## #1 2026-11-25T00:00:00Z @6c2f254a49e73384a608914fe646e2d70aaabceec96b83c1f79be946ad8cb62e.0
 (server-run srv) serves srv until its listener is closed: it accepts connections (waiting while max-connections are open) and serves each on a task of its own (see http-serve). It gives (Ok unit) once the listener is closed and every connection has ended. Another accept error (or a fault such as eval.too_many_sockets) does not end it: it is logged to stderr ("accept: ...") and accepting goes on after 10 ms; a fault in one connection is logged ("connection fault: ...") and ends only that connection. It runs until then, so run it in a task of its own (spawn) to do anything else meanwhile.
 
-## #2 2026-11-25T00:00:00Z @a261aba0f9357ba8aec929389473d1ec3145f4201323dad9a2db8bd0185ca839.0
+## #2 2026-11-25T00:00:00Z @6c2f254a49e73384a608914fe646e2d70aaabceec96b83c1f79be946ad8cb62e.0
 io-shell: tcp-accept, conn-addrs and the connection tasks' stream-read (under timeout), stream-write and stream-close (internal.sock-io); the rest is internal.serve-conn, which the laws cover. Tested over loopback sockets (tests/std_http_server.rs).

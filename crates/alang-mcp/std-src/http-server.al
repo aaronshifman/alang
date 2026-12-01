@@ -1581,7 +1581,7 @@
 (def internal.request-loop : (forall (e) (-> ServerOpts Int (internal.Io e) (-> ServerRequest (! [div exn | e] (ServerResponse e))) ReqStep (! [div exn async | e] (Option Bytes))))
   (fn (opts t0 io app st) (match io ((internal.Io read write mark _)
     (match st
-      ((ReqNeedMore p) (let ((u (if (internal.head-done? p) (mark false) false)))
+      ((ReqNeedMore p) (let ((u (if (internal.head-done? p) (let ((busy (mark false))) unit) unit)))
         (match (read false)
           ((internal.Got b) (internal.request-loop opts t0 io app (parse-request b p)))
           ((internal.Eof) (internal.request-loop opts t0 io app (parse-request #x"" p)))

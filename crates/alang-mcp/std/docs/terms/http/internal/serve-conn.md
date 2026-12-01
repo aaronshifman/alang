@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @d2268548897a6febba12cf95b7f4b99f0579ec11280f6deb50177b72315ebdf0.0
+## #1 2026-11-25T00:00:00Z @85c8730750e1ca17fdc3c62ed04dee71f0d88b9bdce8e738dd7b53ea21630b8a.0
 (internal.serve-conn opts io app buf) serves one connection (plan A16): mark idle (return when the server is stopping); parse the next request from buf, or from a read in the idle phase (idle-timeout; EOF or a timeout there closes quietly); internal.request-loop reads on (request-timeout from the first byte, 408 past it), writes 100 Continue, refuses ReqBad, and answers ReqDone with internal.answer; loop on the bytes after the request while the connection stays open. The socket shell is internal.sock-io; internal.mem-io is the laws' in-memory Io.

@@ -139,17 +139,15 @@ fn cond_shape_errors() {
             "e/else",
             "must be the last clause",
         ),
-        (
-            "(cond (a) (else 1))",
-            "e",
-            "wrap several expressions in (do",
-        ),
+        ("(cond (a) (else 1))", "e", "parenthesised (TEST EXPR)"),
         (
             "(cond (a 1 2) (else 1))",
             "e",
             "wrap several expressions in (do",
         ),
-        ("(cond a (else 1))", "e", "wrap several expressions in (do"),
+        ("(cond a (else 1))", "e", "parenthesised (TEST EXPR)"),
+        ("(cond [a 1] (else 2))", "e", "parenthesised (TEST EXPR)"),
+        ("(cond (else) (a 2))", "e", "must be the last clause"),
         ("(cond (a 1) (else))", "e/else", "(else EXPR)"),
         ("(cond (a 1) (else 1 2))", "e/else", "(else EXPR)"),
     ];
@@ -159,5 +157,49 @@ fn cond_shape_errors() {
         assert_eq!(d.path.as_deref(), Some(path), "{src}");
         let text = format!("{} {:?} {:?}", d.message, d.expected, d.hint);
         assert!(text.contains(says), "{src}: {text}");
+    }
+}
+
+/// Read then convert, so a reader error is a `Diagnostic` too.
+fn parse(src: &str) -> Result<Expr, Diagnostic> {
+    match read_all(src) {
+        Ok(forms) => expr_from(&forms[0], &AstPath::root("e")),
+        Err(d) => Err(d),
+    }
+}
+
+#[test]
+fn cond_counts_depth_like_its_nested_ifs() {
+    let cond = |k: usize| format!("(cond {}(else 0))", "(a 1) ".repeat(k));
+    // The nested `if`s built as a Sexpr, since the reader's own depth limit bites first as text.
+    let nested = |k: usize| {
+        let sym = |s: &str| Sexpr::Symbol(s.into());
+        let mut e = Sexpr::Int(0);
+        for _ in 0..k {
+            e = Sexpr::List(vec![sym("if"), sym("a"), Sexpr::Int(1), e]);
+        }
+        expr_from(&e, &AstPath::root("e"))
+    };
+    for k in [MAX_DEPTH, MAX_DEPTH + 1] {
+        assert_eq!(
+            parse(&cond(k)).is_ok(),
+            nested(k).is_ok(),
+            "cond and nested if disagree at {k}"
+        );
+    }
+    assert!(parse(&cond(MAX_DEPTH)).is_ok());
+    assert_eq!(
+        parse(&cond(MAX_DEPTH + 1)).unwrap_err().code,
+        "parse.too_deep"
+    );
+}
+
+#[test]
+fn cond_nested_in_body_position_never_overflows() {
+    for n in [10, MAX_DEPTH, MAX_DEPTH + 50, 2000] {
+        let src = format!("{}0{}", "(cond (a ".repeat(n), ") (else 0))".repeat(n));
+        if let Err(d) = parse(&src) {
+            assert_eq!(d.code, "parse.too_deep", "{n}");
+        }
     }
 }

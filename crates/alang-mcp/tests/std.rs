@@ -3254,8 +3254,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // (the Seg, Route, Router and Choice types, 37 terms, 33 spec properties, stream's pieces
         // among them, and 16 laws); then 45 for middleware (23 terms, 16 spec properties and 6
         // laws); then 71 for the connection core and the server (the Read, Io, ServerOpts, Send,
-        // Plan, ConnState and Server types, 44 terms, 9 spec properties and 11 laws); then 3 for
-        // files' root check (internal.under-root? and its 2 spec properties).
+        // Plan, ConnState and Server types, 44 terms, 9 spec properties and 11 laws); then 4 for
+        // files' root check (internal.rel-under and its 3 spec properties).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3264,7 +3264,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1918, 0, 1, 0),
+            (1, 1919, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

@@ -198,6 +198,26 @@ fn files_answers_403_for_an_unreadable_file() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
+/// `(files "")` serves the working directory (the tests run in the crate's directory), as
+/// path-join "" REST is REST.
+#[test]
+fn files_with_an_empty_root_serves_the_working_directory() {
+    let c = image();
+    let hex: String = std::fs::read("Cargo.toml")
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        value(&c, &get(STATIC, Path::new(""), "/static/Cargo.toml")),
+        found("application/octet-stream", &hex)
+    );
+    assert_eq!(
+        value(&c, &get(STATIC, Path::new(""), "/static/nope.toml")),
+        NOT_FOUND
+    );
+}
+
 /// Dotfiles are not served (the user's decision): any segment of the rest starting with "." is
 /// 404, whether or not the file exists.
 #[test]
@@ -276,6 +296,30 @@ fn files_stays_inside_its_root() {
         found("text/plain; charset=utf-8", "6f6b")
     );
     assert_eq!(value(&c, &get(STATIC, &link, "/static/leak")), NOT_FOUND);
+    // A symlink inside root to a dotfile, or into a dot-directory, under root: still a dotfile
+    // (the canonical target's path below root is checked too).
+    t.write("public/.env", b"SECRET=1");
+    t.write("public/.hidden/x", b"x");
+    symlink(".env", root.join("env-alias")).unwrap();
+    symlink(".hidden/x", root.join("hidden-link")).unwrap();
+    symlink(".hidden", root.join("hidden-dir")).unwrap();
+    t.write("public/.git/config", b"[core]");
+    symlink(".git", root.join("assets")).unwrap();
+    for path in [
+        "/static/env-alias",
+        "/static/hidden-link",
+        "/static/hidden-dir/x",
+        "/static/assets/config",
+    ] {
+        assert_eq!(value(&c, &get(STATIC, &root, path)), NOT_FOUND, "{path}");
+    }
+    // A root under a dot-directory serves its ordinary files: only the part below root counts.
+    t.write(".local/share/site/a.txt", b"ok");
+    let dotted = t.0.join(".local/share/site");
+    assert_eq!(
+        value(&c, &get(STATIC, &dotted, "/static/a.txt")),
+        found("text/plain; charset=utf-8", "6f6b")
+    );
     // A missing root: nothing to serve.
     assert_eq!(
         value(&c, &get(STATIC, &t.0.join("nope"), "/static/ok.txt")),

@@ -1023,20 +1023,28 @@
     (if (any (fn (s) (if (eq s "") true (starts-with "." s))) (split "/" rel)) (None)
       (Some rel)))))
 
-(spec internal.under-root? : (-> String String (! [exn] Bool))
-  (prop children (fn (ws) (internal.under-root? "/r" (join "/" (Cons "/r" (map internal.word ws))))))
-  (prop examples (fn () (all (fn (x) (match x ((Pair (Pair r t) b) (eq (internal.under-root? r t) b))))
-    (Cons (Pair (Pair "/a" "/a/b") true) (Cons (Pair (Pair "/a" "/ab") false) (Cons (Pair (Pair "/a" "/a") true)
-    (Cons (Pair (Pair "/" "/") true) (Cons (Pair (Pair "/" "/a/b") true) (Cons (Pair (Pair "/a/b" "/a") false)
-    (Cons (Pair (Pair "/a" "/b/a") false) (Cons (Pair (Pair "/a" "/") false) (Cons (Pair (Pair "/a/b" "/a/bc/d") false)
-    (Cons (Pair (Pair "/a/" "/a/b") true) (Cons (Pair (Pair "/a/" "/b") false) (Cons (Pair (Pair "/" "a") false)
-    (Nil)))))))))))))))))
-; Whether canonical path target is root or lies under it (root, a canonical path too, plus "/"
-; and more): a string prefix on a "/" boundary, so "/a" holds "/a/b" but not "/ab". The root "/"
-; holds every absolute path: a root ending in "/" (canonical, only "/" does) is its own prefix.
-(def internal.under-root? : (-> String String (! [exn] Bool)) (fn (root target)
-  (if (eq root target) true
-    (starts-with (if (ends-with "/" root) root (string-append root "/")) target))))
+(spec internal.rel-under : (-> String String (! [exn] (Option String)))
+  (prop children (fn (ws) (let ((xs (map internal.word ws)))
+    (eq (internal.rel-under "/r" (join "/" (Cons "/r" xs))) (Some (join "/" xs))))))
+  (prop siblings (fn (w) (eq (internal.rel-under "/r" (string-append "/r" (internal.word w))) (None))))
+  (prop examples (fn () (all (fn (x) (match x ((Pair (Pair r t) s) (eq (internal.rel-under r t) s))))
+    (Cons (Pair (Pair "/a" "/a/b") (Some "b")) (Cons (Pair (Pair "/a" "/ab") (None)) (Cons (Pair (Pair "/a" "/a") (Some ""))
+    (Cons (Pair (Pair "/" "/") (Some "")) (Cons (Pair (Pair "/" "/a/b") (Some "a/b")) (Cons (Pair (Pair "/a/b" "/a") (None))
+    (Cons (Pair (Pair "/a" "/b/a") (None)) (Cons (Pair (Pair "/a" "/") (None)) (Cons (Pair (Pair "/a/b" "/a/bc/d") (None))
+    (Cons (Pair (Pair "/a/" "/a/b") (Some "b")) (Cons (Pair (Pair "/a/" "/b") (None)) (Cons (Pair (Pair "/" "a") (None))
+    (Cons (Pair (Pair "/h/.local/site" "/h/.local/site/a.txt") (Some "a.txt")) (Cons (Pair (Pair "/a" "/a/.env") (Some ".env"))
+    (Nil)))))))))))))))))))
+; Canonical path target relative to root (a canonical path too) when it is root or lies under it
+; on a "/" boundary: (Some "") for root itself, (Some "b/c") for root/b/c, None otherwise, so
+; "/a" holds "/a/b" but not "/ab". A root ending in "/" (canonical, only "/" does) is its own
+; prefix, so "/" holds every absolute path. Only the part below root comes back: files checks
+; it with internal.safe-rel, and root's own path ("/h/.local/site") is never checked.
+(def internal.rel-under : (-> String String (! [exn] (Option String))) (fn (root target)
+  (if (eq root target) (Some "")
+    (let ((pre (if (ends-with "/" root) root (string-append root "/"))))
+      (if (starts-with pre target)
+        (Some (substring (string-length pre) (string-length target) target))
+        (None))))))
 
 ; The extensions files knows, in lower case, with their Content-Types (internal.content-type).
 (def internal.content-types (let ((text (fn (t) (string-append t "; charset=utf-8"))))
@@ -1077,24 +1085,26 @@
     ((None) "application/octet-stream"))))
 
 ; (files root): a handler serving the file root/REST, REST being the request's rest param
-; (route it as (route-get "/static/*rest" (files "public"))). real-path canonicalises root and
-; root/REST, and a target not under root (internal.under-root?: a symlink out of it) is 404.
-; Then file-info decides: a directory is 404. Any real-path or file-info error but
-; PermissionDenied (not found, a path through a regular file, a name too long, a symlink loop,
-; a refused path) is 404; PermissionDenied is 403 there and from read-file-bytes;
-; read-file-bytes' other errors are 500. See its notes.
+; (route it as (route-get "/static/*rest" (files "public")); root "" is the working directory,
+; "."). real-path canonicalises root and root/REST, and the target's path below root
+; (internal.rel-under) must be under root and pass internal.safe-rel too, else 404: no symlink
+; out of root, and no dotfile reached through a symlink. Then file-info decides: a directory is
+; 404. Any real-path or file-info error but PermissionDenied (not found, a path through a
+; regular file, a name too long, a symlink loop, a refused path) is 404; PermissionDenied is
+; 403 there and from read-file-bytes; read-file-bytes' other errors are 500. See its notes.
 (def files : (forall (e) (-> String (! [] (-> ServerRequest (! [div exn io | e] (ServerResponse [io | e])))))) (fn (root) (fn (req)
   (match (option-bind internal.safe-rel (req-param "rest" req))
     ((None) not-found)
-    ((Some rel) (let ((forbidden (text 403 "Forbidden")))
-      (match (real-path root)
+    ((Some rel) (let ((forbidden (text 403 "Forbidden")) (base (if (eq root "") "." root)))
+      (match (real-path base)
         ((Err (PermissionDenied)) forbidden)
         ((Err _) not-found)
-        ((Ok top) (match (real-path (path-join root rel))
+        ((Ok top) (match (real-path (path-join base rel))
           ((Err (PermissionDenied)) forbidden)
           ((Err _) not-found)
-          ((Ok p) (if (internal.under-root? top p)
-            (match (file-info p)
+          ((Ok p) (match (option-bind internal.safe-rel (internal.rel-under top p))
+            ((None) not-found)
+            ((Some _) (match (file-info p)
               ((Ok (FileInfo _ dir _)) (if dir not-found
                 (match (read-file-bytes p)
                   ((Ok b) (bytes 200 (internal.content-type rel) b))
@@ -1103,9 +1113,7 @@
                   ((Err (PermissionDenied)) forbidden)
                   ((Err _) (text 500 "Internal Server Error")))))
               ((Err (PermissionDenied)) forbidden)
-              ((Err _) not-found))
-            not-found)))))))))))
-
+              ((Err _) not-found))))))))))))))
 
 ; ---------------------------------------------------------------- middleware
 

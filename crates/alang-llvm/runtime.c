@@ -3336,7 +3336,10 @@ static void req_perform(Req *r) {
     case REQ_RESOLVE: req_resolve(r); break;
     case REQ_REALPATH:
         r->buf = realpath(r->path, NULL);
-        if (!r->buf) r->err = errno;
+        if (!r->buf) {
+            if (errno == ENOMEM) r->oom = 1; /* the task faults, as read_file does */
+            else r->err = errno;
+        }
         break;
     }
 }
@@ -3637,6 +3640,7 @@ W rt_p_real_path(int32_t fid, W p) {
     if (has_nul(path)) return io_other(fid, NUL_PATH);
     Req q = { .kind = REQ_REALPATH, .path = path->b };
     pool_run(&q, "real-path", fid);
+    if (q.oom) OOM(fid);
     if (q.err) return io_err(fid, q.err);
     W r;
     if (!valid_utf8((const unsigned char *)q.buf, strlen(q.buf))) r = io_other(fid, "invalid utf-8");

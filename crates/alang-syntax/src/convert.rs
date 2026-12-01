@@ -6,10 +6,11 @@ use crate::path::AstPath;
 use crate::reader::{MAX_DEPTH, read_all};
 use crate::sexpr::Sexpr;
 
-/// Reserved words: never usable as variable names.
+/// Reserved words: never usable as variable names. `do`, `cond`, `else` and `->>` since Y1
+/// (`alang_store::KEYWORDS_SINCE`): an older image that uses one is refused by `migrate`.
 pub const KEYWORDS: &[&str] = &[
     "fn", "let", "if", "match", "the", "quote", "splice", "data", "def", "forall", "->", ":", "_",
-    "true", "false", "unit", "effect", "handle",
+    "true", "false", "unit", "effect", "handle", "do", "cond", "else", "->>",
 ];
 
 /// A keyword other than `_`, which some binders allow. Where a name is expected, a keyword is

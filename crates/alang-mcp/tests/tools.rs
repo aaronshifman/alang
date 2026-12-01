@@ -273,11 +273,7 @@ fn do_and_cond_get_a_hint_until_they_exist() {
     let ds = f
         .call("eval", json!({ "expr": "(do (println \"a\") 1)" }))
         .unwrap_err();
-    assert_eq!(ds[0].code, "resolve.unknown_var");
-    assert_eq!(
-        ds[0].hint.as_deref(),
-        Some("alang has no `do` yet: sequence with (let ((u E1)) E2), which runs E1 then E2")
-    );
+    assert_eq!(ds[0].code, "parse.reserved_word");
     let ds = f.call("eval", json!({ "expr": "(begin 1)" })).unwrap_err();
     assert_eq!(
         ds[0].hint.as_deref(),
@@ -286,11 +282,7 @@ fn do_and_cond_get_a_hint_until_they_exist() {
     let ds = f
         .call("eval", json!({ "expr": "(cond ((< 1 2) 1) (else 2))" }))
         .unwrap_err();
-    assert_eq!(ds[0].code, "resolve.unknown_var");
-    assert_eq!(
-        ds[0].hint.as_deref(),
-        Some("alang has no `cond` yet: nest ifs, (if C1 E1 (if C2 E2 E3))")
-    );
+    assert_eq!(ds[0].code, "parse.reserved_word");
 }
 
 #[test]

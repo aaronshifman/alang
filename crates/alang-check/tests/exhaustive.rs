@@ -326,7 +326,7 @@ fn an_exhaustive_budget_failure_is_recorded() {
 #[test]
 fn discards_are_counted_over_enumerated_inputs() {
     // Of the four (a, b) inputs, the two with `a` false only pass through the precondition.
-    let mut c = cb("(law cond (fn (a b) (if a (eq (the Bool b) b) true)))");
+    let mut c = cb("(law implied (fn (a b) (if a (eq (the Bool b) b) true)))");
     let r = run(&mut c, Scope::Stale, &exhaustive(Duration::from_secs(60)));
     assert_eq!(
         r[0].evidence,
@@ -336,6 +336,9 @@ fn discards_are_counted_over_enumerated_inputs() {
         })
     );
     assert_eq!((r[0].trials, r[0].discarded), (4, Some(2)));
-    let rec = c.check_record(member(&c, "cond"), None).unwrap().unwrap();
+    let rec = c
+        .check_record(member(&c, "implied"), None)
+        .unwrap()
+        .unwrap();
     assert_eq!(rec.discarded, Some(2));
 }

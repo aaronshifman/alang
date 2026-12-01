@@ -163,7 +163,8 @@ const DIVERGENT: &[(&str, &str)] = &[
         "http.server-stop",
         "reads the server's ConnState from its Mutex (with-mutex), and the checker gives such a \
          read div (a function read from shared storage could recurse through it). It loops \
-         nowhere; it waits at most grace for server-run, then for the cancelled tasks to end",
+         nowhere; it waits at most grace for server-run, then at most grace more for the cancelled \
+         tasks to end",
     ),
     (
         "http.post",

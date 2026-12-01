@@ -344,9 +344,10 @@ fn server_cfg(seed: u64) -> Config {
 
 /// The test app: a router whose handlers may use `n`, a Mutex Int (the count of /hit calls).
 /// /peer answers the client's host:port; /echo/:id the id and the body; /say/:w the word;
-/// /boom panics; /hit/* counts; /count reads the count; /sleep/:ms sleeps; /big is 1 MiB;
-/// /a and /a7 redirect (303 and 307) to /b, which answers its method and body. /stream streams
-/// "ab", an empty piece and 300 x's through a Ref; /midfault streams "a", then panics ("mid");
+/// /boom panics; /hit/* counts; /count reads the count; /sleep/:ms sleeps; /hold/:ms sends unit
+/// on `entered` (a Chan of 64, bound with `n`: the handler has started), then sleeps; /big is
+/// 1 MiB; /a and /a7 redirect (303 and 307) to /b, which answers its method and body. /stream
+/// streams "ab", an empty piece and 300 x's through a Ref; /midfault streams "a", then panics ("mid");
 /// /never streams from a producer that panics ("called") if it is ever called.
 const APP: &str = "(router-handler (routes
   (Cons (route-get \"/peer\" (fn (req) (text 200 (match (req-peer req) ((Pair h p) (string-append h (string-append \":\" (from-int p))))))))
@@ -356,6 +357,7 @@ const APP: &str = "(router-handler (routes
   (Cons (route-any \"/hit/*rest\" (fn (req) (let ((u (with-mutex (fn (k) (Pair (+ k 1) unit)) n))) (text 200 \"hit\"))))
   (Cons (route-get \"/count\" (fn (req) (text 200 (from-int (with-mutex (fn (k) (Pair k k)) n)))))
   (Cons (route-get \"/sleep/:ms\" (fn (req) (let ((u (sleep (unwrap-or 0 (to-int (unwrap-or \"0\" (req-param \"ms\" req))))))) (text 200 \"slept\"))))
+  (Cons (route-get \"/hold/:ms\" (fn (req) (let ((u (send unit entered))) (let ((v (sleep (unwrap-or 0 (to-int (unwrap-or \"0\" (req-param \"ms\" req))))))) (text 200 \"held\")))))
   (Cons (route-get \"/big\" (fn (req) (bytes 200 \"application/octet-stream\" (fold (fn (b i) (bytes-append b b)) #x\"61\" (range 0 20)))))
   (Cons (route-post \"/a\" (fn (req) (redirect 303 \"/b\")))
   (Cons (route-post \"/a7\" (fn (req) (redirect 307 \"/b\")))
@@ -365,7 +367,7 @@ const APP: &str = "(router-handler (routes
   (Cons (route-get \"/midfault\" (fn (req) (let ((k (ref 0)))
     (stream 200 \"text/plain\" (fn () (if (eq (ref-get k) 0) (let ((u (ref-set! 1 k))) (Some (string->bytes \"a\"))) (panic \"mid\")))))))
   (Cons (route-get \"/never\" (fn (req) (stream 200 \"text/plain\" (fn () (panic \"called\")))))
-  (Nil)))))))))))))))))";
+  (Nil))))))))))))))))))";
 
 /// An eval that serves `app` (an expression that may use `n`) under `opts` on 127.0.0.1:0,
 /// binds `base` ("http://127.0.0.1:PORT"), `port` and a client `cl`, gives `client`'s value,
@@ -375,7 +377,7 @@ fn with_client(opts: &str, app: &str, client: &str) -> String {
         "(use std.http) (use std.net)
          (scope (fn (s) (match (tcp-listen \"127.0.0.1\" 0)
            ((Err e) (panic \"listen\"))
-           ((Ok l) (let ((n (mutex 0)))
+           ((Ok l) (let ((n (mutex 0)) (entered (chan 64)))
              (let ((srv (http-serve {opts} {app} l)))
                (let ((t (spawn (fn () (server-run srv)) s)))
                  (let ((port (match (server-addr srv) ((Pair _ p) p))) (cl (client-new unit)))
@@ -559,7 +561,7 @@ fn start(opts: &str, seed: u64) -> Live {
         "(use std.http) (use std.net)
          (scope (fn (s) (match (tcp-listen \"127.0.0.1\" 0)
            ((Err e) -1)
-           ((Ok l) (let ((n (mutex 0)) (quit (chan 1)))
+           ((Ok l) (let ((n (mutex 0)) (quit (chan 1)) (entered (chan 64)))
              (let ((app {APP}))
                (let ((srv (http-serve {opts} (fn (req) (if (eq (req-path req) \"/quit\") (let ((u (close quit))) (text 200 \"bye\")) (app req))) l)))
                  (let ((t (spawn (fn () (server-run srv)) s)))
@@ -959,7 +961,7 @@ fn server_run_ends_when_the_listener_closes_and_closes_done() {
             "(use std.http) (use std.net)
              (scope (fn (s) (match (tcp-listen \"127.0.0.1\" 0)
                ((Err e) (panic \"listen\"))
-               ((Ok l) (let ((n (mutex 0)))
+               ((Ok l) (let ((n (mutex 0)) (entered (chan 64)))
                  (let ((srv (http-serve server-defaults {APP} l)))
                    (let ((t (spawn (fn () (server-run srv)) s)))
                      (let ((u (sleep 50)))
@@ -987,7 +989,7 @@ fn stop_session(opts: &str, body: &str) -> String {
         "(use std.http) (use std.net)
          (scope (fn (s) (match (tcp-listen \"127.0.0.1\" 0)
            ((Err e) (panic \"listen\"))
-           ((Ok l) (let ((n (mutex 0)))
+           ((Ok l) (let ((n (mutex 0)) (entered (chan 64)))
              (let ((srv (http-serve {opts} {APP} l)))
                (let ((t (spawn (fn () (server-run srv)) s)))
                  (let ((port (match (server-addr srv) ((Pair _ p) p))))
@@ -1007,9 +1009,9 @@ fn get_task(path: &str) -> String {
     )
 }
 
-/// A 200 ms handler that started 50 ms before the stop is answered (whole, with Connection:
-/// close, as the server is stopping): the stop gives true well within its 1 s grace, and
-/// server-run gives (Ok unit).
+/// A 200 ms handler that has started (it signals `entered`) before the stop is answered (whole,
+/// with Connection: close, as the server is stopping): the stop gives true well within its 1 s
+/// grace, and server-run gives (Ok unit).
 #[test]
 fn server_stop_drains_in_flight_requests() {
     let c = image();
@@ -1018,17 +1020,17 @@ fn server_stop_drains_in_flight_requests() {
             "server-defaults",
             &format!(
                 "(let ((c {}))
-                   (let ((u (sleep 50)))
+                   (let ((u (recv entered)))
                      (let ((t0 (now-ms unit)))
                        (let ((ok (server-stop 1000 srv)))
                          (let ((took (- (now-ms unit) t0)))
                            (Pair ok (Pair (< took 1000) (Pair (await t) (await c)))))))))",
-                get_task("/sleep/200")
+                get_task("/hold/200")
             ),
         );
         assert_eq!(
             run(&c, &src, seed).0,
-            "(Pair true (Pair true (Pair (Ok unit) (Right (Pair 200 (Pair \"slept\" true))))))",
+            "(Pair true (Pair true (Pair (Ok unit) (Right (Pair 200 (Pair \"held\" true))))))",
             "seed {seed}"
         );
     }
@@ -1044,12 +1046,12 @@ fn server_stop_cancels_after_grace() {
             "server-defaults",
             &format!(
                 "(let ((c {}))
-                   (let ((u (sleep 50)))
+                   (let ((u (recv entered)))
                      (let ((t0 (now-ms unit)))
                        (let ((ok (server-stop 300 srv)))
                          (let ((took (- (now-ms unit) t0)))
                            (Pair ok (Pair (< took 1000) (Pair (await t) (match (await c) ((Left _) \"eof\") ((Right r) (show r)))))))))))",
-                get_task("/sleep/3000")
+                get_task("/hold/3000")
             ),
         );
         assert_eq!(
@@ -1099,8 +1101,8 @@ fn a_request_in_flight_at_stop_gets_connection_close() {
             "server-defaults",
             "(match (tcp-connect \"127.0.0.1\" port)
                ((Err e) (panic \"connect\"))
-               ((Ok raw) (let ((w (tcp-write (string->bytes \"GET /sleep/200 HTTP/1.1\\r\\nHost: h\\r\\n\\r\\n\") raw)))
-                 (let ((u (sleep 50)))
+               ((Ok raw) (let ((w (tcp-write (string->bytes \"GET /hold/200 HTTP/1.1\\r\\nHost: h\\r\\n\\r\\n\") raw)))
+                 (let ((u (recv entered)))
                    (let ((ok (server-stop 2000 srv)))
                      (let ((got (fold (fn (acc i) (match acc ((Pair buf more) (if more (match (tcp-read 65536 raw)
                                   ((Ok b) (if (eq (bytes-length b) 0) (Pair buf false) (Pair (bytes-append buf b) true)))
@@ -1110,7 +1112,7 @@ fn a_request_in_flight_at_stop_gets_connection_close() {
         );
         assert_eq!(
             run(&c, &src, seed).0,
-            "(Pair true (Pair \"HTTP/1.1 200 OK\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nslept\" (Ok unit)))",
+            "(Pair true (Pair \"HTTP/1.1 200 OK\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nContent-Length: 4\\r\\nConnection: close\\r\\n\\r\\nheld\" (Ok unit)))",
             "seed {seed}"
         );
     }
@@ -1343,8 +1345,8 @@ fn a_refused_body_is_drained_so_the_413_arrives_whole() {
 
 /// The lingering close's drain is bounded (internal.linger-ms, internal.linger-bytes): a client
 /// that sends 1 MiB of a refused body and reads nothing sees the connection closed (EOF or a
-/// reset) within about 5 s, and the slot frees: the next request on a server with one
-/// connection is answered.
+/// reset) within about 2 s (the drain gives up after 500 ms or 256 KiB), and the slot frees:
+/// the next request on a server with one connection is answered.
 #[test]
 fn a_lingering_close_drains_within_its_bounds() {
     for seed in SEEDS {
@@ -1355,6 +1357,7 @@ fn a_lingering_close_drains_within_its_bounds() {
             .unwrap();
         let t0 = Instant::now();
         let mut w = s.try_clone().unwrap();
+        w.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         let writer = std::thread::spawn(move || {
             let _ = w.write_all(&vec![b'a'; 1 << 20]);
         });
@@ -1367,7 +1370,7 @@ fn a_lingering_close_drains_within_its_bounds() {
         };
         assert!(closed, "seed {seed}: not closed after {:?}", t0.elapsed());
         assert!(
-            t0.elapsed() < Duration::from_secs(5),
+            t0.elapsed() < Duration::from_secs(2),
             "seed {seed}: closed after {:?}",
             t0.elapsed()
         );
@@ -1386,19 +1389,21 @@ fn a_lingering_close_drains_within_its_bounds() {
 /// The server session the native differential runs (`t.main`): a server and the alang client
 /// in one scope. Two keep-alive requests on one client, three pipelined ones over a raw
 /// connection (tcp-write; the last asks to close), a chunked stream, a 404, a 405 and a 500
-/// (logged to stderr), then a stop with one request in flight; the transcript is printed once
-/// everything has been joined.
+/// (logged to stderr), then a stop with one request in flight (a /hold handler that has
+/// signalled it started); then a second server whose 3 s /hold handler outlasts a 100 ms grace,
+/// so its stop cancels it and gives false. The transcript is printed once everything has been
+/// joined.
 const SESSION: &str = r#"(namespace t)
 (use std.http)
 (use std.net)
 (use std.list)
-(def app (router-handler (routes
+(def app (fn (entered) (router-handler (routes
   (Cons (route-get "/say/:w" (fn (req) (text 200 (unwrap-or "" (req-param "w" req)))))
-  (Cons (route-get "/sleep/:ms" (fn (req) (let ((u (sleep (unwrap-or 0 (to-int (unwrap-or "0" (req-param "ms" req))))))) (text 200 "slept"))))
+  (Cons (route-get "/hold/:ms" (fn (req) (let ((u (send unit entered))) (let ((v (sleep (unwrap-or 0 (to-int (unwrap-or "0" (req-param "ms" req))))))) (text 200 "held")))))
   (Cons (route-get "/boom" (fn (req) (let ((u (panic "boom"))) (text 200 "unreachable"))))
   (Cons (route-get "/stream" (fn (req) (let ((left (ref (Cons #x"6162" (Cons #x"" (Cons (string->bytes "cde") (Nil)))))))
     (stream 200 "text/plain" (fn () (match (ref-get left) ((Nil) (None)) ((Cons p more) (let ((u (ref-set! more left))) (Some p)))))))))
-  (Nil))))))))
+  (Nil)))))))))
 (def shown (fn (r) (match r
   ((Ok (HttpResponse st _ _ b)) (string-append (from-int st) (string-append " " (unwrap-or "?" (bytes->string b)))))
   ((Err e) (string-append "error " (show e))))))
@@ -1406,9 +1411,10 @@ const SESSION: &str = r#"(namespace t)
   ((Ok b) (if (eq (bytes-length b) 0) acc (read-all c (bytes-append acc b))))
   ((Err _) acc))))
 (def say (fn (xs) (match xs ((Nil) unit) ((Cons x r) (let ((u (println x))) (say r))))))
-(def main (fn () (scope (fn (s) (match (tcp-listen "127.0.0.1" 0)
-  ((Err e) (panic "listen"))
-  ((Ok l) (let ((srv (http-serve (server-opts 16384 1048576 30000 5000 16) app l)))
+(def first (fn (s) (match (tcp-listen "127.0.0.1" 0)
+  ((Err e) (Cons "listen failed" (Nil)))
+  ((Ok l) (let ((entered (chan 4)))
+    (let ((srv (http-serve (server-opts 16384 1048576 30000 5000 16) (app entered) l)))
     (let ((t (spawn (fn () (server-run srv)) s)))
       (let ((port (match (server-addr srv) ((Pair _ p) p))))
         (let ((base (string-append "http://127.0.0.1:" (from-int port))) (cl (client-new unit)))
@@ -1423,18 +1429,34 @@ const SESSION: &str = r#"(namespace t)
           (let ((r5 (shown (get (string-append base "/nope") cl))))
           (let ((r6 (shown (post (string-append base "/say/a") "text/plain" #x"" cl))))
           (let ((r7 (shown (get (string-append base "/boom") cl))))
-          (let ((late (spawn (fn () (shown (get (string-append base "/sleep/200") (client-new unit)))) s)))
-            (let ((u (sleep 50)))
+          (let ((late (spawn (fn () (shown (get (string-append base "/hold/200") (client-new unit)))) s)))
+            (let ((u (recv entered)))
               (let ((stopped (server-stop 5000 srv)))
                 (let ((r8 (await late)))
                   (let ((r9 (await t)))
-                    (say (Cons r1 (Cons r2 (Cons r3 (Cons r4 (Cons r5 (Cons r6 (Cons r7 (Cons r8
-                      (Cons (string-append "stop " (show stopped)) (Cons (string-append "run " (show r9)) (Nil))))))))))))))))))))))))))))))))))
+                    (Cons r1 (Cons r2 (Cons r3 (Cons r4 (Cons r5 (Cons r6 (Cons r7 (Cons r8
+                      (Cons (string-append "stop " (show stopped)) (Cons (string-append "run " (show r9)) (Nil))))))))))))))))))))))))))))))))
+(def second (fn (s) (match (tcp-listen "127.0.0.1" 0)
+  ((Err e) (Cons "listen failed" (Nil)))
+  ((Ok l) (let ((entered (chan 4)))
+    (let ((srv (http-serve server-defaults (app entered) l)))
+    (let ((t (spawn (fn () (server-run srv)) s)))
+      (let ((port (match (server-addr srv) ((Pair _ p) p))))
+        (let ((late (spawn (fn () (match (get (string-append "http://127.0.0.1:" (string-append (from-int port) "/hold/3000")) (client-new unit))
+                                    ((Ok _) "answered") ((Err _) "cut off"))) s)))
+          (let ((u (recv entered)))
+            (let ((stopped (server-stop 100 srv)))
+              (let ((r1 (await late)))
+                (let ((r2 (await t)))
+                  (Cons (string-append "late " r1) (Cons (string-append "stop " (show stopped)) (Cons (string-append "run " (show r2)) (Nil)))))))))))))))))
+(def main (fn () (scope (fn (s) (say (append (first s) (second s)))))))
 "#;
 
 /// The server session gives the same transcript natively, under one worker and under eight,
 /// with the leak check on, as in the interpreter (plan Task 11 Step 3, spec §7): both log the
-/// /boom fault, and nothing else, to stderr. Skipped, with a warning, without clang.
+/// /boom fault, and nothing else, to stderr. Its second server, stopped past its grace, stands in
+/// for the plan's stopping_leaks_nothing_natively: a stop that cancels connection tasks leaks
+/// nothing natively either. Skipped, with a warning, without clang.
 #[test]
 fn native_and_interpreter_agree_on_a_server_session() {
     if alang_llvm::find_clang().is_none() {
@@ -1456,7 +1478,7 @@ fn native_and_interpreter_agree_on_a_server_session() {
     );
     let want = format!(
         "200 a\n200 b\n{:?}\n200 abcde\n404 Not Found\n405 Method Not Allowed\n\
-         500 Internal Server Error\n200 slept\nstop true\nrun (Ok unit)\n",
+         500 Internal Server Error\n200 held\nstop true\nrun (Ok unit)\nlate cut off\nstop false\nrun (Ok unit)\n",
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\n\r\nx\
          HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\n\r\ny\
          HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\nConnection: close\r\n\r\nz"
@@ -1506,3 +1528,35 @@ fn run_native(prog: &Path, threads: usize) -> std::process::Output {
 
 /// The native run the watchdog may kill.
 static WATCHED: Mutex<Option<u32>> = Mutex::new(None);
+
+/// server-stop called from one of the server's own handlers (the note says not to): its
+/// request is in flight, so the stop waits out its grace, then cancels the accept task and with
+/// it the handler's own connection: the handler never returns (its client reads EOF, no
+/// response), and server-run gives (Ok unit).
+#[test]
+fn a_stop_from_the_servers_own_handler_cancels_that_handler() {
+    let c = image();
+    for seed in SEEDS {
+        let src = "(use std.http) (use std.net)
+         (scope (fn (s) (match (tcp-listen \"127.0.0.1\" 0)
+           ((Err e) (panic \"listen\"))
+           ((Ok l) (let ((box (mutex (None))) (back (chan 4)))
+             (let ((srv (http-serve server-defaults
+                          (fn (req) (match (with-mutex (fn (o) (Pair o o)) box)
+                            ((Some me) (let ((r (server-stop 200 me))) (let ((u (send r back))) (text 200 \"returned\"))))
+                            ((None) (text 500 \"no server\"))))
+                          l)))
+               (let ((u (with-mutex (fn (o) (Pair (Some srv) unit)) box)))
+                 (let ((t (spawn (fn () (server-run srv)) s)))
+                   (let ((port (match (server-addr srv) ((Pair _ p) p))))
+                     (let ((r (match (get (string-append \"http://127.0.0.1:\" (from-int port)) (client-new unit))
+                                ((Ok (HttpResponse st _ _ b)) (show st)) ((Err e) \"eof\"))))
+                       (let ((run (await t)))
+                         (Pair r (Pair run (match (timeout 100 (fn () (recv back))) ((Some _) \"stop returned\") ((None) \"stop never returned\")))))))))))))))";
+        assert_eq!(
+            run(&c, src, seed).0,
+            "(Pair \"eof\" (Pair (Ok unit) \"stop never returned\"))",
+            "seed {seed}"
+        );
+    }
+}

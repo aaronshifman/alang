@@ -1650,7 +1650,7 @@
 ; stays open.
 (def internal.answer : (forall (e) (-> ServerOpts Int (internal.Io e) (-> ServerRequest (! [div exn | e] (ServerResponse e))) ServerRequest (! [div exn async | e] Bool)))
   (fn (opts t0 io app req) (match io ((internal.Io _ _ mark log _)
-    (let ((busy (mark false)))
+    (let ((u (mark false)))
       (let ((left (- (internal.request-timeout opts) (- (now-ms unit) t0))))
         (match (match (within left (fn () ((internal.recover-with log app) req)))
                  ((Some r) (Pair (mark false) r))
@@ -1679,9 +1679,10 @@
 ; 408, Eof is fed as the empty chunk), the connection marked busy once, the first time the head
 ; is in (internal.head-done?: in flight, A14; busy says it is marked already, so a body read in
 ; many pieces marks it once); ReqContinue, write the interim 100, then as needs more (which
-; marks it busy: a ReqContinue parser has the head); ReqDone, answer, then (Some rest) when the
-; connection stays open; ReqBad, refuse; ReqEof, None. A connection in the middle of a head
-; stays idle, so a stop closes it.
+; marks it busy: a ReqContinue parser has the head); ReqDone, mark it busy unless busy says it
+; is (a request without a body is in flight from the moment its head is in), answer, then
+; (Some rest) when the connection stays open; ReqBad, refuse; ReqEof, None. A connection in the
+; middle of a head stays idle, so a stop closes it.
 (def internal.request-loop : (forall (e) (-> ServerOpts Int (internal.Io e) (-> ServerRequest (! [div exn | e] (ServerResponse e))) Bool ReqStep (! [div exn async | e] (Option Bytes))))
   (fn (opts t0 io app busy st) (match io ((internal.Io read write mark _ _)
     (match st
@@ -1691,7 +1692,7 @@
           ((internal.Eof) (internal.request-loop opts t0 io app now-busy (parse-request #x"" p)))
           ((internal.TimedOut) (let ((v (internal.refuse io 408 "request timeout"))) (None))))))
       ((ReqContinue p) (if (write (string->bytes "HTTP/1.1 100 Continue\r\n\r\n")) (internal.request-loop opts t0 io app busy (ReqNeedMore p)) (None)))
-      ((ReqDone req rest) (if (internal.answer opts t0 io app req) (Some rest) (None)))
+      ((ReqDone req rest) (let ((u (if busy unit (let ((v (mark false))) unit)))) (if (internal.answer opts t0 io app req) (Some rest) (None))))
       ((ReqBad c why) (let ((u (internal.refuse io c why))) (None)))
       ((ReqEof) (None)))))))
 
@@ -1879,9 +1880,11 @@
 ; gives Closed), marks the server stopping and takes the idle connections and the accept task
 ; from the state, closes each idle stream (its parked read ends), then waits up to grace ms for
 ; server-run to end (done closed): true if it did; else cancels the accept task (and with it
-; the connection tasks in its scope), waits for done and gives false. No accept task yet
-; (server-run has not started): true at once, and a server-run after it ends at once (its
-; accept finds the listener closed). Once done is closed, a stop gives true at once.
+; the connection tasks in its scope), waits up to grace ms more for done (bounded: a server-run
+; that was itself cancelled never closes it) and gives false. No accept task yet (server-run has
+; not started, or has spawned its accept task but not yet recorded it: a stop in that window
+; finds None, which is fine, as the accept task then finds the listener closed): true at once,
+; and a server-run after it ends at once. Once done is closed, a stop gives true at once.
 (def server-stop : (forall (e) (-> Int (Server e) (! [io exn async div] Bool))) (fn (grace srv)
   (match srv ((HttpServer _ _ l st _ done)
     (let ((u (listener-close l)))
@@ -1892,7 +1895,7 @@
               ((None) true)
               ((Some t) (match (timeout grace (fn () (recv done)))
                 ((Some _) true)
-                ((None) (let ((x (cancel t))) (let ((y (recv done))) false))))))))))))))
+                ((None) (let ((x (cancel t))) (let ((y (timeout grace (fn () (recv done))))) false))))))))))))))
 
 ; ---------------------------------------------------------------- request parser properties
 
@@ -2408,13 +2411,13 @@
     (Nil))))))))))))))))
 
 ; Reads in the idle phase are idle reads (idle-timeout), reads within a request are not (the
-; marks: idle before the idle read, busy as the handler is called and as it answers); a
-; request's time runs from its first byte, through later reads, to the handler's answer: a 60 ms
-; read and a 50 ms handler fit 120 ms of request-timeout, not 100.
+; marks: idle before the idle read, busy once the head is in, as the handler is called and as it
+; answers); a request's time runs from its first byte, through later reads, to the handler's
+; answer: a 60 ms read and a 50 ms handler fit 120 ms of request-timeout, not 100.
 (law internal.request-time-starts-at-the-first-byte (fn () (let ((reads (internal.gots (Cons "GET /a HTTP/1.1\r\nHo" (Cons "st: h\r\n\r\n" (Nil))))) (big 4611686018427387903))
   (all (fn (x) x)
     (Cons (eq (internal.run-io server-defaults 0 big true false false reads internal.echo)
-              (Pair (internal.expect-text 200 "/a" false) (Cons "idle" (Cons "idle read" (Cons "read" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil))))))))))
+              (Pair (internal.expect-text 200 "/a" false) (Cons "idle" (Cons "idle read" (Cons "read" (Cons "busy" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil)))))))))))
     (Cons (eq (internal.run-io (server-opts 999 999 120 999 1) 60 big false false false reads internal.slow) (Pair (internal.expect-text 200 "late" false) (Nil)))
     (Cons (eq (internal.run-io (server-opts 999 999 100 999 1) 60 big false false false reads internal.slow) (Pair (internal.expect-error 408 "request timeout") (Nil)))
     (Nil))))))))
@@ -2548,9 +2551,9 @@
   (all (fn (x) x)
     (Cons (eq (run (Cons "GET / HTTP/1.1\r\n\r\n" (Nil))) (Cons "idle" (Cons "idle read" (Cons "linger" (Nil)))))
     (Cons (eq (run (Cons "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 99999999\r\n\r\nabc" (Nil))) (Cons "idle" (Cons "idle read" (Cons "linger" (Nil)))))
-    (Cons (eq (run (Cons "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n" (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "linger" (Nil)))))))
-    (Cons (eq (run (Cons (internal.get-text "/f") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "abort GET /f: eval.panic: mid" (Cons "linger" (Nil))))))))
-    (Cons (eq (run (Cons (internal.get-text "/a") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil))))))))
+    (Cons (eq (run (Cons "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n" (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "busy" (Cons "linger" (Nil))))))))
+    (Cons (eq (run (Cons (internal.get-text "/f") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "busy" (Cons "abort GET /f: eval.panic: mid" (Cons "linger" (Nil)))))))))
+    (Cons (eq (run (Cons (internal.get-text "/a") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil)))))))))
     (Cons (eq (run (Nil)) (Cons "idle" (Cons "idle read" (Nil))))
     (Nil)))))))))))
 

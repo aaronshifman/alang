@@ -21,7 +21,8 @@ pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
         }
         // A stray closer is the only error raised at depth 0 (`read`'s `')' | ']'` arm);
         // `read_seq`'s errors happen inside a list, at depth >= 1, since it never decrements
-        // `depth` on an error path.
+        // `depth` on an error path. `read`'s stray-`}` arm needs `holes > 0`, so it is inside
+        // an interpolated string, also at depth >= 1.
         let done = out.len();
         let form = r.read().map_err(|d| {
             let stray = d.code == "parse.unbalanced" && r.depth == 0;
@@ -103,7 +104,9 @@ struct Reader<'a> {
     src: &'a str,
     pos: usize,
     depth: usize,
-    /// How many `#f"{…}"` holes enclose the reader: inside one, `}` ends an atom.
+    /// How many `#f"{…}"` holes enclose the reader. Inside a hole, `}` never belongs to a
+    /// token (a symbol, a `#` literal or a char body), at any list depth, and a stray one is
+    /// `parse.unbalanced`. The hole's own closing `}` is consumed by `read_interpolated`.
     holes: usize,
 }
 
@@ -272,6 +275,34 @@ impl Reader<'_> {
         }
     }
 
+    /// The most pieces an interpolated string read at the current depth may have: the
+    /// expansion nests one `string-append` per piece after the first, from this level down.
+    fn max_pieces(&self) -> usize {
+        MAX_DEPTH + 2 - self.depth
+    }
+
+    fn too_many_pieces(&self, n: usize) -> bool {
+        n > self.max_pieces()
+    }
+
+    #[inline(never)]
+    fn too_many_pieces_error(&self, at: usize) -> Diagnostic {
+        self.err("parse.too_deep", "interpolated string has too many pieces", at)
+            .hint(format!(
+                "an interpolated string nests one string-append per piece; it may have at most {} pieces here: split it",
+                self.max_pieces()
+            ))
+    }
+
+    #[inline(never)]
+    fn unterminated_interpolation(&self, start: usize) -> Diagnostic {
+        self.err(
+            "parse.unexpected_eof",
+            "unterminated interpolated string",
+            start,
+        )
+    }
+
     /// A `parse.bad_interpolation` at the offending brace `at`.
     #[inline(never)]
     fn bad_interpolation(&self, msg: &str, at: usize) -> Diagnostic {
@@ -291,16 +322,14 @@ impl Reader<'_> {
         self.bump(); // opening quote
         let mut pieces: Vec<Sexpr> = Vec::new();
         let mut lit = String::new();
+        let mut lit_at = self.pos;
         loop {
             let at = self.pos;
+            if lit.is_empty() {
+                lit_at = at;
+            }
             match self.bump() {
-                None => {
-                    return Err(self.err(
-                        "parse.unexpected_eof",
-                        "unterminated interpolated string",
-                        start,
-                    ));
-                }
+                None => return Err(self.unterminated_interpolation(start)),
                 Some('"') => break,
                 Some('\\') => lit.push(self.escape(at, start, "interpolated string")?),
                 Some('{') if self.peek() == Some('{') => {
@@ -338,16 +367,25 @@ impl Reader<'_> {
                     self.bump();
                     if !lit.is_empty() {
                         pieces.push(Sexpr::Str(std::mem::take(&mut lit)));
+                        if self.too_many_pieces(pieces.len()) {
+                            return Err(self.too_many_pieces_error(lit_at));
+                        }
                     }
                     pieces.push(e);
+                    if self.too_many_pieces(pieces.len()) {
+                        return Err(self.too_many_pieces_error(at));
+                    }
                 }
                 Some(c) => lit.push(c),
             }
         }
-        self.depth -= 1;
         if !lit.is_empty() {
             pieces.push(Sexpr::Str(lit));
+            if self.too_many_pieces(pieces.len()) {
+                return Err(self.too_many_pieces_error(lit_at));
+            }
         }
+        self.depth -= 1;
         Ok(Self::string_append(pieces))
     }
 
@@ -452,7 +490,7 @@ impl Reader<'_> {
         }
         if self.pos == start {
             // An atom is never empty: refusing here keeps a reader loop from spinning in place.
-            return Err(self.err("parse.unbalanced", "expected an expression", start));
+            return Err(self.err("parse.bad_literal", "expected an expression", start));
         }
         let tok = &self.src[start..self.pos];
         if !starts_numeric(tok) {

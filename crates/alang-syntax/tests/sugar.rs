@@ -455,11 +455,83 @@ fn a_bare_f_stays_a_bad_literal() {
 
 #[test]
 fn nested_interpolation_is_depth_bounded() {
-    let mut s = "x".to_string();
-    for _ in 0..(MAX_DEPTH + 2) {
-        s = format!("#f\"{{{s}}}\"");
-    }
-    assert_eq!(read1(&s).unwrap_err().code, "parse.too_deep");
+    // Debug-build reader frames are large; use a bigger stack than the default test thread.
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(|| {
+            let mut s = "x".to_string();
+            for _ in 0..(MAX_DEPTH + 2) {
+                s = format!("#f\"{{{s}}}\"");
+            }
+            assert_eq!(read1(&s).unwrap_err().code, "parse.too_deep");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn interpolation_pieces_are_bounded_by_the_depth() {
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(|| {
+            // n pieces nest n-1 string-appends: the most that fit is MAX_DEPTH + 1 pieces.
+            let src = |n: usize| format!("#f\"{}\"", "{a}".repeat(n));
+            assert!(read1(&src(MAX_DEPTH + 1)).is_ok());
+            let d = read1(&src(MAX_DEPTH + 2)).unwrap_err();
+            assert_eq!(d.code, "parse.too_deep");
+            assert!(d.hint.unwrap().contains("split it"));
+            // The overflowing piece is where the error points: the last `{`.
+            assert_eq!(d.offset, Some(3 + 3 * (MAX_DEPTH + 1)));
+            // A literal run counts as a piece too, and the error points at its start.
+            let lits = format!("#f\"{}z\"", "{a}".repeat(MAX_DEPTH + 1));
+            let d = read1(&lits).unwrap_err();
+            assert_eq!(d.code, "parse.too_deep");
+            assert_eq!(d.offset, Some(3 + 3 * (MAX_DEPTH + 1)));
+            // The enclosing depth counts: inside one list, one fewer piece fits.
+            let inner = |n: usize| format!("(f {})", src(n));
+            assert!(read1(&inner(MAX_DEPTH)).is_ok());
+            assert_eq!(
+                read1(&inner(MAX_DEPTH + 1)).unwrap_err().code,
+                "parse.too_deep"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn holes_span_lines_hold_comments_and_literals() {
+    let same = |a: &str, b: &str| assert_eq!(read1(a).unwrap(), read1(b).unwrap(), "{a}");
+    same(
+        "#f\"a{\n x\n}b\"",
+        "(string-append \"a\" (string-append x \"b\"))",
+    );
+    same("#f\"{\n; a comment\n x}\"", "(the String x)");
+    same("#f\"{1}\"", "(the String 1)");
+    same("#f\"{-1.5}\"", "(the String -1.5)");
+    same("#f\"{#\\a}\"", "(the String #\\a)");
+    same("#f\"{#\\}}\"", "(the String #\\})");
+    // #nan is not equal to itself, so look at the shape.
+    let Sexpr::List(items) = read1("#f\"{#nan}\"").unwrap() else {
+        panic!("not a list")
+    };
+    assert!(matches!(items.as_slice(), [_, _, Sexpr::Float(x)] if x.is_nan()));
+    // A comment on the hole's line swallows its closing brace.
+    let d = read1("#f\"{x ;c}\"").unwrap_err();
+    assert_eq!(
+        (d.code.as_str(), d.offset),
+        ("parse.bad_interpolation", Some(3))
+    );
+    assert_eq!(read1("#f\"{#}\"").unwrap_err().code, "parse.bad_literal");
+}
+
+#[test]
+fn a_brace_after_an_interpolated_string_is_ordinary_again() {
+    // `holes` is back to 0: `b}` is one symbol.
+    let forms = read_all("#f\"{x}\" b}").unwrap();
+    assert_eq!(forms[1], Sexpr::Symbol("b}".to_string()));
 }
 
 #[test]

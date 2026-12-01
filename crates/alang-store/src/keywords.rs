@@ -19,9 +19,10 @@
 //!
 //! A name printed in full at the root for a keyword (`geo.do`, or an effect with the operation
 //! `fx.do`) can't use its namespace's `internal` names there, so an older image holding one that
-//! does is refused too ("ends in `do` and uses internal names"). A known gap: in a current image,
-//! exporting such a name and importing the tree still fails late (`resolve.private`), as V7's
-//! `geo.handle` already does.
+//! does is refused too ("ends in `do` and uses internal names"). A known gap: a current image
+//! can still hold such a name (as V7's `geo.handle` could), and it can't be exported until it is
+//! renamed: export refuses it up front (`export.unprintable`) instead of writing a tree whose
+//! import fails with `resolve.private`.
 
 use std::collections::BTreeSet;
 

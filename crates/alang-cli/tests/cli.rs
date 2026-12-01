@@ -828,6 +828,52 @@ fn names_ending_in_a_keyword_survive_export_and_import() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `geo.do` is printed in full at the root, where `geo.internal.helper` can't be used: export
+/// refuses it up front (`export.unprintable`) rather than write a tree that doesn't import.
+#[test]
+fn export_refuses_a_name_that_would_not_read_back() {
+    let dir = temp_dir("keyword-tail-internal");
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(namespace geo)\n(def internal.helper (fn (x) (+ x 1)))\n\
+         (def dx (fn (x) (internal.helper x)))\n",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let o = alang(&[
+        "define",
+        "--codebase",
+        db.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    // `(def geo.do …)` can't be defined in its namespace, so it is renamed in SQL (a term
+    // group's bytes don't hold its name), as an image from before Y1 would hold it.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "UPDATE names SET name = 'geo.do', source = replace(source, 'geo.dx', 'geo.do') \
+               WHERE kind = 'term' AND name = 'geo.dx';
+             UPDATE members SET display_name = 'geo.do', \
+               source = replace(source, 'geo.dx', 'geo.do') WHERE display_name = 'geo.dx';",
+        )
+        .unwrap();
+    let tree = dir.join("tree");
+    let o = alang(&[
+        "export",
+        "--codebase",
+        db.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = stderr(&o);
+    assert!(err.contains("export.unprintable"), "{err}");
+    assert!(err.contains("`geo.do` (resolve.private"), "{err}");
+    assert!(!tree.exists(), "nothing is written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file whose `(namespace …)` header doesn't match its path is rejected.
 #[test]
 fn import_rejects_a_header_that_does_not_match_the_path() {

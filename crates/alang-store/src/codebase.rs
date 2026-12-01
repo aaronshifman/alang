@@ -3407,7 +3407,8 @@ impl Codebase {
     /// definition), each sorted by name. Names under a mounted library (for a spec, its target)
     /// are left out: export writes each library as a bundle instead (plan D16). Fails with
     /// `export.todo_pending` while todo has entries, because those names point at old, unnamed
-    /// members that source text cannot express.
+    /// members that source text cannot express, and with `export.unprintable` when a source
+    /// would not read back as its stored form.
     pub fn sources(&self) -> Result<Vec<Source>, Diagnostic> {
         let pending = todos(&self.conn)?;
         if !pending.is_empty() {
@@ -3421,6 +3422,7 @@ impl Codebase {
         let scope = Scope::from_env(&load_view(&self.conn, &[])?.env);
         let mounted = crate::libs::mounted_filter(&self.conn)?;
         let mut out = Vec::new();
+        let mut unprintable = Vec::new();
         for kind in [
             Kind::Data,
             Kind::Effect,
@@ -3432,9 +3434,33 @@ impl Codebase {
                 if mounted(&name) {
                     continue;
                 }
-                let source = display_form(&self.conn, &scope, kind, &name)?;
+                let form = match kind {
+                    Kind::Law | Kind::Assumption => stored_prop_form(&self.conn, kind, &name)?,
+                    _ => Form::Top(stored_form(&self.conn, kind, &name)?),
+                };
+                let source = display_source(&scope, &name, &form);
+                // As `pack` checks a bundle: export must not write text that imports differently
+                // or not at all (a `geo.do` printed at the root can't use `geo.internal.…`).
+                if let Err(why) = crate::libs::reads_back(&scope, &source, &form) {
+                    unprintable.push(format!("`{name}` ({why})"));
+                    continue;
+                }
                 out.push(Source { kind, name, source });
             }
+        }
+        if !unprintable.is_empty() {
+            return Err(Diagnostic::new(
+                "export.unprintable",
+                format!(
+                    "these names can't be written so that they read back the same: {}",
+                    unprintable.join(", ")
+                ),
+            )
+            .hint(
+                "a name whose last segment is a keyword (`geo.do`) is written in full at the \
+                 root, where its namespace's `internal` names can't be used: rename it, or make \
+                 the names it uses public, then export again",
+            ));
         }
         let mut targets: Vec<String> = names(&self.conn, Kind::Spec)?
             .iter()

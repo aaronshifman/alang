@@ -414,7 +414,8 @@ impl Io for ChanIo {
 /// A server running in an eval on a thread of its own, for raw Rust clients.
 struct Live {
     port: u16,
-    done: std::thread::JoinHandle<String>,
+    // None once stop has joined it.
+    done: Option<std::thread::JoinHandle<String>>,
     err: Arc<Mutex<String>>,
 }
 
@@ -458,7 +459,11 @@ fn start(opts: &str, seed: u64) -> Live {
         .trim()
         .parse()
         .unwrap();
-    Live { port, done, err }
+    Live {
+        port,
+        done: Some(done),
+        err,
+    }
 }
 
 impl Live {
@@ -467,14 +472,27 @@ impl Live {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         s
     }
+    /// Asks the eval to end (GET /quit), best-effort.
+    fn quit(&self) {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", self.port)) {
+            let _ = s.write_all(b"GET /quit HTTP/1.1\r\nHost: h\r\n\r\n");
+        }
+    }
     /// Ends the eval through /quit; the /hit count and stderr.
-    fn stop(self) -> (String, String) {
-        let mut s = self.connect();
-        s.write_all(b"GET /quit HTTP/1.1\r\nHost: h\r\n\r\n")
-            .unwrap();
-        let v = self.done.join().unwrap();
+    fn stop(mut self) -> (String, String) {
+        self.quit();
+        let v = self.done.take().unwrap().join().unwrap();
         let err = self.err.lock().unwrap().clone();
         (v, err)
+    }
+}
+
+/// A test that fails before stop still ends its eval (best-effort: it is not joined).
+impl Drop for Live {
+    fn drop(&mut self) {
+        if self.done.is_some() {
+            self.quit();
+        }
     }
 }
 
@@ -513,8 +531,11 @@ fn read_response(s: &mut TcpStream) -> Option<(String, Vec<u8>)> {
 /// Whether the peer has closed `s` (a read gives EOF or a reset, not data or a timeout).
 fn at_eof(s: &mut TcpStream) -> bool {
     let mut b = [0u8; 1];
-    matches!(s.read(&mut b), Ok(0))
-        || matches!(s.read(&mut b), Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset)
+    match s.read(&mut b) {
+        Ok(0) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
+        _ => false,
+    }
 }
 
 /// Sends `req` on a new connection and reads one response and the close after it.
@@ -791,5 +812,30 @@ fn a_client_reset_mid_response_doesnt_stop_the_server() {
             .unwrap();
         assert_eq!(read_response(&mut s).unwrap().1, b"ok", "seed {seed}");
         live.stop();
+    }
+}
+
+/// server-run ends with (Ok unit) once its listener is closed (no connection open), and closes
+/// the server's done Chan as it ends (plan A14; server-stop waits on it).
+#[test]
+fn server_run_ends_when_the_listener_closes_and_closes_done() {
+    let c = image();
+    for seed in SEEDS {
+        let src = format!(
+            "(use std.http) (use std.net)
+             (scope (fn (s) (match (tcp-listen \"127.0.0.1\" 0)
+               ((Err e) (panic \"listen\"))
+               ((Ok l) (let ((n (mutex 0)))
+                 (let ((srv (http-serve server-defaults {APP} l)))
+                   (let ((t (spawn (fn () (server-run srv)) s)))
+                     (let ((u (sleep 50)) (v (listener-close l)))
+                       (let ((r (await t)))
+                         (Pair r (match srv ((HttpServer _ _ _ _ _ done) (recv done)))))))))))))"
+        );
+        assert_eq!(
+            run(&c, &src, seed).0,
+            "(Pair (Ok unit) (None))",
+            "seed {seed}"
+        );
     }
 }

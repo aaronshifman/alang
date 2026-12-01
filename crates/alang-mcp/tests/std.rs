@@ -513,13 +513,6 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: max is commutative (it returns one argument, at least both; its spec)",
     ),
     (
-        "http.internal.refuse",
-        "lib.std.http.internal.refuse/body/fn-body/bind[0]/arg[1]/arg[0]",
-        "- true\n+ false",
-        "equivalent: internal.error-response carries Connection: close, so internal.keep? is \
-         false whether or not the server is stopping",
-    ),
-    (
         "int.abs",
         "lib.std.int.abs/body/fn-body/cond",
         "- (< x 0)\n+ (<= x 0)",
@@ -1145,6 +1138,14 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     (
         "http.internal.write-failures-close",
         "http.internal.write-plan",
+    ),
+    (
+        "http.internal.stop-spares-requests-in-flight",
+        "http.internal.serve-conn",
+    ),
+    (
+        "http.internal.stop-spares-requests-in-flight",
+        "http.internal.request-loop",
     ),
     ("http.internal.url-examples", "http.internal.authority"),
     ("http.internal.url-examples", "http.internal.default-port"),
@@ -3252,8 +3253,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // and the stream-pieces law); then 90 for the router, files and internal.with-authority
         // (the Seg, Route, Router and Choice types, 37 terms, 33 spec properties, stream's pieces
         // among them, and 16 laws); then 45 for middleware (23 terms, 16 spec properties and 6
-        // laws); then 67 for the connection core and the server (the Read, Io, ServerOpts, Send,
-        // Plan, ConnState and Server types, 42 terms, 8 spec properties and 10 laws).
+        // laws); then 71 for the connection core and the server (the Read, Io, ServerOpts, Send,
+        // Plan, ConnState and Server types, 44 terms, 9 spec properties and 11 laws).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3262,7 +3263,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1911, 0, 1, 0),
+            (1, 1915, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

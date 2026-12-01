@@ -551,3 +551,20 @@ fn a_stray_close_brace_inside_a_hole_is_an_error_not_a_hang() {
         read1("(the String #\\})").unwrap()
     );
 }
+
+#[test]
+fn a_discarding_let_prints_as_do_and_reads_back() {
+    for (src, printed) in [
+        ("(do (p 1) (p 2) 3)", "(do (p 1) (p 2) 3)"),
+        ("(let ((_ (p 1))) 2)", "(do (p 1) 2)"),
+        ("(let ((_ a)) (let ((_ b)) c))", "(do a (do b c))"),
+        ("(let ((_ a) (x b)) x)", "(let ((_ a) (x b)) x)"),
+        ("(cond (a 1) (else 2))", "(if a 1 2)"),
+        ("(->> x f g)", "(g (f x))"),
+    ] {
+        let e = ex(src).unwrap();
+        let text = e.to_sexpr().to_string();
+        assert_eq!(text, printed, "{src}");
+        assert_eq!(ex(&text).unwrap(), e, "{src}");
+    }
+}

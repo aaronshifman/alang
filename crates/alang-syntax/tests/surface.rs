@@ -11,7 +11,7 @@ const LITERALS_PROGRAM: &str = "\
 (def z (splice q))
 (data Void)
 (def k : (-> Unit) (fn () unit))
-(def w (let ((_ (print 1))) 2))";
+(def w (do (print 1) 2))";
 
 fn assert_round_trips(src: &str) {
     let ast = parse_program(src).unwrap();

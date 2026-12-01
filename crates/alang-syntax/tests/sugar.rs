@@ -195,11 +195,45 @@ fn cond_counts_depth_like_its_nested_ifs() {
 }
 
 #[test]
-fn cond_nested_in_body_position_never_overflows() {
-    for n in [10, MAX_DEPTH, MAX_DEPTH + 50, 2000] {
-        let src = format!("{}0{}", "(cond (a ".repeat(n), ") (else 0))".repeat(n));
-        if let Err(d) = parse(&src) {
-            assert_eq!(d.code, "parse.too_deep", "{n}");
+fn cond_nested_in_body_position_counts_like_if_and_never_overflows() {
+    let sym = |s: &str| Sexpr::Symbol(s.into());
+    // `(cond (a INNER) (else 0))` and `(if a INNER 0)`, n deep, built as Sexprs so the
+    // reader's own depth limit doesn't get there first.
+    let nest = |n: usize, cond: bool| {
+        let mut e = Sexpr::Int(1);
+        for _ in 0..n {
+            e = if cond {
+                Sexpr::List(vec![
+                    sym("cond"),
+                    Sexpr::List(vec![sym("a"), e]),
+                    Sexpr::List(vec![sym("else"), Sexpr::Int(0)]),
+                ])
+            } else {
+                Sexpr::List(vec![sym("if"), sym("a"), e, Sexpr::Int(0)])
+            };
         }
+        expr_from(&e, &AstPath::root("e"))
+    };
+    // The boundary is within a few levels of MAX_DEPTH; start the search just below it.
+    let mut max = MAX_DEPTH - 8;
+    while nest(max + 1, false).is_ok() {
+        max += 1;
     }
+    assert!(
+        nest(max, false).is_ok(),
+        "the search starts below the boundary"
+    );
+    for n in [max, max + 1] {
+        assert_eq!(
+            nest(n, true).is_ok(),
+            nest(n, false).is_ok(),
+            "cond and if differ at {n}"
+        );
+    }
+    assert!(nest(max, true).is_ok());
+    let d = nest(max + 1, true).unwrap_err();
+    assert_eq!(d.code, "parse.too_deep");
+    assert!(d.path.is_some(), "convert's error carries a path: {d:?}");
+    // Far past the limit: the error comes back without the debug stack overflowing.
+    assert_eq!(nest(4000, true).unwrap_err().code, "parse.too_deep");
 }

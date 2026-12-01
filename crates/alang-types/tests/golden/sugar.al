@@ -1,0 +1,11 @@
+; Y1 sugar types like what it expands to.
+;=> seq : (-> Unit (! [io exn] Int))
+(def seq (fn () (do (println "a") (println "b") 1)))
+;=> sign : (-> Int String)
+(def sign (fn (x) (cond ((< x 0) "neg") ((eq x 0) "zero") (else "pos"))))
+;=> piped : (-> Int String)
+(def piped (fn (x) (->> x (+ 1) (* 2) show)))
+;=> greet : (-> String String)
+(def greet (fn (name) #f"hello, {name}!"))
+;=> only : (-> String String)
+(def only (fn (s) #f"{s}"))

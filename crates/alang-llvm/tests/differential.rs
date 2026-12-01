@@ -80,6 +80,7 @@ fn corpus_matches_the_interpreter() {
         );
         ran += 1;
     }
+    // keep in sync with the interpreter corpus test's corpus count
     assert_eq!(ran, 22);
 }
 

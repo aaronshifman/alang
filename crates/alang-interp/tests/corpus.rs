@@ -42,6 +42,7 @@ fn corpus() {
         assert_eq!(e.stdout, expected, "{}", path.display());
         ran += 1;
     }
+    // keep in sync with the llvm differential test's corpus count
     assert_eq!(ran, 22);
 }
 

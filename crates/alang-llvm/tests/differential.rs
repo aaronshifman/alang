@@ -80,7 +80,7 @@ fn corpus_matches_the_interpreter() {
         );
         ran += 1;
     }
-    assert_eq!(ran, 21);
+    assert_eq!(ran, 22);
 }
 
 /// A canonical function that compares values of its own type: `compare`, `eq`, `show` and `hash`

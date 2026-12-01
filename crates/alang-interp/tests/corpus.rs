@@ -42,7 +42,7 @@ fn corpus() {
         assert_eq!(e.stdout, expected, "{}", path.display());
         ran += 1;
     }
-    assert_eq!(ran, 21);
+    assert_eq!(ran, 22);
 }
 
 /// Not a correctness test: times `eval` of every corpus program (after defining it once), so

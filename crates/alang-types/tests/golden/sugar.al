@@ -9,3 +9,5 @@
 (def greet (fn (name) #f"hello, {name}!"))
 ;=> only : (-> String String)
 (def only (fn (s) #f"{s}"))
+;=> wrapped : (forall (a) (-> a (Option a)))
+(def wrapped (fn (x) (->> x Some)))

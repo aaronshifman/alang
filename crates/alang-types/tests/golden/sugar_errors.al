@@ -17,3 +17,5 @@
 (def s1 #f"a{lenght}b")
 ;!! type.mismatch s2/body/arg[1]/arg[0]
 (def s2 #f"a{1}b")
+;!! resolve.unknown_var s3/body/arg[1]/arg[0]/head
+(def s3 #f"a{(lenght 1)}b")

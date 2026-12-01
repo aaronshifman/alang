@@ -19,10 +19,11 @@
 //!
 //! A name printed in full at the root for a keyword (`geo.do`, or an effect with the operation
 //! `fx.do`) can't use its namespace's `internal` names there, so an older image holding one that
-//! does is refused too ("ends in `do` and uses internal names"). A known gap: a current image
-//! can still hold such a name (as V7's `geo.handle` could), and it can't be exported until it is
-//! renamed: export refuses it up front (`export.unprintable`) instead of writing a tree whose
-//! import fails with `resolve.private`.
+//! does is refused too ("ends in `do` and uses internal names"), and so is a spec of such a name
+//! whose properties do. A known gap: a current image can still hold such a name (as V7's
+//! `geo.handle` could). Export checks that every source it writes (specs included) reads back
+//! the same, so it refuses one up front with `export.unprintable` instead of writing a tree whose
+//! import fails with `resolve.private`; the name can't be exported until it is renamed.
 
 use std::collections::BTreeSet;
 
@@ -33,6 +34,7 @@ use crate::db::{
     DbResult, KEYWORDS_SINCE, Kind, OLDER_ALANG_HINT, name_source, names, user_version,
 };
 use crate::libs::{all_libs, relative, under};
+use crate::props::spec_target;
 use crate::resolve::visible;
 
 /// The keywords Y1 added.
@@ -171,7 +173,12 @@ fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
                 None => Some(s.to_string()),
             }
         };
-        let tail = written(name).and_then(|w| keyword_tail(&w));
+        // A spec row (`geo.do/p`) is printed under its target's name.
+        let printed_as = match kind {
+            Kind::Spec => spec_target(name),
+            _ => name.as_str(),
+        };
+        let tail = written(printed_as).and_then(|w| keyword_tail(&w));
         // An effect is printed at the root too when one of its operations (in its namespace)
         // ends in a keyword: `fx.do` of `fx.E`.
         let op = (*kind == Kind::Effect)

@@ -3402,6 +3402,13 @@ impl Codebase {
         Ok(out)
     }
 
+    /// What to do about `export.unprintable` (export, and migrate's copy).
+    const UNPRINTABLE_HINT: &str = "a name is printed in full at the root when its last segment, \
+         or one of its operations', is a keyword, or when it uses a root name that a name in its \
+         namespace hides; there its namespace's `internal` names can't be used, and a name that \
+         reads back as something else is shown as it would read: rename it (or the operation, or \
+         the hiding name), or make the names it uses public, then try again";
+
     /// Every current name with its source as `view` shows it (a `(namespace …)` header and short
     /// names): data types, terms, laws, assumptions, then specs (one form per specified
     /// definition), each sorted by name. Names under a mounted library (for a spec, its target)
@@ -3448,20 +3455,6 @@ impl Codebase {
                 out.push(Source { kind, name, source });
             }
         }
-        if !unprintable.is_empty() {
-            return Err(Diagnostic::new(
-                "export.unprintable",
-                format!(
-                    "these names can't be written so that they read back the same: {}",
-                    unprintable.join(", ")
-                ),
-            )
-            .hint(
-                "a name whose last segment is a keyword (`geo.do`) is written in full at the \
-                 root, where its namespace's `internal` names can't be used: rename it, or make \
-                 the names it uses public, then export again",
-            ));
-        }
         let mut targets: Vec<String> = names(&self.conn, Kind::Spec)?
             .iter()
             .map(|(n, _)| spec_target(n).to_string())
@@ -3470,13 +3463,30 @@ impl Codebase {
         targets.sort_unstable();
         targets.dedup();
         for t in targets {
-            if let Some(source) = spec_display(&self.conn, &scope, &t)? {
-                out.push(Source {
-                    kind: Kind::Spec,
-                    name: t,
-                    source,
-                });
+            let Some(spec) = crate::props::spec_form(&self.conn, &t)? else {
+                continue;
+            };
+            let form = Form::Spec(spec);
+            let source = display_source(&scope, &t, &form);
+            if let Err(why) = crate::libs::reads_back(&scope, &source, &form) {
+                unprintable.push(format!("the spec of `{t}` ({why})"));
+                continue;
             }
+            out.push(Source {
+                kind: Kind::Spec,
+                name: t,
+                source,
+            });
+        }
+        if !unprintable.is_empty() {
+            return Err(Diagnostic::new(
+                "export.unprintable",
+                format!(
+                    "these can't be written so that they read back the same: {}",
+                    unprintable.join(", ")
+                ),
+            )
+            .hint(Self::UNPRINTABLE_HINT));
         }
         Ok(out)
     }

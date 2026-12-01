@@ -2478,9 +2478,63 @@ fn a_library_name_ending_in_a_new_keyword_that_uses_internals_is_refused() {
         ),
         "{msg}"
     );
-    assert!(
-        hint.starts_with("upgrade or remove library `lib.geo`"),
-        "{hint}"
+    assert_eq!(
+        hint,
+        "upgrade or remove library `lib.geo` with the alang that wrote this image, then migrate \
+         again"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_spec_or_an_effect_printed_at_the_root_that_uses_internals_is_refused() {
+    // A spec of `geo.do` is printed under its target, at the root, so its property can't use
+    // `geo.internal.helper`; an effect whose operation is `geo.do` is printed at the root too, so
+    // its operation can't take a `geo.internal.T`. Both are defined in their namespace and
+    // renamed in SQL, as an image from before Y1 would hold them.
+    let d = temp("y1-spec-effect");
+    let old = old_image_with(&d, IMAGE_VERSION, "", "");
+    let src = d.join("geo.al");
+    std::fs::write(
+        &src,
+        "(namespace geo)\n(def internal.helper (fn (x) (+ x 1)))\n(def dx (fn (x) (+ x 1)))\n\
+         (spec dx : (-> Int Int) (prop p (fn (x) (eq (dx x) (internal.helper x)))))\n\
+         (data internal.T (internal.MkT Int))\n(effect E (dy : (-> internal.T)))\n",
+    )
+    .unwrap();
+    let out = alang(&[
+        "define",
+        "--codebase",
+        old.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_file(&src).unwrap();
+    edit(
+        &old,
+        &format!(
+            "UPDATE names SET name = replace(name, 'geo.dx', 'geo.do'), \
+               source = replace(source, 'geo.dx', 'geo.do') WHERE name LIKE 'geo.dx%';
+             UPDATE members SET display_name = replace(display_name, 'geo.dx', 'geo.do'), \
+               source = replace(source, 'geo.dx', 'geo.do') WHERE display_name LIKE 'geo.dx%';
+             UPDATE names SET source = replace(source, 'geo.dy', 'geo.do') \
+               WHERE kind = 'effect' AND name = 'geo.E';
+             PRAGMA user_version = {};",
+            alang_store::KEYWORDS_SINCE - 1
+        ),
+    );
+    let (msg, hint) = keyword_refusal(&d, &old);
+    assert!(
+        msg.ends_with(
+            "now keywords: spec `geo.do/p` (ends in `do` and uses internal names), \
+             effect `geo.E` (has the operation `geo.do` and uses internal names)"
+        ),
+        "{msg}"
+    );
+    assert_eq!(hint, alang_store::OLDER_ALANG_HINT);
     let _ = std::fs::remove_dir_all(&d);
 }

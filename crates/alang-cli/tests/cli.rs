@@ -874,6 +874,112 @@ fn export_refuses_a_name_that_would_not_read_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A spec is checked too: `geo.do`'s is printed under its target at the root, where its
+/// property can't use `geo.internal.helper`.
+#[test]
+fn export_refuses_a_spec_that_would_not_read_back() {
+    let dir = temp_dir("keyword-tail-spec");
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(namespace geo)\n(def internal.helper (fn (x) (+ x 1)))\n(def dx (fn (x) (+ x 1)))\n\
+         (spec dx : (-> Int Int) (prop p (fn (x) (eq (dx x) (internal.helper x)))))\n",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let o = alang(&[
+        "define",
+        "--codebase",
+        db.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "UPDATE names SET name = replace(name, 'geo.dx', 'geo.do'), \
+               source = replace(source, 'geo.dx', 'geo.do') WHERE name LIKE 'geo.dx%';
+             UPDATE members SET display_name = replace(display_name, 'geo.dx', 'geo.do'), \
+               source = replace(source, 'geo.dx', 'geo.do') WHERE display_name LIKE 'geo.dx%';",
+        )
+        .unwrap();
+    let tree = dir.join("tree");
+    let o = alang(&[
+        "export",
+        "--codebase",
+        db.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = stderr(&o);
+    assert!(err.contains("export.unprintable"), "{err}");
+    assert!(
+        err.contains("the spec of `geo.do` (resolve.private"),
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("`geo.do` (").count(),
+        1,
+        "only the spec is listed; the term reads back: {err}"
+    );
+    assert!(!tree.exists(), "nothing is written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without any keyword: `app.g` uses `app.internal.h` and the root `zed`, and a later `app.zed`
+/// hides that `zed`, so `app.g` is printed at the root, where `app.internal.h` can't be used.
+#[test]
+fn export_refuses_a_name_whose_root_reference_is_hidden() {
+    let dir = temp_dir("hidden-root-internal");
+    let db = dir.join("c.db");
+    for (file, text) in [
+        ("r.al", "(def zed (fn (x) x))\n"),
+        (
+            "a.al",
+            "(namespace app)\n(def internal.h (fn (x) x))\n(def g (fn (x) (internal.h (zed x))))\n",
+        ),
+        ("z.al", "(namespace app)\n(def zed (fn (x) x))\n"),
+    ] {
+        let src = dir.join(file);
+        std::fs::write(&src, text).unwrap();
+        let o = alang(&[
+            "define",
+            "--codebase",
+            db.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ]);
+        assert!(o.status.success(), "{file}: {}", stderr(&o));
+    }
+    let tree = dir.join("tree");
+    let o = alang(&[
+        "export",
+        "--codebase",
+        db.to_str().unwrap(),
+        tree.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = stderr(&o);
+    let d: serde_json::Value =
+        serde_json::from_str(err.lines().next().unwrap()).unwrap_or_else(|e| panic!("{e}: {err}"));
+    assert_eq!(d["code"], "export.unprintable", "{err}");
+    assert!(
+        d["message"]
+            .as_str()
+            .unwrap()
+            .contains("`app.g` (resolve.private"),
+        "{err}"
+    );
+    let hint = d["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("a root name that a name in its namespace hides")
+            && hint.contains("the hiding name")
+            && hint.ends_with("then try again"),
+        "{hint}"
+    );
+    assert!(!tree.exists(), "nothing is written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file whose `(namespace …)` header doesn't match its path is rejected.
 #[test]
 fn import_rejects_a_header_that_does_not_match_the_path() {

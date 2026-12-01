@@ -62,7 +62,7 @@ builds one outside `std.map` or `std.set` goes to `todo` with `resolve.opaque_ct
 with their functions. Since 0.7.0, `std.net`'s readers and `write-string` take a Stream (wrap a
 Conn as `(NetPlain c)`), `write-string` takes the text first, `client-with` takes `extra-ca` first
 and `Url` has an `HttpsUrl` case (see TLS). It still refuses an image with `store.prelude_conflict` when a current name
-is now a builtin or prelude name (from format 6: `TlsError`, `TlsConn`, `tls-connect` and the like).
+is now a builtin or prelude name (from format 6: `TlsError`, `TlsConn`, `tls-connect` and the like). It refuses with `parse.reserved_word`, listed up front, when a source (a library's included) uses `do`, `cond`, `else` or `->>` (keywords from format 8) as a local binder, a type variable, an un-namespaced top-level name or operation, or a library name at its bundle's root; namespaced names ending in one, such as `geo.do`, print in full and migrate.
 
 ## Using it from Claude Code
 
@@ -417,7 +417,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | Command | What it does |
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
-| `alang migrate OLD NEW` | Copy a format-5, format-6 or current (7) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
+| `alang migrate OLD NEW` | Copy a format-5, 6 or 7 or current (8) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
 | `alang serve [--allow-net] [--allow-fs]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking); `--allow-fs` lets them use files outside the codebase's directory (see File access). |
 | `alang define <source-file\|->` | Add the forms in a file (or stdin, with `-`). Creates the codebase if missing. |
 | `alang update <name> <source-file\|->` | Replace one name with the single form in a file or stdin (a spec by its target's name), as the MCP `update` tool does. |
@@ -433,7 +433,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | `alang note add\|edit\|rm …` | Add, replace or delete a note (text from a file or `-`). |
 | `alang lock <name>` / `unlock <name>` / `locks` | Approve, un-approve and list locked specs, laws and assumptions (see below). |
 | `alang assumptions` | List every `(assume-total NAME)` claim: `NAME<TAB>current` or `NAME<TAB>stale`, with `<TAB>locked` or `<TAB>drifted` when locked. |
-| `alang export <dir>` | Write the codebase as source files, notes, locks and library bundles, for git. Refuses while `todo` has entries. |
+| `alang export <dir>` | Write the codebase as source files, notes, locks and library bundles, for git. Refuses while `todo` has entries, and with `export.unprintable` when a name would not read back. |
 | `alang import <dir>` | Build a new codebase file from an exported directory. A directory with no `libs/lib/std` (even if std is mounted elsewhere) gets the builtin std at `lib.std`. |
 | `alang lib install\|upgrade\|remove\|ls\|pack\|unmount …` | Manage libraries (bundles made by `lib pack`, or `builtin` for std). |
 

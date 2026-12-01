@@ -35,8 +35,8 @@ Top-level forms (for `define` and `update`):
   (def inc : (-> Int Int) (fn (x) (+ x 1)))                        ; with a type annotation
   (def ev : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((IsZero x) (eq (ev x) 0)))))   ; a GADT match needs an annotation
 Expressions:
-  literals: 42  -7  1.5  #nan  #inf  #-inf  "text"  #x"00ff" (Bytes)  #\a  true  false  unit
-  (fn (x y) (+ x y))   (let ((x 1) (y 2)) (* x y))   (if (< 1 2) "yes" "no")   (the Int 5)
+  literals: 42  -7  1.5  #nan  #inf  #-inf  "text"  #x"00ff" (Bytes)  #\a  true  false  unit  #f"n = {(show n)}" (each {EXPR} is a String; {{ }} are braces; calls string-append)
+  (fn (x y) (+ x y))   (let ((x 1) (y 2)) (* x y))   (if (< 1 2) "yes" "no")   (the Int 5)   (do (println "a") 1)   (cond ((< x 0) "neg") ((eq x 0) "zero") (else "pos"))   (->> xs (filter even?) (map inc)) = (map inc (filter even? xs)); sugar: error paths name the expansion (do = (let ((_ e) …) last), cond = nested if, else required)
   (match (Cons 1 (Nil)) ((Cons h _) h) ((Nil) 0))   ; patterns: _, a variable, a literal, (Ctor PAT ...)
   Constructors are always applied in parentheses: (Nil), (Cons 1 (Nil)). A bare Nil is an error.
   Functions are curried: (-> A B C) is (-> A (-> B C)), so ((fn (x y) (+ x y)) 1) is a function.
@@ -524,6 +524,23 @@ mod tests {
         want.sort();
         assert_eq!(names, want);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instructions_mention_the_y1_sugar() {
+        for want in [
+            "#f\"n = {(show n)}\"",
+            "{{ }} are braces",
+            "calls string-append",
+            "(do (println \"a\") 1)",
+            "(else \"pos\")",
+            "(->> xs (filter even?) (map inc)) = (map inc (filter even? xs))",
+            "error paths name the expansion",
+            "else required",
+        ] {
+            assert!(INSTRUCTIONS.contains(want), "{want} missing");
+        }
+        assert!(INSTRUCTIONS.lines().count() <= 65);
     }
 
     #[test]

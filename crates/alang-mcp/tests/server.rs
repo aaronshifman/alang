@@ -187,6 +187,7 @@ async fn the_instructions_examples_work() {
         ("(let ((x 1) (y 2)) (* x y))", "2", "Int"),
         ("(if (< 1 2) \"yes\" \"no\")", "\"yes\"", "String"),
         ("(the Int 5)", "5", "Int"),
+        ("(do (println \"a\") 1)", "1", "Int"),
         (
             "(match (Cons 1 (Nil)) ((Cons h _) h) ((Nil) 0))",
             "1",

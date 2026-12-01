@@ -268,19 +268,21 @@ fn typeof_checks_without_running() {
 }
 
 #[test]
-fn do_and_cond_get_a_hint_until_they_exist() {
+fn do_and_cond_evaluate_and_begin_and_progn_point_at_do() {
     let f = fx();
-    // `do` parses now (Y1); Task 10 rewrites this test.
     let v = f.ok("eval", json!({ "expr": "(do (println \"a\") 1)" }));
     assert_eq!(v["value"], "1");
-    let ds = f.call("eval", json!({ "expr": "(begin 1)" })).unwrap_err();
-    assert_eq!(
-        ds[0].hint.as_deref(),
-        Some("alang has no `begin` yet: sequence with (let ((u E1)) E2), which runs E1 then E2")
-    );
-    // `cond` parses now too.
     let v = f.ok("eval", json!({ "expr": "(cond ((< 1 2) 1) (else 2))" }));
     assert_eq!(v["value"], "1");
+    for name in ["begin", "progn"] {
+        let ds = f
+            .call("eval", json!({ "expr": format!("({name} 1)") }))
+            .unwrap_err();
+        let want = format!(
+            "alang has no `{name}`: sequence with (do E1 … En), whose value is the last one's"
+        );
+        assert_eq!(ds[0].hint.as_deref(), Some(want.as_str()));
+    }
 }
 
 #[test]

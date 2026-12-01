@@ -782,6 +782,52 @@ fn namespaced_specs_and_laws_survive_export_and_import() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A namespaced name whose last segment is a keyword (`geo.do`, Y1; `geo.handle`, V7), a user of
+/// it in its namespace, and an effect's operation `fx.do`: export prints them in full where the
+/// short name would be the keyword, so the tree imports back with every hash unchanged.
+#[test]
+fn names_ending_in_a_keyword_survive_export_and_import() {
+    let dir = temp_dir("keyword-tail-export");
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(def geo.do 1)\n(def geo.handle 2)\n\
+         (def geo.user (fn (x) (+ x (+ geo.do geo.handle))))\n\
+         (effect fx.E (fx.do : (-> Int)))\n\
+         (def fx.go (fn () (fx.do)))\n\
+         (def fx.run (fn () (handle (fx.go) (fx.do (k) (k 1)))))\n",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let tree = dir.join("tree");
+    let tree = tree.to_str().unwrap();
+    let o = alang(&["export", "--codebase", db, tree]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for (rel, want) in [
+        ("terms/geo/do.al", "(def geo.do 1)\n"),
+        ("terms/geo/handle.al", "(def geo.handle 2)\n"),
+        (
+            "terms/geo/user.al",
+            "(namespace geo)\n(def user (fn (x) (+ x (+ geo.do geo.handle))))\n",
+        ),
+        ("effects/fx/E.al", "(effect fx.E (fx.do : (-> Int)))\n"),
+    ] {
+        let text = std::fs::read_to_string(dir.join("tree").join(rel)).unwrap();
+        assert_eq!(text, want, "{rel}");
+    }
+    let db2 = dir.join("c2.db");
+    let db2 = db2.to_str().unwrap();
+    let o = alang(&["import", "--codebase", db2, tree]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(snapshot(db), snapshot(db2));
+    let o = alang(&["eval", "--codebase", db2, "(+ (geo.user 1) (fx.run))"]);
+    assert_eq!(stdout(&o).trim(), "5 : Int", "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file whose `(namespace …)` header doesn't match its path is rejected.
 #[test]
 fn import_rejects_a_header_that_does_not_match_the_path() {

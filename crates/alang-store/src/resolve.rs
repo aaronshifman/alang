@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use alang_syntax::{
-    AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, TopLevel, last_segment, namespace_of,
-    qualify, segments,
+    AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, KEYWORDS, TopLevel, last_segment,
+    namespace_of, qualify, segments,
 };
 use alang_types::{Env, Ty};
 
@@ -776,12 +776,16 @@ impl<'a> Resolver<'a> {
     }
 
     /// The shortest suffix of `full` (`full` included) that resolves back to it here with
-    /// `locals` in scope, or `None` when none does.
+    /// `locals` in scope, or `None` when none does. A proper suffix that is a keyword (`geo.do`'s
+    /// `do`) never counts: it would read back as the keyword, so such a name is written longer.
     fn shortest(&self, kind: NameKind, full: &str, locals: &[String]) -> Option<String> {
         let segs = segments(full);
         for i in (0..segs.len()).rev() {
             let cand = segs[i..].join(".");
             if kind == NameKind::Term && locals.contains(&cand) {
+                continue;
+            }
+            if i > 0 && KEYWORDS.contains(&cand.as_str()) {
                 continue;
             }
             if self.resolve(kind, &cand).ok().as_deref() == Some(full) {
@@ -792,15 +796,25 @@ impl<'a> Resolver<'a> {
     }
 
     /// `form` (full names) as written in this resolver's namespace, with short names, and
-    /// whether every reference could be written so that it resolves back. A reference that
-    /// can't is left in full.
+    /// whether every reference and binder could be written so that it reads back. A reference
+    /// that can't is left in full. So is a binder whose short name would be a keyword (`geo.do`
+    /// under `(namespace geo)`): it reads back only in full, at the root.
     fn shorten_form(&self, form: &Form) -> (Form, bool) {
-        let mut ok = true;
-        let mut short = |kind: NameKind, n: &str, locals: &[String]| -> String {
+        let ok = std::cell::Cell::new(true);
+        let short = |kind: NameKind, n: &str, locals: &[String]| -> String {
             self.shortest(kind, n, locals).unwrap_or_else(|| {
-                ok = false;
+                ok.set(false);
                 n.to_string()
             })
+        };
+        // `short`, unless it is a keyword that `n` merely ends in.
+        let unless_keyword = |short: String, n: &str| -> String {
+            if short != n && KEYWORDS.contains(&short.as_str()) {
+                ok.set(false);
+                n.to_string()
+            } else {
+                short
+            }
         };
         let relative = |n: &str| -> String {
             if self.ns.is_empty() {
@@ -824,17 +838,17 @@ impl<'a> Resolver<'a> {
                 Site::Term => short(NameKind::Term, n, locals),
                 Site::Type => short(NameKind::Type, n, locals),
                 Site::Ctor => short(NameKind::Ctor, n, locals),
-                Site::DefBinder | Site::DataBinder => relative(n),
+                Site::DefBinder | Site::DataBinder => unless_keyword(relative(n), n),
                 Site::CtorBinder(data) | Site::OpBinder(data)
                     if namespace_of(n) == namespace_of(data) =>
                 {
-                    last_segment(n).to_string()
+                    unless_keyword(last_segment(n).to_string(), n)
                 }
                 Site::CtorBinder(_) | Site::OpBinder(_) | Site::Local => n.to_string(),
             })
         })
         .expect("shortening never fails");
-        (form, ok)
+        (form, ok.get())
     }
 }
 
@@ -918,7 +932,8 @@ pub(crate) fn read_back(scope: &Scope, source: &str) -> Result<Vec<Form>, Vec<Di
 /// For a spec, `name` is its target. The form's own binders are added to `scope` here.
 ///
 /// When some reference can't be written under the header at all (a root `map` that `app.map`
-/// hides, say), the whole form is printed at the root instead: no header, full binders. A form
+/// hides, say), or a binder's short name would be a keyword (`geo.do`), the whole form is printed
+/// at the root instead: no header, full binders. A form
 /// that needs both its namespace's `internal` names and such a hidden root name has no spelling;
 /// it is printed at the root, and reading it back fails with `resolve.private`.
 pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {

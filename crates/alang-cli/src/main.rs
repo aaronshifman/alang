@@ -909,8 +909,9 @@ fn import_into(
     dir: &Path,
     opts: tree::ImportOptions,
 ) -> Result<Vec<alang_store::Item>, ExitCode> {
-    // A name reserved since an old image stored it (`geo.handle` exports as `handle`) can only
-    // be renamed by the alang that made that image.
+    // A word reserved since an old image stored it as a whole name (`(def handle 1)` or a local
+    // binder `handle`; `geo.handle` exports in full) can only be renamed by the alang that made
+    // that image.
     let migrating = opts.migration.is_some();
     let hinted = |mut ds: Vec<Diagnostic>| {
         if migrating {

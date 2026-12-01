@@ -92,7 +92,6 @@ fn files_serves_a_file_with_its_type() {
     t.write("public/img/Logo.PNG", &[0x89, 0x50, 0x00]);
     t.write("public/data.bin", b"\x01\x02");
     t.write("public/a b.txt", b"hi");
-    t.write("public/.well-known/x", b"x");
     let cases = [
         (
             "/static/app.css",
@@ -106,10 +105,6 @@ fn files_serves_a_file_with_its_type() {
         (
             "/static/a%20b.txt",
             found("text/plain; charset=utf-8", "6869"),
-        ),
-        (
-            "/static/.well-known/x",
-            found("application/octet-stream", "78"),
         ),
         // %2F decodes to a / that splits the rest like any other.
         ("/static/img%2FLogo.PNG", found("image/png", "895000")),
@@ -201,6 +196,91 @@ fn files_answers_403_for_an_unreadable_file() {
          #x\"466f7262696464656e\"))"
     );
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// Dotfiles are not served (the user's decision): any segment of the rest starting with "." is
+/// 404, whether or not the file exists.
+#[test]
+fn files_refuses_dotfiles() {
+    let c = image();
+    let t = TempDir::new("dotfiles");
+    let root = t.0.join("public");
+    t.write("public/.env", b"SECRET=1");
+    t.write("public/.git/config", b"[core]");
+    t.write("public/a/.hidden/b", b"b");
+    t.write("public/.well-known/x", b"x");
+    t.write("public/a/b.txt", b"ok");
+    for path in [
+        "/static/.env",
+        "/static/.git/config",
+        "/static/a/.hidden/b",
+        "/static/.well-known/x",
+        "/static/%2Eenv",
+        "/static/a%2F.hidden%2Fb",
+        "/static/.nope",
+        "/static/...",
+    ] {
+        assert_eq!(value(&c, &get(STATIC, &root, path)), NOT_FOUND, "{path}");
+    }
+    assert_eq!(
+        value(&c, &get(STATIC, &root, "/static/a/b.txt")),
+        found("text/plain; charset=utf-8", "6f6b")
+    );
+}
+
+/// files canonicalises root and the target with real-path, and serves only a target under root:
+/// a symlink out of root (to a file, to a directory, dangling) is 404; one that stays inside, or
+/// a root reached through a symlink, is served.
+#[cfg(unix)]
+#[test]
+fn files_stays_inside_its_root() {
+    use std::os::unix::fs::symlink;
+    let c = image();
+    let t = TempDir::new("symlinks");
+    let root = t.0.join("public");
+    t.write("secret.txt", b"secret");
+    t.write("outside/f", b"f");
+    t.write("public-old/x.txt", b"x");
+    t.write("public/ok.txt", b"ok");
+    t.write("public/img/a.png", b"a");
+    symlink(t.0.join("secret.txt"), root.join("leak")).unwrap();
+    symlink("../secret.txt", root.join("leak-rel")).unwrap();
+    symlink(t.0.join("outside"), root.join("d")).unwrap();
+    // A sibling whose name has root's as a prefix: under "/…/public" by string, not by path.
+    symlink(t.0.join("public-old"), root.join("old")).unwrap();
+    symlink(t.0.join("missing.txt"), root.join("dangling")).unwrap();
+    symlink("ok.txt", root.join("alias")).unwrap();
+    symlink(root.join("img"), root.join("pics")).unwrap();
+    for path in [
+        "/static/leak",
+        "/static/leak-rel",
+        "/static/d/f",
+        "/static/old/x.txt",
+        "/static/dangling",
+    ] {
+        assert_eq!(value(&c, &get(STATIC, &root, path)), NOT_FOUND, "{path}");
+    }
+    assert_eq!(
+        value(&c, &get(STATIC, &root, "/static/alias")),
+        found("application/octet-stream", "6f6b")
+    );
+    assert_eq!(
+        value(&c, &get(STATIC, &root, "/static/pics/a.png")),
+        found("image/png", "61")
+    );
+    // A root that is itself a symlink: canonicalised too, so what is under it is served.
+    let link = t.0.join("site");
+    symlink(&root, &link).unwrap();
+    assert_eq!(
+        value(&c, &get(STATIC, &link, "/static/ok.txt")),
+        found("text/plain; charset=utf-8", "6f6b")
+    );
+    assert_eq!(value(&c, &get(STATIC, &link, "/static/leak")), NOT_FOUND);
+    // A missing root: nothing to serve.
+    assert_eq!(
+        value(&c, &get(STATIC, &t.0.join("nope"), "/static/ok.txt")),
+        NOT_FOUND
+    );
 }
 
 // ---------------------------------------------------------------- the server over sockets

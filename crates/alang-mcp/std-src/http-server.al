@@ -1,8 +1,8 @@
 ; std.http, the server: an incremental HTTP/1.1 request parser, a response head printer, the
 ; request and response types handlers see, with their builders and accessors, the router,
 ; middleware, and the connection core (keep-alive, pipelining, limits, timeouts, 100-continue)
-; over an internal.Io. Nothing here does io but the io shells: files (read-file-bytes and
-; file-info), recover and log-requests (eprintln), and the socket shell (internal.sock-io,
+; over an internal.Io. Nothing here does io but the io shells: files (real-path, file-info and
+; read-file-bytes), recover and log-requests (eprintln), and the socket shell (internal.sock-io,
 ; http-serve, server-run, server-addr). It shares the client's line cutting, header reading and
 ; body framing (http.al's internal.cut-line, internal.header and internal.body-step). The specs
 ; cover the exported terms and the helpers; internal.req-step, internal.req-head and
@@ -1007,18 +1007,36 @@
 (spec internal.safe-rel : (-> String (! [exn] (Option String)))
   (prop words (fn (ws) (let ((p (join "/" (map internal.word (Cons "a" ws))))) (eq (internal.safe-rel p) (Some p)))))
   (prop examples (fn () (all (fn (x) (match x ((Pair s r) (eq (internal.safe-rel s) r))))
-    (Cons (Pair "a.txt" (Some "a.txt")) (Cons (Pair "d/e/f.css" (Some "d/e/f.css")) (Cons (Pair ".well-known/x" (Some ".well-known/x"))
-    (Cons (Pair "a..b" (Some "a..b")) (Cons (Pair "..." (Some "..."))
+    (Cons (Pair "a.txt" (Some "a.txt")) (Cons (Pair "d/e/f.css" (Some "d/e/f.css")) (Cons (Pair "a..b" (Some "a..b"))
+    (Cons (Pair "a/b.c/d." (Some "a/b.c/d."))
+    (Cons (Pair ".well-known/x" (None)) (Cons (Pair ".env" (None)) (Cons (Pair ".git/config" (None)) (Cons (Pair "a/.hidden/b" (None))
+    (Cons (Pair "a/.b" (None)) (Cons (Pair "..." (None))
     (Cons (Pair "" (None)) (Cons (Pair "." (None)) (Cons (Pair ".." (None)) (Cons (Pair "a/../b" (None)) (Cons (Pair "a/./b" (None))
-    (Cons (Pair "a//b" (None)) (Cons (Pair "a/" (None)) (Cons (Pair "/a" (None)) (Cons (Pair "a\\b" (None)) (Cons (Pair "..\\a" (None))
+    (Cons (Pair "a//b" (None)) (Cons (Pair "a/" (None)) (Cons (Pair "/a" (None)) (Cons (Pair "a\\b" (None)) (Cons (Pair "b\\a" (None))
     (Cons (Pair (string-append "a" (char->string (int->char 0))) (None))
-    (Nil)))))))))))))))))))))
+    (Nil))))))))))))))))))))))))))
 ; A rest param's value as a path under the served root, or None (plan A22): no \ or NUL in it, and
-; every /-separated segment non-empty and not . or ..
+; every /-separated segment non-empty and not starting with "." (so not . or .., and no dotfile:
+; .env, .git/config and a/.hidden/b are refused).
 (def internal.safe-rel : (-> String (! [exn] (Option String))) (fn (rel)
   (if (any (fn (c) (any (fn (k) (eq (char->int c) k)) (Cons 92 (Cons 0 (Nil))))) (chars rel)) (None)
-    (if (any (fn (s) (any (fn (x) (eq s x)) (Cons "" (Cons "." (Cons ".." (Nil)))))) (split "/" rel)) (None)
+    (if (any (fn (s) (if (eq s "") true (starts-with "." s))) (split "/" rel)) (None)
       (Some rel)))))
+
+(spec internal.under-root? : (-> String String (! [exn] Bool))
+  (prop children (fn (ws) (internal.under-root? "/r" (join "/" (Cons "/r" (map internal.word ws))))))
+  (prop examples (fn () (all (fn (x) (match x ((Pair (Pair r t) b) (eq (internal.under-root? r t) b))))
+    (Cons (Pair (Pair "/a" "/a/b") true) (Cons (Pair (Pair "/a" "/ab") false) (Cons (Pair (Pair "/a" "/a") true)
+    (Cons (Pair (Pair "/" "/") true) (Cons (Pair (Pair "/" "/a/b") true) (Cons (Pair (Pair "/a/b" "/a") false)
+    (Cons (Pair (Pair "/a" "/b/a") false) (Cons (Pair (Pair "/a" "/") false) (Cons (Pair (Pair "/a/b" "/a/bc/d") false)
+    (Cons (Pair (Pair "/a/" "/a/b") true) (Cons (Pair (Pair "/a/" "/b") false) (Cons (Pair (Pair "/" "a") false)
+    (Nil)))))))))))))))))
+; Whether canonical path target is root or lies under it (root, a canonical path too, plus "/"
+; and more): a string prefix on a "/" boundary, so "/a" holds "/a/b" but not "/ab". The root "/"
+; holds every absolute path: a root ending in "/" (canonical, only "/" does) is its own prefix.
+(def internal.under-root? : (-> String String (! [exn] Bool)) (fn (root target)
+  (if (eq root target) true
+    (starts-with (if (ends-with "/" root) root (string-append root "/")) target))))
 
 ; The extensions files knows, in lower case, with their Content-Types (internal.content-type).
 (def internal.content-types (let ((text (fn (t) (string-append t "; charset=utf-8"))))
@@ -1059,24 +1077,34 @@
     ((None) "application/octet-stream"))))
 
 ; (files root): a handler serving the file root/REST, REST being the request's rest param
-; (route it as (route-get "/static/*rest" (files "public"))). file-info decides: a directory,
-; or any error but PermissionDenied (not found, a path through a regular file, a name too
-; long, a symlink loop, a refused path), is 404; PermissionDenied is 403 there and from
-; read-file-bytes; read-file-bytes' other errors are 500. See its notes.
+; (route it as (route-get "/static/*rest" (files "public"))). real-path canonicalises root and
+; root/REST, and a target not under root (internal.under-root?: a symlink out of it) is 404.
+; Then file-info decides: a directory is 404. Any real-path or file-info error but
+; PermissionDenied (not found, a path through a regular file, a name too long, a symlink loop,
+; a refused path) is 404; PermissionDenied is 403 there and from read-file-bytes;
+; read-file-bytes' other errors are 500. See its notes.
 (def files : (forall (e) (-> String (! [] (-> ServerRequest (! [div exn io | e] (ServerResponse [io | e])))))) (fn (root) (fn (req)
   (match (option-bind internal.safe-rel (req-param "rest" req))
     ((None) not-found)
-    ((Some rel) (let ((p (path-join root rel)) (forbidden (text 403 "Forbidden")))
-      (match (file-info p)
-        ((Ok (FileInfo _ dir _)) (if dir not-found
-          (match (read-file-bytes p)
-            ((Ok b) (bytes 200 (internal.content-type rel) b))
-            ((Err (NotFound)) not-found)
-            ((Err (IsDirectory)) not-found)
-            ((Err (PermissionDenied)) forbidden)
-            ((Err _) (text 500 "Internal Server Error")))))
+    ((Some rel) (let ((forbidden (text 403 "Forbidden")))
+      (match (real-path root)
         ((Err (PermissionDenied)) forbidden)
-        ((Err _) not-found))))))))
+        ((Err _) not-found)
+        ((Ok top) (match (real-path (path-join root rel))
+          ((Err (PermissionDenied)) forbidden)
+          ((Err _) not-found)
+          ((Ok p) (if (internal.under-root? top p)
+            (match (file-info p)
+              ((Ok (FileInfo _ dir _)) (if dir not-found
+                (match (read-file-bytes p)
+                  ((Ok b) (bytes 200 (internal.content-type rel) b))
+                  ((Err (NotFound)) not-found)
+                  ((Err (IsDirectory)) not-found)
+                  ((Err (PermissionDenied)) forbidden)
+                  ((Err _) (text 500 "Internal Server Error")))))
+              ((Err (PermissionDenied)) forbidden)
+              ((Err _) not-found))
+            not-found)))))))))))
 
 
 ; ---------------------------------------------------------------- middleware

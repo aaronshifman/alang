@@ -1,5 +1,6 @@
 (def sign (fn (x) (cond ((< x 0) "neg") ((eq x 0) "zero") (else "pos"))))
 (def add (fn (a b) (+ a b)))
+(def unwrap (fn (o) (match o ((Some x) x) ((None) 0))))
 (def count-down (fn (n) (if (<= n 0) unit (do (print (show n)) (print " ") (count-down (- n 1))))))
 (def main (fn ()
   (do
@@ -9,6 +10,8 @@
     (->> 5 (add 1) (* 2) show println)
     (println #f"total: {(show (add 2 3))} items, {{braces}}")
     (println (cond (false "no") (else "only else")))
+    (println #f"{(do (print "a") "x")}-{(do (print "b") "y")}")
+    (->> 4 Some unwrap show println)
     (count-down 3)
     (println "")
     unit)))

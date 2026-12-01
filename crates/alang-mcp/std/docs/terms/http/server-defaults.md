@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @f4d6786bf555bc6c54cd6cabbfb8b5398baabd1817071bb8f304056a2ed695bf.0
+server-defaults is (ServerOpts 16384 16777216 30000 5000 1024): a 16 KiB head, a 16 MiB body, 30 s per request, 5 s idle, 1024 connections. Under MCP eval and debug a run may hold at most 1024 sockets, the listener included (eval.too_many_sockets past that), so a server there should use fewer connections (server-opts).

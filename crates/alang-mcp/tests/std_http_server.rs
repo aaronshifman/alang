@@ -1,11 +1,16 @@
-//! std.http's `files` handler (N7a plan Task 7, A22) on a real directory. `files` is an io
-//! shell, so these tests pin it down: a router serving it is called directly through eval, with
-//! no sockets, on a tree under the system temp dir (A36).
+//! std.http's server io shells. `files` (N7a plan Task 7, A22) on a real directory: a router
+//! serving it is called directly through eval, with no sockets, on a tree under the system temp
+//! dir (A36). The server (Task 9: http-serve, server-run, server-addr and the socket shell
+//! internal.sock-io) on loopback: against the alang client in one eval, and against raw Rust
+//! clients while the eval runs on a thread of its own, under seeds 0..3.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
-use alang_interp::{Config, EvalOutcome, eval};
+use alang_interp::{Config, EvalOutcome, Expansions, Io, eval, eval_with};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_store::Codebase;
 
@@ -196,4 +201,595 @@ fn files_answers_403_for_an_unreadable_file() {
          #x\"466f7262696464656e\"))"
     );
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+// ---------------------------------------------------------------- the server over sockets
+
+const SEEDS: std::ops::Range<u64> = 0..3;
+
+fn server_cfg(seed: u64) -> Config {
+    Config {
+        timeout: Duration::from_secs(30),
+        max_steps: 200_000_000,
+        seed,
+        ..Config::default()
+    }
+}
+
+/// The test app: a router whose handlers may use `n`, a Mutex Int (the count of /hit calls).
+/// /peer answers the client's host:port; /echo/:id the id and the body; /say/:w the word;
+/// /boom panics; /hit/* counts; /count reads the count; /sleep/:ms sleeps; /big is 1 MiB;
+/// /a and /a7 redirect (303 and 307) to /b, which answers its method and body.
+const APP: &str = "(router-handler (routes
+  (Cons (route-get \"/peer\" (fn (req) (text 200 (match (req-peer req) ((Pair h p) (string-append h (string-append \":\" (from-int p))))))))
+  (Cons (route-post \"/echo/:id\" (fn (req) (text 200 (string-append (unwrap-or \"\" (req-param \"id\" req)) (string-append \":\" (unwrap-or \"?\" (bytes->string (req-body req))))))))
+  (Cons (route-get \"/say/:w\" (fn (req) (text 200 (unwrap-or \"\" (req-param \"w\" req)))))
+  (Cons (route-get \"/boom\" (fn (req) (let ((u (panic \"boom\"))) (text 200 \"unreachable\"))))
+  (Cons (route-any \"/hit/*rest\" (fn (req) (let ((u (with-mutex (fn (k) (Pair (+ k 1) unit)) n))) (text 200 \"hit\"))))
+  (Cons (route-get \"/count\" (fn (req) (text 200 (from-int (with-mutex (fn (k) (Pair k k)) n)))))
+  (Cons (route-get \"/sleep/:ms\" (fn (req) (let ((u (sleep (unwrap-or 0 (to-int (unwrap-or \"0\" (req-param \"ms\" req))))))) (text 200 \"slept\"))))
+  (Cons (route-get \"/big\" (fn (req) (bytes 200 \"application/octet-stream\" (fold (fn (b i) (bytes-append b b)) #x\"61\" (range 0 20)))))
+  (Cons (route-post \"/a\" (fn (req) (redirect 303 \"/b\")))
+  (Cons (route-post \"/a7\" (fn (req) (redirect 307 \"/b\")))
+  (Cons (route-any \"/b\" (fn (req) (text 200 (string-append (req-method req) (string-append \":\" (unwrap-or \"?\" (bytes->string (req-body req))))))))
+  (Nil))))))))))))))";
+
+/// An eval that serves `app` (an expression that may use `n`) under `opts` on 127.0.0.1:0,
+/// binds `base` ("http://127.0.0.1:PORT"), `port` and a client `cl`, gives `client`'s value,
+/// then cancels the server.
+fn with_client(opts: &str, app: &str, client: &str) -> String {
+    format!(
+        "(use std.http) (use std.net)
+         (scope (fn (s) (match (tcp-listen \"127.0.0.1\" 0)
+           ((Err e) (panic \"listen\"))
+           ((Ok l) (let ((n (mutex 0)))
+             (let ((srv (http-serve {opts} {app} l)))
+               (let ((t (spawn (fn () (server-run srv)) s)))
+                 (let ((port (match (server-addr srv) ((Pair _ p) p))) (cl (client-new unit)))
+                   (let ((base (string-append \"http://127.0.0.1:\" (from-int port))))
+                     (let ((r {client}))
+                       (let ((u (cancel t))) r)))))))))))"
+    )
+}
+
+/// The value and stderr of `src` under `seed`.
+fn run(c: &Codebase, src: &str, seed: u64) -> (String, String) {
+    let e = eval(c, src, &server_cfg(seed)).unwrap_or_else(|ds| panic!("{src}: {ds:#?}"));
+    match e.outcome {
+        EvalOutcome::Value(v) => (v, e.stderr),
+        o => panic!("{src}: {o:?}\nstderr: {}", e.stderr),
+    }
+}
+
+/// A response as (status, body), or the error.
+fn status_body(call: &str) -> String {
+    format!(
+        "(match {call}
+           ((Ok (HttpResponse s _ _ b)) (Right (Pair s (unwrap-or \"?\" (bytes->string b)))))
+           ((Err e) (Left e)))"
+    )
+}
+
+#[test]
+fn keep_alive_serves_two_requests_on_one_connection() {
+    let c = image();
+    for seed in SEEDS {
+        // /peer answers the client's address: the same port twice is the same connection.
+        let src = with_client(
+            "server-defaults",
+            APP,
+            &format!(
+                "(let ((a {}) (b {})) (Pair (eq a b) (Pair a b)))",
+                status_body("(get (string-append base \"/peer\") cl)"),
+                status_body("(get (string-append base \"/peer\") cl)")
+            ),
+        );
+        let (v, _) = run(&c, &src, seed);
+        assert!(
+            v.starts_with("(Pair true (Pair (Right (Pair 200 \"127.0.0.1:"),
+            "seed {seed}: {v}"
+        );
+    }
+}
+
+#[test]
+fn the_alang_client_gets_params_and_bodies() {
+    let c = image();
+    for seed in SEEDS {
+        let src = with_client(
+            "server-defaults",
+            APP,
+            &status_body(
+                "(post (string-append base \"/echo/42\") \"text/plain\" (string->bytes \"hello\") cl)",
+            ),
+        );
+        assert_eq!(
+            run(&c, &src, seed).0,
+            "(Right (Pair 200 \"42:hello\"))",
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn a_handler_fault_is_a_500_and_is_logged() {
+    let c = image();
+    for seed in SEEDS {
+        let src = with_client(
+            "server-defaults",
+            APP,
+            &format!(
+                "(Pair {} {})",
+                status_body("(get (string-append base \"/boom\") cl)"),
+                status_body("(get (string-append base \"/say/next\") cl)")
+            ),
+        );
+        let (v, err) = run(&c, &src, seed);
+        assert_eq!(
+            v, "(Pair (Right (Pair 500 \"Internal Server Error\")) (Right (Pair 200 \"next\")))",
+            "seed {seed}"
+        );
+        assert!(
+            err.contains("500 GET /boom: eval.panic: boom"),
+            "seed {seed}: {err}"
+        );
+    }
+}
+
+#[test]
+fn log_requests_prints_one_line_per_request() {
+    let c = image();
+    for seed in SEEDS {
+        let src = with_client(
+            "server-defaults",
+            &format!("(log-requests {APP})"),
+            &format!(
+                "(Pair {} {})",
+                status_body("(get (string-append base \"/say/a\") cl)"),
+                status_body("(get (string-append base \"/nope?x=1\") cl)")
+            ),
+        );
+        let (v, err) = run(&c, &src, seed);
+        assert_eq!(
+            v, "(Pair (Right (Pair 200 \"a\")) (Right (Pair 404 \"Not Found\")))",
+            "seed {seed}"
+        );
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 2, "seed {seed}: {err}");
+        assert!(lines[0].starts_with("GET /say/a 200 "), "{err}");
+        assert!(lines[1].starts_with("GET /nope 404 "), "{err}");
+        assert!(lines.iter().all(|l| l.ends_with("ms")), "{err}");
+    }
+}
+
+/// The server's redirect against the client's Fetch rules (plan A38): a 303 after a POST is
+/// followed with a GET and no body, a 307 keeps the POST and its body.
+#[test]
+fn the_alang_client_follows_server_redirects() {
+    let c = image();
+    for seed in SEEDS {
+        let src = with_client(
+            "server-defaults",
+            APP,
+            &format!(
+                "(Pair {} {})",
+                status_body(
+                    "(post (string-append base \"/a\") \"text/plain\" (string->bytes \"x\") cl)"
+                ),
+                status_body(
+                    "(post (string-append base \"/a7\") \"text/plain\" (string->bytes \"x\") cl)"
+                )
+            ),
+        );
+        assert_eq!(
+            run(&c, &src, seed).0,
+            "(Pair (Right (Pair 200 \"GET:\")) (Right (Pair 200 \"POST:x\")))",
+            "seed {seed}"
+        );
+    }
+}
+
+/// Console IO that hands each printed text to a channel (the port, as soon as it is printed)
+/// and keeps stderr.
+struct ChanIo {
+    out: mpsc::Sender<String>,
+    err: Arc<Mutex<String>>,
+}
+
+impl Io for ChanIo {
+    fn print(&mut self, s: &str) {
+        let _ = self.out.send(s.to_string());
+    }
+    fn eprint(&mut self, s: &str) {
+        self.err.lock().unwrap().push_str(s);
+    }
+    fn read_line(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn args(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// A server running in an eval on a thread of its own, for raw Rust clients.
+struct Live {
+    port: u16,
+    done: std::thread::JoinHandle<String>,
+    err: Arc<Mutex<String>>,
+}
+
+/// Serves `app` (wrapped to answer /quit by ending the eval) under `opts`; the eval prints the
+/// port, waits for /quit, cancels the server and gives the /hit count.
+fn start(opts: &str, seed: u64) -> Live {
+    let src = format!(
+        "(use std.http) (use std.net)
+         (scope (fn (s) (match (tcp-listen \"127.0.0.1\" 0)
+           ((Err e) -1)
+           ((Ok l) (let ((n (mutex 0)) (quit (chan 1)))
+             (let ((app {APP}))
+               (let ((srv (http-serve {opts} (fn (req) (if (eq (req-path req) \"/quit\") (let ((u (close quit))) (text 200 \"bye\")) (app req))) l)))
+                 (let ((t (spawn (fn () (server-run srv)) s)))
+                   (let ((u (println (from-int (match (server-addr srv) ((Pair _ p) p))))))
+                     (let ((v (recv quit)))
+                       (let ((w (cancel t))) (with-mutex (fn (k) (Pair k k)) n))))))))))))"
+    );
+    let (tx, rx) = mpsc::channel();
+    let err = Arc::new(Mutex::new(String::new()));
+    let err2 = Arc::clone(&err);
+    let done = std::thread::spawn(move || {
+        let c = image();
+        let mut io = ChanIo { out: tx, err: err2 };
+        let e = eval_with(
+            &c,
+            &src,
+            &server_cfg(seed),
+            &mut Expansions::default(),
+            Some(&mut io),
+        )
+        .unwrap_or_else(|ds| panic!("{src}: {ds:#?}"));
+        match e.outcome {
+            EvalOutcome::Value(v) => v,
+            o => panic!("{o:?}"),
+        }
+    });
+    let port = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the server's port")
+        .trim()
+        .parse()
+        .unwrap();
+    Live { port, done, err }
+}
+
+impl Live {
+    fn connect(&self) -> TcpStream {
+        let s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s
+    }
+    /// Ends the eval through /quit; the /hit count and stderr.
+    fn stop(self) -> (String, String) {
+        let mut s = self.connect();
+        s.write_all(b"GET /quit HTTP/1.1\r\nHost: h\r\n\r\n")
+            .unwrap();
+        let v = self.done.join().unwrap();
+        let err = self.err.lock().unwrap().clone();
+        (v, err)
+    }
+}
+
+/// One response off `s`: its head (without the empty line) and its body (by Content-Length,
+/// else until EOF). None at EOF before a response.
+fn read_response(s: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match s.read(&mut b) {
+            Ok(1) => head.push(b[0]),
+            _ => return None,
+        }
+    }
+    let head = String::from_utf8(head[..head.len() - 4].to_vec()).unwrap();
+    let n = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().unwrap())
+    });
+    let body = match n {
+        Some(n) => {
+            let mut body = vec![0; n];
+            s.read_exact(&mut body).ok()?;
+            body
+        }
+        None => {
+            let mut body = Vec::new();
+            s.read_to_end(&mut body).ok()?;
+            body
+        }
+    };
+    Some((head, body))
+}
+
+/// Whether the peer has closed `s` (a read gives EOF or a reset, not data or a timeout).
+fn at_eof(s: &mut TcpStream) -> bool {
+    let mut b = [0u8; 1];
+    matches!(s.read(&mut b), Ok(0))
+        || matches!(s.read(&mut b), Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset)
+}
+
+/// Sends `req` on a new connection and reads one response and the close after it.
+fn refused(live: &Live, req: &[u8]) -> String {
+    let mut s = live.connect();
+    s.write_all(req).unwrap();
+    let (head, _) = read_response(&mut s).unwrap_or_else(|| panic!("no response to {req:?}"));
+    assert!(head.contains("\r\nConnection: close"), "{head}");
+    assert!(at_eof(&mut s), "still open after {req:?}");
+    head.lines().next().unwrap().to_string()
+}
+
+#[test]
+fn pipelined_requests_get_responses_in_order() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        let mut s = live.connect();
+        s.write_all(
+            b"GET /say/a HTTP/1.1\r\nHost: h\r\n\r\nPOST /echo/b HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nxyGET /say/c HTTP/1.1\r\nHost: h\r\n\r\n",
+        )
+        .unwrap();
+        let bodies: Vec<Vec<u8>> = (0..3).map(|_| read_response(&mut s).unwrap().1).collect();
+        assert_eq!(bodies, [&b"a"[..], b"b:xy", b"c"], "seed {seed}");
+        live.stop();
+    }
+}
+
+#[test]
+fn expect_100_continue_gets_an_interim_response() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        let mut s = live.connect();
+        s.write_all(b"POST /echo/1 HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+            .unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut interim = [0u8; 25];
+        s.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n", "seed {seed}");
+        s.write_all(b"hello").unwrap();
+        let (head, body) = read_response(&mut s).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert_eq!(body, b"1:hello");
+        live.stop();
+    }
+}
+
+#[test]
+fn an_oversized_head_is_431_and_closes() {
+    for seed in SEEDS {
+        let live = start("(server-opts 1024 1048576 5000 5000 8)", seed);
+        let req = format!(
+            "GET /hit/x HTTP/1.1\r\nHost: h\r\nX: {}\r\n\r\n",
+            "a".repeat(2000)
+        );
+        assert_eq!(
+            refused(&live, req.as_bytes()),
+            "HTTP/1.1 431 Request Header Fields Too Large"
+        );
+        // A head just under the limit is served.
+        let mut s = live.connect();
+        let ok = format!(
+            "GET /say/ok HTTP/1.1\r\nHost: h\r\nX: {}\r\n\r\n",
+            "a".repeat(900)
+        );
+        s.write_all(ok.as_bytes()).unwrap();
+        assert_eq!(read_response(&mut s).unwrap().1, b"ok");
+        assert_eq!(live.stop().0, "0", "seed {seed}");
+    }
+}
+
+#[test]
+fn an_oversized_body_is_413_and_closes() {
+    for seed in SEEDS {
+        let live = start("(server-opts 16384 100 5000 5000 8)", seed);
+        assert_eq!(
+            refused(
+                &live,
+                b"POST /hit/x HTTP/1.1\r\nHost: h\r\nContent-Length: 1000\r\n\r\n"
+            ),
+            "HTTP/1.1 413 Content Too Large"
+        );
+        let chunked = format!(
+            "POST /hit/x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nc8\r\n{}\r\n0\r\n\r\n",
+            "a".repeat(200)
+        );
+        assert_eq!(
+            refused(&live, chunked.as_bytes()),
+            "HTTP/1.1 413 Content Too Large"
+        );
+        assert_eq!(live.stop().0, "0", "seed {seed}");
+    }
+}
+
+#[test]
+fn a_slow_request_is_408() {
+    for seed in SEEDS {
+        let live = start("(server-opts 16384 1048576 200 5000 8)", seed);
+        let mut s = live.connect();
+        let t0 = Instant::now();
+        s.write_all(b"GET /say/a HTTP/1.1\r\nHo").unwrap();
+        let (head, _) = read_response(&mut s).unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "{head}"
+        );
+        assert!(at_eof(&mut s));
+        assert!(t0.elapsed() < Duration::from_secs(5), "seed {seed}");
+        live.stop();
+    }
+}
+
+#[test]
+fn a_slow_handler_is_408() {
+    for seed in SEEDS {
+        let live = start("(server-opts 16384 1048576 200 5000 8)", seed);
+        let mut s = live.connect();
+        s.write_all(b"GET /sleep/2000 HTTP/1.1\r\nHost: h\r\n\r\n")
+            .unwrap();
+        let (head, body) = read_response(&mut s).unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "{head}"
+        );
+        assert_eq!(body, b"request timeout");
+        assert!(at_eof(&mut s), "seed {seed}");
+        live.stop();
+    }
+}
+
+#[test]
+fn idle_connections_close_after_idle_timeout() {
+    for seed in SEEDS {
+        let live = start("(server-opts 16384 1048576 5000 100 8)", seed);
+        let mut s = live.connect();
+        let t0 = Instant::now();
+        assert!(at_eof(&mut s), "seed {seed}");
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        // After a request too.
+        let mut s = live.connect();
+        s.write_all(b"GET /say/a HTTP/1.1\r\nHost: h\r\n\r\n")
+            .unwrap();
+        assert_eq!(read_response(&mut s).unwrap().1, b"a");
+        let t0 = Instant::now();
+        assert!(at_eof(&mut s));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        live.stop();
+    }
+}
+
+#[test]
+fn malformed_requests_are_400_and_run_no_handler() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        for req in [
+            &b"GET /hit/a b HTTP/1.1\r\nHost: h\r\n\r\n"[..],
+            b"GET /hit/x HTTP/1.1\r\nHost: h\r\nBad Header: x\r\n\r\n",
+            b"GET /hit/x HTTP/1.1\r\nHost: h\r\nX: a\r\n b\r\n\r\n",
+            b"POST /hit/x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST /hit/x HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+            b"GET /hit/x HTTP/1.1\r\n\r\n",
+        ] {
+            assert_eq!(refused(&live, req), "HTTP/1.1 400 Bad Request", "{req:?}");
+        }
+        let mut s = live.connect();
+        s.write_all(b"GET /count HTTP/1.1\r\nHost: h\r\n\r\n")
+            .unwrap();
+        assert_eq!(read_response(&mut s).unwrap().1, b"0", "seed {seed}");
+        assert_eq!(live.stop().0, "0");
+    }
+}
+
+#[test]
+fn unknown_transfer_coding_is_501() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        assert_eq!(
+            refused(
+                &live,
+                b"POST /hit/x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n"
+            ),
+            "HTTP/1.1 501 Not Implemented"
+        );
+        assert_eq!(live.stop().0, "0", "seed {seed}");
+    }
+}
+
+#[test]
+fn http_2_is_505() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        assert_eq!(
+            refused(&live, b"GET /hit/x HTTP/2.0\r\nHost: h\r\n\r\n"),
+            "HTTP/1.1 505 HTTP Version Not Supported"
+        );
+        assert_eq!(live.stop().0, "0", "seed {seed}");
+    }
+}
+
+#[test]
+fn http_1_0_without_keep_alive_closes() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        let mut s = live.connect();
+        s.write_all(b"GET /say/a HTTP/1.0\r\n\r\nGET /hit/x HTTP/1.0\r\n\r\n")
+            .unwrap();
+        let (head, body) = read_response(&mut s).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("\r\nConnection: close"), "{head}");
+        assert_eq!(body, b"a");
+        assert!(at_eof(&mut s));
+        // With keep-alive it stays open.
+        let mut s = live.connect();
+        s.write_all(b"GET /say/b HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        let (head, body) = read_response(&mut s).unwrap();
+        assert!(head.contains("\r\nConnection: keep-alive"), "{head}");
+        assert_eq!(body, b"b");
+        s.write_all(b"GET /say/c HTTP/1.0\r\n\r\n").unwrap();
+        assert_eq!(read_response(&mut s).unwrap().1, b"c");
+        assert_eq!(live.stop().0, "0", "seed {seed}");
+    }
+}
+
+#[test]
+fn max_connections_makes_accept_wait() {
+    for seed in SEEDS {
+        let live = start("(server-opts 16384 1048576 5000 5000 2)", seed);
+        // Two connections served and kept open take both slots.
+        let mut held: Vec<TcpStream> = (0..2)
+            .map(|_| {
+                let mut s = live.connect();
+                s.write_all(b"GET /say/x HTTP/1.1\r\nHost: h\r\n\r\n")
+                    .unwrap();
+                assert_eq!(read_response(&mut s).unwrap().1, b"x");
+                s
+            })
+            .collect();
+        // A third connects (the backlog) but is not served while they are open.
+        let mut third = live.connect();
+        third
+            .write_all(b"GET /say/third HTTP/1.1\r\nHost: h\r\n\r\n")
+            .unwrap();
+        third
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut b = [0u8; 1];
+        assert!(third.read(&mut b).is_err(), "seed {seed}: served too early");
+        // One closes: its slot frees, and the third is answered.
+        drop(held.remove(0));
+        third
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(read_response(&mut third).unwrap().1, b"third");
+        drop(held);
+        drop(third);
+        live.stop();
+    }
+}
+
+#[test]
+fn a_client_reset_mid_response_doesnt_stop_the_server() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        {
+            let mut s = live.connect();
+            s.write_all(b"GET /big HTTP/1.1\r\nHost: h\r\n\r\n")
+                .unwrap();
+            let mut b = [0u8; 100];
+            s.read_exact(&mut b).unwrap();
+            // Dropped without reading the rest of the 1 MiB.
+        }
+        let mut s = live.connect();
+        s.write_all(b"GET /say/ok HTTP/1.1\r\nHost: h\r\n\r\n")
+            .unwrap();
+        assert_eq!(read_response(&mut s).unwrap().1, b"ok", "seed {seed}");
+        live.stop();
+    }
 }

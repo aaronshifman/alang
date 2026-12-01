@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @3fce6a8cc8791db7d17b8fe94acb23b2bd6f1f29a78e2c26746b1d1cab67d6bd.0
+(internal.plan stopping req resp) is how the server writes resp to req (plan A12): its head, its body (internal.Send) and whether the connection stays open (internal.keep?). Chunks bodies (SendChunked, SendRaw) are decided here; sending them is Task 10's (until then the connection closes after their head).

@@ -150,6 +150,16 @@ const DIVERGENT: &[(&str, &str)] = &[
         "div only in the handler/producer field rows (plan A5/A28)",
     ),
     (
+        "http.http-serve",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.server-run",
+        "serves until the listener is closed: it loops on accept, and each connection loops \
+         while the peer keeps it alive, which rests on the peers and on whoever closes the \
+         listener",
+    ),
+    (
         "http.post",
         "request's read loop: it ends when the response is complete or the peer closes, \
          which rests on the peer",
@@ -495,6 +505,19 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "lib.std.http.limit-body/body/fn-body/fn-body/cond/arg[1]",
         "- (lib.std.int.max 0 n)\n+ (lib.std.int.max n 0)",
         "equivalent: max is commutative (it returns one argument, at least both; its spec)",
+    ),
+    (
+        "http.server-opts",
+        "lib.std.http.server-opts/body/fn-body/arg[4]",
+        "- (lib.std.int.max 1 max-connections)\n+ (lib.std.int.max max-connections 1)",
+        "equivalent: max is commutative (it returns one argument, at least both; its spec)",
+    ),
+    (
+        "http.internal.refuse",
+        "lib.std.http.internal.refuse/body/fn-body/bind[0]/arg[1]/arg[0]",
+        "- true\n+ false",
+        "equivalent: internal.error-response carries Connection: close, so internal.keep? is \
+         false whether or not the server is stopping",
     ),
     (
         "int.abs",
@@ -1047,6 +1070,82 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.wrong-method-is-405", "http.internal.select"),
     ("http.internal.wrap-is-associative", "http.wrap"),
     ("http.internal.timeout-answers-504", "http.timeout-each"),
+    (
+        "http.internal.keep-alive-answers-each-request",
+        "http.internal.serve-conn",
+    ),
+    (
+        "http.internal.bad-requests-close-without-the-handler",
+        "http.internal.serve-conn",
+    ),
+    ("http.internal.http-1-0-closes", "http.internal.serve-conn"),
+    (
+        "http.internal.pipelined-requests-in-order",
+        "http.internal.serve-conn",
+    ),
+    (
+        "http.internal.continue-comes-first",
+        "http.internal.serve-conn",
+    ),
+    ("http.internal.timeouts-are-408", "http.internal.serve-conn"),
+    ("http.internal.faults-are-500s", "http.internal.serve-conn"),
+    (
+        "http.internal.connection-examples",
+        "http.internal.serve-conn",
+    ),
+    (
+        "http.internal.keep-alive-answers-each-request",
+        "http.internal.answer",
+    ),
+    ("http.internal.timeouts-are-408", "http.internal.answer"),
+    ("http.internal.faults-are-500s", "http.internal.answer"),
+    ("http.internal.connection-examples", "http.internal.answer"),
+    (
+        "http.internal.bad-requests-close-without-the-handler",
+        "http.internal.request-loop",
+    ),
+    (
+        "http.internal.continue-comes-first",
+        "http.internal.request-loop",
+    ),
+    (
+        "http.internal.timeouts-are-408",
+        "http.internal.request-loop",
+    ),
+    (
+        "http.internal.connection-examples",
+        "http.internal.request-loop",
+    ),
+    ("http.internal.connection-examples", "http.internal.refuse"),
+    (
+        "http.internal.connection-examples",
+        "http.internal.write-plan",
+    ),
+    (
+        "http.internal.request-time-starts-at-the-first-byte",
+        "http.internal.serve-conn",
+    ),
+    (
+        "http.internal.request-time-starts-at-the-first-byte",
+        "http.internal.answer",
+    ),
+    (
+        "http.internal.request-time-starts-at-the-first-byte",
+        "http.internal.request-loop",
+    ),
+    (
+        "http.internal.write-failures-close",
+        "http.internal.serve-conn",
+    ),
+    ("http.internal.write-failures-close", "http.internal.answer"),
+    (
+        "http.internal.write-failures-close",
+        "http.internal.request-loop",
+    ),
+    (
+        "http.internal.write-failures-close",
+        "http.internal.write-plan",
+    ),
     ("http.internal.url-examples", "http.internal.authority"),
     ("http.internal.url-examples", "http.internal.default-port"),
     ("http.internal.url-examples", "http.internal.has-scheme"),
@@ -2807,6 +2906,12 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("http.timeout-each", "subject-last", "ms h"),
     ("http.limit-body", "subject-last", "n h"),
     ("http.cors", "subject-last", "origin h"),
+    (
+        "http.server-opts",
+        "no subject",
+        "max-head max-body request-timeout idle-timeout max-connections",
+    ),
+    ("http.http-serve", "subject-last", "opts app l"),
     ("http.response-parser", "no subject", "method mx"),
     ("http.url-resolve", "already compliant", "base ref"),
     ("int.min", "exempt", "a b"),
@@ -3147,7 +3252,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // and the stream-pieces law); then 90 for the router, files and internal.with-authority
         // (the Seg, Route, Router and Choice types, 37 terms, 33 spec properties, stream's pieces
         // among them, and 16 laws); then 45 for middleware (23 terms, 16 spec properties and 6
-        // laws).
+        // laws); then 67 for the connection core and the server (the Read, Io, ServerOpts, Send,
+        // Plan, ConnState and Server types, 42 terms, 8 spec properties and 10 laws).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3156,7 +3262,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1844, 0, 1, 0),
+            (1, 1911, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

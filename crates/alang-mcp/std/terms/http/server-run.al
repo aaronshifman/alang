@@ -1,0 +1,2 @@
+(namespace http)
+(def server-run : (forall (e) (-> (Server e) (! [io exn async div | e] (Result Unit NetError)))) (fn (srv) (match srv ((HttpServer opts app l st slots done) (let ((r (scope (fn (sc) (let ((t (spawn (the (-> Unit (! [io exn async div | e] (Result Unit NetError))) (fn () (scope (fn (inner) (accept-loop inner opts app l st slots))))) sc))) (let ((u (with-mutex (fn (cs) (match cs ((ConnState stop n xs _) (Pair (ConnState stop n xs (Some t)) unit)))) st))) (await t))))))) (let ((u (close done))) r))))))

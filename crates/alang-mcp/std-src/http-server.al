@@ -1,14 +1,15 @@
 ; std.http, the server: an incremental HTTP/1.1 request parser, a response head printer, the
 ; request and response types handlers see, with their builders and accessors, the router,
-; middleware, and the connection core (keep-alive, pipelining, limits, timeouts, 100-continue)
-; over an internal.Io. Nothing here does io but the io shells: files (real-path, file-info and
-; read-file-bytes), recover and log-requests (eprintln), and the socket shell (internal.sock-io,
-; http-serve, server-run, server-addr). It shares the client's line cutting, header reading and
-; body framing (http.al's internal.cut-line, internal.header and internal.body-step). The specs
-; cover the exported terms and the helpers; internal.req-step, internal.req-head and
-; internal.req-run, the router's internal.select, wrap, timeout-each and the connection core
-; (internal.serve-conn, internal.request-loop, internal.answer) are mutated under the laws at the
-; end (the std gate's LAW_TARGETS), which run the core on an in-memory internal.Io.
+; middleware, and the connection core (keep-alive, pipelining, limits, timeouts, 100-continue,
+; chunked streaming, lingering close) over an internal.Io. Nothing here does io but the io
+; shells: files (real-path, file-info and read-file-bytes), recover and log-requests (eprintln),
+; and the socket shell (internal.sock-io, http-serve, server-run, server-addr). It shares the
+; client's line cutting, header reading and body framing (http.al's internal.cut-line,
+; internal.header and internal.body-step). The specs cover the exported terms and the helpers;
+; internal.req-step, internal.req-head and internal.req-run, the router's internal.select, wrap,
+; timeout-each and the connection core (internal.serve-conn, internal.request-loop,
+; internal.answer, internal.send-pieces) are mutated under the laws at the end (the std gate's
+; LAW_TARGETS), which run the core on an in-memory internal.Io.
 (namespace std.http)
 (use std.list)
 (use std.option)
@@ -1195,6 +1196,29 @@
 (def internal.fault-line : (-> String String String String (! [exn] String)) (fn (method path code message)
   (join "" (Cons "500 " (Cons method (Cons " " (Cons (internal.escape-controls path) (Cons ": " (Cons code (Cons ": " (Cons (internal.escape-controls message) (Nil))))))))))))
 
+(spec internal.hex-size : (-> Int (! [exn] String))
+  (prop examples (fn () (all (fn (p) (match p ((Pair n s) (eq (internal.hex-size n) s))))
+    (Cons (Pair 0 "0") (Cons (Pair 1 "1") (Cons (Pair 9 "9") (Cons (Pair 10 "a") (Cons (Pair 15 "f") (Cons (Pair 16 "10")
+    (Cons (Pair 255 "ff") (Cons (Pair 256 "100") (Cons (Pair 4096 "1000") (Cons (Pair 65535 "ffff") (Cons (Pair 16777216 "1000000")
+    (Cons (Pair 4611686018427387903 "3fffffffffffffff") (Nil))))))))))))))))
+  ; N4's client reads it back as the same size (internal.chunk-size, a chunk-size line).
+  (prop round-trip (fn (k) (let ((n (if (< k 0) (- -1 k) k)))
+    (eq (internal.chunk-size (string->bytes (internal.hex-size n)) 4611686018427387903) (Some (Some n))))))
+  ; Lower-case hex digits, no leading zero (but "0" itself).
+  (prop canonical (fn (k) (let ((s (internal.hex-size (if (< k 0) (- -1 k) k))))
+    (if (all (fn (c) (contains (char->string c) "0123456789abcdef")) (chars s))
+      (if (starts-with "0" s) (eq s "0") true)
+      false)))))
+; n (at least 0) in hex, as a chunk-size line writes it (plan A12): lower-case digits, no leading
+; zeros, "0" for 0. Nibbles from the top of 64 bits, the leading zero ones dropped.
+(def internal.hex-size : (-> Int (! [exn] String)) (fn (n)
+  (let ((ds (fold (fn (acc i) (let ((d (% (shift-right (* 4 (- 15 i)) n) 16)))
+                                 (match acc ((Nil) (if (eq d 0) acc (Cons d acc))) (_ (Cons d acc)))))
+                  (Nil) (range 0 16))))
+    (match ds
+      ((Nil) "0")
+      (_ (from-chars (reverse (map (fn (d) (int->char (if (< d 10) (+ 48 d) (+ 87 d)))) ds))))))))
+
 (spec internal.log-line : (-> String String Int Int (! [] String))
   (prop examples (fn () (all (fn (x) x)
     (Cons (eq (internal.log-line "GET" "/a" 200 3) "GET /a 200 3ms")
@@ -1365,9 +1389,12 @@
 (data internal.Read (internal.Got Bytes) (internal.Eof) (internal.TimedOut))
 
 ; A connection as the core sees it (plan A16, A28): read (true between requests), write (false
-; once the peer is gone), mark (true: idle, false: busy; gives the stopping flag), log. The
-; socket shell is internal.sock-io; internal.mem-io is the in-memory one the laws use.
-(data (internal.Io e) (internal.Io (-> Bool (! [div exn | e] internal.Read)) (-> Bytes (! [div exn | e] Bool)) (-> Bool (! [div exn | e] Bool)) (-> String (! [div exn | e] Unit))))
+; once the peer is gone), mark (true: idle, false: busy; gives the stopping flag), log, and
+; linger (the connection is closing after a response, with the client's input maybe unread: shut
+; the write side and drain what the client still sends for a short while, so the close does not
+; reset the connection and destroy the response before the client has read it). The socket
+; shell is internal.sock-io; internal.mem-io is the in-memory one the laws use.
+(data (internal.Io e) (internal.Io (-> Bool (! [div exn | e] internal.Read)) (-> Bytes (! [div exn | e] Bool)) (-> Bool (! [div exn | e] Bool)) (-> String (! [div exn | e] Unit)) (-> Unit (! [div exn | e] Unit))))
 
 ; max-head, max-body, request-timeout ms, idle-timeout ms, max-connections (plan A24).
 (data ServerOpts (ServerOpts Int Int Int Int Int))
@@ -1556,25 +1583,47 @@
 ; The request internal.refuse plans against: a GET over HTTP/1.1 (it has no request of its own).
 (def internal.no-request : ServerRequest (SrvRequest "GET" "/" "" (Nil) (Nil) #x"" (Pair "" 0) 1 (Nil)))
 
-; Writes a plan's body with io: nothing, or Full bytes at once; true when it went out. Chunks
-; bodies (SendChunked, SendRaw) are not sent yet: the connection closes after the head.
-(def internal.send-body : (forall (e) (-> (internal.Io e) (internal.Send e) (! [div exn | e] Bool))) (fn (io send)
-  (match io ((internal.Io _ write _ _)
+; Sends producer f's pieces with io (plan A12, A17), on the connection's own task and outside
+; request-timeout (the head has gone out): each call of f runs under catch-fault; an empty piece
+; is skipped (an empty chunk would end the body); chunked, each piece goes out as a chunk (its
+; size, internal.hex-size, then CRLF, the piece, CRLF) and None as the last chunk "0\r\n\r\n";
+; raw (HTTP/1.0, close-delimited), each piece as it is and nothing at None, then false: such a
+; body ends only at the close (internal.plan has planned it closing already). A fault in f is
+; logged as (internal.fault-line method path code message), with req's method and path, and
+; nothing more is written: false, so the connection closes without a last chunk and the client
+; sees the body cut short (spec §4). True when a chunked body went out whole and the connection
+; may stay open.
+(def internal.send-pieces : (forall (e) (-> (internal.Io e) ServerRequest Bool (-> Unit (! [div exn | e] (Option Bytes))) (! [div exn | e] Bool)))
+  (fn (io req chunked f) (match io ((internal.Io _ write _ log _)
+    (match (catch-fault f)
+      ((Ok (Some b)) (if (eq (bytes-length b) 0) (internal.send-pieces io req chunked f)
+        (if (write (if chunked (bytes-append (string->bytes (string-append (internal.hex-size (bytes-length b)) "\r\n")) (bytes-append b (string->bytes "\r\n"))) b))
+          (internal.send-pieces io req chunked f)
+          false)))
+      ((Ok (None)) (if chunked (write (string->bytes "0\r\n\r\n")) false))
+      ((Err (Pair c m)) (let ((u (log (internal.fault-line (req-method req) (req-path req) c m)))) false)))))))
+
+; Writes a plan's body with io, answering req: nothing, Full bytes at once, or a Chunks
+; producer's pieces (internal.send-pieces), chunked or raw; true when it all went out and the
+; connection may stay open (never after a raw body).
+(def internal.send-body : (forall (e) (-> (internal.Io e) ServerRequest (internal.Send e) (! [div exn | e] Bool))) (fn (io req send)
+  (match io ((internal.Io _ write _ _ _)
     (match send
       ((internal.SendNone) true)
       ((internal.SendBytes b) (write b))
-      ((internal.SendChunked _) false)
-      ((internal.SendRaw _) false))))))
+      ((internal.SendChunked f) (internal.send-pieces io req true f))
+      ((internal.SendRaw f) (internal.send-pieces io req false f)))))))
 
-; Writes plan p with io; whether the connection stays open (false when a write failed).
-(def internal.write-plan : (forall (e) (-> (internal.Io e) (internal.Plan e) (! [div exn | e] Bool))) (fn (io p)
-  (match io ((internal.Io _ write _ _) (match p ((internal.Plan head send keep)
-    (if (write head) (if (internal.send-body io send) keep false) false)))))))
+; Writes plan p for req with io; whether the connection stays open (false when a write failed or
+; a producer faulted).
+(def internal.write-plan : (forall (e) (-> (internal.Io e) ServerRequest (internal.Plan e) (! [div exn | e] Bool))) (fn (io req p)
+  (match io ((internal.Io _ write _ _ _) (match p ((internal.Plan head send keep)
+    (if (write head) (if (internal.send-body io req send) keep false) false)))))))
 
 ; Refuses the request on io with status c and reason why (internal.error-response), planned as
 ; closing (stopping true): a refusal ends the connection.
 (def internal.refuse : (forall (e) (-> (internal.Io e) Int String (! [div exn | e] Unit))) (fn (io c why)
-  (let ((u (internal.write-plan io (internal.plan true internal.no-request (internal.error-response c why))))) unit)))
+  (let ((u (internal.write-plan io internal.no-request (internal.plan true internal.no-request (internal.error-response c why))))) unit)))
 
 ; Answers req on io (plan A16, A17): marks the connection busy (which says whether the server is
 ; stopping), runs app, recovered outermost with io's log (A26), under within the time left of
@@ -1582,7 +1631,7 @@
 ; the server cannot write as it is (internal.bad-response; it is sent as a 500), and writes its
 ; plan. Whether the connection stays open.
 (def internal.answer : (forall (e) (-> ServerOpts Int (internal.Io e) (-> ServerRequest (! [div exn | e] (ServerResponse e))) ServerRequest (! [div exn async | e] Bool)))
-  (fn (opts t0 io app req) (match io ((internal.Io _ _ mark log)
+  (fn (opts t0 io app req) (match io ((internal.Io _ _ mark log _)
     (let ((stopping (mark false)))
       (let ((left (- (internal.request-timeout opts) (- (now-ms unit) t0))))
         (match (match (within left (fn () ((internal.recover-with log app) req)))
@@ -1592,7 +1641,7 @@
             (let ((u (match (internal.bad-response resp)
                        ((Some why) (log (internal.fault-line (req-method req) (req-path req) "http.bad_response" why)))
                        ((None) unit))))
-              (internal.write-plan io (internal.plan closing req resp)))))))))))
+              (internal.write-plan io req (internal.plan closing req resp)))))))))))
 
 (spec internal.head-done? : (-> ReqParser (! [] Bool))
   (prop examples (fn () (let ((at (fn (s) (match (parse-request (string->bytes s) (request-parser 999 99)) ((ReqNeedMore p) (Some (internal.head-done? p))) ((ReqContinue p) (Some (internal.head-done? p))) (_ (None))))))
@@ -1609,20 +1658,21 @@
   (match p ((ReqParser _ _ _ (internal.ReqBody _ _ _ _)) true) (_ false))))
 
 ; One request on io, from parser step st (plan A16): needs more, read (not idle; TimedOut is
-; 408, Eof is fed as the empty chunk), the connection marked busy first once the head is in
-; (internal.head-done?: in flight, A14); ReqContinue, write the interim 100, then as needs more
-; (which marks it busy: a ReqContinue parser has the head); ReqDone, answer, then (Some rest)
-; when the connection stays open; ReqBad, refuse;
-; ReqEof, None. A connection in the middle of a head stays idle, so a stop closes it.
-(def internal.request-loop : (forall (e) (-> ServerOpts Int (internal.Io e) (-> ServerRequest (! [div exn | e] (ServerResponse e))) ReqStep (! [div exn async | e] (Option Bytes))))
-  (fn (opts t0 io app st) (match io ((internal.Io read write mark _)
+; 408, Eof is fed as the empty chunk), the connection marked busy once, the first time the head
+; is in (internal.head-done?: in flight, A14; busy says it is marked already, so a body read in
+; many pieces marks it once); ReqContinue, write the interim 100, then as needs more (which
+; marks it busy: a ReqContinue parser has the head); ReqDone, answer, then (Some rest) when the
+; connection stays open; ReqBad, refuse; ReqEof, None. A connection in the middle of a head
+; stays idle, so a stop closes it.
+(def internal.request-loop : (forall (e) (-> ServerOpts Int (internal.Io e) (-> ServerRequest (! [div exn | e] (ServerResponse e))) Bool ReqStep (! [div exn async | e] (Option Bytes))))
+  (fn (opts t0 io app busy st) (match io ((internal.Io read write mark _ _)
     (match st
-      ((ReqNeedMore p) (let ((u (if (internal.head-done? p) (let ((busy (mark false))) unit) unit)))
+      ((ReqNeedMore p) (let ((now-busy (if busy true (if (internal.head-done? p) (let ((u (mark false))) true) false))))
         (match (read false)
-          ((internal.Got b) (internal.request-loop opts t0 io app (parse-request b p)))
-          ((internal.Eof) (internal.request-loop opts t0 io app (parse-request #x"" p)))
+          ((internal.Got b) (internal.request-loop opts t0 io app now-busy (parse-request b p)))
+          ((internal.Eof) (internal.request-loop opts t0 io app now-busy (parse-request #x"" p)))
           ((internal.TimedOut) (let ((v (internal.refuse io 408 "request timeout"))) (None))))))
-      ((ReqContinue p) (if (write (string->bytes "HTTP/1.1 100 Continue\r\n\r\n")) (internal.request-loop opts t0 io app (ReqNeedMore p)) (None)))
+      ((ReqContinue p) (if (write (string->bytes "HTTP/1.1 100 Continue\r\n\r\n")) (internal.request-loop opts t0 io app busy (ReqNeedMore p)) (None)))
       ((ReqDone req rest) (if (internal.answer opts t0 io app req) (Some rest) (None)))
       ((ReqBad c why) (let ((u (internal.refuse io c why))) (None)))
       ((ReqEof) (None)))))))
@@ -1631,15 +1681,17 @@
 ; then parses the next request from buf, or, when buf is empty, from a read in the idle phase
 ; (idle-timeout; Eof or TimedOut there closes quietly); the request's time starts at its first
 ; byte. Requests are answered one at a time, in order; the bytes after one (pipelined) start the
-; next.
+; next. A connection that closes once a request has begun (refused, answered with close, a
+; failed write, a producer's fault, EOF within a request) lingers (io's linger) first: the
+; client may have sent more than was read (a body over max-body, pipelined requests).
 (def internal.serve-conn : (forall (e) (-> ServerOpts (internal.Io e) (-> ServerRequest (! [div exn | e] (ServerResponse e))) Bytes (! [div exn async | e] Unit)))
-  (fn (opts io app buf) (match io ((internal.Io read _ mark _)
+  (fn (opts io app buf) (match io ((internal.Io read _ mark _ linger)
     (if (mark true) unit
       (let ((p (request-parser (internal.max-head opts) (internal.max-body opts))))
         (match (if (eq (bytes-length buf) 0) (read true) (internal.Got buf))
-          ((internal.Got b) (match (internal.request-loop opts (now-ms unit) io app (parse-request b p))
+          ((internal.Got b) (match (internal.request-loop opts (now-ms unit) io app false (parse-request b p))
             ((Some rest) (internal.serve-conn opts io app rest))
-            ((None) unit)))
+            ((None) (linger unit))))
           (_ unit))))))))
 
 ; ---------------------------------------------------------------- the server
@@ -1672,12 +1724,37 @@
     (let ((others (filter (fn (p) (match p ((Pair j _) (not (eq j id))))) xs)))
       (internal.ConnState stop n (if (if idle (not stop) false) (Cons (Pair id s) others) others) t))))))
 
+; Shuts s's write side (the peer reads EOF after what was written; reads go on): tcp-shutdown
+; for a plain stream. A TLS stream is not half-closed here (Ok unit, nothing done): the server
+; accepts plain HTTP only (plan A32), and std.net has no TLS shutdown short of tls-close.
+(def internal.stream-shutdown : (-> Stream (! [io exn] (Result Unit NetError))) (fn (s) (match s
+  ((NetPlain c) (tcp-shutdown c))
+  ((NetTls _) (Ok unit)))))
+
+; Reads and drops what s still gives, until EOF, an error, no byte before the time until (now-ms)
+; or left bytes read (a lingering close's drain).
+(def internal.drain : (-> Stream Int Int (! [io exn async div] Unit)) (fn (s until left)
+  (let ((ms (- until (now-ms unit))))
+    (if (if (<= left 0) true (<= ms 0)) unit
+      (match (timeout ms (fn () (stream-read 65536 s)))
+        ((Some (Ok b)) (if (eq (bytes-length b) 0) unit (internal.drain s until (- left (bytes-length b)))))
+        (_ unit))))))
+
+; How long and how much a lingering close drains (internal.sock-io's linger): 500 ms, 256 KiB.
+(def internal.linger-ms : Int 500)
+(def internal.linger-bytes : Int 262144)
+
 ; The socket shell's internal.Io for connection id on stream s (plan A16, A17, A32): read is
 ; (stream-read 65536 s) under timeout: idle-timeout between requests, else what is left of
 ; request-timeout since the request's first byte (kept in a Mutex: the first byte of an idle
 ; read, or the idle mark for a request already buffered); an empty read or an error is Eof, no
 ; byte in time TimedOut. write is stream-write (false on an error). mark records the
-; connection as idle or busy in st and gives the stopping flag. log is eprintln.
+; connection as idle or busy in st and gives the stopping flag. log is eprintln. linger is a
+; lingering close's first half (RFC 9112 §9.6): shut the write side (internal.stream-shutdown),
+; so the client reads the response and then EOF, and drain what it still sends
+; (internal.drain, for at most internal.linger-ms and internal.linger-bytes), so the close that
+; follows (internal.conn-task) finds nothing unread and sends no reset that could destroy the
+; response in the client's buffers.
 (def internal.sock-io : (forall (e) (-> ServerOpts (Mutex internal.ConnState) Int Stream (! [async] (internal.Io [io async | e])))) (fn (opts st id s)
   (let ((first (mutex 0)))
     (let ((stamp (the (-> Unit (! [div exn io async | e] Unit)) (fn () (let ((now (now-ms unit))) (with-mutex (fn (t) (Pair now unit)) first))))))
@@ -1693,7 +1770,10 @@
         (the (-> Bool (! [div exn io async | e] Bool)) (fn (idle)
           (let ((u (if idle (stamp unit) unit)))
             (with-mutex (fn (cs) (match cs ((internal.ConnState stop _ _ _) (Pair (internal.set-idle id s idle cs) stop)))) st))))
-        (the (-> String (! [div exn io async | e] Unit)) (fn (line) (eprintln line))))))))
+        (the (-> String (! [div exn io async | e] Unit)) (fn (line) (eprintln line)))
+        (the (-> Unit (! [div exn io async | e] Unit)) (fn ()
+          (let ((u (internal.stream-shutdown s)))
+            (internal.drain s (+ (now-ms unit) internal.linger-ms) internal.linger-bytes)))))))))
 
 ; Logs line to stderr, as far as it can: a fault in eprintln itself is dropped.
 (def internal.log-quietly : (-> String (! [io] Unit)) (fn (line)
@@ -1717,24 +1797,40 @@
                 (w (stream-close s)))
             (match (catch-fault (fn () (recv slots))) (_ unit))))))))
 
+(spec internal.backoff : (-> Int (! [] Int))
+  (prop examples (fn () (all (fn (p) (match p ((Pair d n) (eq (internal.backoff d) n))))
+    (Cons (Pair 0 10) (Cons (Pair -5 10) (Cons (Pair 1 2) (Cons (Pair 10 20) (Cons (Pair 20 40) (Cons (Pair 320 640) (Cons (Pair 499 998)
+    (Cons (Pair 500 1000) (Cons (Pair 501 1000) (Cons (Pair 640 1000) (Cons (Pair 1000 1000) (Nil)))))))))))))))
+  ; The pauses from a success on: 10, 20, 40, ... 640, then 1000 for good.
+  (prop from-a-success (fn () (eq (reverse (fold (fn (ps i) (match ps ((Cons p _) (Cons (internal.backoff p) ps)) ((Nil) ps))) (Cons 0 (Nil)) (range 0 9)))
+    (Cons 0 (Cons 10 (Cons 20 (Cons 40 (Cons 80 (Cons 160 (Cons 320 (Cons 640 (Cons 1000 (Cons 1000 (Nil)))))))))))))))
+; The pause in ms after an accept error, given the last pause d, a pause this gave or 0 after a
+; successful accept: 10 ms first, then twice the last, at most 1 s (internal.accept-loop).
+(def internal.backoff : (-> Int (! [] Int)) (fn (d) (if (<= d 0) 10 (min 1000 (* 2 d)))))
+
 ; Accepts on l until it is closed (plan A14), each connection a task in scope sc: a unit sent to
 ; slots first, so accept waits while max-connections are open. Unlike A14, another accept error
-; or fault (eval.too_many_sockets, say) does not end the loop: it is logged ("accept: ..."), the
-; slot is given back, and the loop accepts again after 10 ms, so it does not spin.
-(def internal.accept-loop : (forall (e) (-> Scope ServerOpts (-> ServerRequest (! [div exn | e] (ServerResponse e))) Listener (Mutex internal.ConnState) (Chan Unit) (! [io exn async div | e] (Result Unit NetError))))
-  (fn (sc opts app l st slots)
+; or fault (eval.too_many_sockets, say) does not end the loop: the slot is given back and the loop
+; accepts again after a pause, pause ms after the last error (0 after a success), backing off
+; (internal.backoff: 10 ms, doubling, at most 1 s) while the errors last, so a persistent one
+; does not spin. An error is logged ("accept: ...") only when its text differs from the last
+; one logged since the last success (last), so a persistent error is logged once, not 100 times
+; a second.
+(def internal.accept-loop : (forall (e) (-> Scope ServerOpts (-> ServerRequest (! [div exn | e] (ServerResponse e))) Listener (Mutex internal.ConnState) (Chan Unit) Int (Option String) (! [io exn async div | e] (Result Unit NetError))))
+  (fn (sc opts app l st slots pause last)
     (let ((u (send unit slots))
           (again (the (-> String (! [io exn async div | e] (Result Unit NetError))) (fn (why)
-                   (let ((v (internal.log-quietly (string-append "accept: " (internal.escape-controls why)))))
-                     (let ((w (recv slots)) (x (sleep 10)))
-                       (internal.accept-loop sc opts app l st slots)))))))
+                   (let ((v (if (eq (Some why) last) unit (internal.log-quietly (string-append "accept: " (internal.escape-controls why)))))
+                         (next (internal.backoff pause)))
+                     (let ((w (recv slots)) (x (sleep next)))
+                       (internal.accept-loop sc opts app l st slots next (Some why))))))))
       (match (catch-fault (fn () (tcp-accept l)))
         ((Ok (Err (Closed))) (Ok unit))
         ((Ok (Err e)) (again (show e)))
         ((Err (Pair code m)) (again (string-append code (string-append ": " m))))
         ((Ok (Ok c)) (let ((id (with-mutex (fn (cs) (match cs ((internal.ConnState stop n xs t) (Pair (internal.ConnState stop (+ n 1) xs t) n)))) st)))
           (let ((t (spawn (the (-> Unit (! [io exn async div | e] Unit)) (fn () (internal.conn-task opts app st slots id c))) sc)))
-            (internal.accept-loop sc opts app l st slots))))))))
+            (internal.accept-loop sc opts app l st slots 0 (None)))))))))
 
 ; (server-run srv): serves srv's listener until it is closed (plan A14): one accept task, recorded
 ; in the state (None there until server-run has spawned it: a server-stop before then finds no
@@ -1748,7 +1844,7 @@
   (match srv ((HttpServer opts app l st slots done)
     (let ((r (catch-fault (the (-> Unit (! [io exn async div | e] (Result Unit NetError))) (fn ()
                (scope (fn (sc)
-                 (let ((t (spawn (the (-> Unit (! [io exn async div | e] (Result Unit NetError))) (fn () (scope (fn (inner) (internal.accept-loop inner opts app l st slots))))) sc)))
+                 (let ((t (spawn (the (-> Unit (! [io exn async div | e] (Result Unit NetError))) (fn () (scope (fn (inner) (internal.accept-loop inner opts app l st slots 0 (None)))))) sc)))
                    (let ((u (with-mutex (fn (cs) (match cs ((internal.ConnState stop n xs _) (Pair (internal.ConnState stop n xs (Some t)) unit)))) st)))
                      (await t))))))))))
       (let ((u (close done)))
@@ -2147,19 +2243,22 @@
 ; the next of reads (Eof after the last), and when trace logs "idle read" or "read"; writes are
 ; appended to out while it holds at most room bytes (a write past that fails, as to a peer
 ; gone); log lines are kept in lines (last first); mark gives idle-stop for an idle mark and
-; busy-stop for a busy one. busy-stop models a server stopping once the first read is in:
-; server-stop closes the idle connections, so a later read while the connection is marked idle
-; gives Eof (and takes nothing).
+; busy-stop for a busy one, and when trace logs "idle" or "busy"; linger, when trace, logs
+; "linger". busy-stop models a server stopping once the first read is in: server-stop closes the
+; idle connections, so a later read while the connection is marked idle gives Eof (and takes
+; nothing).
 (def internal.mem-io (fn (gap room trace idle-stop busy-stop reads out lines) (let ((left (ref reads)) (idle-now (ref true)) (done (ref 0)))
-  (internal.Io
-    (fn (idle) (let ((u (if (> gap 0) (sleep gap) unit)) (v (if trace (ref-set! (Cons (if idle "idle read" "read") (ref-get lines)) lines) unit)))
-      (if (if busy-stop (if (ref-get idle-now) (> (ref-get done) 0) false) false) (internal.Eof)
-        (let ((x (ref-set! (+ (ref-get done) 1) done)))
-          (match (ref-get left) ((Nil) (internal.Eof)) ((Cons r rest) (let ((w (ref-set! rest left))) r)))))))
-    (fn (b) (let ((all (bytes-append (ref-get out) b)))
-      (if (> (bytes-length all) room) false (let ((u (ref-set! all out))) true))))
-    (fn (idle) (let ((u (ref-set! idle idle-now))) (if idle idle-stop busy-stop)))
-    (fn (l) (ref-set! (Cons l (ref-get lines)) lines))))))
+  (let ((note (fn (l) (if trace (ref-set! (Cons l (ref-get lines)) lines) unit))))
+    (internal.Io
+      (fn (idle) (let ((u (if (> gap 0) (sleep gap) unit)) (v (note (if idle "idle read" "read"))))
+        (if (if busy-stop (if (ref-get idle-now) (> (ref-get done) 0) false) false) (internal.Eof)
+          (let ((x (ref-set! (+ (ref-get done) 1) done)))
+            (match (ref-get left) ((Nil) (internal.Eof)) ((Cons r rest) (let ((w (ref-set! rest left))) r)))))))
+      (fn (b) (let ((all (bytes-append (ref-get out) b)))
+        (if (> (bytes-length all) room) false (let ((u (ref-set! all out))) true))))
+      (fn (idle) (let ((u (ref-set! idle idle-now)) (v (note (if idle "idle" "busy")))) (if idle idle-stop busy-stop)))
+      (fn (l) (ref-set! (Cons l (ref-get lines)) lines))
+      (fn () (note "linger")))))))
 ; Test-only: what internal.serve-conn writes, and the lines it logs in order, serving app under
 ; opts on (internal.mem-io gap room trace idle-stop busy-stop reads).
 (def internal.run-io (fn (opts gap room trace idle-stop busy-stop reads app) (let ((out (ref #x"")) (lines (ref (Nil))))
@@ -2266,13 +2365,14 @@
     (Cons (eq (internal.run-conn (internal.gots (Cons "GET / HTTP/2.0\r\nHost: h\r\n\r\n" (Nil))) internal.echo) (Pair (internal.expect-error 505 "http version not supported") (Nil)))
     (Nil))))))))))))))))
 
-; Reads in the idle phase are idle reads (idle-timeout), reads within a request are not; a
-; request's time runs from its first byte, through later reads, to the handler's answer: a 60 ms
-; read and a 50 ms handler fit 120 ms of request-timeout, not 100.
+; Reads in the idle phase are idle reads (idle-timeout), reads within a request are not (the
+; marks: idle before the idle read, busy as the handler is called); a request's time runs from
+; its first byte, through later reads, to the handler's answer: a 60 ms read and a 50 ms handler
+; fit 120 ms of request-timeout, not 100.
 (law internal.request-time-starts-at-the-first-byte (fn () (let ((reads (internal.gots (Cons "GET /a HTTP/1.1\r\nHo" (Cons "st: h\r\n\r\n" (Nil))))) (big 4611686018427387903))
   (all (fn (x) x)
     (Cons (eq (internal.run-io server-defaults 0 big true false false reads internal.echo)
-              (Pair (internal.expect-text 200 "/a" false) (Cons "idle read" (Cons "read" (Cons "idle read" (Nil))))))
+              (Pair (internal.expect-text 200 "/a" false) (Cons "idle" (Cons "idle read" (Cons "read" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil)))))))))
     (Cons (eq (internal.run-io (server-opts 999 999 120 999 1) 60 big false false false reads internal.slow) (Pair (internal.expect-text 200 "late" false) (Nil)))
     (Cons (eq (internal.run-io (server-opts 999 999 100 999 1) 60 big false false false reads internal.slow) (Pair (internal.expect-error 408 "request timeout") (Nil)))
     (Nil))))))))
@@ -2301,3 +2401,93 @@
               (Pair (bytes-append (string->bytes "HTTP/1.1 100 Continue\r\n\r\n") (internal.expect-text 200 "3" true)) (Nil)))
     (Cons (eq (run (Cons "GET /a HTTP/1.1\r\nHo" (Cons "st: h\r\n\r\n" (Nil)))) (Pair (internal.expect-error 400 "connection closed early") (Nil)))
     (Nil))))))))
+
+; ---------------------------------------------------------------- streaming laws
+
+; Test-only: N4's client parser (response-parser, 1000000 bytes at most) on out, then EOF, for a
+; response to method: (Some (Pair status body)) when out is one whole response and nothing after
+; it, else None.
+(def internal.client-reads (fn (method out)
+  (let ((done (fn (s) (match s ((HttpDone (HttpResponse c _ _ b) rest) (if (eq (bytes-length rest) 0) (Some (Pair c b)) (None))) (_ (None))))))
+    (match (parse-response out (response-parser method 1000000))
+      ((HttpNeedMore q) (done (parse-response #x"" q)))
+      (s (done s))))))
+; Test-only: a GET for path p (HTTP/1.1), as bytes.
+(def internal.one-request (fn (p) (string->bytes (internal.get-text p))))
+; Test-only: a streaming handler: /f gives "a", then faults ("mid"); /h faults if it is called
+; at all; any other path gives "", "a", "", then a to z (26 bytes: 1a in hex).
+(def internal.streamer (fn (req) (let ((p (req-path req)))
+  (stream 200 "x/y" (if (eq p "/f") (let ((n (ref 0))) (fn () (if (eq (ref-get n) 0) (let ((u (ref-set! 1 n))) (Some #x"61")) (panic "mid"))))
+                      (if (eq p "/h") (fn () (panic "called"))
+                        (internal.pieces (Cons #x"" (Cons #x"61" (Cons #x"" (Cons (string->bytes "abcdefghijklmnopqrstuvwxyz") (Nil))))))))))))
+
+; A Chunks body goes out chunked (plan A12), and N4's client reads it back as the pieces joined:
+; the empty ones are skipped, not sent as a last chunk.
+(law internal.chunked-responses-parse-back (fn (pieces) (let ((bs (map string->bytes pieces)))
+  (eq (internal.client-reads "GET" (internal.run-mem (internal.one-request "/") (fn (req) (stream 200 "text/plain" (internal.pieces bs)))))
+      (Some (Pair 200 (fold bytes-append #x"" bs)))))))
+
+; A fault in the producer mid-stream ends the body without its last chunk (spec §4): N4's client
+; reads "1\r\na\r\n", then EOF, which is no whole response.
+(law internal.a-fault-mid-stream-has-no-terminator (fn () (let ((out (internal.run-mem (internal.one-request "/")
+       (fn (req) (stream 200 "text/plain" (let ((n (ref 0))) (fn () (if (eq (ref-get n) 0) (let ((u (ref-set! 1 n))) (Some #x"61")) (panic "mid")))))))))
+  (eq (internal.client-reads "GET" out) (None)))))
+
+; Streaming, byte for byte (plan A12, A17): chunked with the sizes in lower-case hex and the empty
+; pieces skipped, the connection kept open; a fault mid-stream logged once, the body cut short
+; and the connection closed (the next request is not answered); HEAD sends the head only and
+; never calls the producer; HTTP/1.0 gets the pieces as they are, close-delimited, even when it
+; asked for keep-alive.
+(law internal.stream-examples (fn () (let ((h1 "HTTP/1.1 200 OK\r\nContent-Type: x/y\r\nTransfer-Encoding: chunked\r\n\r\n")
+                                         (h0 "HTTP/1.1 200 OK\r\nContent-Type: x/y\r\nConnection: close\r\n\r\n")
+                                         (az "abcdefghijklmnopqrstuvwxyz")
+                                         (run (fn (s) (internal.run-conn (internal.gots (Cons s (Nil))) internal.streamer))))
+  (let ((body (join "" (Cons "1\r\na\r\n1a\r\n" (Cons az (Cons "\r\n0\r\n\r\n" (Nil))))))
+        (mid (Cons "500 GET /f: eval.panic: mid" (Nil))))
+    (all (fn (x) x)
+      (Cons (eq (run (string-append (internal.get-text "/a") (internal.get-text "/a")))
+                (Pair (string->bytes (join "" (Cons h1 (Cons body (Cons h1 (Cons body (Nil))))))) (Nil)))
+      (Cons (eq (run (string-append (internal.get-text "/f") (internal.get-text "/a")))
+                (Pair (string->bytes (string-append h1 "1\r\na\r\n")) mid))
+      (Cons (eq (run (string-append "HEAD /h HTTP/1.1\r\nHost: h\r\n\r\n" (internal.get-text "/a")))
+                (Pair (string->bytes (join "" (Cons h1 (Cons h1 (Cons body (Nil)))))) (Nil)))
+      (Cons (eq (run "GET /a HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /a HTTP/1.0\r\n\r\n")
+                (Pair (string->bytes (join "" (Cons h0 (Cons "a" (Cons az (Nil)))))) (Nil)))
+      (Cons (eq (run "GET /f HTTP/1.0\r\n\r\n") (Pair (string->bytes (string-append h0 "a")) mid))
+      (Nil)))))))))))
+
+; A write that fails mid-stream (the peer is gone) stops the stream: the producer is not called
+; again, and the connection closes (the pipelined request after it is never handled).
+(law internal.a-failed-write-stops-the-stream (fn () (let ((calls (ref 0)) (handled (ref 0)) (h1 "HTTP/1.1 200 OK\r\nContent-Type: x/y\r\nTransfer-Encoding: chunked\r\n\r\n"))
+  (let ((app (fn (req) (let ((v (ref-set! (+ (ref-get handled) 1) handled)))
+                         (stream 200 "x/y" (let ((p (internal.pieces (Cons #x"61" (Cons #x"62" (Nil))))))
+                                             (fn () (let ((u (ref-set! (+ (ref-get calls) 1) calls))) (p unit))))))))
+        (reads (internal.gots (Cons (string-append (internal.get-text "/") (internal.get-text "/")) (Nil)))))
+    (let ((r (internal.run-io server-defaults 0 (+ (bytes-length (string->bytes h1)) 6) false false false reads app)))
+      (eq (Pair r (Pair (ref-get calls) (ref-get handled))) (Pair (Pair (string->bytes (string-append h1 "1\r\na\r\n")) (Nil)) (Pair 2 1))))))))
+
+; A connection that closes once a request has begun lingers (io's linger, a lingering close) as
+; it ends: after a refusal (a 400, a 413 whose body was never read), a response with Connection:
+; close, a fault mid-stream; a quiet close between requests does not linger.
+(law internal.closing-lingers (fn () (let ((run (fn (ss) (match (internal.run-io server-defaults 0 4611686018427387903 true false false (internal.gots ss) internal.streamer) ((Pair _ lines) lines)))))
+  (all (fn (x) x)
+    (Cons (eq (run (Cons "GET / HTTP/1.1\r\n\r\n" (Nil))) (Cons "idle" (Cons "idle read" (Cons "linger" (Nil)))))
+    (Cons (eq (run (Cons "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 99999999\r\n\r\nabc" (Nil))) (Cons "idle" (Cons "idle read" (Cons "linger" (Nil)))))
+    (Cons (eq (run (Cons "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n" (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "linger" (Nil))))))
+    (Cons (eq (run (Cons (internal.get-text "/f") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "500 GET /f: eval.panic: mid" (Cons "linger" (Nil)))))))
+    (Cons (eq (run (Cons (internal.get-text "/a") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil)))))))
+    (Cons (eq (run (Nil)) (Cons "idle" (Cons "idle read" (Nil))))
+    (Nil)))))))))))
+
+; A body read in many pieces marks the connection busy once, when its head is in (and once more
+; as the handler is called), not at every read; a head in two pieces is not in flight before its
+; end.
+(law internal.a-body-marks-busy-once (fn () (let ((run (fn (ss) (internal.run-io server-defaults 0 4611686018427387903 true false false (internal.gots ss) internal.body-length))))
+  (all (fn (x) x)
+    (Cons (eq (run (Cons "POST /e HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\n" (Cons "a" (Cons "b" (Cons "c" (Nil))))))
+              (Pair (internal.expect-text 200 "3" false)
+                    (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "read" (Cons "read" (Cons "read" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil))))))))))))
+    (Cons (eq (run (Cons "POST /e HTTP/1.1\r\nHo" (Cons "st: h\r\nContent-Length: 2\r\n\r\n" (Cons "a" (Cons "b" (Nil))))))
+              (Pair (internal.expect-text 200 "2" false)
+                    (Cons "idle" (Cons "idle read" (Cons "read" (Cons "busy" (Cons "read" (Cons "read" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil))))))))))))
+    (Nil)))))))

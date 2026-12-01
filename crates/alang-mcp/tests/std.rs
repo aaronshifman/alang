@@ -513,6 +513,20 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: max is commutative (it returns one argument, at least both; its spec)",
     ),
     (
+        "http.internal.backoff",
+        "lib.std.http.internal.backoff/body/fn-body/else",
+        "- (lib.std.int.min 1000 (* 2 d))\n+ (lib.std.int.min (* 2 d) 1000)",
+        "equivalent: min is commutative (it returns one argument, at most both; its spec)",
+    ),
+    (
+        "http.internal.send-pieces",
+        "lib.std.http.internal.send-pieces/body/fn-body/arm[0]/rhs/arm[1]/rhs/else",
+        "- false\n+ true",
+        "equivalent: the raw (HTTP/1.0, close-delimited) arm's result only decides whether the \
+         connection stays open, and internal.plan has planned every raw body closing (its keep \
+         is false), so write-plan gives false either way",
+    ),
+    (
         "int.abs",
         "lib.std.int.abs/body/fn-body/cond",
         "- (< x 0)\n+ (<= x 0)",
@@ -1146,6 +1160,42 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     (
         "http.internal.stop-spares-requests-in-flight",
         "http.internal.request-loop",
+    ),
+    (
+        "http.internal.chunked-responses-parse-back",
+        "http.internal.send-pieces",
+    ),
+    (
+        "http.internal.chunked-responses-parse-back",
+        "http.internal.send-body",
+    ),
+    (
+        "http.internal.a-fault-mid-stream-has-no-terminator",
+        "http.internal.send-pieces",
+    ),
+    ("http.internal.stream-examples", "http.internal.send-pieces"),
+    ("http.internal.stream-examples", "http.internal.send-body"),
+    ("http.internal.stream-examples", "http.internal.write-plan"),
+    (
+        "http.internal.a-failed-write-stops-the-stream",
+        "http.internal.send-pieces",
+    ),
+    ("http.internal.closing-lingers", "http.internal.serve-conn"),
+    (
+        "http.internal.closing-lingers",
+        "http.internal.request-loop",
+    ),
+    (
+        "http.internal.a-body-marks-busy-once",
+        "http.internal.request-loop",
+    ),
+    (
+        "http.internal.a-body-marks-busy-once",
+        "http.internal.serve-conn",
+    ),
+    (
+        "http.internal.keep-alive-answers-each-request",
+        "http.internal.send-body",
     ),
     ("http.internal.url-examples", "http.internal.authority"),
     ("http.internal.url-examples", "http.internal.default-port"),
@@ -3255,7 +3305,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // among them, and 16 laws); then 45 for middleware (23 terms, 16 spec properties and 6
         // laws); then 71 for the connection core and the server (the Read, Io, ServerOpts, Send,
         // Plan, ConnState and Server types, 44 terms, 9 spec properties and 11 laws); then 4 for
-        // files' root check (internal.rel-under and its 3 spec properties).
+        // files' root check (internal.rel-under and its 3 spec properties); then 21 for streaming,
+        // the lingering close and the accept backoff (10 terms: send-pieces, hex-size,
+        // stream-shutdown, drain, linger-ms, linger-bytes, backoff, client-reads, one-request and
+        // streamer; 5 spec properties: hex-size's 3 and backoff's 2; and 6 laws).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3264,7 +3317,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1919, 0, 1, 0),
+            (1, 1940, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

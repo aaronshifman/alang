@@ -2,7 +2,9 @@
 //! serving it is called directly through eval, with no sockets, on a tree under the system temp
 //! dir (A36). The server (Task 9: http-serve, server-run, server-addr and the socket shell
 //! internal.sock-io) on loopback: against the alang client in one eval, and against raw Rust
-//! clients while the eval runs on a thread of its own, under seeds 0..3.
+//! clients while the eval runs on a thread of its own, under seeds 0..3. Task 10: chunked
+//! streaming (a Chunks body to HTTP/1.1 and 1.0, a fault mid-stream, HEAD) and the lingering close
+//! after a refusal.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -343,7 +345,9 @@ fn server_cfg(seed: u64) -> Config {
 /// The test app: a router whose handlers may use `n`, a Mutex Int (the count of /hit calls).
 /// /peer answers the client's host:port; /echo/:id the id and the body; /say/:w the word;
 /// /boom panics; /hit/* counts; /count reads the count; /sleep/:ms sleeps; /big is 1 MiB;
-/// /a and /a7 redirect (303 and 307) to /b, which answers its method and body.
+/// /a and /a7 redirect (303 and 307) to /b, which answers its method and body. /stream streams
+/// "ab", an empty piece and 300 x's through a Ref; /midfault streams "a", then panics ("mid");
+/// /never streams from a producer that panics ("called") if it is ever called.
 const APP: &str = "(router-handler (routes
   (Cons (route-get \"/peer\" (fn (req) (text 200 (match (req-peer req) ((Pair h p) (string-append h (string-append \":\" (from-int p))))))))
   (Cons (route-post \"/echo/:id\" (fn (req) (text 200 (string-append (unwrap-or \"\" (req-param \"id\" req)) (string-append \":\" (unwrap-or \"?\" (bytes->string (req-body req))))))))
@@ -356,7 +360,12 @@ const APP: &str = "(router-handler (routes
   (Cons (route-post \"/a\" (fn (req) (redirect 303 \"/b\")))
   (Cons (route-post \"/a7\" (fn (req) (redirect 307 \"/b\")))
   (Cons (route-any \"/b\" (fn (req) (text 200 (string-append (req-method req) (string-append \":\" (unwrap-or \"?\" (bytes->string (req-body req))))))))
-  (Nil))))))))))))))";
+  (Cons (route-get \"/stream\" (fn (req) (let ((left (ref (Cons #x\"6162\" (Cons #x\"\" (Cons (fold (fn (b i) (bytes-append b #x\"78\")) #x\"\" (range 0 300)) (Nil)))))))
+    (stream 200 \"text/plain\" (fn () (match (ref-get left) ((Nil) (None)) ((Cons p more) (let ((u (ref-set! more left))) (Some p)))))))))
+  (Cons (route-get \"/midfault\" (fn (req) (let ((k (ref 0)))
+    (stream 200 \"text/plain\" (fn () (if (eq (ref-get k) 0) (let ((u (ref-set! 1 k))) (Some (string->bytes \"a\"))) (panic \"mid\")))))))
+  (Cons (route-get \"/never\" (fn (req) (stream 200 \"text/plain\" (fn () (panic \"called\")))))
+  (Nil)))))))))))))))))";
 
 /// An eval that serves `app` (an expression that may use `n`) under `opts` on 127.0.0.1:0,
 /// binds `base` ("http://127.0.0.1:PORT"), `port` and a client `cl`, gives `client`'s value,
@@ -961,5 +970,180 @@ fn server_run_ends_when_the_listener_closes_and_closes_done() {
             "(Pair (Ok unit) (None))",
             "seed {seed}"
         );
+    }
+}
+
+// ---------------------------------------------------------------- streaming (Task 10)
+
+/// The raw response /stream gives an HTTP/1.1 client: chunked, the empty piece skipped, 300 as
+/// "12c", then the last chunk.
+fn stream_response(conn: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n{conn}\r\n\
+         2\r\nab\r\n12c\r\n{}\r\n0\r\n\r\n",
+        "x".repeat(300)
+    )
+}
+
+/// /say/z's response, closing.
+const SAY_Z_CLOSE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\nConnection: close\r\n\r\nz";
+
+/// Sends `req` on a new connection and reads everything until the server closes it.
+fn exchange(live: &Live, req: &[u8]) -> String {
+    let mut s = live.connect();
+    s.write_all(req).unwrap();
+    let mut all = Vec::new();
+    s.read_to_end(&mut all)
+        .unwrap_or_else(|e| panic!("no close after {req:?}: {e}"));
+    String::from_utf8(all).unwrap()
+}
+
+#[test]
+fn a_chunked_response_streams_until_none() {
+    let c = image();
+    for seed in SEEDS {
+        // The alang client reads the pieces joined.
+        let src = with_client(
+            "server-defaults",
+            APP,
+            &status_body("(get (string-append base \"/stream\") cl)"),
+        );
+        assert_eq!(
+            run(&c, &src, seed).0,
+            format!("(Right (Pair 200 \"ab{}\"))", "x".repeat(300)),
+            "seed {seed}"
+        );
+        // A raw client sees the framing, and the connection stays open after the last chunk.
+        let live = start("server-defaults", seed);
+        assert_eq!(
+            exchange(
+                &live,
+                b"GET /stream HTTP/1.1\r\nHost: h\r\n\r\nGET /say/z HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+            ),
+            format!("{}{SAY_Z_CLOSE}", stream_response("")),
+            "seed {seed}"
+        );
+        live.stop();
+    }
+}
+
+#[test]
+fn a_fault_mid_stream_aborts_the_connection() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        // No last chunk: the piece before the fault, then EOF; the next request is not answered.
+        assert_eq!(
+            exchange(
+                &live,
+                b"GET /midfault HTTP/1.1\r\nHost: h\r\n\r\nGET /say/z HTTP/1.1\r\nHost: h\r\n\r\n"
+            ),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n",
+            "seed {seed}"
+        );
+        let (_, err) = live.stop();
+        assert_eq!(
+            err.matches("500 GET /midfault: eval.panic: mid").count(),
+            1,
+            "seed {seed}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_streamed_response_to_http_1_0_is_close_delimited() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        let want = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nab{}",
+            "x".repeat(300)
+        );
+        assert_eq!(
+            exchange(&live, b"GET /stream HTTP/1.0\r\n\r\n"),
+            want,
+            "seed {seed}"
+        );
+        // Even when it asked for keep-alive: the body ends at the close.
+        assert_eq!(
+            exchange(
+                &live,
+                b"GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /say/z HTTP/1.0\r\n\r\n"
+            ),
+            want,
+            "seed {seed}"
+        );
+        live.stop();
+    }
+}
+
+#[test]
+fn head_on_a_stream_sends_no_body_and_calls_no_producer() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        // GET's framing header, no body; the connection stays open for the next request.
+        assert_eq!(
+            exchange(
+                &live,
+                b"HEAD /never HTTP/1.1\r\nHost: h\r\n\r\nGET /say/z HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n{SAY_Z_CLOSE}"
+            ),
+            "seed {seed}"
+        );
+        let (_, err) = live.stop();
+        assert!(!err.contains("called"), "seed {seed}: {err}");
+    }
+}
+
+/// The producer is called on the connection's own task, outside request-timeout's `within`
+/// (plan A17): one holding a Ref streams under server-defaults (request-timeout on) with no
+/// task.not_sendable.
+#[test]
+fn a_producer_can_hold_a_ref() {
+    let c = image();
+    for seed in SEEDS {
+        let app = "(fn (req) (let ((k (ref 0)))
+          (stream 200 \"text/plain\" (fn () (let ((i (ref-get k)))
+            (if (< i 3) (let ((u (ref-set! (+ i 1) k))) (Some (string->bytes (from-int i)))) (None)))))))";
+        let src = with_client(
+            "server-defaults",
+            app,
+            &status_body("(get (string-append base \"/\") cl)"),
+        );
+        let (v, err) = run(&c, &src, seed);
+        assert_eq!(v, "(Right (Pair 200 \"012\"))", "seed {seed}: {err}");
+        assert!(!err.contains("not_sendable"), "seed {seed}: {err}");
+    }
+}
+
+/// A lingering close (deferred review item I-4): a request refused before its body is read (a
+/// Content-Length of 10 MB over max-body), whose client has sent part of that body before
+/// reading, gets its 413 whole, then a clean EOF. A plain close with the body unread would
+/// reset the connection, and the reset can destroy the 413 before the client reads it.
+#[test]
+fn a_refused_body_is_drained_so_the_413_arrives_whole() {
+    for seed in SEEDS {
+        let live = start("(server-opts 16384 1048576 5000 5000 8)", seed);
+        for _ in 0..3 {
+            let mut s = live.connect();
+            let mut req =
+                b"POST /hit/x HTTP/1.1\r\nHost: h\r\nContent-Length: 10485760\r\n\r\n".to_vec();
+            req.extend(std::iter::repeat_n(b'a', 192 * 1024));
+            s.write_all(&req)
+                .unwrap_or_else(|e| panic!("seed {seed}: the body's write failed: {e}"));
+            let (head, body) = read_response(&mut s).expect("the 413, whole");
+            assert!(
+                head.starts_with("HTTP/1.1 413 Content Too Large\r\n"),
+                "{head}"
+            );
+            assert!(head.contains("\r\nConnection: close"), "{head}");
+            assert_eq!(body, b"body too large");
+            let mut b = [0u8; 1];
+            match s.read(&mut b) {
+                Ok(0) => {}
+                r => panic!("seed {seed}: not a clean EOF after the 413: {r:?}"),
+            }
+        }
+        assert_eq!(live.stop().0, "0", "seed {seed}");
     }
 }

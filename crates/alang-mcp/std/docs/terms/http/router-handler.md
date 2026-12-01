@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @fab73709a2ef72321380768119442196b6df35775326da4340b04ddd5c3f44cb.0
+(router-handler r) is the handler that serves router r (see routes for how a route is chosen): the chosen route's handler gets the request with its params (req-params) set, replacing any it had; a path some route matches for other methods only gets (with-header "Allow" "GET, HEAD" (text 405 "Method Not Allowed")) and the like; any other request gets not-found. Pass it to http-serve or http-test, or wrap it with middleware first.

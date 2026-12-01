@@ -1,0 +1,2 @@
+(namespace http.internal)
+(spec path-segs : (-> String (! [exn] (List String))) (prop examples (fn () (all (fn (x) (match x ((Pair s r) (eq (path-segs s) r)))) (Cons (Pair "/" (Nil)) (Cons (Pair "/a/b/" (Cons "a" (Cons "b" (Cons "" (Nil))))) (Cons (Pair "/a%20b/%C3%A9" (Cons "a b" (Cons "é" (Nil)))) (Cons (Pair "/a%2Fb" (Cons "a/b" (Nil))) (Cons (Pair "/a+b/%zz" (Cons "a+b" (Cons "%zz" (Nil)))) (Cons (Pair "/%2e%2E" (Cons ".." (Nil))) (Nil)))))))))) (prop words (fn (ws) (let ((xs (map word ws))) (eq (path-segs (string-append "/" (join "/" xs))) xs)))))

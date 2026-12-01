@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @b97b95d27a6027c6326430253ad7ce81506fe4a1f5f445ed1c452ab404166bca.0
+(HttpRoute method segments handler): one route of a Router: its method ("*" for any), its pattern's segments, and its handler, a (-> ServerRequest (! [div exn | e] (ServerResponse e))) (a handler's effects are its row e plus div and exn, so pure, st and io handlers share one Router). Build one with route or route-get … route-any; the pattern's segments are internal, so build routes with those, not with HttpRoute.

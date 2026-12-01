@@ -78,6 +78,54 @@ const DIVERGENT: &[(&str, &str)] = &[
         "div only in the handler/producer field rows (plan A5/A28)",
     ),
     (
+        "http.files",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.route",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.route-any",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.route-delete",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.route-get",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.route-head",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.route-options",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.route-patch",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.route-post",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.route-put",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.router-handler",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.router-wrap",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
         "http.post",
         "request's read loop: it ends when the response is complete or the peer closes, \
          which rests on the peer",
@@ -731,6 +779,242 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.chunked-requests-parse-back",
         "http.internal.req-step",
     ),
+    (
+        "http.internal.any-matches-every-method",
+        "http.internal.allow",
+    ),
+    (
+        "http.internal.any-matches-every-method",
+        "http.internal.best",
+    ),
+    (
+        "http.internal.any-matches-every-method",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.any-matches-every-method",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.any-matches-every-method",
+        "http.internal.select",
+    ),
+    (
+        "http.internal.exact-beats-empty-rest",
+        "http.internal.allow",
+    ),
+    ("http.internal.exact-beats-empty-rest", "http.internal.best"),
+    (
+        "http.internal.exact-beats-empty-rest",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.exact-beats-empty-rest",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.exact-beats-empty-rest",
+        "http.internal.select",
+    ),
+    ("http.internal.handlers-mix", "http.internal.allow"),
+    ("http.internal.handlers-mix", "http.internal.best"),
+    ("http.internal.handlers-mix", "http.internal.route-key"),
+    ("http.internal.handlers-mix", "http.internal.path-segs"),
+    ("http.internal.handlers-mix", "http.internal.select"),
+    (
+        "http.internal.head-falls-back-to-get",
+        "http.internal.allow",
+    ),
+    ("http.internal.head-falls-back-to-get", "http.internal.best"),
+    (
+        "http.internal.head-falls-back-to-get",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.head-falls-back-to-get",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.head-falls-back-to-get",
+        "http.internal.select",
+    ),
+    (
+        "http.internal.leftmost-segment-decides",
+        "http.internal.allow",
+    ),
+    (
+        "http.internal.leftmost-segment-decides",
+        "http.internal.best",
+    ),
+    (
+        "http.internal.leftmost-segment-decides",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.leftmost-segment-decides",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.leftmost-segment-decides",
+        "http.internal.select",
+    ),
+    ("http.internal.literal-beats-param", "http.internal.allow"),
+    ("http.internal.literal-beats-param", "http.internal.best"),
+    (
+        "http.internal.literal-beats-param",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.literal-beats-param",
+        "http.internal.path-segs",
+    ),
+    ("http.internal.literal-beats-param", "http.internal.select"),
+    (
+        "http.internal.methods-filter-before-precedence",
+        "http.internal.allow",
+    ),
+    (
+        "http.internal.methods-filter-before-precedence",
+        "http.internal.best",
+    ),
+    (
+        "http.internal.methods-filter-before-precedence",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.methods-filter-before-precedence",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.methods-filter-before-precedence",
+        "http.internal.select",
+    ),
+    (
+        "http.internal.mount-keeps-global-precedence",
+        "http.internal.allow",
+    ),
+    (
+        "http.internal.mount-keeps-global-precedence",
+        "http.internal.best",
+    ),
+    (
+        "http.internal.mount-keeps-global-precedence",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.mount-keeps-global-precedence",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.mount-keeps-global-precedence",
+        "http.internal.select",
+    ),
+    ("http.internal.mount-keeps-global-precedence", "http.mount"),
+    ("http.internal.mount-prefixes", "http.internal.allow"),
+    ("http.internal.mount-prefixes", "http.internal.best"),
+    ("http.internal.mount-prefixes", "http.internal.route-key"),
+    ("http.internal.mount-prefixes", "http.internal.path-segs"),
+    ("http.internal.mount-prefixes", "http.internal.select"),
+    ("http.internal.mount-prefixes", "http.mount"),
+    (
+        "http.internal.mount-root-is-the-prefix",
+        "http.internal.allow",
+    ),
+    (
+        "http.internal.mount-root-is-the-prefix",
+        "http.internal.best",
+    ),
+    (
+        "http.internal.mount-root-is-the-prefix",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.mount-root-is-the-prefix",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.mount-root-is-the-prefix",
+        "http.internal.select",
+    ),
+    ("http.internal.mount-root-is-the-prefix", "http.mount"),
+    ("http.internal.no-match-is-404", "http.internal.allow"),
+    ("http.internal.no-match-is-404", "http.internal.best"),
+    ("http.internal.no-match-is-404", "http.internal.route-key"),
+    ("http.internal.no-match-is-404", "http.internal.path-segs"),
+    ("http.internal.no-match-is-404", "http.internal.select"),
+    (
+        "http.internal.only-slash-paths-match",
+        "http.internal.allow",
+    ),
+    ("http.internal.only-slash-paths-match", "http.internal.best"),
+    (
+        "http.internal.only-slash-paths-match",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.only-slash-paths-match",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.only-slash-paths-match",
+        "http.internal.select",
+    ),
+    ("http.internal.param-beats-rest", "http.internal.allow"),
+    ("http.internal.param-beats-rest", "http.internal.best"),
+    ("http.internal.param-beats-rest", "http.internal.route-key"),
+    ("http.internal.param-beats-rest", "http.internal.path-segs"),
+    ("http.internal.param-beats-rest", "http.internal.select"),
+    (
+        "http.internal.params-are-captured-and-decoded",
+        "http.internal.allow",
+    ),
+    (
+        "http.internal.params-are-captured-and-decoded",
+        "http.internal.best",
+    ),
+    (
+        "http.internal.params-are-captured-and-decoded",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.params-are-captured-and-decoded",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.params-are-captured-and-decoded",
+        "http.internal.select",
+    ),
+    (
+        "http.internal.ties-go-to-declaration-order",
+        "http.internal.allow",
+    ),
+    (
+        "http.internal.ties-go-to-declaration-order",
+        "http.internal.best",
+    ),
+    (
+        "http.internal.ties-go-to-declaration-order",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.ties-go-to-declaration-order",
+        "http.internal.path-segs",
+    ),
+    (
+        "http.internal.ties-go-to-declaration-order",
+        "http.internal.select",
+    ),
+    ("http.internal.wrong-method-is-405", "http.internal.allow"),
+    ("http.internal.wrong-method-is-405", "http.internal.best"),
+    (
+        "http.internal.wrong-method-is-405",
+        "http.internal.route-key",
+    ),
+    (
+        "http.internal.wrong-method-is-405",
+        "http.internal.path-segs",
+    ),
+    ("http.internal.wrong-method-is-405", "http.internal.select"),
     ("http.internal.url-examples", "http.internal.authority"),
     ("http.internal.url-examples", "http.internal.default-port"),
     ("http.internal.url-examples", "http.internal.has-scheme"),
@@ -1025,6 +1309,17 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "http.resp-status",
         "takes the status field of a match that binds only it: no literal, condition or \
          operator, and no other Int to swap in",
+    ),
+    (
+        "http.router-wrap",
+        "(HttpRoute m segs (mw h)) for each route: no literal, condition or operator, and \
+         every variable swap changes its type; its examples pin that each route's handler is \
+         wrapped and the router's 404 is not",
+    ),
+    (
+        "http.routes",
+        "(HttpRouter rs): one constructor around the argument, nothing to mutate; the router \
+         laws pin declaration order",
     ),
     (
         "http.status",
@@ -2459,6 +2754,17 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("http.req-header", "subject-last", "name req"),
     ("http.req-param", "subject-last", "name req"),
     ("http.req-query-get", "subject-last", "name req"),
+    ("http.route", "no subject", "method pattern h"),
+    ("http.route-get", "no subject", "pattern h"),
+    ("http.route-post", "no subject", "pattern h"),
+    ("http.route-put", "no subject", "pattern h"),
+    ("http.route-patch", "no subject", "pattern h"),
+    ("http.route-delete", "no subject", "pattern h"),
+    ("http.route-head", "no subject", "pattern h"),
+    ("http.route-options", "no subject", "pattern h"),
+    ("http.route-any", "no subject", "pattern h"),
+    ("http.mount", "subject-last", "prefix sub parent"),
+    ("http.router-wrap", "subject-last", "mw r"),
     ("http.response-parser", "no subject", "method mx"),
     ("http.url-resolve", "already compliant", "base ref"),
     ("int.min", "exempt", "a b"),
@@ -2796,7 +3102,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // ServerRequest, ReqPhase, ReqParser and ReqStep types, 39 terms, 25 spec properties, 3
         // laws and req-run's assumption); then 71 for the server's request and response types,
         // builders and accessors (the Body and ServerResponse types, 32 terms, 36 spec properties
-        // and the stream-pieces law).
+        // and the stream-pieces law); then 86 for the router, files and internal.with-authority
+        // (the Seg, Route, Router and Choice types, 34 terms, 32 spec properties, stream's pieces
+        // among them, and 16 laws).
         assert_eq!(
             (
                 u.changed.len(),
@@ -2805,7 +3113,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1709, 0, 1, 0),
+            (1, 1795, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

@@ -1,15 +1,17 @@
-; std.http, the server's pure core: an incremental HTTP/1.1 request parser, a response head
-; printer, and the request and response types handlers see, with their builders and accessors.
-; Nothing here does io. It shares the client's line cutting, header reading and body
-; framing (http.al's internal.cut-line, internal.header and internal.body-step). The specs cover
-; the exported terms and the helpers; internal.req-step, internal.req-head and internal.req-run
-; are mutated under the laws at the end (the std gate's LAW_TARGETS).
+; std.http, the server's core: an incremental HTTP/1.1 request parser, a response head printer,
+; the request and response types handlers see, with their builders and accessors, and the
+; router. Nothing here does io but files, an io shell over read-file-bytes and file-info. It
+; shares the client's line cutting, header reading and body framing (http.al's
+; internal.cut-line, internal.header and internal.body-step). The specs cover the exported terms
+; and the helpers; internal.req-step, internal.req-head and internal.req-run, and the router's
+; internal.select, are mutated under the laws at the end (the std gate's LAW_TARGETS).
 (namespace std.http)
 (use std.list)
 (use std.option)
 (use std.string)
 (use std.int)
 (use std.net)
+(use std.path)
 
 ; ---------------------------------------------------------------- types
 
@@ -216,6 +218,26 @@
             ((Err (HttpTooLarge)) (Err 413))
             ((Err _) (Err 400))))))))))
 
+(spec internal.with-authority : (-> String (List (Pair String String)) (! [exn] (List (Pair String String))))
+  (prop examples (fn () (all (fn (x) (match x ((Pair hs r) (eq (internal.with-authority "a:8" hs) r))))
+    (Cons (Pair (Nil) (Cons (Pair "Host" "a:8") (Nil)))
+    (Cons (Pair (Cons (Pair "X" "1") (Nil)) (Cons (Pair "X" "1") (Cons (Pair "Host" "a:8") (Nil))))
+    (Cons (Pair (Cons (Pair "X" "1") (Cons (Pair "hOsT" "o") (Cons (Pair "Y" "2") (Nil)))) (Cons (Pair "X" "1") (Cons (Pair "hOsT" "a:8") (Cons (Pair "Y" "2") (Nil)))))
+    (Cons (Pair (Cons (Pair "Host" "o") (Cons (Pair "host" "p, q") (Nil))) (Cons (Pair "Host" "a:8") (Cons (Pair "host" "a:8") (Nil))))
+    (Cons (Pair (Cons (Pair "Host" "") (Nil)) (Cons (Pair "Host" "a:8") (Nil)))
+    (Cons (Pair (Cons (Pair "Host" "") (Cons (Pair "X" "1") (Cons (Pair "HOST" "o") (Nil)))) (Cons (Pair "Host" "a:8") (Cons (Pair "X" "1") (Cons (Pair "HOST" "a:8") (Nil)))))
+    (Cons (Pair (Cons (Pair "Hosts" "o") (Cons (Pair "hos" "o") (Nil))) (Cons (Pair "Hosts" "o") (Cons (Pair "hos" "o") (Cons (Pair "Host" "a:8") (Nil)))))
+    (Nil))))))))))))
+; Headers hs with an absolute-form target's authority a as Host (RFC 9112 §3.2.2): every header
+; named Host in any case gets the value a, keeping its place and its name as received; when
+; there is none, (Pair "Host" a) is appended. internal.req-head and make-request share it. The
+; parser counts Host fields with internal.fields, which gives an empty value one field "", so
+; an empty Host header counts there too and both replace it alike.
+(def internal.with-authority : (-> String (List (Pair String String)) (! [exn] (List (Pair String String)))) (fn (a hs)
+  (let ((host? (fn (h) (match h ((Pair k _) (eq (internal.lower k) "host"))))))
+    (if (any host? hs) (map (fn (h) (if (host? h) (match h ((Pair k _) (Pair k a))) h)) hs)
+      (append hs (Cons (Pair "Host" a) (Nil)))))))
+
 ; The request line l and the header lines hls as the request, with an empty body, and its
 ; framing, with max-body mx; or (Pair status reason): the request line (internal.request-line),
 ; the target (internal.request-target), each header line (internal.header; obs-fold is refused,
@@ -224,7 +246,8 @@
 ; Transfer-Encoding on HTTP/1.0 (RFC 9112 §6.1: "bad framing"), then the framing
 ; (internal.req-framing). An absolute-form target's authority replaces the Host header's value,
 ; in its place and under its name as received (RFC 9112 §3.2.2: the server ignores the Host it
-; received), or is added as a last header "Host" to an HTTP/1.0 request that sent none.
+; received), or is added as a last header "Host" to an HTTP/1.0 request that sent none
+; (internal.with-authority).
 (def internal.req-head : (-> Int Bytes (List Bytes) (! [exn] (Result (Pair ServerRequest internal.Frame) (Pair Int String)))) (fn (mx l hls)
   (match (internal.request-line l)
     ((Err c) (Err (Pair c (if (eq c 505) "http version not supported" "bad request line"))))
@@ -237,10 +260,7 @@
             (if (if (eq minor 0) (is-some (nth 0 (internal.fields hs "transfer-encoding"))) false) (Err (Pair 400 "bad framing"))
               (match (internal.req-framing mx hs)
                 ((Err c) (Err (Pair c (if (eq c 413) "body too large" (if (eq c 501) "unsupported transfer-encoding" "bad framing")))))
-                ((Ok fr) (let ((hs2 (match auth
-                                      ((None) hs)
-                                      ((Some a) (if (eq hosts 0) (append hs (Cons (Pair "Host" a) (Nil)))
-                                                  (map (fn (h) (if (is-some (nth 0 (internal.fields (Cons h (Nil)) "host"))) (match h ((Pair k _) (Pair k a))) h)) hs))))))
+                ((Ok fr) (let ((hs2 (match auth ((None) hs) ((Some a) (internal.with-authority a hs)))))
                   (Ok (Pair (SrvRequest m path q (internal.query-pairs q) hs2 #x"" (Pair "" 0) minor (Nil)) fr))))))
             (Err (Pair 400 "missing or repeated host"))))))))))))
 
@@ -409,13 +429,13 @@
   (prop plain (fn (c s) (internal.resp-is (text c s) c (internal.text-type "text/plain") (string->bytes s))))
   (prop examples (fn () (internal.resp-is (text 201 "é") 201 (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Nil)) #x"c3a9"))))
 (def text : (forall (e) (-> Int String (! [] (ServerResponse e)))) (fn (code s)
-  (SrvResponse code (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Nil)) (BodyFull (string->bytes s)))))
+  (bytes code "text/plain; charset=utf-8" (string->bytes s))))
 
 (spec html : (forall (e) (-> Int String (! [] (ServerResponse e))))
   (prop page (fn (c s) (internal.resp-is (html c s) c (internal.text-type "text/html") (string->bytes s))))
   (prop examples (fn () (internal.resp-is (html 200 "<p>") 200 (Cons (Pair "Content-Type" "text/html; charset=utf-8") (Nil)) #x"3c703e"))))
 (def html : (forall (e) (-> Int String (! [] (ServerResponse e)))) (fn (code s)
-  (SrvResponse code (Cons (Pair "Content-Type" "text/html; charset=utf-8") (Nil)) (BodyFull (string->bytes s)))))
+  (bytes code "text/html; charset=utf-8" (string->bytes s))))
 
 (spec ok : (forall (e) (-> String (! [] (ServerResponse e))))
   (prop text-200 (fn (s) (internal.resp-is (ok s) 200 (internal.text-type "text/plain") (string->bytes s)))))
@@ -423,6 +443,9 @@
 
 (spec not-found : (forall (e) (ServerResponse e))
   (prop examples (fn () (internal.resp-is not-found 404 (internal.text-type "text/plain") (string->bytes "Not Found")))))
+; (text 404 "Not Found") written out: #x"4e6f7420466f756e64" is "Not Found". A def with a
+; polymorphic type must be a value (type.value_restriction), so the body is constructors and
+; literals only: no call to text or string->bytes.
 (def not-found : (forall (e) (ServerResponse e))
   (SrvResponse 404 (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Nil)) (BodyFull #x"4e6f7420466f756e64")))
 
@@ -431,10 +454,13 @@
 (def bytes : (forall (e) (-> Int String Bytes (! [] (ServerResponse e)))) (fn (code ctype b)
   (SrvResponse code (Cons (Pair "Content-Type" ctype) (Nil)) (BodyFull b))))
 
-; A spec's properties see e at [], so their producers are pure; internal.stream-pieces (a law)
-; gives stream a producer that keeps its place in a Ref.
+; A spec's properties see e at [], so their producers are pure: pieces drains one that never
+; ends up to internal.body-bytes' 1000 calls; internal.stream-pieces (a law) gives stream a
+; producer that keeps its place in a Ref.
 (spec stream : (forall (e) (-> Int String (-> Unit (! [div exn | e] (Option Bytes))) (! [] (ServerResponse e))))
   (prop empty (fn (c t) (internal.resp-is (stream c t (fn () (None))) c (Cons (Pair "Content-Type" t) (Nil)) #x"")))
+  (prop pieces (fn (c b) (internal.resp-is (stream c "x/y" (fn () (Some b))) c (Cons (Pair "Content-Type" "x/y") (Nil))
+                                           (fold (fn (acc i) (bytes-append acc b)) #x"" (range 0 1000)))))
   (prop examples (fn () (internal.resp-is (stream 200 "text/event-stream" (fn () (None))) 200 (Cons (Pair "Content-Type" "text/event-stream") (Nil)) #x""))))
 (def stream : (forall (e) (-> Int String (-> Unit (! [div exn | e] (Option Bytes))) (! [] (ServerResponse e)))) (fn (code ctype producer)
   (SrvResponse code (Cons (Pair "Content-Type" ctype) (Nil)) (BodyChunks producer))))
@@ -524,26 +550,24 @@
                 (req "/a" "b" (Cons (Pair "X" "1") (Cons (Pair "host" "x:8") (Nil)))))
       (Cons (eq (make-request "GET" "https://x/" (Cons (Pair "X" "1") (Nil)) #x"") (req "/" "" (Cons (Pair "X" "1") (Cons (Pair "Host" "x") (Nil)))))
       (Cons (eq (make-request "GET" "/a" (Cons (Pair "Host" "o") (Nil)) #x"") (req "/a" "" (Cons (Pair "Host" "o") (Nil))))
+      (Cons (eq (make-request "GET" "http://x/" (Cons (Pair "Host" "") (Nil)) #x"") (req "/" "" (Cons (Pair "Host" "x") (Nil))))
       (Cons (eq (catch-fault (fn () (req-method (make-request "GET" "x" (Nil) #x"")))) (Err (Pair "eval.panic" "make-request: bad request target: x")))
       (Cons (bad "GET" "") (Cons (bad "GET" "x") (Cons (bad "GET" "*") (Cons (bad "GET" "/a#b")
       (Cons (bad "GET" "ftp://x/") (Cons (bad "CONNECT" "h:443")
-      (Nil)))))))))))))))))))))
+      (Nil))))))))))))))))))))))
 ; (make-request method target headers body): a request as the server would read it, to test a
 ; handler with. The target is split as parse-request splits it (internal.request-target; one it
 ; refuses panics); an absolute-form target's authority replaces the values of the Host headers,
-; or is appended as "Host" when there are none; other headers are kept as given. The peer is
+; or is appended as "Host" when there are none, as the parser does it (internal.with-authority);
+; other headers are kept as given. The peer is
 ; (Pair "127.0.0.1" 0), the version HTTP/1.1 (minor 1), no params.
 (def make-request : (-> String String (List (Pair String String)) Bytes (! [exn] ServerRequest)) (fn (method target headers body)
   (match (internal.request-target method target)
     ((Err _) (panic (string-append "make-request: bad request target: " target)))
     ((Ok (Pair auth (Pair path q)))
-      (let ((host? (fn (h) (match h ((Pair k _) (eq (internal.lower k) "host"))))))
-        (SrvRequest method path q (internal.query-pairs q)
-          (match auth
-            ((None) headers)
-            ((Some a) (if (any host? headers) (map (fn (h) (if (host? h) (match h ((Pair k _) (Pair k a))) h)) headers)
-                        (append headers (Cons (Pair "Host" a) (Nil))))))
-          body (Pair "127.0.0.1" 0) 1 (Nil)))))))
+      (SrvRequest method path q (internal.query-pairs q)
+        (match auth ((None) headers) ((Some a) (internal.with-authority a headers)))
+        body (Pair "127.0.0.1" 0) 1 (Nil))))))
 
 (spec req-method : (-> ServerRequest (! [] String))
   (prop field (fn (r) (match r ((SrvRequest x _ _ _ _ _ _ _ _) (eq (req-method r) x))))))
@@ -616,6 +640,414 @@
       (Cons (Pair "Id" (None)) (Cons (Pair "y" (None)) (Nil))))))))))))
 ; (req-query-get name req): the value of the first query pair named exactly name (decoded).
 (def req-query-get : (-> String ServerRequest (! [] (Option String))) (fn (name req) (internal.first-named name (req-query req))))
+
+; ---------------------------------------------------------------- the router
+
+; A pattern segment: a literal, a :name parameter, or a *name rest parameter (last only).
+(data internal.Seg (internal.Lit String) (internal.Param String) (internal.Rest String))
+
+; A route: its method ("*" for any), its pattern's segments and its handler (plan A28's row).
+(data (Route e) (HttpRoute String (List internal.Seg) (-> ServerRequest (! [div exn | e] (ServerResponse e)))))
+
+; Routes in declaration order (plan A6: mount flattens).
+(data (Router e) (HttpRouter (List (Route e))))
+
+; What internal.select found: the chosen route's index (in declaration order) and its params;
+; the methods a 405's Allow lists; or no route.
+(data internal.Choice (internal.Chose Int (List (Pair String String))) (internal.Wrong (List String)) (internal.NoRoute))
+
+; Test-only: a generated string as one path segment of a-z (never empty, never a pattern sigil).
+(def internal.word (fn (s) (let ((t (from-chars (filter (fn (c) (if (>= (char->int c) 97) (<= (char->int c) 122) false)) (chars s)))))
+  (if (eq t "") "w" t))))
+; Test-only: a handler answering with status n.
+(def internal.tag (fn (n) (fn (req) (status n))))
+; Test-only: internal.select, as the laws call it.
+(def internal.pick (fn (method path r) (internal.select method path r)))
+; Test-only: a router of a and b, a first when first.
+(def internal.two (fn (first a b) (routes (if first (Cons a (Cons b (Nil))) (Cons b (Cons a (Nil)))))))
+; Test-only: a's index in internal.two.
+(def internal.at (fn (first i) (if first i (- 1 i))))
+; Test-only: whether a catch-fault result is the panic with message m.
+(def internal.panic-is (fn (m r) (eq r (Err (Pair "eval.panic" m)))))
+
+(spec internal.segments : (-> String (! [exn] (List String)))
+  (prop words (fn (ws) (let ((xs (map internal.word ws)))
+    (eq (internal.segments (join "" (map (fn (w) (string-append "/" w)) xs))) xs))))
+  (prop examples (fn () (all (fn (x) (match x ((Pair s r) (eq (internal.segments s) r))))
+    (Cons (Pair "/" (Nil)) (Cons (Pair "" (Nil)) (Cons (Pair "/a" (Cons "a" (Nil))) (Cons (Pair "/a/b" (Cons "a" (Cons "b" (Nil))))
+    (Cons (Pair "/a/" (Cons "a" (Cons "" (Nil)))) (Cons (Pair "//" (Cons "" (Cons "" (Nil))))
+    (Cons (Pair "/a%2Fb/:c" (Cons "a%2Fb" (Cons ":c" (Nil)))) (Cons (Pair "*" (Cons "*" (Nil))) (Cons (Pair "a/b" (Cons "a" (Cons "b" (Nil))))
+    (Nil))))))))))))))
+; A path's or pattern's segments: s without its leading /, split on / ("/" and "" have none; a
+; trailing / gives a last "" segment). Nothing is decoded here.
+(def internal.segments : (-> String (! [exn] (List String))) (fn (s)
+  (let ((t (if (starts-with "/" s) (substring 1 (string-length s) s) s)))
+    (if (eq t "") (Nil) (split "/" t)))))
+
+(spec internal.seg-problem : (-> (List internal.Seg) (! [exn] (Option String)))
+  (prop examples (fn () (all (fn (x) (match x ((Pair segs r) (eq (internal.seg-problem segs) r))))
+    (Cons (Pair (Nil) (None))
+    (Cons (Pair (Cons (internal.Lit "") (Cons (internal.Param "a") (Cons (internal.Rest "b") (Nil)))) (None))
+    (Cons (Pair (Cons (internal.Param "") (Nil)) (Some "a parameter has no name"))
+    (Cons (Pair (Cons (internal.Lit "a") (Cons (internal.Rest "") (Nil))) (Some "a parameter has no name"))
+    (Cons (Pair (Cons (internal.Rest "r") (Cons (internal.Lit "x") (Nil))) (Some "*r is not the last segment"))
+    (Cons (Pair (Cons (internal.Param "") (Cons (internal.Rest "r") (Cons (internal.Lit "x") (Nil)))) (Some "a parameter has no name"))
+    (Cons (Pair (Cons (internal.Lit "x") (Cons (internal.Rest "r") (Cons (internal.Rest "s") (Nil)))) (Some "*r is not the last segment"))
+    (Cons (Pair (Cons (internal.Rest "a") (Cons (internal.Param "a") (Nil))) (Some "*a is not the last segment"))
+    (Cons (Pair (Cons (internal.Param "a") (Cons (internal.Param "a") (Nil))) (Some "two parameters are named a"))
+    (Cons (Pair (Cons (internal.Param "b") (Cons (internal.Param "a") (Cons (internal.Rest "a") (Nil)))) (Some "two parameters are named a"))
+    (Cons (Pair (Cons (internal.Param "a") (Cons (internal.Lit "a") (Nil))) (None))
+    (Cons (Pair (Cons (internal.Lit "a") (Cons (internal.Lit "a") (Nil))) (None))
+    (Nil)))))))))))))))))
+; Why segs are not a pattern, or None: a parameter with an empty name, a rest parameter before
+; the last segment, or two parameters with one name (checked in that order).
+(def internal.seg-problem : (-> (List internal.Seg) (! [exn] (Option String))) (fn (segs)
+  (let ((names (concat-map (fn (s) (match s ((internal.Lit _) (Nil)) ((internal.Param n) (Cons n (Nil))) ((internal.Rest n) (Cons n (Nil))))) segs)))
+    (if (any (fn (n) (eq n "")) names) (Some "a parameter has no name")
+      (match (find (fn (s) (match s ((internal.Rest _) true) (_ false))) (take (- (length segs) 1) segs))
+        ((Some (internal.Rest n)) (Some (string-append "*" (string-append n " is not the last segment"))))
+        (_ (option-map (fn (n) (string-append "two parameters are named " n))
+                       (find (fn (n) (> (length (filter (fn (m) (eq m n)) names)) 1)) names))))))))
+
+(spec internal.pattern : (-> String (! [exn] (List internal.Seg)))
+  (prop literals (fn (ws) (let ((xs (map internal.word ws)))
+    (eq (internal.pattern (string-append "/" (join "/" xs))) (map (fn (x) (internal.Lit x)) xs)))))
+  (prop examples (fn () (let ((bad (fn (p why) (internal.panic-is (string-append "bad route pattern `" (string-append p (string-append "`: " why)))
+                                                                  (catch-fault (fn () (length (internal.pattern p))))))))
+    (all (fn (x) x)
+      (Cons (eq (internal.pattern "/") (Nil))
+      (Cons (eq (internal.pattern "/a/:b/*c") (Cons (internal.Lit "a") (Cons (internal.Param "b") (Cons (internal.Rest "c") (Nil)))))
+      (Cons (eq (internal.pattern "/a/") (Cons (internal.Lit "a") (Cons (internal.Lit "") (Nil))))
+      (Cons (eq (internal.pattern "/*r") (Cons (internal.Rest "r") (Nil)))
+      (Cons (eq (internal.pattern "/a%20b/x:y/:é") (Cons (internal.Lit "a%20b") (Cons (internal.Lit "x:y") (Cons (internal.Param "é") (Nil)))))
+      (Cons (bad "a" "it does not start with /") (Cons (bad "" "it does not start with /")
+      (Cons (bad "/:" "a parameter has no name") (Cons (bad "/a/*" "a parameter has no name")
+      (Cons (bad "/*r/x" "*r is not the last segment") (Cons (bad "/:a/:a" "two parameters are named a")
+      (Cons (bad "/:a/*a" "two parameters are named a")
+      (Nil))))))))))))))))))
+; A route pattern's segments (plan A9): it starts with /; a segment :name is a parameter, *name
+; a rest parameter (the last segment only), anything else a literal, kept as written. A bad
+; pattern panics with "bad route pattern `P`: why" (internal.seg-problem's why).
+(def internal.pattern : (-> String (! [exn] (List internal.Seg))) (fn (p)
+  (let ((segs (map (fn (s) (if (starts-with ":" s) (internal.Param (substring 1 (string-length s) s))
+                             (if (starts-with "*" s) (internal.Rest (substring 1 (string-length s) s)) (internal.Lit s))))
+                   (internal.segments p))))
+    (match (if (starts-with "/" p) (internal.seg-problem segs) (Some "it does not start with /"))
+      ((Some why) (panic (string-append "bad route pattern `" (string-append p (string-append "`: " why)))))
+      ((None) segs)))))
+
+(spec internal.path-segs : (-> String (! [exn] (List String)))
+  (prop words (fn (ws) (let ((xs (map internal.word ws)))
+    (eq (internal.path-segs (string-append "/" (join "/" xs))) xs))))
+  (prop examples (fn () (all (fn (x) (match x ((Pair s r) (eq (internal.path-segs s) r))))
+    (Cons (Pair "/" (Nil)) (Cons (Pair "/a/b/" (Cons "a" (Cons "b" (Cons "" (Nil)))))
+    (Cons (Pair "/a%20b/%C3%A9" (Cons "a b" (Cons "é" (Nil)))) (Cons (Pair "/a%2Fb" (Cons "a/b" (Nil))) (Cons (Pair "/a+b/%zz" (Cons "a+b" (Cons "%zz" (Nil))))
+    (Cons (Pair "/%2e%2E" (Cons ".." (Nil)))
+    (Nil)))))))))))
+; A request path's segments, as internal.segments cuts them, each percent-decoded (plan A9: %XX
+; in either case, an invalid escape kept, + kept; internal.percent-decode).
+(def internal.path-segs : (-> String (! [exn] (List String))) (fn (path) (map (fn (s) (internal.percent-decode false s)) (internal.segments path))))
+
+(spec internal.route-key : (-> (List internal.Seg) (List String) (! [exn] (Option (Pair (List Int) (List (Pair String String))))))
+  (prop lengths (fn (ps ss) (let ((segs (map (fn (p) (match p ((Pair k w) (let ((x (internal.word w))) (if (eq (internal.below k 3) 0) (internal.Lit x) (internal.Param x)))))) ps))
+                                  (path (map internal.word ss)))
+    (all (fn (pat) (match (internal.route-key pat path) ((Some (Pair k _)) (eq (length k) (+ (length path) 1))) ((None) true)))
+         (Cons segs (Cons (append segs (Cons (internal.Rest "r") (Nil))) (Cons (map (fn (s) (internal.Param s)) path) (Cons (map (fn (x) (internal.Lit x)) path) (Nil)))))))))
+  (prop examples (fn () (all (fn (x) (match x ((Pair (Pair p s) r) (eq (internal.route-key (internal.pattern p) (internal.segments s)) r))))
+    (Cons (Pair (Pair "/" "/") (Some (Pair (Cons 1 (Nil)) (Nil))))
+    (Cons (Pair (Pair "/" "/a") (None)) (Cons (Pair (Pair "/a" "/") (None)) (Cons (Pair (Pair "/:a" "/") (None))
+    (Cons (Pair (Pair "/a/b" "/a/b") (Some (Pair (Cons 3 (Cons 3 (Cons 1 (Nil)))) (Nil))))
+    (Cons (Pair (Pair "/a/b" "/a/c") (None)) (Cons (Pair (Pair "/a/b" "/a") (None)) (Cons (Pair (Pair "/a" "/a/b") (None))
+    (Cons (Pair (Pair "/a/:x/:y" "/a/b/c") (Some (Pair (Cons 3 (Cons 2 (Cons 2 (Cons 1 (Nil))))) (Cons (Pair "x" "b") (Cons (Pair "y" "c") (Nil))))))
+    (Cons (Pair (Pair "/a/*r" "/a") (Some (Pair (Cons 3 (Cons 0 (Nil))) (Cons (Pair "r" "") (Nil)))))
+    (Cons (Pair (Pair "/a/*r" "/a/b/c") (Some (Pair (Cons 3 (Cons 1 (Cons 1 (Cons 0 (Nil))))) (Cons (Pair "r" "b/c") (Nil)))))
+    (Cons (Pair (Pair "/:p/*r" "/x/") (Some (Pair (Cons 2 (Cons 1 (Cons 0 (Nil)))) (Cons (Pair "p" "x") (Cons (Pair "r" "") (Nil))))))
+    (Cons (Pair (Pair "/*r" "/") (Some (Pair (Cons 0 (Nil)) (Cons (Pair "r" "") (Nil)))))
+    (Cons (Pair (Pair "/a/" "/a/") (Some (Pair (Cons 3 (Cons 3 (Cons 1 (Nil)))) (Nil))))
+    (Cons (Pair (Pair "/a/" "/a") (None)) (Cons (Pair (Pair "/:x" "/a/") (None))
+    (Nil)))))))))))))))))))))
+; How route pattern pat matches path segments segs (plan A7, investigation d), or None: one rank
+; per path segment (a literal 3, a parameter 2, a segment *rest takes 1), then 1 when the pattern
+; ended with the path or 0 when *rest took the rest, so every key has (length segs) + 1 entries
+; and compare orders keys lexicographically; and the captured params, in pattern order (*rest's
+; value is the segments it took joined by /, "" for none).
+(def internal.route-key : (-> (List internal.Seg) (List String) (! [exn] (Option (Pair (List Int) (List (Pair String String)))))) (fn (pat segs)
+  (match pat
+    ((Nil) (match segs ((Nil) (Some (Pair (Cons 1 (Nil)) (Nil)))) ((Cons _ _) (None))))
+    ((Cons p ps) (match p
+      ((internal.Rest n) (Some (Pair (append (map (fn (s) 1) segs) (Cons 0 (Nil))) (Cons (Pair n (join "/" segs)) (Nil)))))
+      (_ (match segs
+        ((Nil) (None))
+        ((Cons s ss) (match (match p ((internal.Lit l) (if (eq l s) (Some (Pair 3 (Nil))) (None))) ((internal.Param n) (Some (Pair 2 (Cons (Pair n s) (Nil))))) ((internal.Rest _) (None)))
+          ((None) (None))
+          ((Some (Pair r got)) (option-map (fn (k) (match k ((Pair ks vs) (Pair (Cons r ks) (append got vs))))) (internal.route-key ps ss))))))))))))
+
+(spec internal.allow : (-> (List String) (! [exn] (List String)))
+  (prop sorted (fn (ms) (let ((a (internal.allow ms))) (eq a (dedup (sort a))))))
+  (prop examples (fn () (all (fn (x) (match x ((Pair ms r) (eq (internal.allow ms) r))))
+    (Cons (Pair (Nil) (Nil)) (Cons (Pair (Cons "POST" (Nil)) (Cons "POST" (Nil)))
+    (Cons (Pair (Cons "POST" (Cons "GET" (Cons "POST" (Nil)))) (Cons "GET" (Cons "HEAD" (Cons "POST" (Nil)))))
+    (Cons (Pair (Cons "GET" (Cons "HEAD" (Nil))) (Cons "GET" (Cons "HEAD" (Nil))))
+    (Cons (Pair (Cons "HEAD" (Nil)) (Cons "HEAD" (Nil))) (Cons (Pair (Cons "get" (Nil)) (Cons "get" (Nil)))
+    (Cons (Pair (Cons "PUT" (Cons "DELETE" (Cons "PUT" (Nil)))) (Cons "DELETE" (Cons "PUT" (Nil))))
+    (Nil))))))))))))
+; A 405's Allow methods (plan A8): ms sorted and deduplicated, with HEAD added when GET is there.
+(def internal.allow : (-> (List String) (! [exn] (List String))) (fn (ms)
+  (dedup (sort (if (any (fn (m) (eq m "GET")) ms) (Cons "HEAD" ms) ms)))))
+
+; The hits internal.select ranks: (Pair method (Pair index (Pair key params))).
+(spec internal.best : (-> String (List (Pair String (Pair Int (Pair (List Int) (List (Pair String String)))))) (! [exn] (Option internal.Choice)))
+  (prop examples (fn () (let ((hit (fn (m i k) (Pair m (Pair i (Pair k (Cons (Pair "i" (from-int i)) (Nil))))))) (chose (fn (i) (Some (internal.Chose i (Cons (Pair "i" (from-int i)) (Nil)))))))
+    (all (fn (x) (match x ((Pair (Pair m hs) r) (eq (internal.best m hs) r))))
+      (Cons (Pair (Pair "GET" (Nil)) (None))
+      (Cons (Pair (Pair "GET" (Cons (hit "POST" 0 (Cons 3 (Nil))) (Nil))) (None))
+      (Cons (Pair (Pair "GET" (Cons (hit "POST" 0 (Cons 3 (Nil))) (Cons (hit "GET" 1 (Cons 2 (Nil))) (Nil)))) (chose 1))
+      (Cons (Pair (Pair "GET" (Cons (hit "GET" 0 (Cons 2 (Nil))) (Cons (hit "GET" 1 (Cons 3 (Nil))) (Nil)))) (chose 1))
+      (Cons (Pair (Pair "GET" (Cons (hit "GET" 0 (Cons 3 (Nil))) (Cons (hit "GET" 1 (Cons 2 (Nil))) (Nil)))) (chose 0))
+      (Cons (Pair (Pair "GET" (Cons (hit "GET" 0 (Cons 2 (Nil))) (Cons (hit "*" 1 (Cons 2 (Nil))) (Nil)))) (chose 0))
+      (Cons (Pair (Pair "GET" (Cons (hit "*" 0 (Cons 2 (Cons 1 (Nil)))) (Cons (hit "GET" 1 (Cons 2 (Cons 3 (Nil)))) (Cons (hit "GET" 2 (Cons 2 (Cons 3 (Nil)))) (Nil))))) (chose 1))
+      (Cons (Pair (Pair "get" (Cons (hit "GET" 0 (Cons 2 (Nil))) (Nil))) (None))
+      (Cons (Pair (Pair "GET" (Cons (hit "*" 0 (Cons 2 (Nil))) (Nil))) (chose 0))
+      (Cons (Pair (Pair "*" (Cons (hit "GET" 0 (Cons 3 (Nil))) (Cons (hit "*" 1 (Cons 2 (Nil))) (Nil)))) (chose 1))
+      (Cons (Pair (Pair "*" (Cons (hit "GET" 0 (Cons 3 (Nil))) (Nil))) (None))
+      (Nil)))))))))))))))))
+; Among hits whose method is m or "*", the one with the highest key, the first of those on a
+; tie (compare on (List Int) is lexicographic), as the Choice for it; None when none.
+(def internal.best : (-> String (List (Pair String (Pair Int (Pair (List Int) (List (Pair String String)))))) (! [exn] (Option internal.Choice))) (fn (m hits)
+  (option-map (fn (h) (match h ((Pair _ (Pair i (Pair _ ps))) (internal.Chose i ps))))
+    (fold (fn (acc h) (match h ((Pair hm (Pair _ (Pair k _)))
+            (if (if (eq hm m) true (eq hm "*"))
+              (match acc ((None) (Some h)) ((Some (Pair _ (Pair _ (Pair bk _)))) (if (> (compare k bk) 0) (Some h) acc)))
+              acc))))
+          (None) hits))))
+
+; (internal.select method path r) (plan A7, A8): among r's routes that match path (a path not
+; starting with / matches none), the best (internal.best) whose method is method or "*"; for
+; HEAD, else the best GET route; else, when some route matches path, Wrong with internal.allow
+; of their methods; else NoRoute. The laws below are its properties.
+(def internal.select : (forall (e) (-> String String (Router e) (! [exn] internal.Choice))) (fn (method path r)
+  (match r ((HttpRouter rs)
+    (let ((segs (internal.path-segs path)))
+      (let ((hits (if (starts-with "/" path)
+                    (concat-map (fn (x) (match x ((Pair i (HttpRoute m pat _)) (match (internal.route-key pat segs) ((Some kp) (Cons (Pair m (Pair i kp)) (Nil))) ((None) (Nil))))))
+                                (enumerate rs))
+                    (Nil))))
+        (match (internal.best method hits)
+          ((Some c) c)
+          ((None) (match (if (eq method "HEAD") (internal.best "GET" hits) (None))
+            ((Some c) c)
+            ((None) (match hits
+              ((Nil) (internal.NoRoute))
+              ((Cons _ _) (internal.Wrong (internal.allow (map (fn (h) (match h ((Pair m _) m))) hits)))))))))))))))
+
+; Test-only: whether route rt, alone in a router, is chosen for method m on /p/v (and its
+; handler answers 299), and a method no route has gets 405 with Allow as for (Cons m (Nil)), or
+; is chosen too when any.
+(def internal.route-as (fn (rt m any) (let ((r (routes (Cons rt (Nil)))) (got (internal.Chose 0 (Cons (Pair "x" "v") (Nil)))))
+  (all (fn (x) x)
+    (Cons (eq (internal.select m "/p/v" r) got)
+    (Cons (eq (resp-status ((router-handler r) (make-request m "/p/v" (Nil) #x""))) 299)
+    (Cons (eq (internal.select "NOPE" "/p/v" r) (if any got (internal.Wrong (internal.allow (Cons m (Nil))))))
+    (Cons (eq (internal.select m "/q/v" r) (internal.NoRoute))
+    (Nil)))))))))
+
+(spec route : (forall (e) (-> String String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e))))
+  (prop methods (fn (m) (let ((meth (internal.method-of m))) (internal.route-as (route meth "/p/:x" (internal.tag 299)) meth false))))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (internal.route-as (route "*" "/p/:x" (internal.tag 299)) "GET" true)
+    (Cons (internal.route-as (route "M-SEARCH" "/p/:x" (internal.tag 299)) "M-SEARCH" false)
+    (Cons (internal.panic-is "bad route pattern `p`: it does not start with /" (catch-fault (fn () (length (match (routes (Cons (route "GET" "p" (internal.tag 1)) (Nil))) ((HttpRouter rs) rs))))))
+    (Nil))))))))
+; (route method pattern h): a route for method ("*": any) and pattern (plan A9) to handler h.
+(def route : (forall (e) (-> String String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e)))) (fn (method pattern h)
+  (HttpRoute method (internal.pattern pattern) h)))
+
+(spec route-get : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e))))
+  (prop examples (fn () (internal.route-as (route-get "/p/:x" (internal.tag 299)) "GET" false))))
+(def route-get : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e)))) (fn (pattern h) (route "GET" pattern h)))
+(spec route-post : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e))))
+  (prop examples (fn () (internal.route-as (route-post "/p/:x" (internal.tag 299)) "POST" false))))
+(def route-post : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e)))) (fn (pattern h) (route "POST" pattern h)))
+(spec route-put : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e))))
+  (prop examples (fn () (internal.route-as (route-put "/p/:x" (internal.tag 299)) "PUT" false))))
+(def route-put : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e)))) (fn (pattern h) (route "PUT" pattern h)))
+(spec route-patch : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e))))
+  (prop examples (fn () (internal.route-as (route-patch "/p/:x" (internal.tag 299)) "PATCH" false))))
+(def route-patch : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e)))) (fn (pattern h) (route "PATCH" pattern h)))
+(spec route-delete : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e))))
+  (prop examples (fn () (internal.route-as (route-delete "/p/:x" (internal.tag 299)) "DELETE" false))))
+(def route-delete : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e)))) (fn (pattern h) (route "DELETE" pattern h)))
+(spec route-head : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e))))
+  (prop examples (fn () (internal.route-as (route-head "/p/:x" (internal.tag 299)) "HEAD" false))))
+(def route-head : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e)))) (fn (pattern h) (route "HEAD" pattern h)))
+(spec route-options : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e))))
+  (prop examples (fn () (internal.route-as (route-options "/p/:x" (internal.tag 299)) "OPTIONS" false))))
+(def route-options : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e)))) (fn (pattern h) (route "OPTIONS" pattern h)))
+(spec route-any : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e))))
+  (prop examples (fn () (all (fn (m) (internal.route-as (route-any "/p/:x" (internal.tag 299)) m true)) (Cons "GET" (Cons "BREW" (Nil)))))))
+(def route-any : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [exn] (Route e)))) (fn (pattern h) (route "*" pattern h)))
+
+(spec routes : (forall (e) (-> (List (Route e)) (! [] (Router e))))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (eq (internal.select "GET" "/" (routes (Nil))) (internal.NoRoute))
+    (Cons (eq (internal.select "GET" "/b" (routes (Cons (route-get "/a" (internal.tag 1)) (Cons (route-get "/b" (internal.tag 2)) (Cons (route-get "/b" (internal.tag 3)) (Nil))))))
+              (internal.Chose 1 (Nil)))
+    (Nil)))))))
+; (routes rs): a router of rs, in declaration order (ties go to the earlier route).
+(def routes : (forall (e) (-> (List (Route e)) (! [] (Router e)))) (fn (rs) (HttpRouter rs)))
+
+(spec mount : (forall (e) (-> String (Router e) (Router e) (! [exn] (Router e))))
+  (prop examples (fn () (let ((sub (routes (Cons (route-get "/" (internal.tag 1)) (Cons (route-post "/p/:pid" (internal.tag 2)) (Nil)))))
+                              (top (routes (Cons (route-get "/x" (internal.tag 3)) (Nil))))
+                              (bad (fn (p s why) (internal.panic-is (string-append "bad mount prefix `" (string-append p (string-append "`: " why)))
+                                                                    (catch-fault (fn () (internal.select "GET" "/" (mount p s top))))))))
+    (let ((r (mount "/u/:id" sub top)))
+      (all (fn (x) x)
+        (Cons (eq (internal.select "GET" "/x" r) (internal.Chose 0 (Nil)))
+        (Cons (eq (internal.select "GET" "/u/7" r) (internal.Chose 1 (Cons (Pair "id" "7") (Nil))))
+        (Cons (eq (internal.select "POST" "/u/7/p/8" r) (internal.Chose 2 (Cons (Pair "id" "7") (Cons (Pair "pid" "8") (Nil)))))
+        (Cons (eq (internal.select "GET" "/u/7/p/8" r) (internal.Wrong (Cons "POST" (Nil))))
+        (Cons (eq (internal.select "GET" "/p/8" r) (internal.NoRoute))
+        (Cons (eq (internal.select "GET" "/x" (mount "/" sub top)) (internal.Chose 0 (Nil)))
+        (Cons (eq (internal.select "GET" "/" (mount "/" sub top)) (internal.Chose 1 (Nil)))
+        (Cons (eq (internal.select "GET" "/a/b" (mount "/a" (mount "/b" sub (routes (Nil))) top)) (internal.Chose 1 (Nil)))
+        (Cons (eq (resp-status ((router-handler (mount "/u/:id" sub top)) (make-request "POST" "/u/7/p/8" (Nil) #x""))) 2)
+        (Cons (bad "/a/*r" sub "it has a *rest segment")
+        (Cons (bad "/:pid" sub "two parameters are named pid")
+        (Cons (internal.panic-is "bad route pattern `a`: it does not start with /" (catch-fault (fn () (internal.select "GET" "/" (mount "a" sub top)))))
+        (Cons (eq (internal.select "GET" "/:pid" (mount "/:pid" (routes (Nil)) top)) (internal.NoRoute))
+        (Nil))))))))))))))))))))
+; (mount prefix sub parent): parent's routes, then sub's, each with prefix's segments in front
+; (plan A6). A bad prefix panics as a pattern does; so do a *rest in it and a parameter name it
+; shares with one of sub's routes ("bad mount prefix `P`: why").
+(def mount : (forall (e) (-> String (Router e) (Router e) (! [exn] (Router e)))) (fn (prefix sub parent)
+  (let ((pre (internal.pattern prefix))
+        (bad (fn (why) (panic (string-append "bad mount prefix `" (string-append prefix (string-append "`: " why)))))))
+    (if (any (fn (s) (match s ((internal.Rest _) true) (_ false))) pre) (bad "it has a *rest segment")
+      (match sub ((HttpRouter rs) (match parent ((HttpRouter ps)
+        (HttpRouter (append ps (map (fn (rt) (match rt ((HttpRoute m segs h)
+                                  (let ((all-segs (append pre segs)))
+                                    (match (internal.seg-problem all-segs) ((Some why) (bad why)) ((None) (HttpRoute m all-segs h)))))))
+                                rs)))))))))))
+
+; Test-only: middleware adding header X-W: v.
+(def internal.add-x (fn (v) (fn (h) (fn (req) (with-header "X-W" v (h req))))))
+
+(spec router-wrap : (forall (e) (-> (-> (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e))))) (Router e) (! [] (Router e))))
+  (prop examples (fn () (let ((r (router-wrap (internal.add-x "1") (routes (Cons (route-get "/a" (internal.tag 201)) (Cons (route-get "/b" (internal.tag 202)) (Nil))))))
+                              (call (fn (r m p) ((router-handler r) (make-request m p (Nil) #x"")))))
+    (all (fn (x) x)
+      (Cons (eq (resp-headers (call r "GET" "/a")) (Cons (Pair "X-W" "1") (Nil)))
+      (Cons (eq (resp-status (call r "GET" "/b")) 202)
+      (Cons (eq (resp-headers (call r "GET" "/b")) (Cons (Pair "X-W" "1") (Nil)))
+      (Cons (eq (resp-headers (call (router-wrap (internal.add-x "2") r) "GET" "/a")) (Cons (Pair "X-W" "2") (Nil)))
+      (Cons (eq (resp-status (call r "GET" "/c")) 404)
+      (Cons (eq (header-get "X-W" (resp-headers (call r "GET" "/c"))) (None))
+      (Cons (eq (internal.select "GET" "/b" r) (internal.Chose 1 (Nil)))
+      (Nil)))))))))))))
+; (router-wrap mw r): r with each route's handler h replaced by (mw h). The router's own 404 and
+; 405 answers are not routes, so mw does not see them (wrap the router-handler for that).
+(def router-wrap : (forall (e) (-> (-> (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e))))) (Router e) (! [] (Router e)))) (fn (mw r)
+  (match r ((HttpRouter rs) (HttpRouter (map (fn (rt) (match rt ((HttpRoute m segs h) (HttpRoute m segs (mw h))))) rs))))))
+
+; Test-only: an unannotated handler written without exn (plan T0-3): it fits route-get and
+; router-handler as is.
+(def internal.echo-id (fn (req) (text 200 (unwrap-or "" (req-param "id" req)))))
+
+(spec router-handler : (forall (e) (-> (Router e) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e))))))
+  (prop params (fn (w) (let ((id (internal.word w)))
+    (eq (internal.body-bytes ((router-handler (routes (Cons (route-get "/u/:id" internal.echo-id) (Nil)))) (make-request "GET" (string-append "/u/" id) (Nil) #x"")))
+        (string->bytes id)))))
+  (prop examples (fn () (let ((r (routes (Cons (route-get "/u/:id" internal.echo-id) (Cons (route-post "/u/:id" (internal.tag 201)) (Cons (route-put "/v" (internal.tag 202)) (Nil))))))
+                              (call (fn (m p) ((router-handler r) (make-request m p (Nil) #x""))))
+                              (seen (fn (req) (let ((kv (fn (ps) (join "&" (map (fn (p) (match p ((Pair k v) (string-append k (string-append "=" v))))) ps)))))
+                                (text 200 (join "|" (Cons (req-method req) (Cons (req-path req) (Cons (req-raw-query req) (Cons (kv (req-query req))
+                                                    (Cons (kv (req-headers req)) (Cons (from-int (req-version req)) (Cons (kv (req-params req)) (Nil))))))))))))))
+    (all (fn (x) x)
+      (Cons (internal.resp-is (call "GET" "/u/a%20b") 200 (internal.text-type "text/plain") (string->bytes "a b"))
+      (Cons (eq (resp-status (call "POST" "/u/1")) 201)
+      (Cons (internal.resp-is (call "DELETE" "/u/1") 405 (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "Allow" "GET, HEAD, POST") (Nil))) (string->bytes "Method Not Allowed"))
+      (Cons (eq (resp-headers (call "GET" "/v")) (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "Allow" "PUT") (Nil))))
+      (Cons (internal.resp-is (call "GET" "/w") 404 (internal.text-type "text/plain") (string->bytes "Not Found"))
+      (Cons (eq (resp-status (call "OPTIONS" "*")) 404)
+      (Cons (internal.resp-is (call "HEAD" "/u/x") 200 (internal.text-type "text/plain") (string->bytes "x"))
+      (Cons (eq (internal.body-bytes ((router-handler (routes (Cons (route-any "/s/:a/*r" seen) (Nil)))) (make-request "PATCH" "/s/1/x%2Fy/z?q=1&w" (Cons (Pair "H" "v") (Nil)) #x"")))
+                (string->bytes "PATCH|/s/1/x%2Fy/z|q=1&w|q=1&w=|H=v|1|a=1&r=x/y/z"))
+      (Cons (eq (internal.body-bytes ((router-handler (routes (Cons (route-get "/u/:id" seen) (Nil))))
+                                      (internal.req-with (Nil) (Nil) (Cons (Pair "old" "1") (Nil)) (make-request "GET" "/u/2" (Nil) #x""))))
+                (string->bytes "GET|/u/2||||1|id=2"))
+      (Nil)))))))))))))))
+; (router-handler r): the handler that routes each request through r (plan A7, A8): the route
+; internal.select chooses gets the request with its params (replacing any); a path some route
+; matches for other methods only is 405 Method Not Allowed with Allow; anything else not-found.
+(def router-handler : (forall (e) (-> (Router e) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e)))))) (fn (r) (fn (req)
+  (match (internal.select (req-method req) (req-path req) r)
+    ((internal.Chose i ps) (match r ((HttpRouter rs) (match (nth i rs)
+      ((Some (HttpRoute _ _ h)) (h (match req ((SrvRequest m p q qs hs b peer v _) (SrvRequest m p q qs hs b peer v ps)))))
+      ((None) not-found)))))
+    ((internal.Wrong ms) (with-header "Allow" (join ", " ms) (text 405 "Method Not Allowed")))
+    ((internal.NoRoute) not-found)))))
+
+; ---------------------------------------------------------------- files
+
+(spec internal.safe-rel : (-> String (! [exn] (Option String)))
+  (prop words (fn (ws) (let ((p (join "/" (map internal.word (Cons "a" ws))))) (eq (internal.safe-rel p) (Some p)))))
+  (prop examples (fn () (all (fn (x) (match x ((Pair s r) (eq (internal.safe-rel s) r))))
+    (Cons (Pair "a.txt" (Some "a.txt")) (Cons (Pair "d/e/f.css" (Some "d/e/f.css")) (Cons (Pair ".well-known/x" (Some ".well-known/x"))
+    (Cons (Pair "a..b" (Some "a..b")) (Cons (Pair "..." (Some "..."))
+    (Cons (Pair "" (None)) (Cons (Pair "." (None)) (Cons (Pair ".." (None)) (Cons (Pair "a/../b" (None)) (Cons (Pair "a/./b" (None))
+    (Cons (Pair "a//b" (None)) (Cons (Pair "a/" (None)) (Cons (Pair "/a" (None)) (Cons (Pair "a\\b" (None)) (Cons (Pair "..\\a" (None))
+    (Cons (Pair (string-append "a" (char->string (int->char 0))) (None))
+    (Nil)))))))))))))))))))))
+; A rest param's value as a path under the served root, or None (plan A22): no \ or NUL in it, and
+; every /-separated segment non-empty and not . or ..
+(def internal.safe-rel : (-> String (! [exn] (Option String))) (fn (rel)
+  (if (any (fn (c) (any (fn (k) (eq (char->int c) k)) (Cons 92 (Cons 0 (Nil))))) (chars rel)) (None)
+    (if (any (fn (s) (any (fn (x) (eq s x)) (Cons "" (Cons "." (Cons ".." (Nil)))))) (split "/" rel)) (None)
+      (Some rel)))))
+
+(spec internal.content-type : (-> String (! [exn] String))
+  (prop examples (fn () (all (fn (x) (match x ((Pair s r) (eq (internal.content-type s) r))))
+    (Cons (Pair "a.html" "text/html; charset=utf-8") (Cons (Pair "a.htm" "text/html; charset=utf-8")
+    (Cons (Pair "d/s.css" "text/css; charset=utf-8") (Cons (Pair "a.js" "text/javascript; charset=utf-8") (Cons (Pair "a.mjs" "text/javascript; charset=utf-8")
+    (Cons (Pair "a.json" "application/json") (Cons (Pair "a.txt" "text/plain; charset=utf-8") (Cons (Pair "a.svg" "image/svg+xml")
+    (Cons (Pair "a.png" "image/png") (Cons (Pair "a.jpg" "image/jpeg") (Cons (Pair "a.jpeg" "image/jpeg") (Cons (Pair "a.gif" "image/gif")
+    (Cons (Pair "a.webp" "image/webp") (Cons (Pair "a.ico" "image/x-icon") (Cons (Pair "a.wasm" "application/wasm")
+    (Cons (Pair "A.HTML" "text/html; charset=utf-8") (Cons (Pair "x.tar.gz" "application/octet-stream") (Cons (Pair "html" "application/octet-stream")
+    (Cons (Pair ".css" "application/octet-stream") (Cons (Pair "css.d/x" "application/octet-stream") (Cons (Pair "a.png.txt" "text/plain; charset=utf-8")
+    (Cons (Pair "a." "application/octet-stream")
+    (Nil)))))))))))))))))))))))))))
+; The Content-Type files sends for path p, by the extension of its last segment (path-ext, in
+; any case): html htm css js mjs json txt svg png jpg jpeg gif webp ico wasm, else
+; application/octet-stream. Text types say charset=utf-8.
+(def internal.content-type : (-> String (! [exn] String)) (fn (p)
+  (let ((text (fn (t) (string-append t "; charset=utf-8"))))
+    (match (option-map internal.lower (path-ext p))
+      ((Some x) (unwrap-or "application/octet-stream" (option-map (fn (e) (match e ((Pair _ t) t))) (find (fn (e) (match e ((Pair k _) (eq k x))))
+        (Cons (Pair "html" (text "text/html")) (Cons (Pair "htm" (text "text/html")) (Cons (Pair "css" (text "text/css"))
+        (Cons (Pair "js" (text "text/javascript")) (Cons (Pair "mjs" (text "text/javascript")) (Cons (Pair "json" "application/json")
+        (Cons (Pair "txt" (text "text/plain")) (Cons (Pair "svg" "image/svg+xml") (Cons (Pair "png" "image/png")
+        (Cons (Pair "jpg" "image/jpeg") (Cons (Pair "jpeg" "image/jpeg") (Cons (Pair "gif" "image/gif")
+        (Cons (Pair "webp" "image/webp") (Cons (Pair "ico" "image/x-icon") (Cons (Pair "wasm" "application/wasm")
+        (Nil))))))))))))))))))))
+      ((None) "application/octet-stream")))))
+
+; (files root): a handler serving the file root/REST, REST being the request's rest param
+; (route it as (route-get "/static/*rest" (files "public"))). See its notes.
+(def files : (forall (e) (-> String (! [] (-> ServerRequest (! [div exn io | e] (ServerResponse [io | e])))))) (fn (root) (fn (req)
+  (match (option-bind internal.safe-rel (req-param "rest" req))
+    ((None) not-found)
+    ((Some rel) (let ((p (path-join root rel)) (failed (text 500 "Internal Server Error")))
+      (match (file-info p)
+        ((Ok (FileInfo _ dir _)) (if dir not-found
+          (match (read-file-bytes p)
+            ((Ok b) (bytes 200 (internal.content-type rel) b))
+            ((Err (NotFound)) not-found)
+            ((Err (IsDirectory)) not-found)
+            ((Err _) failed))))
+        ((Err (NotFound)) not-found)
+        ((Err _) failed))))))))
+
 
 ; ---------------------------------------------------------------- request parser properties
 
@@ -729,7 +1161,8 @@
   (Cons (ok "GET http://x/ HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n" (ReqBad 400 "missing or repeated host"))
   (Cons (ok "GET http://x:81/ HTTP/1.0\r\nX: 1\r\n\r\n" (ReqDone (internal.srv "GET" "/" "" (Cons (Pair "X" "1") (Cons (Pair "Host" "x:81") (Nil))) #x"" 0) #x""))
   (Cons (ok "GET http://x/ HTTP/1.0\r\nhost: other\r\n\r\n" (ReqDone (internal.srv "GET" "/" "" (Cons (Pair "host" "x") (Nil)) #x"" 0) #x""))
-  (Nil))))))))))))))))))))
+  (Cons (ok "GET http://x/ HTTP/1.1\r\nHost:\r\n\r\n" (ReqDone (internal.srv "GET" "/" "" (Cons (Pair "Host" "x") (Nil)) #x"" 1) #x""))
+  (Nil)))))))))))))))))))))
 
 ; Test-only: body framing (max-body 9).
 (def internal.req-framing-examples (fn (pr split) (let ((ok (fn (s want) (internal.req-parses pr split 999 9 s want)))
@@ -892,3 +1325,73 @@
 ; stream's body is the producer's pieces, in order, with a producer that holds a Ref, as a
 ; handler's may (a spec's properties see e at [], where a producer cannot).
 (law internal.stream-pieces (fn (c t xs) (internal.resp-is (stream c t (internal.pieces xs)) c (Cons (Pair "Content-Type" t) (Nil)) (fold bytes-append #x"" xs))))
+
+; ---------------------------------------------------------------- router laws
+
+; Precedence (plan A7, investigation d), methods, 404/405 and HEAD (A8), and mount (A6), each
+; with the routes in both orders where order should not matter. The gate mutates select,
+; route-key, path-segs, best and allow under each, and mount under its laws (LAW_TARGETS).
+(law internal.literal-beats-param (fn (w first) (let ((s (internal.word w)))
+  (eq (internal.pick "GET" (string-append "/" s)
+        (internal.two first (route-get (string-append "/" s) (internal.tag 201)) (route-get "/:p" (internal.tag 202))))
+      (internal.Chose (internal.at first 0) (Nil))))))
+(law internal.param-beats-rest (fn (w first) (let ((s (internal.word w)) (r (internal.two first (route-get "/:p" (internal.tag 1)) (route-get "/*r" (internal.tag 2)))))
+  (if (eq (internal.pick "GET" (string-append "/" s) r) (internal.Chose (internal.at first 0) (Cons (Pair "p" s) (Nil))))
+      (eq (internal.pick "GET" (string-append "/" (string-append s "/x")) r) (internal.Chose (internal.at first 1) (Cons (Pair "r" (string-append s "/x")) (Nil))))
+      false))))
+(law internal.exact-beats-empty-rest (fn (w first) (let ((s (string-append "/" (internal.word w))))
+  (eq (internal.pick "GET" s (internal.two first (route-get s (internal.tag 1)) (route-get (string-append s "/*r") (internal.tag 2))))
+      (internal.Chose (internal.at first 0) (Nil))))))
+(law internal.leftmost-segment-decides (fn (w v first) (let ((a (internal.word w)) (b (internal.word v)))
+  (eq (internal.pick "GET" (string-append "/" (string-append a (string-append "/" b)))
+        (internal.two first (route-get (string-append "/" (string-append a "/:y")) (internal.tag 1))
+                            (route-get (string-append "/:x/" b) (internal.tag 2))))
+      (internal.Chose (internal.at first 0) (Cons (Pair "y" b) (Nil)))))))
+(law internal.ties-go-to-declaration-order (fn (w) (let ((s (string-append "/" (internal.word w))))
+  (eq (internal.pick "GET" s (routes (Cons (route-get "/:a" (internal.tag 1)) (Cons (route-get "/:b" (internal.tag 2)) (Nil)))))
+      (internal.Chose 0 (Cons (Pair "a" (internal.word w)) (Nil)))))))
+(law internal.params-are-captured-and-decoded (fn (w v) (let ((a (internal.word w)) (b (internal.word v)))
+  (eq (internal.pick "GET" (string-append "/u/" (string-append a (string-append "%20/p/" b)))
+        (routes (Cons (route-get "/u/:id/p/:pid" (internal.tag 1)) (Nil))))
+      (internal.Chose 0 (Cons (Pair "id" (string-append a " ")) (Cons (Pair "pid" b) (Nil))))))))
+(law internal.methods-filter-before-precedence (fn (w) (let ((s (internal.word w)))
+  (eq (internal.pick "GET" (string-append "/u/" s)
+        (routes (Cons (route-post (string-append "/u/" s) (internal.tag 1)) (Cons (route-get "/u/:id" (internal.tag 2)) (Nil)))))
+      (internal.Chose 1 (Cons (Pair "id" s) (Nil)))))))
+(law internal.wrong-method-is-405 (fn (w) (let ((s (string-append "/" (internal.word w))))
+  (eq (internal.pick "DELETE" s (routes (Cons (route-post s (internal.tag 1)) (Cons (route-get "/:x" (internal.tag 2)) (Cons (route-post "/:y" (internal.tag 3)) (Nil))))))
+      (internal.Wrong (Cons "GET" (Cons "HEAD" (Cons "POST" (Nil)))))))))
+(law internal.only-slash-paths-match (fn (w) (let ((r (routes (Cons (route-any "/:x" (internal.tag 1)) (Cons (route-any "/*r" (internal.tag 2)) (Nil))))))
+  (if (eq (internal.pick "OPTIONS" "*" r) (internal.NoRoute)) (eq (internal.pick "GET" (internal.word w) r) (internal.NoRoute)) false))))
+(law internal.no-match-is-404 (fn (w) (eq (internal.pick "GET" (string-append "/a/" (internal.word w)) (routes (Cons (route-get "/b/:x" (internal.tag 1)) (Nil))))
+                                         (internal.NoRoute))))
+(law internal.head-falls-back-to-get (fn (w first) (let ((s (string-append "/" (internal.word w))))
+  (if (eq (internal.pick "HEAD" s (routes (Cons (route-get s (internal.tag 1)) (Nil)))) (internal.Chose 0 (Nil)))
+      (eq (internal.pick "HEAD" s (internal.two first (route-get s (internal.tag 1)) (route-head "/:x" (internal.tag 2))))
+          (internal.Chose (internal.at first 1) (Cons (Pair "x" (internal.word w)) (Nil))))
+      false))))
+(law internal.any-matches-every-method (fn (w m) (let ((s (string-append "/" (internal.word w))) (method (internal.word m)))
+  (eq (internal.pick method s (routes (Cons (route-any s (internal.tag 1)) (Nil)))) (internal.Chose 0 (Nil))))))
+(law internal.mount-prefixes (fn (w v) (let ((p (string-append "/" (internal.word w))) (q (string-append "/" (internal.word v))))
+  (let ((sub (routes (Cons (route-get q (internal.tag 1)) (Cons (route-get "/:z" (internal.tag 2)) (Nil))))))
+    (eq (internal.pick "GET" (string-append p q) (mount p sub (routes (Nil))))
+        (internal.pick "GET" q sub))))))
+(law internal.mount-keeps-global-precedence (fn (w) (let ((s (internal.word w)))
+  (eq (internal.pick "GET" (string-append "/api/" s)
+        (mount "/api" (routes (Cons (route-get "/:p" (internal.tag 1)) (Nil)))
+               (routes (Cons (route-get (string-append "/api/" s) (internal.tag 2)) (Nil)))))
+      (internal.Chose 0 (Nil))))))
+(law internal.mount-root-is-the-prefix (fn () (eq (internal.pick "GET" "/api" (mount "/api" (routes (Cons (route-get "/" (internal.tag 1)) (Nil))) (routes (Nil))))
+                                                 (internal.Chose 0 (Nil)))))
+
+; Handlers of different rows share one table (plan A28, T0-3): internal.echo-id, unannotated and
+; written without exn, beside one that keeps a count in a Ref; router-handler reaches each.
+(law internal.handlers-mix (fn (w) (let ((id (internal.word w)) (n (ref 0)))
+  (let ((h (router-handler (routes (Cons (route-get "/u/:id" internal.echo-id)
+                                   (Cons (route-post "/c" (fn (req) (let ((u (ref-set! (+ (ref-get n) 1) n))) (text 200 (from-int (ref-get n))))))
+                                   (Nil)))))))
+    (if (eq (internal.body-bytes (h (make-request "GET" (string-append "/u/" id) (Nil) #x""))) (string->bytes id))
+      (if (eq (internal.body-bytes (h (make-request "POST" "/c" (Nil) #x""))) (string->bytes "1"))
+        (eq (internal.body-bytes (h (make-request "POST" "/c" (Nil) #x""))) (string->bytes "2"))
+        false)
+      false)))))

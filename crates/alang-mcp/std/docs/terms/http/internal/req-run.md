@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @468ebda72014a60505fe329c15cf8c9bdbeed9908ec5b72ae9e4209a9b032a2c.0
+## #1 2026-11-25T00:00:00Z @fd5ca0b1983ec0163f2f05e1d6e99436fbf44b010ba4c6e3931c854f3b1198ed.0
 total: req-run recurses only on (Left q), and req-step gives (Left q) only after taking at least one byte off the buffer it holds (a head line with its \n, the head, body bytes, a chunk's \r\n, a chunk-size or trailer line), so q's buffer is shorter than p's; every other case is (Right s). So req-run makes at most (bytes-length buf) + 1 calls. The div comes only from recursing on the parser state, which the checker cannot see shrinks.

@@ -1972,34 +1972,24 @@ fn repoints_fresh_locks_and_notes_from(format: i64) {
 }
 
 // Y1: `do`, `cond`, `else` and `->>` are keywords since `KEYWORDS_SINCE`. An older image's
-// sources may use them as names; migrate scans those (libraries' included) and refuses them up
-// front. Group bytes don't hold binder names or a term's name, so renaming in SQL gives the image
-// an older alang would have made for such sources.
+// sources may use them where they can't be written back; migrate scans those (libraries'
+// included) and refuses them up front. Group bytes don't hold binder names or a definition's
+// name, so renaming in SQL gives the image an older alang would have made for such sources. A
+// namespaced name ending in a keyword (`geo.do`) prints in full where its short name would be the
+// keyword, so it migrates.
 
-#[test]
-fn migrate_lists_every_source_that_uses_a_new_keyword() {
-    let d = temp("y1-keywords");
-    let set_source = |name: &str, src: &str| {
-        format!(
-            "UPDATE names SET source = '{src}' WHERE kind = 'term' AND name = '{name}';\n\
-             UPDATE members SET source = '{src}' WHERE display_name = '{name}';\n"
-        )
-    };
-    let sql = [
-        "UPDATE names SET name = 'cond', source = '(def cond 1)' WHERE kind = 'term' AND name = 'lonely';
-         UPDATE members SET display_name = 'cond', source = '(def cond 1)' WHERE display_name = 'lonely';\n"
-            .to_string(),
-        set_source("walk", "(def walk (fn (do) do))"),
-        set_source("pick", "(def pick (fn (else ->>) (->> else)))"),
-    ]
-    .concat();
-    let old = old_image_with(
-        &d,
-        alang_store::KEYWORDS_SINCE - 1,
-        "(def lonely 1)\n(def walk (fn (x) x))\n(def pick (fn (x y) (x y)))",
-        &sql,
-    );
-    let before = std::fs::read(&old).unwrap();
+/// SQL that sets the stored source of the current `kind` `name` to `src`.
+fn set_source(kind: &str, name: &str, src: &str) -> String {
+    format!(
+        "UPDATE names SET source = '{src}' WHERE kind = '{kind}' AND name = '{name}';\n\
+         UPDATE members SET source = '{src}' WHERE display_name = '{name}';\n"
+    )
+}
+
+/// The `parse.reserved_word` diagnostic of a refused migrate of `old` into `dir/new.alang`,
+/// checking that nothing is written: (message, hint).
+fn keyword_refusal(d: &Path, old: &Path) -> (String, String) {
+    let before = std::fs::read(old).unwrap();
     let new = d.join("new.alang");
     let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1));
@@ -2010,24 +2000,124 @@ fn migrate_lists_every_source_that_uses_a_new_keyword() {
         .collect();
     assert_eq!(ds.len(), 1, "{err}");
     assert_eq!(ds[0]["code"], "parse.reserved_word", "{err}");
-    let msg = ds[0]["message"].as_str().unwrap();
+    assert!(!new.exists(), "a refused migrate writes nothing");
+    assert_eq!(files(d), ["old.alang"], "no temporaries are left");
+    assert_eq!(std::fs::read(old).unwrap(), before, "OLD is untouched");
+    let field = |k: &str| ds[0][k].as_str().unwrap().to_string();
+    (field("message"), field("hint"))
+}
+
+#[test]
+fn migrate_lists_every_source_that_uses_a_new_keyword() {
+    // One row per place a whole symbol can be a keyword: a top-level name and its caller, a
+    // parameter, a let name, a pattern variable, a handler's resume binder, a type variable (in
+    // a term's and a type's source), an operation of a top-level effect, and several in one.
+    let d = temp("y1-keywords");
+    let sql = [
+        "UPDATE names SET name = 'cond', source = '(def cond (fn (x) x))' \
+           WHERE kind = 'term' AND name = 'lonely';
+         UPDATE members SET display_name = 'cond', source = '(def cond (fn (x) x))' \
+           WHERE display_name = 'lonely';\n"
+            .to_string(),
+        set_source("term", "calls", "(def calls (fn (x) (cond x)))"),
+        set_source("term", "walk", "(def walk (fn (do) do))"),
+        set_source("term", "lets", "(def lets (fn (x) (let ((else x)) else)))"),
+        set_source(
+            "term",
+            "pat",
+            "(def pat (fn (s) (match s ((Circle ->>) ->>) ((Square w) w))))",
+        ),
+        set_source(
+            "term",
+            "hnd",
+            "(def hnd (fn () (handle (askx) (askx (do) (do 1)))))",
+        ),
+        set_source(
+            "term",
+            "tv",
+            "(def tv : (forall (cond) (-> cond cond)) (fn (x) x))",
+        ),
+        set_source("term", "pick", "(def pick (fn (else ->>) (->> else)))"),
+        set_source("data", "Boxy", "(data (Boxy do) (Boxed do))"),
+        set_source("effect", "Askx", "(effect Askx (do : (-> Int)))"),
+    ]
+    .concat();
+    let old = old_image_with(
+        &d,
+        alang_store::KEYWORDS_SINCE - 1,
+        "(def lonely (fn (x) x))\n(def calls (fn (x) (lonely x)))\n(def walk (fn (x) x))\n\
+         (def lets (fn (x) x))\n(def pat (fn (s) s))\n(def tv (fn (x) x))\n\
+         (def pick (fn (x y) (x y)))\n(data (Boxy a) (Boxed a))\n\
+         (effect Askx (askx : (-> Int)))\n(def hnd (fn () (handle (askx) (askx (k) (k 1)))))",
+        &sql,
+    );
+    let (msg, hint) = keyword_refusal(&d, &old);
     assert!(
         msg.contains(
-            "this codebase's sources use words that are now keywords: term `cond` (uses `cond`), \
-             term `pick` (uses `else`, `->>`), term `walk` (uses `do`)"
+            "this codebase's sources use words that are now keywords: type `Boxy` (uses `do`), \
+             term `calls` (uses `cond`), term `cond` (uses `cond`), term `hnd` (uses `do`), \
+             term `lets` (uses `else`), term `pat` (uses `->>`), \
+             term `pick` (uses `else`, `->>`), term `tv` (uses `cond`), term `walk` (uses `do`), \
+             effect `Askx` (uses `do`)"
         ),
         "{msg}"
     );
-    let hint = ds[0]["hint"].as_str().unwrap();
-    assert_eq!(
-        hint,
-        alang_store::OLDER_ALANG_HINT,
-        "only user names: {hint}"
-    );
+    assert_eq!(hint, alang_store::OLDER_ALANG_HINT, "only user names");
     assert!(hint.contains("older alang"), "{hint}");
-    assert!(!new.exists(), "a refused migrate writes nothing");
-    assert_eq!(files(&d), ["old.alang"], "no temporaries are left");
-    assert_eq!(std::fs::read(&old).unwrap(), before, "OLD is untouched");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn names_that_end_in_a_new_keyword_migrate() {
+    // `geo.do`, `geo.handle` and an operation `fx.do` are written in full where their short
+    // names would be keywords, so a pre-Y1 image holding them and their users migrates.
+    let d = temp("y1-tails");
+    let old = old_image_with(
+        &d,
+        alang_store::KEYWORDS_SINCE - 1,
+        "(def geo.do 1)\n(def geo.handle 2)\n\
+         (def geo.user (fn (x) (+ x (+ geo.do geo.handle))))\n\
+         (effect fx.E (fx.do : (-> Int)))\n(def fx.go (fn () (fx.do)))\n\
+         (def fx.run (fn () (handle (fx.go) (fx.do (k) (k 1)))))",
+        "",
+    );
+    let before = {
+        let c = Codebase::open_legacy(&old).unwrap();
+        Kind::ALL.map(|k| names_of(&c, k))
+    };
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let c = Codebase::open(&new).unwrap();
+    for (k, b) in Kind::ALL.iter().zip(&before) {
+        let after: Vec<_> = names_of(&c, *k)
+            .into_iter()
+            .filter(|(n, _, _)| !n.starts_with("lib."))
+            .collect();
+        let b: Vec<_> = b
+            .iter()
+            .filter(|(n, _, _)| !n.starts_with("lib."))
+            .cloned()
+            .collect();
+        assert_eq!(after, b, "{k:?} names and hashes survive");
+    }
+    assert_eq!(
+        c.view("geo.user").unwrap().source,
+        "(namespace geo)\n(def user (fn (x) (+ x (+ geo.do geo.handle))))"
+    );
+    assert_eq!(c.view("geo.do").unwrap().source, "(def geo.do 1)");
+    drop(c);
+    let out = alang(&[
+        "eval",
+        "--codebase",
+        new.to_str().unwrap(),
+        "(+ (geo.user 1) (fx.run))",
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "5 : Int",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -2041,10 +2131,7 @@ fn migrate_keeps_hashes_and_prints_discarding_lets_as_do() {
         &d,
         alang_store::KEYWORDS_SINCE - 1,
         let_src,
-        &format!(
-            "UPDATE names SET source = '{let_src}' WHERE kind = 'term' AND name = 'w';
-             UPDATE members SET source = '{let_src}' WHERE display_name = 'w';"
-        ),
+        &set_source("term", "w", let_src),
     );
     let before = {
         let c = Codebase::open_legacy(&old).unwrap();
@@ -2085,46 +2172,166 @@ fn an_image_in_the_y1_format_is_not_scanned() {
 #[test]
 fn migrate_refuses_a_library_source_that_uses_a_new_keyword() {
     // A library's sources are scanned too: re-installing a bundle that binds `do` would fail at
-    // import, and one that calls its own `(do x)` would re-parse as sequencing. Its user can't
-    // rename it, only upgrade or remove the library.
+    // import, and one that calls `(do x)` would re-parse as sequencing. Its user can't rename it,
+    // only upgrade or remove the library. Here `lib.geo.rnd`'s parameter is `do` (its source has
+    // no other `x`), as an older alang could have installed.
     let d = temp("y1-lib");
-    let old = geo_lib_image(&d, "lib.geo", "do");
-    // The library's `do` names its parameter `do` too (`(fn (do) (+ do 1))`; its source has no
-    // other `x`), as an older alang could have installed; `lib.geo.do` itself is a full name,
-    // which stays usable.
+    let old = geo_lib_image(&d, "lib.geo", "rnd");
     edit(
         &old,
         &format!(
-            "UPDATE names SET source = replace(source, 'x', 'do') WHERE name = 'lib.geo.do';
-             UPDATE members SET source = replace(source, 'x', 'do') WHERE display_name = 'lib.geo.do';
+            "UPDATE names SET source = replace(source, 'x', 'do') WHERE name = 'lib.geo.rnd';
+             UPDATE members SET source = replace(source, 'x', 'do') \
+               WHERE display_name = 'lib.geo.rnd';
              PRAGMA user_version = {};",
             alang_store::KEYWORDS_SINCE - 1
         ),
     );
-    let new = d.join("new.alang");
-    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
-    assert_eq!(out.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&out.stderr);
-    let ds: Vec<serde_json::Value> = err
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {err}")))
-        .collect();
-    assert_eq!(ds.len(), 1, "{err}");
-    assert_eq!(ds[0]["code"], "parse.reserved_word", "{err}");
-    let msg = ds[0]["message"].as_str().unwrap();
+    let (msg, hint) = keyword_refusal(&d, &old);
     assert!(
-        msg.ends_with("now keywords: term `lib.geo.do` (uses `do`) in library `lib.geo`"),
+        msg.ends_with("now keywords: term `lib.geo.rnd` (uses `do`) in library `lib.geo`"),
         "{msg}"
     );
     // std is installed in this image too, and none of its sources use the words.
     assert!(!msg.contains("lib.std"), "{msg}");
-    let hint = ds[0]["hint"].as_str().unwrap();
-    assert!(hint.starts_with(alang_store::OLDER_ALANG_HINT), "{hint}");
+    assert_eq!(
+        hint,
+        "upgrade or remove library `lib.geo` with the alang that wrote this image, then migrate \
+         again"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn migrate_refuses_a_library_name_that_is_a_new_keyword_in_its_bundle() {
+    // A bundle's names are relative to its mount: `lib.geo.do` is `(def do …)` there, and its
+    // `twice` calls `(do (do x))`, which can't be written back. So both are refused.
+    let d = temp("y1-lib-name");
+    let old = geo_lib_image(&d, "lib.geo", "do");
+    edit(
+        &old,
+        &format!("PRAGMA user_version = {};", alang_store::KEYWORDS_SINCE - 1),
+    );
+    let (msg, hint) = keyword_refusal(&d, &old);
     assert!(
-        hint.contains("upgrade or remove library `lib.geo` with the alang that wrote this image"),
+        msg.ends_with(
+            "now keywords: term `lib.geo.do` (uses `do`) in library `lib.geo`, \
+             term `lib.geo.twice` (uses `do`) in library `lib.geo`"
+        ),
+        "{msg}"
+    );
+    assert!(
+        hint.starts_with("upgrade or remove library `lib.geo` with the alang"),
         "{hint}"
     );
-    assert!(!new.exists(), "a refused migrate writes nothing");
-    assert_eq!(files(&d), ["old.alang"], "no temporaries are left");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_library_name_that_ends_in_a_new_keyword_migrates() {
+    // `lib.geo.sub.do` is `sub.do` in its bundle, which is written in full, so the library
+    // migrates and its `twice` still calls its own `sub.do`.
+    let d = temp("y1-lib-tail");
+    let old = geo_lib_image(&d, "lib.geo", "sub.do");
+    edit(
+        &old,
+        &format!("PRAGMA user_version = {};", alang_store::KEYWORDS_SINCE - 1),
+    );
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let out = alang(&[
+        "eval",
+        "--codebase",
+        new.to_str().unwrap(),
+        "(lib.geo.twice 1)",
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "3 : Int",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_refusal_names_every_library_and_keeps_the_user_hint() {
+    // Two libraries (the same bundle at two mounts) and a user name use the keywords: the hint
+    // says to rename the user's and to upgrade or remove both libraries.
+    let d = temp("y1-libs");
+    let dev = d.join("dev.alang");
+    let src = d.join("geo.al");
+    std::fs::write(&src, "(namespace geo)\n(def rnd (fn (x) (+ x 1)))\n").unwrap();
+    let ok = |out: Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    ok(alang(&[
+        "define",
+        "--codebase",
+        dev.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]));
+    let bundle = d.join("bundle");
+    ok(alang(&[
+        "lib",
+        "pack",
+        "--codebase",
+        dev.to_str().unwrap(),
+        "geo",
+        bundle.to_str().unwrap(),
+        "--version",
+        "1.0.0",
+    ]));
+    let old = old_image_with(&d, IMAGE_VERSION, "(def walk (fn (x) x))", "");
+    for mount in ["vendor.geo", "lib.geo"] {
+        ok(alang(&[
+            "lib",
+            "install",
+            "--codebase",
+            old.to_str().unwrap(),
+            bundle.to_str().unwrap(),
+            "--as",
+            mount,
+        ]));
+    }
+    for f in [&dev, &src] {
+        std::fs::remove_file(f).unwrap();
+    }
+    std::fs::remove_dir_all(&bundle).unwrap();
+    edit(
+        &old,
+        &[
+            set_source("term", "walk", "(def walk (fn (do) do))"),
+            set_source("term", "lib.geo.rnd", "(def lib.geo.rnd (fn (else) else))"),
+            set_source(
+                "term",
+                "vendor.geo.rnd",
+                "(def vendor.geo.rnd (fn (cond) cond))",
+            ),
+            format!("PRAGMA user_version = {};", alang_store::KEYWORDS_SINCE - 1),
+        ]
+        .concat(),
+    );
+    let (msg, hint) = keyword_refusal(&d, &old);
+    assert!(
+        msg.ends_with(
+            "now keywords: term `lib.geo.rnd` (uses `else`) in library `lib.geo`, \
+             term `vendor.geo.rnd` (uses `cond`) in library `vendor.geo`, \
+             term `walk` (uses `do`)"
+        ),
+        "{msg}"
+    );
+    assert_eq!(
+        hint,
+        format!(
+            "{}; upgrade or remove libraries `lib.geo`, `vendor.geo` with the alang that wrote \
+             this image",
+            alang_store::OLDER_ALANG_HINT
+        )
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

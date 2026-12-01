@@ -558,6 +558,8 @@ fn a_discarding_let_prints_as_do_and_reads_back() {
         ("(do (p 1) (p 2) 3)", "(do (p 1) (p 2) 3)"),
         ("(let ((_ (p 1))) 2)", "(do (p 1) 2)"),
         ("(let ((_ a)) (let ((_ b)) c))", "(do a (do b c))"),
+        ("(let ((_ a) (_ b)) c)", "(do a b c)"),
+        ("(f (let ((_ a)) b) c)", "(f (do a b) c)"),
         ("(let ((_ a) (x b)) x)", "(let ((_ a) (x b)) x)"),
         ("(cond (a 1) (else 2))", "(if a 1 2)"),
         ("(->> x f g)", "(g (f x))"),

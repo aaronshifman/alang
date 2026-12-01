@@ -105,13 +105,15 @@ impl Expr {
             ]),
             // Y1: a `let` that discards every binding is how `(do …)` parses; it prints back as
             // `do`, the one canonical text for it.
-            Expr::Let(binds, body) if binds.iter().all(|(n, _)| n == "_") => head_and(
-                sym("do"),
-                binds
-                    .iter()
-                    .map(|(_, e)| e.to_sexpr())
-                    .chain(once(body.to_sexpr())),
-            ),
+            Expr::Let(binds, body) if !binds.is_empty() && binds.iter().all(|(n, _)| n == "_") => {
+                head_and(
+                    sym("do"),
+                    binds
+                        .iter()
+                        .map(|(_, e)| e.to_sexpr())
+                        .chain(once(body.to_sexpr())),
+                )
+            }
             Expr::Let(binds, body) => Sexpr::List(vec![
                 sym("let"),
                 Sexpr::List(

@@ -11,6 +11,7 @@ pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
         src,
         pos: 0,
         depth: 0,
+        holes: 0,
     };
     let mut out = Vec::new();
     loop {
@@ -57,7 +58,7 @@ fn locate(src: &str, d: Diagnostic, forms_done: usize, stray: bool) -> Diagnosti
     d
 }
 
-const HASH_HINT: &str = "a `#` literal is #\\a (a char), #x\"00ff\" (bytes), #nan, #inf or #-inf";
+const HASH_HINT: &str = "a `#` literal is #\\a (a char), #x\"00ff\" (bytes), #f\"n = {(show n)}\" (an interpolated String), #nan, #inf or #-inf";
 
 fn is_delim(c: char) -> bool {
     c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';')
@@ -102,6 +103,8 @@ struct Reader<'a> {
     src: &'a str,
     pos: usize,
     depth: usize,
+    /// How many `#f"{…}"` holes enclose the reader: inside one, `}` ends an atom.
+    holes: usize,
 }
 
 impl Reader<'_> {
@@ -117,6 +120,11 @@ impl Reader<'_> {
 
     fn err(&self, code: &str, msg: impl Into<String>, at: usize) -> Diagnostic {
         Diagnostic::new(code, msg).at_offset(at)
+    }
+
+    /// Whether `c` ends a symbol or `#` token: a delimiter, or `}` inside an interpolation hole.
+    fn ends_atom(&self, c: char) -> bool {
+        is_delim(c) || (self.holes > 0 && c == '}')
     }
 
     fn skip_ws(&mut self) {
@@ -197,23 +205,29 @@ impl Reader<'_> {
             match self.bump() {
                 None => return Err(self.err("parse.unexpected_eof", "unterminated string", start)),
                 Some('"') => return Ok(Sexpr::Str(s)),
-                Some('\\') => match self.bump() {
-                    None => {
-                        return Err(self.err("parse.unexpected_eof", "unterminated string", start));
-                    }
-                    Some('n') => s.push('\n'),
-                    Some('t') => s.push('\t'),
-                    Some('r') => s.push('\r'),
-                    Some('"') => s.push('"'),
-                    Some('\\') => s.push('\\'),
-                    _ => {
-                        return Err(self
-                            .err("parse.bad_escape", "unknown escape sequence", at)
-                            .hint(r#"valid escapes: \n \t \r \" \\"#));
-                    }
-                },
+                Some('\\') => s.push(self.escape(at, start, "string")?),
                 Some(c) => s.push(c),
             }
+        }
+    }
+
+    /// The character after a `\` in a string at `at` (`start`: the literal's start).
+    #[inline(never)]
+    fn escape(&mut self, at: usize, start: usize, what: &str) -> Result<char, Diagnostic> {
+        match self.bump() {
+            None => Err(self.err(
+                "parse.unexpected_eof",
+                format!("unterminated {what}"),
+                start,
+            )),
+            Some('n') => Ok('\n'),
+            Some('t') => Ok('\t'),
+            Some('r') => Ok('\r'),
+            Some('"') => Ok('"'),
+            Some('\\') => Ok('\\'),
+            _ => Err(self
+                .err("parse.bad_escape", "unknown escape sequence", at)
+                .hint(r#"valid escapes: \n \t \r \" \\"#)),
         }
     }
 
@@ -230,9 +244,13 @@ impl Reader<'_> {
                 self.bump(); // 'x'
                 self.read_bytes(start)
             }
+            Some('f') if self.src[self.pos..].starts_with("f\"") => {
+                self.bump(); // 'f'
+                self.read_interpolated(start)
+            }
             Some(_) => {
                 let at = self.pos;
-                while self.peek().is_some_and(|c| !is_delim(c)) {
+                while self.peek().is_some_and(|c| !self.ends_atom(c)) {
                     self.bump();
                 }
                 match &self.src[at..self.pos] {
@@ -249,6 +267,109 @@ impl Reader<'_> {
                 }
             }
         }
+    }
+
+    /// A `parse.bad_interpolation` at the offending brace `at`.
+    #[inline(never)]
+    fn bad_interpolation(&self, msg: &str, at: usize) -> Diagnostic {
+        self.err("parse.bad_interpolation", msg, at)
+            .hint("in #f\"…\", {EXPR} inserts a String; write {{ and }} for braces")
+    }
+
+    /// The body of `#f"…"` (Y1): literal text with string escapes plus `{{` `}}`, and holes
+    /// `{EXPR}` of one expression each, read as source. Expands to `(string-append P1 (… Pn))`
+    /// over the non-empty pieces: `""` for none, the string for one literal, `(the String H)`
+    /// for one hole. Holes nest, within MAX_DEPTH.
+    fn read_interpolated(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.too_deep(start));
+        }
+        self.depth += 1;
+        self.bump(); // opening quote
+        let mut pieces: Vec<Sexpr> = Vec::new();
+        let mut lit = String::new();
+        loop {
+            let at = self.pos;
+            match self.bump() {
+                None => {
+                    return Err(self.err(
+                        "parse.unexpected_eof",
+                        "unterminated interpolated string",
+                        start,
+                    ));
+                }
+                Some('"') => break,
+                Some('\\') => lit.push(self.escape(at, start, "interpolated string")?),
+                Some('{') if self.peek() == Some('{') => {
+                    self.bump();
+                    lit.push('{');
+                }
+                Some('}') if self.peek() == Some('}') => {
+                    self.bump();
+                    lit.push('}');
+                }
+                Some('}') => {
+                    return Err(self.bad_interpolation("a lone `}`: write }} for a brace", at));
+                }
+                Some('{') => {
+                    self.skip_ws();
+                    if self.peek() == Some('}') {
+                        return Err(
+                            self.bad_interpolation("an empty hole: write {{}} for braces", at)
+                        );
+                    }
+                    if self.peek().is_none() {
+                        return Err(
+                            self.bad_interpolation("a hole holds one expression, then `}`", at)
+                        );
+                    }
+                    self.holes += 1;
+                    let e = self.read()?;
+                    self.holes -= 1;
+                    self.skip_ws();
+                    if self.peek() != Some('}') {
+                        return Err(
+                            self.bad_interpolation("a hole holds one expression, then `}`", at)
+                        );
+                    }
+                    self.bump();
+                    if !lit.is_empty() {
+                        pieces.push(Sexpr::Str(std::mem::take(&mut lit)));
+                    }
+                    pieces.push(e);
+                }
+                Some(c) => lit.push(c),
+            }
+        }
+        self.depth -= 1;
+        if !lit.is_empty() {
+            pieces.push(Sexpr::Str(lit));
+        }
+        Ok(Self::string_append(pieces))
+    }
+
+    /// The right-nested `string-append` of `pieces` (see `read_interpolated`).
+    fn string_append(mut pieces: Vec<Sexpr>) -> Sexpr {
+        let sym = |s: &str| Sexpr::Symbol(s.to_string());
+        let Some(mut acc) = pieces.pop() else {
+            return Sexpr::Str(String::new());
+        };
+        if pieces.is_empty() {
+            return match acc {
+                s @ Sexpr::Str(_) => s,
+                hole => Sexpr::List(vec![sym("the"), sym("String"), hole]),
+            };
+        }
+        while let Some(p) = pieces.pop() {
+            acc = Sexpr::List(vec![sym("string-append"), p, acc]);
+        }
+        acc
+    }
+
+    #[inline(never)]
+    fn too_deep(&self, start: usize) -> Diagnostic {
+        self.err("parse.too_deep", "expression is nested too deeply", start)
+            .hint(format!("maximum nesting depth is {MAX_DEPTH}"))
     }
 
     /// The body of `#x"…"`: hex digit pairs, either case, nothing else.
@@ -298,7 +419,7 @@ impl Reader<'_> {
         };
         // The rest of the literal, up to a delimiter: empty for one character, else a name.
         let mut word = String::from(first);
-        while let Some(n) = self.peek().filter(|n| !is_delim(*n)) {
+        while let Some(n) = self.peek().filter(|n| !self.ends_atom(*n)) {
             word.push(n);
             self.bump();
         }
@@ -323,7 +444,7 @@ impl Reader<'_> {
     }
 
     fn read_atom(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
-        while self.peek().is_some_and(|c| !is_delim(c)) {
+        while self.peek().is_some_and(|c| !self.ends_atom(c)) {
             self.bump();
         }
         let tok = &self.src[start..self.pos];

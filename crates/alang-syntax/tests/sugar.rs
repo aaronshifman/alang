@@ -385,3 +385,79 @@ fn thread_last_nested_deep_in_an_argument_errors_without_overflowing() {
     let d = expr_from(&e, &AstPath::root("e")).unwrap_err();
     assert_eq!(d.code, "parse.too_deep");
 }
+
+fn read1(src: &str) -> Result<Sexpr, Diagnostic> {
+    read_all(src).map(|mut v| v.remove(0))
+}
+
+#[test]
+fn interpolation_expands_to_string_append() {
+    let same = |a: &str, b: &str| assert_eq!(read1(a).unwrap(), read1(b).unwrap(), "{a}");
+    same("#f\"\"", "\"\"");
+    same("#f\"plain\"", "\"plain\"");
+    same("#f\"{s}\"", "(the String s)");
+    same(
+        "#f\"total: {(show n)} items\"",
+        "(string-append \"total: \" (string-append (show n) \" items\"))",
+    );
+    same("#f\"{a}{b}\"", "(string-append a b)");
+    same("#f\"{{x}} \\n {{\"", "\"{x} \\n {\"");
+    same(
+        "#f\"a{ (f \"}\" ) }b\"",
+        "(string-append \"a\" (string-append (f \"}\") \"b\"))",
+    );
+    same(
+        "#f\"<{#f\"{x}!\"}>\"",
+        "(string-append \"<\" (string-append (string-append x \"!\") \">\"))",
+    );
+    // A plain string is untouched: braces are text.
+    same("\"{x}\"", "\"{x}\"");
+}
+
+#[test]
+fn interpolation_errors() {
+    for (src, code, says, offset) in [
+        ("#f\"a{}b\"", "parse.bad_interpolation", "empty", 4),
+        ("#f\"a{ }b\"", "parse.bad_interpolation", "empty", 4),
+        ("#f\"a}b\"", "parse.bad_interpolation", "}}", 4),
+        (
+            "#f\"{a b}\"",
+            "parse.bad_interpolation",
+            "one expression",
+            3,
+        ),
+        ("#f\"{a\"", "parse.bad_interpolation", "one expression", 3),
+        ("#f\"x{", "parse.bad_interpolation", "one expression", 4),
+        (
+            "#f\"abc",
+            "parse.unexpected_eof",
+            "unterminated interpolated string",
+            0,
+        ),
+        ("#f\"\\q\"", "parse.bad_escape", "escape", 3),
+    ] {
+        let d = read1(src).unwrap_err();
+        assert_eq!(d.code, code, "{src}: {d:?}");
+        assert!(
+            d.message.contains(says) || d.hint.as_deref().unwrap_or("").contains(says),
+            "{src}: {d:?}"
+        );
+        assert_eq!(d.offset, Some(offset), "{src}");
+    }
+}
+
+#[test]
+fn a_bare_f_stays_a_bad_literal() {
+    for src in ["#f", "#foo", "#f x"] {
+        assert_eq!(read1(src).unwrap_err().code, "parse.bad_literal", "{src}");
+    }
+}
+
+#[test]
+fn nested_interpolation_is_depth_bounded() {
+    let mut s = "x".to_string();
+    for _ in 0..(MAX_DEPTH + 2) {
+        s = format!("#f\"{{{s}}}\"");
+    }
+    assert_eq!(read1(&s).unwrap_err().code, "parse.too_deep");
+}

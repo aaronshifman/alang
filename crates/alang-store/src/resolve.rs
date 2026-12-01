@@ -1493,6 +1493,38 @@ mod tests {
     }
 
     #[test]
+    fn a_name_ending_in_a_keyword_is_written_in_full() {
+        // Its short name would read back as the keyword (Y1's `do`, `_`, a literal's `true`), so
+        // the definition is printed at the root and references keep a longer suffix.
+        let s = scope(&["geo.do", "geo._", "geo.true", "geo.sub.do"], &[], &[]);
+        for (name, src) in [
+            ("geo.do", "(def geo.do 1)"),
+            ("geo._", "(def geo._ 1)"),
+            ("geo.true", "(def geo.true 1)"),
+            ("geo.sub.do", "(def geo.sub.do 1)"),
+        ] {
+            assert_eq!(
+                round_trip(&s, name, src),
+                (src.to_string(), Ok(true)),
+                "{name}"
+            );
+        }
+        let (text, back) = round_trip(
+            &s,
+            "geo.user",
+            "(def geo.user (fn (x) (+ x (+ geo.do (+ geo.true geo.sub.do)))))",
+        );
+        assert_eq!(
+            text,
+            "(namespace geo)\n(def user (fn (x) (+ x (+ geo.do (+ geo.true sub.do)))))"
+        );
+        assert_eq!(back, Ok(true));
+        let (text, back) = round_trip(&s, "fx.E", "(effect fx.E (fx.do : (-> Int)))");
+        assert_eq!(text, "(effect fx.E (fx.do : (-> Int)))");
+        assert_eq!(back, Ok(true));
+    }
+
+    #[test]
     fn two_uses_of_one_namespace_are_not_ambiguous() {
         let s = scope(&["std.list.map"], &[], &[]);
         assert_eq!(

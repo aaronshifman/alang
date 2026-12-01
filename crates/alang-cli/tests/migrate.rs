@@ -2011,7 +2011,8 @@ fn keyword_refusal(d: &Path, old: &Path) -> (String, String) {
 fn migrate_lists_every_source_that_uses_a_new_keyword() {
     // One row per place a whole symbol can be a keyword: a top-level name and its caller, a
     // parameter, a let name, a pattern variable, a handler's resume binder, a type variable (in
-    // a term's and a type's source), an operation of a top-level effect, and several in one.
+    // a term's and a type's source), an operation of a top-level effect, a law's name, and
+    // several in one.
     let d = temp("y1-keywords");
     let sql = [
         "UPDATE names SET name = 'cond', source = '(def cond (fn (x) x))' \
@@ -2040,6 +2041,11 @@ fn migrate_lists_every_source_that_uses_a_new_keyword() {
         set_source("term", "pick", "(def pick (fn (else ->>) (->> else)))"),
         set_source("data", "Boxy", "(data (Boxy do) (Boxed do))"),
         set_source("effect", "Askx", "(effect Askx (do : (-> Int)))"),
+        "UPDATE names SET name = 'cond', source = '(law cond (fn (x) (eq x x)))' \
+           WHERE kind = 'law' AND name = 'lawful';
+         UPDATE members SET display_name = 'cond', source = '(law cond (fn (x) (eq x x)))' \
+           WHERE display_name = 'lawful';\n"
+            .to_string(),
     ]
     .concat();
     let old = old_image_with(
@@ -2048,7 +2054,8 @@ fn migrate_lists_every_source_that_uses_a_new_keyword() {
         "(def lonely (fn (x) x))\n(def calls (fn (x) (lonely x)))\n(def walk (fn (x) x))\n\
          (def lets (fn (x) x))\n(def pat (fn (s) s))\n(def tv (fn (x) x))\n\
          (def pick (fn (x y) (x y)))\n(data (Boxy a) (Boxed a))\n\
-         (effect Askx (askx : (-> Int)))\n(def hnd (fn () (handle (askx) (askx (k) (k 1)))))",
+         (effect Askx (askx : (-> Int)))\n(def hnd (fn () (handle (askx) (askx (k) (k 1)))))\n\
+         (law lawful (fn (x) (eq x x)))",
         &sql,
     );
     let (msg, hint) = keyword_refusal(&d, &old);
@@ -2058,7 +2065,7 @@ fn migrate_lists_every_source_that_uses_a_new_keyword() {
              term `calls` (uses `cond`), term `cond` (uses `cond`), term `hnd` (uses `do`), \
              term `lets` (uses `else`), term `pat` (uses `->>`), \
              term `pick` (uses `else`, `->>`), term `tv` (uses `cond`), term `walk` (uses `do`), \
-             effect `Askx` (uses `do`)"
+             law `cond` (uses `cond`), effect `Askx` (uses `do`)"
         ),
         "{msg}"
     );
@@ -2176,6 +2183,7 @@ fn migrate_refuses_a_library_source_that_uses_a_new_keyword() {
     // only upgrade or remove the library. Here `lib.geo.rnd`'s parameter is `do` (its source has
     // no other `x`), as an older alang could have installed.
     let d = temp("y1-lib");
+    // N7a's `geo_lib_image`, used here for a library fixture.
     let old = geo_lib_image(&d, "lib.geo", "rnd");
     edit(
         &old,
@@ -2207,22 +2215,32 @@ fn migrate_refuses_a_library_name_that_is_a_new_keyword_in_its_bundle() {
     // A bundle's names are relative to its mount: `lib.geo.do` is `(def do …)` there, and its
     // `twice` calls `(do (do x))`, which can't be written back. So both are refused.
     let d = temp("y1-lib-name");
+    // N7a's `geo_lib_image`, used here for a library fixture.
     let old = geo_lib_image(&d, "lib.geo", "do");
+    // A user name calling it is listed too: upgrading or removing the library breaks it.
     edit(
         &old,
-        &format!("PRAGMA user_version = {};", alang_store::KEYWORDS_SINCE - 1),
+        &format!(
+            "{}PRAGMA user_version = {};",
+            set_source("term", "side", "(def side (lib.geo.do 1))"),
+            alang_store::KEYWORDS_SINCE - 1
+        ),
     );
     let (msg, hint) = keyword_refusal(&d, &old);
     assert!(
         msg.ends_with(
             "now keywords: term `lib.geo.do` (uses `do`) in library `lib.geo`, \
-             term `lib.geo.twice` (uses `do`) in library `lib.geo`"
+             term `lib.geo.twice` (uses `do`) in library `lib.geo`, \
+             term `side` (uses `lib.geo.do`)"
         ),
         "{msg}"
     );
-    assert!(
-        hint.starts_with("upgrade or remove library `lib.geo` with the alang"),
-        "{hint}"
+    assert_eq!(
+        hint,
+        format!(
+            "upgrade or remove library `lib.geo` with the alang that wrote this image; {}",
+            alang_store::OLDER_ALANG_HINT
+        )
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -2232,6 +2250,7 @@ fn a_library_name_that_ends_in_a_new_keyword_migrates() {
     // `lib.geo.sub.do` is `sub.do` in its bundle, which is written in full, so the library
     // migrates and its `twice` still calls its own `sub.do`.
     let d = temp("y1-lib-tail");
+    // N7a's `geo_lib_image`, used here for a library fixture.
     let old = geo_lib_image(&d, "lib.geo", "sub.do");
     edit(
         &old,
@@ -2257,7 +2276,8 @@ fn a_library_name_that_ends_in_a_new_keyword_migrates() {
 #[test]
 fn a_refusal_names_every_library_and_keeps_the_user_hint() {
     // Two libraries (the same bundle at two mounts) and a user name use the keywords: the hint
-    // says to rename the user's and to upgrade or remove both libraries.
+    // says to upgrade or remove both libraries and to rename the user's, and ends with "then
+    // migrate again".
     let d = temp("y1-libs");
     let dev = d.join("dev.alang");
     let src = d.join("geo.al");
@@ -2328,10 +2348,139 @@ fn a_refusal_names_every_library_and_keeps_the_user_hint() {
     assert_eq!(
         hint,
         format!(
-            "{}; upgrade or remove libraries `lib.geo`, `vendor.geo` with the alang that wrote \
-             this image",
+            "upgrade or remove libraries `lib.geo`, `vendor.geo` with the alang that wrote this \
+             image; {}",
             alang_store::OLDER_ALANG_HINT
         )
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_name_ending_in_a_new_keyword_that_uses_internals_is_refused() {
+    // `geo.do` is printed at the root, which can't use `geo.internal.helper`: the import would
+    // fail late with `resolve.private`, so migrate refuses it up front.
+    let d = temp("y1-internal");
+    // Defined under its namespace (a root batch can't use `geo.internal.helper`), then renamed.
+    let old = old_image_with(&d, IMAGE_VERSION, "", "");
+    let src = d.join("geo.al");
+    std::fs::write(
+        &src,
+        "(namespace geo)\n(def internal.helper (fn (x) (+ x 1)))\n\
+         (def dx (fn (x) (internal.helper x)))\n",
+    )
+    .unwrap();
+    let out = alang(&[
+        "define",
+        "--codebase",
+        old.to_str().unwrap(),
+        src.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_file(&src).unwrap();
+    edit(
+        &old,
+        &format!(
+            "UPDATE names SET name = 'geo.do', source = replace(source, 'geo.dx', 'geo.do') \
+               WHERE kind = 'term' AND name = 'geo.dx';
+             UPDATE members SET display_name = 'geo.do', \
+               source = replace(source, 'geo.dx', 'geo.do') WHERE display_name = 'geo.dx';
+             PRAGMA user_version = {};",
+            alang_store::KEYWORDS_SINCE - 1
+        ),
+    );
+    let (msg, hint) = keyword_refusal(&d, &old);
+    assert!(
+        msg.ends_with("now keywords: term `geo.do` (ends in `do` and uses internal names)"),
+        "{msg}"
+    );
+    assert_eq!(hint, alang_store::OLDER_ALANG_HINT);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_library_name_ending_in_a_new_keyword_that_uses_internals_is_refused() {
+    // In its bundle `lib.geo.sub.do` is `sub.do`, printed at the bundle's root, which can't use
+    // `sub.internal.helper`: re-packing it would fail with `lib.unprintable`.
+    let d = temp("y1-lib-internal");
+    let dev = d.join("dev.alang");
+    let ok = |out: Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    for (file, text) in [
+        (
+            "sub.al",
+            "(namespace geo.sub)\n(def internal.helper (fn (x) (+ x 1)))\n\
+             (def dx (fn (x) (internal.helper x)))\n",
+        ),
+        (
+            "geo.al",
+            "(namespace geo)\n(def twice (fn (x) (sub.dx (sub.dx x))))\n",
+        ),
+    ] {
+        let src = d.join(file);
+        std::fs::write(&src, text).unwrap();
+        ok(alang(&[
+            "define",
+            "--codebase",
+            dev.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ]));
+        std::fs::remove_file(&src).unwrap();
+    }
+    let bundle = d.join("bundle");
+    ok(alang(&[
+        "lib",
+        "pack",
+        "--codebase",
+        dev.to_str().unwrap(),
+        "geo",
+        bundle.to_str().unwrap(),
+        "--version",
+        "1.0.0",
+    ]));
+    let old = old_image_with(&d, IMAGE_VERSION, "", "");
+    ok(alang(&[
+        "lib",
+        "install",
+        "--codebase",
+        old.to_str().unwrap(),
+        bundle.to_str().unwrap(),
+    ]));
+    std::fs::remove_file(&dev).unwrap();
+    std::fs::remove_dir_all(&bundle).unwrap();
+    edit(
+        &old,
+        &format!(
+            "UPDATE names SET name = 'lib.geo.sub.do' \
+               WHERE kind = 'term' AND name = 'lib.geo.sub.dx';
+             UPDATE names SET source = replace(source, 'sub.dx', 'sub.do') \
+               WHERE name LIKE 'lib.geo.%';
+             UPDATE members SET display_name = replace(display_name, 'sub.dx', 'sub.do'), \
+               source = replace(source, 'sub.dx', 'sub.do') WHERE display_name LIKE 'lib.geo.%';
+             PRAGMA user_version = {};",
+            alang_store::KEYWORDS_SINCE - 1
+        ),
+    );
+    let (msg, hint) = keyword_refusal(&d, &old);
+    assert!(
+        msg.ends_with(
+            "now keywords: term `lib.geo.sub.do` (ends in `do` and uses internal names) \
+             in library `lib.geo`"
+        ),
+        "{msg}"
+    );
+    assert!(
+        hint.starts_with("upgrade or remove library `lib.geo`"),
+        "{hint}"
     );
     let _ = std::fs::remove_dir_all(&d);
 }

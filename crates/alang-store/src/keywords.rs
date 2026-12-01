@@ -14,14 +14,25 @@
 //! re-parse as sequencing. So, unlike a late built-in name, a library's use can't be kept. A
 //! bundle's names are relative to its mount, so there a name that is the keyword relative to the
 //! library's mount (`lib.geo.do` in `lib.geo`, which its bundle defines as `do`) is a use too.
+//! A user source that calls such a library name is listed as well: upgrading or removing the
+//! library breaks it.
+//!
+//! A name printed in full at the root for a keyword (`geo.do`, or an effect with the operation
+//! `fx.do`) can't use its namespace's `internal` names there, so an older image holding one that
+//! does is refused too ("ends in `do` and uses internal names"). A known gap: in a current image,
+//! exporting such a name and importing the tree still fails late (`resolve.private`), as V7's
+//! `geo.handle` already does.
 
-use alang_syntax::{Diagnostic, Sexpr, read_all};
+use std::collections::BTreeSet;
+
+use alang_syntax::{Diagnostic, Sexpr, last_segment, namespace_of, read_all, segments};
 use rusqlite::Connection;
 
 use crate::db::{
     DbResult, KEYWORDS_SINCE, Kind, OLDER_ALANG_HINT, name_source, names, user_version,
 };
 use crate::libs::{all_libs, relative, under};
+use crate::resolve::visible;
 
 /// The keywords Y1 added.
 pub(crate) const LATE_KEYWORDS: &[&str] = &["do", "cond", "else", "->>"];
@@ -72,42 +83,129 @@ impl Use {
     }
 }
 
-/// Every current name, libraries' included, whose stored source uses a late keyword; none for an
-/// image in the Y1 format or later.
+/// Every symbol in `forms`.
+fn symbols(forms: &[Sexpr]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut work: Vec<&Sexpr> = forms.iter().collect();
+    while let Some(s) = work.pop() {
+        match s {
+            Sexpr::Symbol(n) => out.push(n.as_str()),
+            Sexpr::List(xs) | Sexpr::Bracket(xs) => work.extend(xs),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The late keyword a namespaced `name` ends in (`geo.do`), if any.
+fn keyword_tail(name: &str) -> Option<&'static str> {
+    if segments(name).len() < 2 {
+        return None;
+    }
+    let last = last_segment(name);
+    LATE_KEYWORDS.iter().find(|k| **k == last).copied()
+}
+
+/// Every current name, libraries' included, whose stored source uses a late keyword, or that is
+/// printed at the root for one while using its namespace's `internal` names; none for an image
+/// in the Y1 format or later.
 fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
     if user_version(conn)? >= KEYWORDS_SINCE {
         return Ok(Vec::new());
     }
     let mounts: Vec<String> = all_libs(conn)?.into_iter().map(|l| l.mount).collect();
-    let mut out = Vec::new();
+    let mut sources = Vec::new();
     for kind in Kind::ALL {
         for (name, _) in names(conn, kind)? {
-            let Some(src) = name_source(conn, kind, &name)? else {
-                continue;
-            };
-            // A source this reader can't read fails the import with its own error.
-            let Ok(forms) = read_all(&src) else { continue };
-            // The mounts whose bundles hold this name (a nested library's parents' too).
-            let within: Vec<&str> = mounts
-                .iter()
-                .map(String::as_str)
-                .filter(|m| under(m, &name))
-                .collect();
-            let words = late_words(&forms, &within);
-            if words.is_empty() {
-                continue;
+            if let Some(src) = name_source(conn, kind, &name)? {
+                sources.push((kind, name, src));
             }
-            let listed: Vec<String> = words.iter().map(|w| format!("`{w}`")).collect();
-            // As `refuse_late_builtins` names them.
-            let what = match kind {
-                Kind::Data => "type",
-                k => k.as_str(),
-            };
-            out.push(Use {
-                what: format!("{what} `{name}` (uses {})", listed.join(", ")),
-                library: within.first().map(|m| m.to_string()),
-            });
         }
+    }
+    // The library names that their bundles write as a bare keyword (`lib.geo.do` in `lib.geo`).
+    // Their users outside the library are listed too: removing the library breaks them.
+    let bare: BTreeSet<&str> = sources
+        .iter()
+        .map(|(_, n, _)| n.as_str())
+        .filter(|n| {
+            mounts
+                .iter()
+                .filter_map(|m| relative(m, n))
+                .any(|r| LATE_KEYWORDS.contains(&r))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (kind, name, src) in &sources {
+        // A source this reader can't read fails the import with its own error.
+        let Ok(forms) = read_all(src) else { continue };
+        // The mounts whose bundles hold this name (a nested library's parents' too). `all_libs`
+        // orders them by mount, so an outer mount comes before the ones nested in it: `first`
+        // is the library the user installed, `last` the bundle that writes this name.
+        let within: Vec<&str> = mounts
+            .iter()
+            .map(String::as_str)
+            .filter(|m| under(m, name))
+            .collect();
+        let syms = symbols(&forms);
+        let mut uses: Vec<String> = late_words(&forms, &within)
+            .iter()
+            .map(|w| format!("`{w}`"))
+            .collect();
+        if within.is_empty() {
+            let mut called: Vec<&str> = syms.iter().copied().filter(|s| bare.contains(s)).collect();
+            called.sort_unstable();
+            called.dedup();
+            uses.extend(called.iter().map(|c| format!("`{c}`")));
+        }
+        let mut parts = Vec::new();
+        if !uses.is_empty() {
+            parts.push(format!("uses {}", uses.join(", ")));
+        }
+        // A name its bundle (or the image's export) writes as `geo.do` is printed at the root,
+        // whose code can't use `geo.internal.…`: the import would fail with `resolve.private`.
+        let home = within.last().copied();
+        let written = |s: &'_ str| -> Option<String> {
+            match home {
+                Some(m) => relative(m, s).map(str::to_string),
+                None => Some(s.to_string()),
+            }
+        };
+        let tail = written(name).and_then(|w| keyword_tail(&w));
+        // An effect is printed at the root too when one of its operations (in its namespace)
+        // ends in a keyword: `fx.do` of `fx.E`.
+        let op = (*kind == Kind::Effect)
+            .then(|| {
+                syms.iter().copied().find(|s| {
+                    namespace_of(s) == namespace_of(name)
+                        && written(s).is_some_and(|w| keyword_tail(&w).is_some())
+                })
+            })
+            .flatten();
+        let internal = || {
+            syms.iter()
+                .any(|s| written(s).is_some_and(|w| !visible(&w, "")))
+        };
+        match (tail, op) {
+            (Some(k), _) if internal() => {
+                parts.push(format!("ends in `{k}` and uses internal names"))
+            }
+            (None, Some(o)) if internal() => {
+                parts.push(format!("has the operation `{o}` and uses internal names"))
+            }
+            _ => {}
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        // As `refuse_late_builtins` names them.
+        let what = match kind {
+            Kind::Data => "type",
+            k => k.as_str(),
+        };
+        out.push(Use {
+            what: format!("{what} `{name}` ({})", parts.join("; ")),
+            library: within.first().map(|m| m.to_string()),
+        });
     }
     Ok(out)
 }
@@ -137,7 +235,7 @@ pub(crate) fn refuse_late_keywords(conn: &Connection) -> DbResult<()> {
             list.join(", ")
         );
         if user {
-            format!("{OLDER_ALANG_HINT}; {upgrade}")
+            format!("{upgrade}; {OLDER_ALANG_HINT}")
         } else {
             format!("{upgrade}, then migrate again")
         }

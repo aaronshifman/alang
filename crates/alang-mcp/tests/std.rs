@@ -1194,6 +1194,10 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.send-pieces-says-whole",
         "http.internal.send-pieces",
     ),
+    (
+        "http.internal.send-pieces-says-whole",
+        "http.internal.send-body",
+    ),
     ("http.internal.closing-lingers", "http.internal.serve-conn"),
     (
         "http.internal.closing-lingers",

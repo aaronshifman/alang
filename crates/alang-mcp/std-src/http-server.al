@@ -2519,13 +2519,17 @@
       (eq (Pair r (Pair (ref-get calls) (ref-get handled))) (Pair (Pair (string->bytes (string-append h1 "1\r\na\r\n")) (Nil)) (Pair 2 1))))))))
 
 ; internal.send-pieces says whether the body went out whole, raw as chunked: true after the last
-; piece, false after a fault (logged as an abort) or a failed write.
+; piece, false after a fault (logged as an abort) or a failed write. internal.send-body gives false
+; after a raw body all the same (it ends only at the close), and a chunked body's wholeness.
 (law internal.send-pieces-says-whole (fn () (let ((send (fn (chunked room f) (let ((out (ref #x"")) (lines (ref (Nil))))
                                                     (let ((r (internal.send-pieces (internal.mem-io 0 room false false false (Nil) out lines) internal.no-request chunked f)))
                                                       (Pair r (Pair (ref-get out) (ref-get lines)))))))
                                                 (ok (fn () (internal.pieces (Cons #x"61" (Nil)))))
                                                 (bad (fn () (let ((n (ref 0))) (fn () (if (eq (ref-get n) 0) (let ((u (ref-set! 1 n))) (Some #x"61")) (panic "mid"))))))
                                                 (big 4611686018427387903)
+                                                (body (fn (s) (let ((out (ref #x"")) (lines (ref (Nil))))
+                                                  (let ((r (internal.send-body (internal.mem-io 0 4611686018427387903 false false false (Nil) out lines) internal.no-request s)))
+                                                    (Pair r (ref-get out))))))
                                                 (abort (Cons "abort GET /: eval.panic: mid" (Nil))))
   (all (fn (x) x)
     (Cons (eq (send false big (ok unit)) (Pair true (Pair #x"61" (Nil))))
@@ -2533,7 +2537,9 @@
     (Cons (eq (send false big (bad unit)) (Pair false (Pair #x"61" abort)))
     (Cons (eq (send true big (bad unit)) (Pair false (Pair (string->bytes "1\r\na\r\n") abort)))
     (Cons (eq (send false 0 (ok unit)) (Pair false (Pair #x"" (Nil))))
-    (Nil))))))))))
+    (Cons (eq (body (internal.SendRaw (ok unit))) (Pair false #x"61"))
+    (Cons (eq (body (internal.SendChunked (ok unit))) (Pair true (string->bytes "1\r\na\r\n0\r\n\r\n")))
+    (Nil))))))))))))
 
 ; A connection that closes once a request has begun lingers (io's linger, a lingering close) as
 ; it ends: after a refusal (a 400, a 413 whose body was never read), a response with Connection:

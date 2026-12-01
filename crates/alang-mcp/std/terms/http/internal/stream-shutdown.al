@@ -1,2 +1,2 @@
 (namespace http.internal)
-(def stream-shutdown : (-> Stream (! [io exn] (Result Unit NetError))) (fn (s) (match s ((NetPlain c) (tcp-shutdown c)) ((NetTls _) (Ok unit)))))
+(def stream-shutdown : (-> Stream (! [io exn] Bool)) (fn (s) (match s ((NetPlain c) (match (tcp-shutdown c) ((Ok _) true) ((Err _) false))) ((NetTls _) false))))

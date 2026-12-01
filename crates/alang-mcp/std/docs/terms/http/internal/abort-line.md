@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @5ad7abf4bceace3f28f31f273fa7ee469c6653795e1e3b73b3cc59cb311ed4d8.0
+(internal.abort-line method path code message) is "abort METHOD PATH: CODE: MESSAGE", the line the server logs for a fault in a Chunks producer once the response's head (a 200, say) has gone out: the response is aborted, not answered with a 500, so the line does not start with one. It escapes path and message as internal.fault-line does (internal.escape-controls): "abort GET /a: eval.panic: mid".

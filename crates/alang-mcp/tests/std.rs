@@ -160,6 +160,12 @@ const DIVERGENT: &[(&str, &str)] = &[
          listener",
     ),
     (
+        "http.server-stop",
+        "reads the server's ConnState from its Mutex (with-mutex), and the checker gives such a \
+         read div (a function read from shared storage could recurse through it). It loops \
+         nowhere; it waits at most grace for server-run, then for the cancelled tasks to end",
+    ),
+    (
         "http.post",
         "request's read loop: it ends when the response is complete or the peer closes, \
          which rests on the peer",
@@ -525,14 +531,6 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: after EOF (the Eof arm feeds the empty chunk) parse-request never gives \
          ReqNeedMore (EOF ends the request: ReqEof, ReqBad or ReqDone), so request-loop never \
          reads the busy flag again",
-    ),
-    (
-        "http.internal.send-pieces",
-        "lib.std.http.internal.send-pieces/body/fn-body/arm[0]/rhs/arm[1]/rhs/else",
-        "- false\n+ true",
-        "equivalent: the raw (HTTP/1.0, close-delimited) arm's result only decides whether the \
-         connection stays open, and internal.plan has planned every raw body closing (its keep \
-         is false), so write-plan gives false either way",
     ),
     (
         "int.abs",
@@ -1170,6 +1168,10 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.request-loop",
     ),
     (
+        "http.internal.a-stop-during-the-handler-closes-after-it",
+        "http.internal.answer",
+    ),
+    (
         "http.internal.chunked-responses-parse-back",
         "http.internal.send-pieces",
     ),
@@ -1186,6 +1188,10 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("http.internal.stream-examples", "http.internal.write-plan"),
     (
         "http.internal.a-failed-write-stops-the-stream",
+        "http.internal.send-pieces",
+    ),
+    (
+        "http.internal.send-pieces-says-whole",
         "http.internal.send-pieces",
     ),
     ("http.internal.closing-lingers", "http.internal.serve-conn"),
@@ -2097,8 +2103,13 @@ fn std_opaque_types_are_opaque() {
             "{t}"
         );
     }
-    // std.heap's tree and order are opaque with no via options: no property takes one.
-    for t in ["lib.std.heap.HeapTree", "lib.std.heap.HeapOrder"] {
+    // std.heap's tree and order, and std.http's Server, are opaque with no via options: no
+    // property takes one.
+    for t in [
+        "lib.std.heap.HeapTree",
+        "lib.std.heap.HeapOrder",
+        "lib.std.http.Server",
+    ] {
         let d = env.data(t).unwrap_or_else(|| panic!("no {t}"));
         assert!(d.opaque, "{t}");
         assert_eq!(ViaRole::Generate.function_for(d, t), None, "{t}");
@@ -2971,6 +2982,7 @@ const ORDER: &[(&str, &str, &str)] = &[
         "max-head max-body request-timeout idle-timeout max-connections",
     ),
     ("http.http-serve", "subject-last", "opts app l"),
+    ("http.server-stop", "subject-last", "grace srv"),
     ("http.response-parser", "no subject", "method mx"),
     ("http.url-resolve", "already compliant", "base ref"),
     ("int.min", "exempt", "a b"),
@@ -3316,7 +3328,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // files' root check (internal.rel-under and its 3 spec properties); then 21 for streaming,
         // the lingering close and the accept backoff (10 terms: send-pieces, hex-size,
         // stream-shutdown, drain, linger-ms, linger-bytes, backoff, client-reads, one-request and
-        // streamer; 5 spec properties: hex-size's 3 and backoff's 2; and 6 laws).
+        // streamer; 5 spec properties: hex-size's 3 and backoff's 2; and 6 laws); then 6 for
+        // server-stop (server-stop, abort-line, its 2 spec properties, and the laws
+        // send-pieces-says-whole and a-stop-during-the-handler-closes-after-it).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3325,7 +3339,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1940, 0, 1, 0),
+            (1, 1946, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

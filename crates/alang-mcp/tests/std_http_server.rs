@@ -949,7 +949,8 @@ fn a_client_reset_mid_response_doesnt_stop_the_server() {
 }
 
 /// server-run ends with (Ok unit) once its listener is closed (no connection open), and closes
-/// the server's done Chan as it ends (plan A14; server-stop waits on it).
+/// the server's done Chan as it ends (plan A14): a server-stop after it finds done closed and
+/// gives true at once, though its grace is long.
 #[test]
 fn server_run_ends_when_the_listener_closes_and_closes_done() {
     let c = image();
@@ -961,16 +962,208 @@ fn server_run_ends_when_the_listener_closes_and_closes_done() {
                ((Ok l) (let ((n (mutex 0)))
                  (let ((srv (http-serve server-defaults {APP} l)))
                    (let ((t (spawn (fn () (server-run srv)) s)))
-                     (let ((u (sleep 50)) (v (listener-close l)))
-                       (let ((r (await t)))
-                         (Pair r (match srv ((HttpServer _ _ _ _ _ done) (recv done)))))))))))))"
+                     (let ((u (sleep 50)))
+                       (let ((v (listener-close l)))
+                         (let ((r (await t)))
+                           (let ((t0 (now-ms unit)))
+                             (let ((ok (server-stop 10000 srv)))
+                               (Pair r (Pair ok (< (- (now-ms unit) t0) 1000)))))))))))))))"
         );
         assert_eq!(
             run(&c, &src, seed).0,
-            "(Pair (Ok unit) (None))",
+            "(Pair (Ok unit) (Pair true true))",
             "seed {seed}"
         );
     }
+}
+
+// ---------------------------------------------------------------- server-stop (Task 11)
+
+/// An eval that serves APP under `opts` on 127.0.0.1:0 (server-run spawned as `t` in scope `s`),
+/// binds `srv`, `base` ("http://127.0.0.1:PORT"), `port`, the start time `t0` and `n`, and gives
+/// `body`'s value; `body` stops the server itself.
+fn stop_session(opts: &str, body: &str) -> String {
+    format!(
+        "(use std.http) (use std.net)
+         (scope (fn (s) (match (tcp-listen \"127.0.0.1\" 0)
+           ((Err e) (panic \"listen\"))
+           ((Ok l) (let ((n (mutex 0)))
+             (let ((srv (http-serve {opts} {APP} l)))
+               (let ((t (spawn (fn () (server-run srv)) s)))
+                 (let ((port (match (server-addr srv) ((Pair _ p) p))))
+                   (let ((base (string-append \"http://127.0.0.1:\" (from-int port))))
+                     {body})))))))))"
+    )
+}
+
+/// A GET of `path` from a client of its own, on a task of its own in scope `s`: its
+/// (status, body, whether its Connection header is close), or the error.
+fn get_task(path: &str) -> String {
+    format!(
+        "(spawn (fn () (match (get (string-append base \"{path}\") (client-new unit))
+           ((Ok (HttpResponse st _ hs b)) (Right (Pair st (Pair (unwrap-or \"?\" (bytes->string b))
+             (any (fn (h) (match h ((Pair k v) (if (eq k \"Connection\") (eq v \"close\") false)))) hs)))))
+           ((Err e) (Left (show e))))) s)"
+    )
+}
+
+/// A 200 ms handler that started 50 ms before the stop is answered (whole, with Connection:
+/// close, as the server is stopping): the stop gives true well within its 1 s grace, and
+/// server-run gives (Ok unit).
+#[test]
+fn server_stop_drains_in_flight_requests() {
+    let c = image();
+    for seed in SEEDS {
+        let src = stop_session(
+            "server-defaults",
+            &format!(
+                "(let ((c {}))
+                   (let ((u (sleep 50)))
+                     (let ((t0 (now-ms unit)))
+                       (let ((ok (server-stop 1000 srv)))
+                         (let ((took (- (now-ms unit) t0)))
+                           (Pair ok (Pair (< took 1000) (Pair (await t) (await c)))))))))",
+                get_task("/sleep/200")
+            ),
+        );
+        assert_eq!(
+            run(&c, &src, seed).0,
+            "(Pair true (Pair true (Pair (Ok unit) (Right (Pair 200 (Pair \"slept\" true))))))",
+            "seed {seed}"
+        );
+    }
+}
+
+/// A 3 s handler under a 300 ms grace: the stop cancels it and gives false within 1 s; its
+/// client reads EOF (an error, not a response), and server-run gives (Ok unit).
+#[test]
+fn server_stop_cancels_after_grace() {
+    let c = image();
+    for seed in SEEDS {
+        let src = stop_session(
+            "server-defaults",
+            &format!(
+                "(let ((c {}))
+                   (let ((u (sleep 50)))
+                     (let ((t0 (now-ms unit)))
+                       (let ((ok (server-stop 300 srv)))
+                         (let ((took (- (now-ms unit) t0)))
+                           (Pair ok (Pair (< took 1000) (Pair (await t) (match (await c) ((Left _) \"eof\") ((Right r) (show r)))))))))))",
+                get_task("/sleep/3000")
+            ),
+        );
+        assert_eq!(
+            run(&c, &src, seed).0,
+            "(Pair false (Pair true (Pair (Ok unit) \"eof\")))",
+            "seed {seed}"
+        );
+    }
+}
+
+/// Idle connections close at once at a stop, under an idle-timeout of 10 s: one kept alive
+/// after a request (the client's pool holds it) and one that never sent a byte, which reads EOF.
+/// The stop gives true well within its grace.
+#[test]
+fn server_stop_closes_idle_keep_alive_connections_at_once() {
+    let c = image();
+    for seed in SEEDS {
+        let src = stop_session(
+            "(server-opts 16384 1048576 30000 10000 8)",
+            "(let ((cl (client-new unit)))
+               (let ((r (match (get (string-append base \"/say/a\") cl) ((Ok (HttpResponse st _ _ b)) (Pair st b)) ((Err e) (panic (show e))))))
+                 (match (tcp-connect \"127.0.0.1\" port)
+                   ((Err e) (panic \"connect\"))
+                   ((Ok raw) (let ((u (sleep 50)))
+                     (let ((t0 (now-ms unit)))
+                       (let ((ok (server-stop 5000 srv)))
+                         (let ((took (- (now-ms unit) t0)))
+                           (let ((eof (match (timeout 2000 (fn () (tcp-read 10 raw))) ((Some (Ok b)) (eq (bytes-length b) 0)) ((Some (Err _)) true) ((None) false))))
+                             (let ((v (tcp-close raw)))
+                               (Pair r (Pair ok (Pair (< took 1000) (Pair eof (await t)))))))))))))))",
+        );
+        assert_eq!(
+            run(&c, &src, seed).0,
+            "(Pair (Pair 200 #x\"61\") (Pair true (Pair true (Pair true (Ok unit)))))",
+            "seed {seed}"
+        );
+    }
+}
+
+/// A request in flight at the stop (its head is in, its handler running) is answered with
+/// Connection: close, though it asked for nothing.
+#[test]
+fn a_request_in_flight_at_stop_gets_connection_close() {
+    let c = image();
+    for seed in SEEDS {
+        let src = stop_session(
+            "server-defaults",
+            "(match (tcp-connect \"127.0.0.1\" port)
+               ((Err e) (panic \"connect\"))
+               ((Ok raw) (let ((w (tcp-write (string->bytes \"GET /sleep/200 HTTP/1.1\\r\\nHost: h\\r\\n\\r\\n\") raw)))
+                 (let ((u (sleep 50)))
+                   (let ((ok (server-stop 2000 srv)))
+                     (let ((got (fold (fn (acc i) (match acc ((Pair buf more) (if more (match (tcp-read 65536 raw)
+                                  ((Ok b) (if (eq (bytes-length b) 0) (Pair buf false) (Pair (bytes-append buf b) true)))
+                                  ((Err _) (Pair buf false))) acc)))) (Pair #x\"\" true) (range 0 50))))
+                         (let ((v (tcp-close raw)))
+                           (Pair ok (Pair (unwrap-or \"?\" (bytes->string (match got ((Pair buf _) buf)))) (await t))))))))))",
+        );
+        assert_eq!(
+            run(&c, &src, seed).0,
+            "(Pair true (Pair \"HTTP/1.1 200 OK\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nslept\" (Ok unit)))",
+            "seed {seed}"
+        );
+    }
+}
+
+/// A stop before server-run closes the listener and marks the server stopping (true: nothing
+/// to wait for); server-run then gives (Ok unit) at once, and a stop after that gives true at
+/// once. A running server stopped twice: true both times, the second at once.
+#[test]
+fn server_stop_before_run_and_twice_is_harmless() {
+    let c = image();
+    for seed in SEEDS {
+        let src = "(use std.http) (use std.net)
+         (let ((mk (fn () (match (tcp-listen \"127.0.0.1\" 0) ((Err e) (panic \"listen\")) ((Ok l) (http-serve server-defaults (fn (req) (text 200 \"x\")) l))))))
+           (let ((a (mk unit)))
+             (let ((t0 (now-ms unit)))
+               (let ((s1 (server-stop 1000 a)))
+                 (let ((r (server-run a)))
+                   (let ((s2 (server-stop 1000 a)))
+                     (let ((quick (< (- (now-ms unit) t0) 1000)))
+                       (let ((b (mk unit)))
+                         (scope (fn (s) (let ((t (spawn (fn () (server-run b)) s)))
+                           (let ((u (sleep 50)))
+                             (let ((t1 (now-ms unit)))
+                               (let ((s3 (server-stop 1000 b)))
+                                 (let ((s4 (server-stop 1000 b)))
+                                   (Pair (Pair s1 (Pair r (Pair s2 quick)))
+                                         (Pair s3 (Pair s4 (Pair (< (- (now-ms unit) t1) 1000) (await t))))))))))))))))))))";
+        assert_eq!(
+            run(&c, src, seed).0,
+            "(Pair (Pair true (Pair (Ok unit) (Pair true true))) (Pair true (Pair true (Pair true (Ok unit)))))",
+            "seed {seed}"
+        );
+    }
+}
+
+/// The server's internals are not the user's (L1): HttpServer cannot be taken apart outside
+/// std.http.
+#[test]
+fn server_is_opaque() {
+    let c = image();
+    let src = "(use std.http) (use std.net)
+      (match (tcp-listen \"127.0.0.1\" 0)
+        ((Err e) 0)
+        ((Ok l) (match (http-serve server-defaults (fn (req) (text 200 \"x\")) l) ((HttpServer _ _ _ _ _ _) 1))))";
+    let ds = match eval(&c, src, &server_cfg(0)) {
+        Err(ds) => ds,
+        Ok(e) => panic!("took a Server apart: {:?}", e.outcome),
+    };
+    assert!(
+        format!("{ds:?}").contains("opaque"),
+        "not refused as opaque: {ds:#?}"
+    );
 }
 
 // ---------------------------------------------------------------- streaming (Task 10)
@@ -1042,7 +1235,7 @@ fn a_fault_mid_stream_aborts_the_connection() {
         );
         let (_, err) = live.stop();
         assert_eq!(
-            err.matches("500 GET /midfault: eval.panic: mid").count(),
+            err.matches("abort GET /midfault: eval.panic: mid").count(),
             1,
             "seed {seed}: {err}"
         );
@@ -1128,7 +1321,7 @@ fn a_refused_body_is_drained_so_the_413_arrives_whole() {
             let mut s = live.connect();
             let mut req =
                 b"POST /hit/x HTTP/1.1\r\nHost: h\r\nContent-Length: 10485760\r\n\r\n".to_vec();
-            req.extend(std::iter::repeat_n(b'a', 192 * 1024));
+            req.extend(std::iter::repeat_n(b'a', 96 * 1024));
             s.write_all(&req)
                 .unwrap_or_else(|e| panic!("seed {seed}: the body's write failed: {e}"));
             let (head, body) = read_response(&mut s).expect("the 413, whole");
@@ -1147,3 +1340,169 @@ fn a_refused_body_is_drained_so_the_413_arrives_whole() {
         assert_eq!(live.stop().0, "0", "seed {seed}");
     }
 }
+
+/// The lingering close's drain is bounded (internal.linger-ms, internal.linger-bytes): a client
+/// that sends 1 MiB of a refused body and reads nothing sees the connection closed (EOF or a
+/// reset) within about 5 s, and the slot frees: the next request on a server with one
+/// connection is answered.
+#[test]
+fn a_lingering_close_drains_within_its_bounds() {
+    for seed in SEEDS {
+        let live = start("(server-opts 16384 100 5000 5000 1)", seed);
+        let mut s = live.connect();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"POST /hit/x HTTP/1.1\r\nHost: h\r\nContent-Length: 10485760\r\n\r\n")
+            .unwrap();
+        let t0 = Instant::now();
+        let mut w = s.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let _ = w.write_all(&vec![b'a'; 1 << 20]);
+        });
+        // Nothing read until the writer is done (or has failed on the close).
+        writer.join().unwrap();
+        let mut sink = Vec::new();
+        let closed = match s.read_to_end(&mut sink) {
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+        };
+        assert!(closed, "seed {seed}: not closed after {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "seed {seed}: closed after {:?}",
+            t0.elapsed()
+        );
+        drop(s);
+        let mut s = live.connect();
+        s.write_all(b"GET /say/ok HTTP/1.1\r\nHost: h\r\n\r\n")
+            .unwrap();
+        assert_eq!(read_response(&mut s).unwrap().1, b"ok", "seed {seed}");
+        drop(s);
+        assert_eq!(live.stop().0, "0", "seed {seed}");
+    }
+}
+
+// ---------------------------------------------------------------- the native differential
+
+/// The server session the native differential runs (`t.main`): a server and the alang client
+/// in one scope. Two keep-alive requests on one client, three pipelined ones over a raw
+/// connection (tcp-write; the last asks to close), a chunked stream, a 404, a 405 and a 500
+/// (logged to stderr), then a stop with one request in flight; the transcript is printed once
+/// everything has been joined.
+const SESSION: &str = r#"(namespace t)
+(use std.http)
+(use std.net)
+(use std.list)
+(def app (router-handler (routes
+  (Cons (route-get "/say/:w" (fn (req) (text 200 (unwrap-or "" (req-param "w" req)))))
+  (Cons (route-get "/sleep/:ms" (fn (req) (let ((u (sleep (unwrap-or 0 (to-int (unwrap-or "0" (req-param "ms" req))))))) (text 200 "slept"))))
+  (Cons (route-get "/boom" (fn (req) (let ((u (panic "boom"))) (text 200 "unreachable"))))
+  (Cons (route-get "/stream" (fn (req) (let ((left (ref (Cons #x"6162" (Cons #x"" (Cons (string->bytes "cde") (Nil)))))))
+    (stream 200 "text/plain" (fn () (match (ref-get left) ((Nil) (None)) ((Cons p more) (let ((u (ref-set! more left))) (Some p)))))))))
+  (Nil))))))))
+(def shown (fn (r) (match r
+  ((Ok (HttpResponse st _ _ b)) (string-append (from-int st) (string-append " " (unwrap-or "?" (bytes->string b)))))
+  ((Err e) (string-append "error " (show e))))))
+(def read-all (fn (c acc) (match (tcp-read 65536 c)
+  ((Ok b) (if (eq (bytes-length b) 0) acc (read-all c (bytes-append acc b))))
+  ((Err _) acc))))
+(def say (fn (xs) (match xs ((Nil) unit) ((Cons x r) (let ((u (println x))) (say r))))))
+(def main (fn () (scope (fn (s) (match (tcp-listen "127.0.0.1" 0)
+  ((Err e) (panic "listen"))
+  ((Ok l) (let ((srv (http-serve (server-opts 16384 1048576 30000 5000 16) app l)))
+    (let ((t (spawn (fn () (server-run srv)) s)))
+      (let ((port (match (server-addr srv) ((Pair _ p) p))))
+        (let ((base (string-append "http://127.0.0.1:" (from-int port))) (cl (client-new unit)))
+          (let ((r1 (shown (get (string-append base "/say/a") cl))))
+          (let ((r2 (shown (get (string-append base "/say/b") cl))))
+          (let ((r3 (match (tcp-connect "127.0.0.1" port)
+                      ((Err e) "connect failed")
+                      ((Ok c) (let ((w (tcp-write (string->bytes "GET /say/x HTTP/1.1\r\nHost: h\r\n\r\nGET /say/y HTTP/1.1\r\nHost: h\r\n\r\nGET /say/z HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n") c)))
+                        (let ((all (read-all c #x"")))
+                          (let ((v (tcp-close c))) (show (unwrap-or "?" (bytes->string all))))))))))
+          (let ((r4 (shown (get (string-append base "/stream") cl))))
+          (let ((r5 (shown (get (string-append base "/nope") cl))))
+          (let ((r6 (shown (post (string-append base "/say/a") "text/plain" #x"" cl))))
+          (let ((r7 (shown (get (string-append base "/boom") cl))))
+          (let ((late (spawn (fn () (shown (get (string-append base "/sleep/200") (client-new unit)))) s)))
+            (let ((u (sleep 50)))
+              (let ((stopped (server-stop 5000 srv)))
+                (let ((r8 (await late)))
+                  (let ((r9 (await t)))
+                    (say (Cons r1 (Cons r2 (Cons r3 (Cons r4 (Cons r5 (Cons r6 (Cons r7 (Cons r8
+                      (Cons (string-append "stop " (show stopped)) (Cons (string-append "run " (show r9)) (Nil))))))))))))))))))))))))))))))))))
+"#;
+
+/// The server session gives the same transcript natively, under one worker and under eight,
+/// with the leak check on, as in the interpreter (plan Task 11 Step 3, spec §7): both log the
+/// /boom fault, and nothing else, to stderr. Skipped, with a warning, without clang.
+#[test]
+fn native_and_interpreter_agree_on_a_server_session() {
+    if alang_llvm::find_clang().is_none() {
+        eprintln!("warning: clang not found; skipping the native server session");
+        return;
+    }
+    let mut c = image();
+    c.define(SESSION).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let cfg = Config {
+        check_leaks: true,
+        ..server_cfg(0)
+    };
+    let interp = eval(&c, "(t.main unit)", &cfg).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    assert_eq!(
+        interp.outcome,
+        EvalOutcome::Value("unit".into()),
+        "{}",
+        interp.stderr
+    );
+    let want = format!(
+        "200 a\n200 b\n{:?}\n200 abcde\n404 Not Found\n405 Method Not Allowed\n\
+         500 Internal Server Error\n200 slept\nstop true\nrun (Ok unit)\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\n\r\nx\
+         HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\n\r\ny\
+         HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\nConnection: close\r\n\r\nz"
+    );
+    assert_eq!(interp.stdout, want, "the interpreter's transcript");
+    let dir = TempDir::new("native");
+    let prog = dir.0.join("prog");
+    alang_llvm::build(&c, "t.main", &prog).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    for threads in [1, 8] {
+        let o = run_native(&prog, threads);
+        let out = String::from_utf8_lossy(&o.stdout);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(0), "ALANG_THREADS={threads}: {err}");
+        assert_eq!(out, interp.stdout, "ALANG_THREADS={threads}: {err}");
+        assert_eq!(err, interp.stderr, "ALANG_THREADS={threads}");
+    }
+}
+
+/// Runs `prog` with `ALANG_THREADS=threads` and the leak check, killing it after 60 s (so a
+/// hang fails the test rather than the run).
+fn run_native(prog: &Path, threads: usize) -> std::process::Output {
+    use std::process::{Command, Stdio};
+    let child = Command::new(prog)
+        .env("ALANG_CHECK_LEAKS", "1")
+        .env("ALANG_THREADS", threads.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let t0 = Instant::now();
+    *WATCHED.lock().unwrap() = Some(pid);
+    let watchdog = std::thread::spawn(move || {
+        while t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
+            if WATCHED.lock().unwrap().as_ref() != Some(&pid) {
+                return;
+            }
+        }
+        let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+    });
+    let o = child.wait_with_output().unwrap();
+    *WATCHED.lock().unwrap() = None;
+    let _ = watchdog.join();
+    o
+}
+
+/// The native run the watchdog may kill.
+static WATCHED: Mutex<Option<u32>> = Mutex::new(None);

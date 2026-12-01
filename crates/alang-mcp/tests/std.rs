@@ -126,6 +126,30 @@ const DIVERGENT: &[(&str, &str)] = &[
         "div only in the handler/producer field rows (plan A5/A28)",
     ),
     (
+        "http.wrap",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.recover",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.timeout-each",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.limit-body",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.cors",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.log-requests",
+        "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
         "http.post",
         "request's read loop: it ends when the response is complete or the peer closes, \
          which rests on the peer",
@@ -464,6 +488,12 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "http.response-parser",
         "lib.std.http.response-parser/body/fn-body/arg[1]",
         "- (lib.std.int.max 0 mx)\n+ (lib.std.int.max mx 0)",
+        "equivalent: max is commutative (it returns one argument, at least both; its spec)",
+    ),
+    (
+        "http.limit-body",
+        "lib.std.http.limit-body/body/fn-body/fn-body/cond/arg[1]",
+        "- (lib.std.int.max 0 n)\n+ (lib.std.int.max n 0)",
         "equivalent: max is commutative (it returns one argument, at least both; its spec)",
     ),
     (
@@ -1015,6 +1045,8 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.path-segs",
     ),
     ("http.internal.wrong-method-is-405", "http.internal.select"),
+    ("http.internal.wrap-is-associative", "http.wrap"),
+    ("http.internal.timeout-answers-504", "http.timeout-each"),
     ("http.internal.url-examples", "http.internal.authority"),
     ("http.internal.url-examples", "http.internal.default-port"),
     ("http.internal.url-examples", "http.internal.has-scheme"),
@@ -1309,6 +1341,12 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "http.resp-status",
         "takes the status field of a match that binds only it: no literal, condition or \
          operator, and no other Int to swap in",
+    ),
+    (
+        "http.wrap",
+        "(fn (outer inner) (fn (h) (outer (inner h)))): no literal, condition or operator, and \
+         swapping outer and inner changes the type (their rows differ); the wrap laws pin the \
+         order",
     ),
     (
         "http.router-wrap",
@@ -2765,6 +2803,10 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("http.route-any", "no subject", "pattern h"),
     ("http.mount", "subject-last", "prefix sub parent"),
     ("http.router-wrap", "subject-last", "mw r"),
+    ("http.wrap", "exempt", "outer inner"),
+    ("http.timeout-each", "subject-last", "ms h"),
+    ("http.limit-body", "subject-last", "n h"),
+    ("http.cors", "subject-last", "origin h"),
     ("http.response-parser", "no subject", "method mx"),
     ("http.url-resolve", "already compliant", "base ref"),
     ("int.min", "exempt", "a b"),
@@ -3104,7 +3146,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // builders and accessors (the Body and ServerResponse types, 32 terms, 36 spec properties
         // and the stream-pieces law); then 90 for the router, files and internal.with-authority
         // (the Seg, Route, Router and Choice types, 37 terms, 33 spec properties, stream's pieces
-        // among them, and 16 laws).
+        // among them, and 16 laws); then 42 for middleware (22 terms, 14 spec properties and 6
+        // laws).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3113,7 +3156,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1799, 0, 1, 0),
+            (1, 1841, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

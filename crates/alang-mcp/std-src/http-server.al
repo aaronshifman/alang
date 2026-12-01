@@ -1,10 +1,11 @@
 ; std.http, the server's core: an incremental HTTP/1.1 request parser, a response head printer,
-; the request and response types handlers see, with their builders and accessors, and the
-; router. Nothing here does io but files, an io shell over read-file-bytes and file-info. It
-; shares the client's line cutting, header reading and body framing (http.al's
-; internal.cut-line, internal.header and internal.body-step). The specs cover the exported terms
-; and the helpers; internal.req-step, internal.req-head and internal.req-run, and the router's
-; internal.select, are mutated under the laws at the end (the std gate's LAW_TARGETS).
+; the request and response types handlers see, with their builders and accessors, the router and
+; middleware. Nothing here does io but three io shells: files (read-file-bytes and file-info),
+; recover and log-requests (eprintln). It shares the client's line cutting, header reading and
+; body framing (http.al's internal.cut-line, internal.header and internal.body-step). The specs
+; cover the exported terms and the helpers; internal.req-step, internal.req-head and
+; internal.req-run, the router's internal.select, wrap and timeout-each are mutated under the
+; laws at the end (the std gate's LAW_TARGETS).
 (namespace std.http)
 (use std.list)
 (use std.option)
@@ -1075,6 +1076,224 @@
         ((Err _) not-found))))))))
 
 
+; ---------------------------------------------------------------- middleware
+
+; A middleware takes a handler and gives one. Those that add effects (recover's io, timeout-each's
+; async) give a handler whose responses carry the larger row too, so their body producers are
+; restated at it: internal.with-io and internal.with-async do that, leaving the response as it was.
+
+; r with its row widened by io: the status, headers and a Full body as they are, a Chunks
+; producer called through as it is.
+(def internal.with-io : (forall (e) (-> (ServerResponse e) (! [] (ServerResponse [io | e])))) (fn (r)
+  (match r ((SrvResponse c hs body) (SrvResponse c hs (match body
+    ((BodyFull b) (BodyFull b))
+    ((BodyChunks f) (BodyChunks (the (-> Unit (! [div exn io | e] (Option Bytes))) (fn () (f unit)))))))))))
+
+; r with its row widened by async, as internal.with-io.
+(def internal.with-async : (forall (e) (-> (ServerResponse e) (! [] (ServerResponse [async | e])))) (fn (r)
+  (match r ((SrvResponse c hs body) (SrvResponse c hs (match body
+    ((BodyFull b) (BodyFull b))
+    ((BodyChunks f) (BodyChunks (the (-> Unit (! [div exn async | e] (Option Bytes))) (fn () (f unit)))))))))))
+
+; Test-only: a handler answering with the request's path as text.
+(def internal.echo (fn (req) (text 200 (req-path req))))
+; Test-only: a handler that panics with "boom".
+(def internal.boom (fn (req) (let ((u (panic "boom"))) (text 200 "unreachable"))))
+; Test-only: a GET request for path p.
+(def internal.get (fn (p) (make-request "GET" p (Nil) #x"")))
+; Test-only: middleware adding the header x-W: 1, W the generated word w as internal.word makes it.
+(def internal.add (fn (w) (fn (h) (fn (req) (with-header (string-append "x-" (internal.word w)) "1" (h req))))))
+; Test-only: the identity middleware, eta-expanded: (fn (h) h) shares its hash with every
+; identity function, and a codebase keeps one source per hash, so a user's (def id (fn (x) x))
+; would show h for x in debug frames (alang-mcp's a_mismatch_on_a_polymorphic_local_says_why).
+(def internal.ident (fn (h) (fn (req) (h req))))
+; Test-only: what handler h answers req, as data: status, headers and body bytes.
+(def internal.seen (fn (h req) (match (h req) ((SrvResponse s hs b) (Pair s (Pair hs (internal.body-bytes (SrvResponse s hs b))))))))
+
+(spec wrap : (forall (e1 e2 e3) (-> (-> (-> ServerRequest (! [div exn | e2] (ServerResponse e2))) (! [] (-> ServerRequest (! [div exn | e3] (ServerResponse e3))))) (-> (-> ServerRequest (! [div exn | e1] (ServerResponse e1))) (! [] (-> ServerRequest (! [div exn | e2] (ServerResponse e2))))) (! [] (-> (-> ServerRequest (! [div exn | e1] (ServerResponse e1))) (! [] (-> ServerRequest (! [div exn | e3] (ServerResponse e3))))))))
+  (prop examples (fn () (let ((req (internal.get "/p")))
+    (all (fn (x) x)
+      (Cons (eq (internal.seen ((wrap (internal.add "a") (internal.add "b")) internal.echo) req)
+                (Pair 200 (Pair (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "x-b" "1") (Cons (Pair "x-a" "1") (Nil)))) (string->bytes "/p"))))
+      (Cons (eq (resp-status ((wrap (limit-body 0) (cors "*")) internal.echo (make-request "POST" "/" (Nil) #x"61"))) 413)
+      (Cons (eq (resp-headers ((wrap (cors "*") (limit-body 0)) internal.echo (make-request "POST" "/" (Nil) #x"61")))
+                (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "Access-Control-Allow-Origin" "*") (Nil))))
+      (Nil)))))))))
+; (wrap outer inner): the middleware that applies inner first, then outer: ((wrap outer inner) h)
+; is (outer (inner h)), so a request passes through outer, then inner, then h.
+(def wrap : (forall (e1 e2 e3) (-> (-> (-> ServerRequest (! [div exn | e2] (ServerResponse e2))) (! [] (-> ServerRequest (! [div exn | e3] (ServerResponse e3))))) (-> (-> ServerRequest (! [div exn | e1] (ServerResponse e1))) (! [] (-> ServerRequest (! [div exn | e2] (ServerResponse e2))))) (! [] (-> (-> ServerRequest (! [div exn | e1] (ServerResponse e1))) (! [] (-> ServerRequest (! [div exn | e3] (ServerResponse e3))))))))
+  (fn (outer inner) (fn (h) (outer (inner h)))))
+
+(spec internal.fault-line : (-> String String String String (! [] String))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (eq (internal.fault-line "GET" "/a" "eval.panic" "boom") "500 GET /a: eval.panic: boom")
+    (Cons (eq (internal.fault-line "POST" "*" "eval.div_by_zero" "") "500 POST *: eval.div_by_zero: ")
+    (Nil)))))))
+; "500 METHOD PATH: CODE: MESSAGE" (plan A15).
+(def internal.fault-line : (-> String String String String (! [] String)) (fn (method path code message)
+  (join "" (Cons "500 " (Cons method (Cons " " (Cons path (Cons ": " (Cons code (Cons ": " (Cons message (Nil))))))))))))
+
+(spec internal.log-line : (-> String String Int Int (! [] String))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (eq (internal.log-line "GET" "/a" 200 3) "GET /a 200 3ms")
+    (Cons (eq (internal.log-line "DELETE" "/u/a%20b" 404 0) "DELETE /u/a%20b 404 0ms")
+    (Cons (eq (internal.log-line "POST" "/" 500 1250) "POST / 500 1250ms")
+    (Nil))))))))
+; "METHOD PATH STATUS MSms" (plan A15).
+(def internal.log-line : (-> String String Int Int (! [] String)) (fn (method path status ms)
+  (string-append (join " " (Cons method (Cons path (Cons (from-int status) (Cons (from-int ms) (Nil)))))) "ms")))
+
+; A spec's properties see e at [], where the log cannot keep lines in a Ref: one that panics with
+; the line it gets shows the line (the panic escapes, since the log runs outside catch-fault)
+; and, for a handler that does not fail, that the log is not called. The law
+; internal.recover-logs-once counts the lines with a Ref.
+(spec internal.recover-with : (forall (e) (-> (-> String (! [div exn | e] Unit)) (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e))))))
+  (prop passes (fn (w) (let ((p (string-append "/" (internal.word w))))
+    (eq (catch-fault (fn () (internal.seen (internal.recover-with (fn (l) (panic l)) internal.echo) (internal.get p))))
+        (Ok (Pair 200 (Pair (internal.text-type "text/plain") (string->bytes p))))))))
+  (prop faults (fn (w) (let ((p (string-append "/" (internal.word w))) (quiet (fn (l) unit)))
+    (if (internal.resp-is ((internal.recover-with quiet internal.boom) (internal.get p)) 500 (internal.text-type "text/plain") (string->bytes "Internal Server Error"))
+        (eq (catch-fault (fn () (resp-status ((internal.recover-with (fn (l) (panic l)) internal.boom) (make-request "PUT" p (Nil) #x"")))))
+            (Err (Pair "eval.panic" (string-append "500 PUT " (string-append p ": eval.panic: boom")))))
+        false))))
+  (prop examples (fn () (let ((quiet (fn (l) unit)) (shout (fn (l) (panic l))))
+    (all (fn (x) x)
+      (Cons (eq (catch-fault (fn () (resp-status ((internal.recover-with shout internal.boom) (internal.get "/"))))) (Err (Pair "eval.panic" "500 GET /: eval.panic: boom")))
+      (Cons (eq (catch-fault (fn () (resp-status ((internal.recover-with shout (fn (req) (text 200 (from-int (/ 1 0))))) (internal.get "/a")))))
+                (Err (Pair "eval.panic" "500 GET /a: eval.div_by_zero: division by zero")))
+      (Cons (internal.resp-is ((internal.recover-with quiet (fn (req) (status 204))) (internal.get "/")) 204 (Nil) #x"")
+      (Nil)))))))))
+; (internal.recover-with log h): h, but a fault while it computes its response (a panic, a
+; division by zero, ...; catch-fault's set: not cancellation, a stack overflow, a budget or exit)
+; is logged with log as internal.fault-line and answered with (text 500 "Internal Server Error").
+; The server applies it outermost with its own log (plan A26); recover is it with eprintln.
+(def internal.recover-with : (forall (e) (-> (-> String (! [div exn | e] Unit)) (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e)))))) (fn (log h) (fn (req)
+  (match (catch-fault (fn () (h req)))
+    ((Ok r) r)
+    ((Err (Pair c m)) (let ((u (log (internal.fault-line (req-method req) (req-path req) c m)))) (text 500 "Internal Server Error")))))))
+
+; (recover h): h, but a fault while it computes its response is printed to stderr (eprintln) as
+; "500 GET /a: eval.panic: boom" and answered with (text 500 "Internal Server Error").
+(def recover : (forall (e) (-> (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn io | e] (ServerResponse [io | e])))))) (fn (h)
+  (internal.recover-with (the (-> String (! [div exn io | e] Unit)) (fn (line) (eprintln line))) (fn (req) (internal.with-io (h req))))))
+
+; Test-only: a handler that sleeps 50 ms, then answers "late".
+(def internal.slow (fn (req) (let ((u (sleep 50))) (ok "late"))))
+
+; A spec's properties see e at [], where a handler cannot sleep: the law internal.timeout-answers-504
+; runs a slow one.
+(spec timeout-each : (forall (e) (-> Int (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn async | e] (ServerResponse [async | e]))))))
+  (prop passes (fn (w) (let ((p (string-append "/" (internal.word w))))
+    (eq (internal.seen (timeout-each 1000 internal.echo) (internal.get p)) (internal.seen internal.echo (internal.get p))))))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (internal.panicked? (catch-fault (fn () (resp-status ((timeout-each 1000 internal.boom) (internal.get "/"))))))
+    (Cons (eq (resp-headers ((timeout-each 1000 (fn (req) (with-header "X" "1" (status 201)))) (internal.get "/"))) (Cons (Pair "X" "1") (Nil)))
+    (Nil)))))))
+; (timeout-each ms h): h, but a response h has not given within ms milliseconds is 504
+; (text 504 "Gateway Timeout"), h's task being cancelled (within). A fault in h is not caught.
+(def timeout-each : (forall (e) (-> Int (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn async | e] (ServerResponse [async | e])))))) (fn (ms h) (fn (req)
+  (match (within ms (fn () (h req)))
+    ((Some r) (internal.with-async r))
+    ((None) (text 504 "Gateway Timeout"))))))
+
+; Test-only: a handler answering with the length of the request's body.
+(def internal.body-length (fn (req) (text 200 (from-int (bytes-length (req-body req))))))
+
+(spec limit-body : (forall (e) (-> Int (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e))))))
+  (prop sizes (fn (b) (let ((n (bytes-length b)) (call (fn (k body) (internal.seen (limit-body k internal.body-length) (make-request "POST" "/" (Nil) body)))))
+    (if (eq (call n b) (internal.seen internal.body-length (make-request "POST" "/" (Nil) b)))
+        (eq (call n (bytes-append b #x"00")) (Pair 413 (Pair (internal.text-type "text/plain") (string->bytes "Content Too Large"))))
+        false))))
+  (prop examples (fn () (let ((call (fn (k body) (resp-status ((limit-body k internal.body-length) (make-request "POST" "/" (Nil) body))))))
+    (all (fn (x) x)
+      (Cons (eq (call 0 #x"") 200) (Cons (eq (call 0 #x"61") 413) (Cons (eq (call 2 #x"6162") 200) (Cons (eq (call 2 #x"616263") 413)
+      (Cons (eq (call -1 #x"") 200) (Cons (eq (call -1 #x"61") 413)
+      (Nil))))))))))))
+; (limit-body n h): h for a request whose body is at most n bytes (a negative n counts as 0);
+; a longer one is (text 413 "Content Too Large") without calling h.
+(def limit-body : (forall (e) (-> Int (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e)))))) (fn (n h) (fn (req)
+  (if (> (bytes-length (req-body req)) (max 0 n)) (text 413 "Content Too Large") (h req)))))
+
+; The methods a CORS preflight answer allows.
+(def internal.cors-methods "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
+
+(spec internal.vary-origin : (forall (e) (-> (ServerResponse e) (! [exn] (ServerResponse e))))
+  (prop examples (fn () (let ((vary (fn (hs) (resp-headers (internal.vary-origin (SrvResponse 200 hs (BodyFull #x"")))))))
+    (all (fn (x) x)
+      (Cons (eq (vary (Nil)) (Cons (Pair "Vary" "Origin") (Nil)))
+      (Cons (eq (vary (Cons (Pair "vary" "Accept-Encoding") (Cons (Pair "A" "1") (Nil)))) (Cons (Pair "A" "1") (Cons (Pair "Vary" "Accept-Encoding, Origin") (Nil))))
+      (Cons (eq (vary (Cons (Pair "Vary" "a") (Cons (Pair "VARY" " b ") (Nil)))) (Cons (Pair "Vary" "a, b, Origin") (Nil)))
+      (Cons (eq (vary (Cons (Pair "Vary" "Accept, origin") (Nil))) (Cons (Pair "Vary" "Accept, origin") (Nil)))
+      (Cons (eq (vary (Cons (Pair "Vary" "*") (Nil))) (Cons (Pair "Vary" "*") (Nil)))
+      (Cons (eq (vary (Cons (Pair "Vary" "") (Nil))) (Cons (Pair "Vary" "Origin") (Nil)))
+      (Nil))))))))))))
+; r with Origin added to its Vary: every Vary header's values joined with ", ", then Origin, as
+; one Vary header, last; r as it is when one of the values (each trimmed, any case) is origin or *.
+(def internal.vary-origin : (forall (e) (-> (ServerResponse e) (! [exn] (ServerResponse e)))) (fn (r)
+  (let ((vs (filter (fn (v) (not (eq v ""))) (concat-map (fn (p) (match p ((Pair k v) (if (eq (internal.lower k) "vary") (map internal.trim-ows (split "," v)) (Nil)))))
+                                                         (resp-headers r)))))
+    (if (any (fn (v) (any (fn (x) (eq (internal.lower v) x)) (Cons "origin" (Cons "*" (Nil))))) vs) r
+      (with-header "Vary" (join ", " (append vs (Cons "Origin" (Nil)))) r)))))
+
+; Test-only: an OPTIONS request with the headers hs.
+(def internal.options (fn (hs) (make-request "OPTIONS" "/" hs #x"")))
+
+(spec cors : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e))))))
+  (prop simple (fn (w) (let ((o (string-append "https://" (internal.word w))))
+    (internal.resp-is ((cors o internal.echo) (internal.get "/x")) 200
+      (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "Access-Control-Allow-Origin" o) (Cons (Pair "Vary" "Origin") (Nil))))
+      (string->bytes "/x")))))
+  (prop preflight (fn (w) (let ((o (string-append "https://" (internal.word w))) (m (internal.word w)))
+    (internal.resp-is ((cors o (fn (req) (text 500 "called"))) (internal.options (Cons (Pair "Origin" o) (Cons (Pair "Access-Control-Request-Method" m) (Nil))))) 204
+      (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Max-Age" "600")
+      (Cons (Pair "Access-Control-Allow-Origin" o) (Cons (Pair "Vary" "Origin") (Nil)))))
+      #x""))))
+  (prop examples (fn () (let ((star (cors "*" internal.echo)) (one (cors "https://a.example" internal.echo))
+                              (hdr (fn (h r) (resp-headers (h r)))))
+    (all (fn (x) x)
+      (Cons (eq (hdr star (internal.get "/")) (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "Access-Control-Allow-Origin" "*") (Nil))))
+      (Cons (internal.resp-is (star (internal.options (Cons (Pair "access-control-request-method" "PUT") (Cons (Pair "Access-Control-Request-Headers" "x-a, content-type") (Nil))))) 204
+              (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Allow-Headers" "x-a, content-type")
+              (Cons (Pair "Access-Control-Max-Age" "600") (Cons (Pair "Access-Control-Allow-Origin" "*") (Nil))))) #x"")
+      (Cons (eq (hdr one (internal.options (Cons (Pair "Access-Control-Request-Method" "GET") (Nil))))
+                (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Max-Age" "600")
+                (Cons (Pair "Access-Control-Allow-Origin" "https://a.example") (Cons (Pair "Vary" "Origin") (Nil))))))
+      ; an OPTIONS request without Access-Control-Request-Method is not a preflight: the handler answers
+      (Cons (internal.resp-is (one (internal.options (Cons (Pair "Origin" "https://a.example") (Nil)))) 200
+              (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "Access-Control-Allow-Origin" "https://a.example") (Cons (Pair "Vary" "Origin") (Nil))))
+              (string->bytes "/"))
+      ; only an OPTIONS request is a preflight: a GET with Access-Control-Request-Method goes to the handler
+      (Cons (eq (resp-status (one (make-request "GET" "/" (Cons (Pair "Access-Control-Request-Method" "GET") (Nil)) #x""))) 200)
+      ; the handler's own Allow-Origin is replaced, its Vary kept
+      (Cons (eq (hdr (cors "https://a.example" (fn (req) (with-header "Vary" "Accept" (with-header "access-control-allow-origin" "https://evil.example" (status 200))))) (internal.get "/"))
+                (Cons (Pair "Access-Control-Allow-Origin" "https://a.example") (Cons (Pair "Vary" "Accept, Origin") (Nil))))
+      ; a requested header list with a control byte (one the parser lets through) is not echoed
+      (Cons (eq (hdr star (internal.options (Cons (Pair "Access-Control-Request-Method" "GET") (Cons (Pair "Access-Control-Request-Headers" (string-append "a" (char->string (int->char 1)))) (Nil)))))
+                (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Max-Age" "600") (Cons (Pair "Access-Control-Allow-Origin" "*") (Nil)))))
+      (Nil)))))))))))))
+; (cors origin h): h with CORS headers (plan spec §8.4): Access-Control-Allow-Origin: origin on
+; every response (replacing h's own), and Origin added to Vary unless origin is "*"; a preflight
+; (an OPTIONS request with Access-Control-Request-Method) is answered here with 204, Allow-Methods,
+; Allow-Headers echoing Access-Control-Request-Headers (when sent) and Max-Age 600, h not called.
+(def cors : (forall (e) (-> String (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn | e] (ServerResponse e)))))) (fn (origin h) (fn (req)
+  (let ((allow (fn (r) (let ((a (with-header "Access-Control-Allow-Origin" origin r))) (if (eq origin "*") a (internal.vary-origin a))))))
+    (if (if (eq (req-method req) "OPTIONS") (is-some (req-header "Access-Control-Request-Method" req)) false)
+      (let ((base (with-header "Access-Control-Allow-Methods" internal.cors-methods (status 204))))
+        (allow (with-header "Access-Control-Max-Age" "600"
+          (match (req-header "Access-Control-Request-Headers" req)
+            ((Some hs) (if (internal.clean-value? hs) (with-header "Access-Control-Allow-Headers" hs base) base))
+            ((None) base)))))
+      (allow (h req)))))))
+
+; (log-requests h): h, printing a line per request to stderr (eprintln) once h has answered:
+; "GET /a 200 3ms", the time from the request reaching it to h's answer (now-ms; a Chunks body
+; is sent later and not counted). A request whose handler faults prints nothing here.
+(def log-requests : (forall (e) (-> (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn io async | e] (ServerResponse [io async | e])))))) (fn (h) (fn (req)
+  (let ((t0 (now-ms)))
+    (let ((r (h req)))
+      (let ((u (eprintln (internal.log-line (req-method req) (req-path req) (resp-status r) (- (now-ms) t0)))))
+        (internal.with-io (internal.with-async r))))))))
+
 ; ---------------------------------------------------------------- request parser properties
 
 ; Test-only: the methods a generated request may have.
@@ -1421,3 +1640,40 @@
         (eq (internal.body-bytes (h (make-request "POST" "/c" (Nil) #x""))) (string->bytes "2"))
         false)
       false)))))
+
+; ---------------------------------------------------------------- middleware laws
+
+; wrap composes middleware: it is associative, internal.ident is its identity on both sides, and
+; the outer middleware sees the inner one's response (its header is added after).
+(law internal.wrap-is-associative (fn (a b c w) (let ((req (make-request "GET" (string-append "/" (internal.word w)) (Nil) #x"")))
+  (eq (internal.seen ((wrap (wrap (internal.add a) (internal.add b)) (internal.add c)) internal.echo) req)
+      (internal.seen ((wrap (internal.add a) (wrap (internal.add b) (internal.add c))) internal.echo) req)))))
+(law internal.wrap-has-an-identity (fn (a w) (let ((req (make-request "GET" (string-append "/" (internal.word w)) (Nil) #x"")) (m (internal.add a)))
+  (if (eq (internal.seen ((wrap internal.ident m) internal.echo) req) (internal.seen (m internal.echo) req))
+      (eq (internal.seen ((wrap m internal.ident) internal.echo) req) (internal.seen (m internal.echo) req))
+      false))))
+(law internal.wrap-runs-outer-first (fn () (let ((req (make-request "GET" "/" (Nil) #x"")))
+  (eq (resp-headers ((wrap (internal.add "a") (internal.add "b")) internal.echo req))
+      (Cons (Pair "Content-Type" "text/plain; charset=utf-8") (Cons (Pair "x-b" "1") (Cons (Pair "x-a" "1") (Nil))))))))
+
+; recover-with logs exactly one line for a fault and none for an answer, into a Ref, as the
+; server's log would keep them.
+(law internal.recover-logs-once (fn (w) (let ((p (string-append "/" (internal.word w))) (lines (ref (Nil))))
+  (let ((log (fn (l) (ref-set! (Cons l (ref-get lines)) lines))))
+    (let ((good (resp-status ((internal.recover-with log internal.echo) (internal.get p)))))
+      (let ((bad (resp-status ((internal.recover-with log internal.boom) (internal.get p)))))
+        (if (eq good 200) (if (eq bad 500) (eq (ref-get lines) (Cons (string-append "500 GET " (string-append p ": eval.panic: boom")) (Nil))) false) false)))))))
+
+; timeout-each passes a Chunks body through: its producer, holding a Ref, gives every piece.
+(law internal.timeout-keeps-chunks (fn (xs) (internal.resp-is ((timeout-each 1000 (fn (req) (stream 200 "x/y" (internal.pieces xs)))) (internal.get "/"))
+                                                              200 (Cons (Pair "Content-Type" "x/y") (Nil)) (fold bytes-append #x"" xs))))
+
+; timeout-each answers 504 for a handler slower than its limit and passes a fast enough one's
+; response through; a negative or zero limit expires at once for a handler that sleeps.
+(law internal.timeout-answers-504 (fn () (let ((call (fn (ms) ((timeout-each ms internal.slow) (internal.get "/")))))
+  (all (fn (x) x)
+    (Cons (internal.resp-is (call 10) 504 (internal.text-type "text/plain") (string->bytes "Gateway Timeout"))
+    (Cons (internal.resp-is (call 100) 200 (internal.text-type "text/plain") (string->bytes "late"))
+    (Cons (eq (resp-status (call 0)) 504)
+    (Cons (eq (resp-status (call -1)) 504)
+    (Nil)))))))))

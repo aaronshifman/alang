@@ -92,4 +92,6 @@ fn do_counts_depth_like_its_let() {
     // A `do` of n expressions nests n-1 levels, as `let` with n-1 bindings does.
     let deep = format!("(do {} 1)", "0 ".repeat(MAX_DEPTH + 1));
     assert_eq!(err(&deep).0, "parse.too_deep");
+    let edge = format!("(do {} 1)", "0 ".repeat(MAX_DEPTH));
+    assert!(ex(&edge).is_ok());
 }

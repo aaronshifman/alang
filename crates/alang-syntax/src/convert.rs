@@ -542,13 +542,19 @@ fn fn_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic>
     Ok(Expr::Fn(names, bx(expr_at(body, &path.fn_body(), depth)?)))
 }
 
+/// `parse.bad_form` for an empty `(do)`.
+#[inline(never)]
+fn empty_do(path: &AstPath) -> Diagnostic {
+    bad_form("do", "(do EXPR ... EXPR)", path)
+        .hint("`do` needs at least one expression; its value is the last one's")
+}
+
 /// `(do e1 ... en)` (Y1): `en` when n = 1, else one `let` of n-1 `_` bindings, the shape
 /// `(let ((_ e1) ... (_ en-1)) en)` parses to, so paths are `bind[i]` and `let-body` and depth
 /// counts as that `let`'s.
 fn do_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     let Some((last, init)) = rest.split_last() else {
-        return Err(bad_form("do", "(do EXPR ... EXPR)", path)
-            .hint("`do` needs at least one expression; its value is the last one's"));
+        return Err(empty_do(path));
     };
     if init.is_empty() {
         return expr_at(last, path, d);

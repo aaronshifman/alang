@@ -95,3 +95,69 @@ fn do_counts_depth_like_its_let() {
     let edge = format!("(do {} 1)", "0 ".repeat(MAX_DEPTH));
     assert!(ex(&edge).is_ok());
 }
+
+fn iff(c: Expr, t: Expr, e: Expr) -> Expr {
+    Expr::If(Box::new(c), Box::new(t), Box::new(e))
+}
+
+#[test]
+fn cond_is_nested_ifs() {
+    assert_eq!(ex("(cond (else 3))").unwrap(), int(3));
+    assert_eq!(
+        ex("(cond (a 1) (b 2) (else 3))").unwrap(),
+        iff(v("a"), int(1), iff(v("b"), int(2), int(3)))
+    );
+    assert_eq!(
+        ex("(cond (a 1) (b 2) (else 3))").unwrap(),
+        ex("(if a 1 (if b 2 3))").unwrap()
+    );
+}
+
+#[test]
+fn cond_paths_are_the_ifs() {
+    assert_eq!(err("(cond (Nil 1) (else 2))").1.as_deref(), Some("e/cond"));
+    assert_eq!(err("(cond (a Nil) (else 2))").1.as_deref(), Some("e/then"));
+    assert_eq!(
+        err("(cond (a 1) (Nil 2) (else 3))").1.as_deref(),
+        Some("e/else/cond")
+    );
+    assert_eq!(
+        err("(cond (a 1) (b 2) (else Nil))").1.as_deref(),
+        Some("e/else/else")
+    );
+}
+
+#[test]
+fn cond_shape_errors() {
+    let cases = [
+        ("(cond)", "e", "ends with an (else EXPR)"),
+        ("(cond (a 1))", "e", "needs a final (else EXPR)"),
+        ("(cond (a 1) (b 2))", "e/else", "needs a final (else EXPR)"),
+        ("(cond (else 1) (a 2))", "e", "must be the last clause"),
+        (
+            "(cond (a 1) (else 1) (else 2))",
+            "e/else",
+            "must be the last clause",
+        ),
+        (
+            "(cond (a) (else 1))",
+            "e",
+            "wrap several expressions in (do",
+        ),
+        (
+            "(cond (a 1 2) (else 1))",
+            "e",
+            "wrap several expressions in (do",
+        ),
+        ("(cond a (else 1))", "e", "wrap several expressions in (do"),
+        ("(cond (a 1) (else))", "e/else", "(else EXPR)"),
+        ("(cond (a 1) (else 1 2))", "e/else", "(else EXPR)"),
+    ];
+    for (src, path, says) in cases {
+        let d = ex(src).unwrap_err();
+        assert_eq!(d.code, "parse.bad_form", "{src}");
+        assert_eq!(d.path.as_deref(), Some(path), "{src}");
+        let text = format!("{} {:?} {:?}", d.message, d.expected, d.hint);
+        assert!(text.contains(says), "{src}: {text}");
+    }
+}

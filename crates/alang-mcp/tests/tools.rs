@@ -278,10 +278,9 @@ fn do_and_cond_get_a_hint_until_they_exist() {
         ds[0].hint.as_deref(),
         Some("alang has no `begin` yet: sequence with (let ((u E1)) E2), which runs E1 then E2")
     );
-    let ds = f
-        .call("eval", json!({ "expr": "(cond ((< 1 2) 1) (else 2))" }))
-        .unwrap_err();
-    assert_eq!(ds[0].code, "parse.reserved_word");
+    // `cond` parses now too.
+    let v = f.ok("eval", json!({ "expr": "(cond ((< 1 2) 1) (else 2))" }));
+    assert_eq!(v["value"], "1");
 }
 
 #[test]

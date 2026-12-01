@@ -338,6 +338,7 @@ fn list_expr(items: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnost
         [Sexpr::Symbol(h), rest @ ..] if h == "fn" => fn_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "let" => let_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "do" => do_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "cond" => cond_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "match" => match_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "if" => if_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "the" => the_from(rest, path, d),
@@ -547,6 +548,82 @@ fn fn_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic>
 fn empty_do(path: &AstPath) -> Diagnostic {
     bad_form("do", "(do EXPR ... EXPR)", path)
         .hint("`do` needs at least one expression; its value is the last one's")
+}
+
+const COND_SHAPE: &str = "(cond (TEST EXPR) ... (else EXPR))";
+
+/// `parse.bad_form` for `cond` at `path`, with `hint`.
+#[inline(never)]
+fn bad_cond(expected: &str, hint: &'static str, path: &AstPath) -> Diagnostic {
+    bad_form("cond", expected, path).hint(hint)
+}
+
+/// The `(else EXPR)` clause `c`'s expression, if `c` is one; `Err` for a malformed `else`.
+fn else_body<'a>(c: &'a Sexpr, path: &AstPath) -> Result<Option<&'a Sexpr>, Diagnostic> {
+    match c {
+        Sexpr::List(p) if matches!(p.first(), Some(Sexpr::Symbol(h)) if h == "else") => {
+            match p.as_slice() {
+                [_, e] => Ok(Some(e)),
+                _ => Err(bad_cond(
+                    "(else EXPR)",
+                    "the last clause is (else EXPR)",
+                    path,
+                )),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `(cond (t1 e1) ... (tk ek) (else e))` (Y1): `(if t1 e1 (if ... (if tk ek e)))`. Clause i
+/// is at `path` + `/else` x i; `else` is required, so a `cond` is total like `if`. Shape
+/// errors are reported first, then the clauses' contents in source order, then the else body.
+fn cond_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    let Some((last, clauses)) = rest.split_last() else {
+        return Err(bad_cond(
+            COND_SHAPE,
+            "a `cond` ends with an (else EXPR) clause",
+            path,
+        ));
+    };
+    let mut at = path.clone();
+    let mut pairs = Vec::with_capacity(clauses.len());
+    for c in clauses {
+        if else_body(c, &at)?.is_some() {
+            return Err(bad_cond(COND_SHAPE, "`else` must be the last clause", &at));
+        }
+        match c {
+            Sexpr::List(p) if p.len() == 2 => pairs.push((&p[0], &p[1], at.clone())),
+            _ => {
+                return Err(bad_cond(
+                    "(TEST EXPR)",
+                    "each clause is (TEST EXPR); wrap several expressions in (do …)",
+                    &at,
+                ));
+            }
+        }
+        at = at.else_branch();
+    }
+    let Some(otherwise) = else_body(last, &at)? else {
+        return Err(bad_cond(
+            COND_SHAPE,
+            "a `cond` needs a final (else EXPR) clause, so every case has a value; write \
+             (else (panic \"…\")) for a case that can't happen",
+            &at,
+        ));
+    };
+    let mut converted = Vec::with_capacity(pairs.len());
+    for (i, (t, e, p)) in pairs.into_iter().enumerate() {
+        converted.push((
+            expr_at(t, &p.cond(), d + 1 + i)?,
+            expr_at(e, &p.then_branch(), d + 1 + i)?,
+        ));
+    }
+    let mut out = expr_at(otherwise, &at, d + clauses.len())?;
+    for (t, e) in converted.into_iter().rev() {
+        out = Expr::If(bx(t), bx(e), bx(out));
+    }
+    Ok(out)
 }
 
 /// `(do e1 ... en)` (Y1): `en` when n = 1, else one `let` of n-1 `_` bindings, the shape

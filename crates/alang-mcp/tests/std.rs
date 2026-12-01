@@ -519,6 +519,14 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: min is commutative (it returns one argument, at most both; its spec)",
     ),
     (
+        "http.internal.request-loop",
+        "lib.std.http.internal.request-loop/body/fn-body/arm[0]/rhs/arm[0]/rhs/let-body/arm[1]/rhs/arg[4]",
+        "- now-busy\n+ busy",
+        "equivalent: after EOF (the Eof arm feeds the empty chunk) parse-request never gives \
+         ReqNeedMore (EOF ends the request: ReqEof, ReqBad or ReqDone), so request-loop never \
+         reads the busy flag again",
+    ),
+    (
         "http.internal.send-pieces",
         "lib.std.http.internal.send-pieces/body/fn-body/arm[0]/rhs/arm[1]/rhs/else",
         "- false\n+ true",

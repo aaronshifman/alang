@@ -914,8 +914,22 @@ fn a_spec_with_a_bare_row_argument_is_tested_at_the_empty_row() {
          (def mk : (forall (e) (-> Int (! [] (Resp e)))) (fn (c) (Resp c (Full 0))))",
     )
     .unwrap();
+    // Nested: the row variable is an argument of an argument, in a parameter and a result.
+    cb.define("(data (L a) (N) (C a (L a)))").unwrap();
+    cb.define(
+        "(spec codes : (forall (e) (-> (L (Resp e)) (! [] (L Int)))) \
+           (prop one (fn (n) (eq (codes (C (Resp n (Full 1)) (N))) (C n (N))))))\n\
+         (def codes : (forall (e) (-> (L (Resp e)) (! [] (L Int)))) \
+           (fn (rs) (match rs ((N) (N)) ((C r more) (C (code r) (codes more))))))\n\
+         (spec mks : (forall (e) (-> Int (! [] (L (Resp e))))) \
+           (prop one (fn (n) (eq (codes (mks n)) (C n (N))))))\n\
+         (def mks : (forall (e) (-> Int (! [] (L (Resp e))))) (fn (c) (C (mk c) (N))))",
+    )
+    .unwrap();
     let props: Vec<String> = cb.props().unwrap().into_iter().map(|p| p.name).collect();
-    for p in ["code/full", "mk/status"] {
+    for p in ["code/full", "mk/status", "codes/one", "mks/one"] {
         assert!(props.iter().any(|n| n == p), "{p}: {props:?}");
     }
+    // alang-check's `a_spec_with_a_bare_row_argument_runs_at_the_empty_row` runs these
+    // properties (this crate cannot run them: alang-check depends on it).
 }

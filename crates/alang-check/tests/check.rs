@@ -529,3 +529,44 @@ fn library_properties_run_only_when_named() {
         ("lib.m.one/is-one", Status::Passed)
     );
 }
+
+/// A spec's properties run the implementation with a row variable given bare to a data type's
+/// row parameter (`e` in `(Resp e)`, H10) at the empty row, as a row's tail is: directly
+/// (`code`, `mk`) and nested in another type's argument (`(L (Resp e))`), in a parameter and in
+/// a result. alang-store's `a_spec_with_a_bare_row_argument_is_tested_at_the_empty_row` checks
+/// the same specs are accepted; this one runs them.
+#[test]
+fn a_spec_with_a_bare_row_argument_runs_at_the_empty_row() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(data (Body e) (Full Int) (Chunks (-> Unit (! [exn | e] Int))))
+(data (Resp e) (Resp Int (Body e)))
+(data (L a) (N) (C a (L a)))",
+    )
+    .unwrap();
+    c.define(
+        "(spec code : (forall (e) (-> (Resp e) (! [] Int))) (prop full (fn (n) (eq (code (Resp n (Full 1))) n))))
+(def code : (forall (e) (-> (Resp e) (! [] Int))) (fn (r) (match r ((Resp c _) c))))
+(spec mk : (forall (e) (-> Int (! [] (Resp e)))) (prop status (fn (n) (eq (code (mk n)) n))))
+(def mk : (forall (e) (-> Int (! [] (Resp e)))) (fn (c) (Resp c (Full 0))))
+(spec codes : (forall (e) (-> (L (Resp e)) (! [] (L Int)))) (prop one (fn (n) (eq (codes (C (Resp n (Full 1)) (N))) (C n (N))))))
+(def codes : (forall (e) (-> (L (Resp e)) (! [] (L Int)))) (fn (rs) (match rs ((N) (N)) ((C r more) (C (code r) (codes more))))))
+(spec mks : (forall (e) (-> Int (! [] (L (Resp e))))) (prop one (fn (n) (eq (codes (mks n)) (C n (N))))))
+(def mks : (forall (e) (-> Int (! [] (L (Resp e))))) (fn (c) (C (mk c) (N))))",
+    )
+    .unwrap();
+    let mut got: Vec<(String, Status)> = run(&mut c, Scope::All)
+        .into_iter()
+        .map(|r| (r.property, r.status))
+        .collect();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        got,
+        [
+            ("code/full".to_string(), Status::Passed),
+            ("codes/one".to_string(), Status::Passed),
+            ("mk/status".to_string(), Status::Passed),
+            ("mks/one".to_string(), Status::Passed),
+        ]
+    );
+}

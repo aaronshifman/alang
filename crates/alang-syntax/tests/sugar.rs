@@ -461,3 +461,21 @@ fn nested_interpolation_is_depth_bounded() {
     }
     assert_eq!(read1(&s).unwrap_err().code, "parse.too_deep");
 }
+
+#[test]
+fn a_stray_close_brace_inside_a_hole_is_an_error_not_a_hang() {
+    for (src, offset) in [
+        ("#f\"{(f a})\"", 8),
+        ("#f\"{(f })\"", 7),
+        ("#f\"{[a}]\"", 6),
+        ("#f\"{(})\"", 5),
+    ] {
+        let d = read1(src).unwrap_err();
+        assert_eq!(d.code, "parse.unbalanced", "{src}: {d:?}");
+        assert_eq!(d.offset, Some(offset), "{src}");
+    }
+    assert_eq!(
+        read1("#f\"{#\\}}\"").unwrap(),
+        read1("(the String #\\})").unwrap()
+    );
+}

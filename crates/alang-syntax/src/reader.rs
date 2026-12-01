@@ -155,6 +155,9 @@ impl Reader<'_> {
             Some(c @ (')' | ']')) => {
                 Err(self.err("parse.unbalanced", format!("unexpected '{c}'"), start))
             }
+            Some('}') if self.holes > 0 => {
+                Err(self.err("parse.unbalanced", "unexpected '}'", start))
+            }
             Some('"') => self.read_string(start),
             Some('#') => self.read_hash(start),
             Some(_) => self.read_atom(start),
@@ -446,6 +449,10 @@ impl Reader<'_> {
     fn read_atom(&mut self, start: usize) -> Result<Sexpr, Diagnostic> {
         while self.peek().is_some_and(|c| !self.ends_atom(c)) {
             self.bump();
+        }
+        if self.pos == start {
+            // An atom is never empty: refusing here keeps a reader loop from spinning in place.
+            return Err(self.err("parse.unbalanced", "expected an expression", start));
         }
         let tok = &self.src[start..self.pos];
         if !starts_numeric(tok) {

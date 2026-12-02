@@ -622,7 +622,9 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
                 Form::Top(TopLevel::Data(_)) => Kind::Data,
                 Form::Top(TopLevel::Def(_)) => Kind::Term,
                 Form::Spec(_) => Kind::Spec,
-                Form::Law(_) | Form::Refines(_) => Kind::Law,
+                Form::Law(_) | Form::Refines(_) | Form::EffectLaw(_) | Form::Conforms(_) => {
+                    Kind::Law
+                }
                 Form::AssumeTotal(_) => Kind::Assumption,
             };
             k == kind && qualify(ns, f.name()) == name

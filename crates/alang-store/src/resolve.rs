@@ -570,8 +570,12 @@ pub(crate) fn qualify_binders_reserving(
     let mut errs = Vec::new();
     for f in forms {
         let root = qualify(ns, f.name());
-        // A spec's (or an assumption's) target is an existing name, not a new one.
-        let new_name = !matches!(f, Form::Spec(_) | Form::AssumeTotal(_));
+        // A spec's (or an assumption's) target is an existing name, not a new one; an effect
+        // law and a conforms name existing code too.
+        let new_name = !matches!(
+            f,
+            Form::Spec(_) | Form::AssumeTotal(_) | Form::EffectLaw(_) | Form::Conforms(_)
+        );
         let r = map_form(&f, &mut |site, n, _| {
             let (full, what) = match site {
                 Site::DefBinder => {
@@ -625,7 +629,12 @@ fn form_binders(f: &Form, out: &mut Vec<(NameKind, String)>) {
                 out.push((NameKind::Term, o.name.clone()));
             }
         }
-        Form::Spec(_) | Form::Law(_) | Form::Refines(_) | Form::AssumeTotal(_) => {}
+        Form::Spec(_)
+        | Form::Law(_)
+        | Form::Refines(_)
+        | Form::AssumeTotal(_)
+        | Form::EffectLaw(_)
+        | Form::Conforms(_) => {}
     }
 }
 

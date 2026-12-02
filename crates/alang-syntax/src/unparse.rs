@@ -207,9 +207,10 @@ impl TopLevel {
                     .ops
                     .iter()
                     .map(|o| Sexpr::List(vec![sym(&o.name), sym(":"), o.sig.to_sexpr()]));
+                let laws = e.laws.iter().map(|l| law_row(&l.name, &l.body));
                 head_and(
                     sym("effect"),
-                    once(decl_head(&e.name, &e.params)).chain(ops),
+                    once(decl_head(&e.name, &e.params)).chain(ops).chain(laws),
                 )
             }
             TopLevel::Def(d) => {
@@ -250,6 +251,11 @@ impl TopLevel {
             }
         }
     }
+}
+
+/// `(law NAME BODY)`: a free-standing law, or a law row of an effect.
+fn law_row(name: &str, body: &Expr) -> Sexpr {
+    Sexpr::List(vec![sym("law"), sym(name), body.to_sexpr()])
 }
 
 /// Canonical program text: one form per line.
@@ -296,9 +302,21 @@ impl Form {
                         })),
                 )
             }
-            Form::Law(l) => Sexpr::List(vec![sym("law"), sym(&l.name), l.body.to_sexpr()]),
+            Form::Law(l) => law_row(&l.name, &l.body),
             Form::Refines(r) => r.to_sexpr(),
             Form::AssumeTotal(a) => a.to_sexpr(),
+            Form::EffectLaw(l) => Sexpr::List(vec![
+                sym("effect-law"),
+                sym(&l.effect),
+                sym(&l.law.name),
+                l.law.body.to_sexpr(),
+            ]),
+            Form::Conforms(c) => head_and(
+                sym("conforms"),
+                [sym(&c.handler), sym(&c.effect)]
+                    .into_iter()
+                    .chain(c.law.iter().map(|l| sym(l))),
+            ),
         }
     }
 }

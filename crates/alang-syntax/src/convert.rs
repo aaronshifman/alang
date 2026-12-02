@@ -1007,12 +1007,17 @@ pub fn parse_forms(src: &str) -> Result<Vec<Form>, Vec<Diagnostic>> {
     if errs.is_empty() { Ok(out) } else { Err(errs) }
 }
 
-/// One top-level form: `spec`, `law`, `refines`, `assume-total`, or anything `toplevel_from` accepts.
+/// One top-level form: `spec`, `law`, `refines`, `assume-total`, `effect-law`, `conforms`, or
+/// anything `toplevel_from` accepts.
 pub fn form_from(s: &Sexpr, index: usize) -> Result<Form, Diagnostic> {
     if let Sexpr::List(items) = s {
         match items.as_slice() {
             [Sexpr::Symbol(k), rest @ ..] if k == "spec" => return spec_from(rest, index),
             [Sexpr::Symbol(k), rest @ ..] if k == "law" => return law_from(rest, index),
+            [Sexpr::Symbol(k), rest @ ..] if k == "effect-law" => {
+                return effect_law_from(rest, index);
+            }
+            [Sexpr::Symbol(k), rest @ ..] if k == "conforms" => return conforms_from(rest, index),
             [Sexpr::Symbol(k), ..] if k == "refines" => {
                 return refines_from(s, index).map(Form::Refines);
             }
@@ -1332,10 +1337,10 @@ fn decl_head(
     }
 }
 
-/// `(effect NAME OP ...)` or `(effect (NAME p ...) OP ...)`, each `OP` being
-/// `(op : (-> ARG ... RESULT))`.
+/// `(effect NAME OP ... LAW ...)` or `(effect (NAME p ...) OP ... LAW ...)`, each `OP` being
+/// `(op : (-> ARG ... RESULT))` and each `LAW` `(law NAME (fn (x ...) BOOL))`.
 fn effect_from(head: &Sexpr, ops: &[Sexpr], form_path: &AstPath) -> Result<TopLevel, Diagnostic> {
-    let shape = "(effect NAME OP ...) or (effect (NAME a ...) OP ...)";
+    let shape = "(effect NAME OP ... LAW ...) or (effect (NAME a ...) OP ... LAW ...)";
     let lower = match head {
         Sexpr::List(items) => items.first(),
         h => Some(h),
@@ -1360,8 +1365,20 @@ fn effect_from(head: &Sexpr, ops: &[Sexpr], form_path: &AstPath) -> Result<TopLe
     }
     let op_shape = "(OP : (-> ARG ... RESULT))";
     let mut out = Vec::new();
-    for (i, o) in ops.iter().enumerate() {
-        let opath = path.op(i);
+    let mut laws: Vec<LawDecl> = Vec::new();
+    for o in ops {
+        // A law row: `(law NAME BODY)`. An operation may still be called `law`: its second
+        // element is `:`.
+        if let Sexpr::List(parts) = o
+            && let [Sexpr::Symbol(k), second, ..] = parts.as_slice()
+            && k == "law"
+            && !matches!(second, Sexpr::Symbol(c) if c == ":")
+        {
+            let lpath = path.law(laws.len());
+            laws.push(effect_law_row(&name, parts, &laws, &lpath)?);
+            continue;
+        }
+        let opath = path.op(out.len());
         let bad = || {
             bad_form("effect", op_shape, &opath)
                 .hint("operations are monomorphic beyond the effect's parameters")
@@ -1402,6 +1419,108 @@ fn effect_from(head: &Sexpr, ops: &[Sexpr], form_path: &AstPath) -> Result<TopLe
         name,
         params,
         ops: out,
+        laws,
+    }))
+}
+
+/// Checks the name of an effect's law: its row is named `EFFECT/LAW`, so no `/`.
+fn check_law_name(lname: &str, path: &AstPath) -> Result<(), Diagnostic> {
+    if is_keyword(lname) {
+        return Err(reserved(lname, "name a law", path).hint("choose another name"));
+    }
+    if !is_var_name(lname) || lname.contains('/') {
+        return Err(bad_name(
+            lname,
+            "law",
+            "law names may not contain `/`, start with an uppercase letter or be keywords",
+            path,
+        ));
+    }
+    Ok(())
+}
+
+/// One `(law NAME BODY)` row of the effect `effect`, given its parts; `laws` are the rows before.
+fn effect_law_row(
+    effect: &str,
+    parts: &[Sexpr],
+    laws: &[LawDecl],
+    lpath: &AstPath,
+) -> Result<LawDecl, Diagnostic> {
+    let [_, Sexpr::Symbol(lname), body] = parts else {
+        return Err(bad_form("effect", "(law NAME (fn (x ...) BOOL))", lpath));
+    };
+    check_law_name(lname, lpath)?;
+    if laws.iter().any(|l| &l.name == lname) {
+        return Err(Diagnostic::new(
+            "resolve.duplicate_prop",
+            format!("the effect `{effect}` has two laws named `{lname}`"),
+        )
+        .at_path(lpath)
+        .hint("give each law its own name"));
+    }
+    let body = expr_from(body, &AstPath::root(prop_name(effect, lname)).body())?;
+    Ok(LawDecl {
+        name: lname.clone(),
+        body,
+    })
+}
+
+/// `(effect-law EFFECT NAME EXPR)`: one stored law of an effect.
+fn effect_law_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
+    let form_path = AstPath::root(format!("form[{index}]"));
+    let [Sexpr::Symbol(effect), Sexpr::Symbol(lname), body] = rest else {
+        return Err(bad_form(
+            "effect-law",
+            "(effect-law EFFECT NAME EXPR)",
+            &form_path,
+        ));
+    };
+    if !is_ctor_name(effect) {
+        return Err(bad_name(effect, "effect", EFFECT_HINT, &form_path));
+    }
+    check_law_name(lname, &form_path)?;
+    let body = expr_from(body, &AstPath::root(prop_name(effect, lname)).body())?;
+    Ok(Form::EffectLaw(EffectLawDecl {
+        effect: effect.clone(),
+        law: LawDecl {
+            name: lname.clone(),
+            body,
+        },
+    }))
+}
+
+const EFFECT_HINT: &str = "the effect is an effect name, as in (effect NAME …)";
+
+/// `(conforms HANDLER EFFECT [LAW])`.
+fn conforms_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
+    let form_path = AstPath::root(format!("form[{index}]"));
+    let bad = || bad_form("conforms", "(conforms HANDLER EFFECT)", &form_path);
+    let (handler, effect, law) = match rest {
+        [Sexpr::Symbol(h), Sexpr::Symbol(e)] => (h, e, None),
+        [Sexpr::Symbol(h), Sexpr::Symbol(e), Sexpr::Symbol(l)] => (h, e, Some(l)),
+        _ => return Err(bad()),
+    };
+    if is_keyword(handler) {
+        return Err(reserved(handler, "name a handler", &form_path));
+    }
+    if !is_var_name(handler) {
+        return Err(bad_name(
+            handler,
+            "handler",
+            "the handler is a definition name",
+            &form_path,
+        ));
+    }
+    if !is_ctor_name(effect) {
+        return Err(bad_name(effect, "effect", EFFECT_HINT, &form_path));
+    }
+    if let Some(l) = law {
+        check_law_name(l, &form_path)?;
+    }
+    Ok(Form::Conforms(ConformsDecl {
+        handler: handler.clone(),
+        effect: effect.clone(),
+        law: law.cloned(),
     }))
 }
 

@@ -2,9 +2,9 @@
 //! with each one replaced. Resolution, printing and namespace renames are built on it.
 
 use alang_syntax::{
-    Arm, AssumeDecl, Clause, CtorDecl, DataDecl, DataOptions, DefDecl, Diagnostic, EffLabel,
-    EffRow, EffectDecl, Expr, Form, Handle, LawDecl, LetRec, OpDecl, Pattern, PropDecl, RecBind,
-    RefinesDecl, RequiresDecl, RetClause, SpecDecl, TopLevel, Type,
+    Arm, AssumeDecl, Clause, ConformsDecl, CtorDecl, DataDecl, DataOptions, DefDecl, Diagnostic,
+    EffLabel, EffRow, EffectDecl, EffectLawDecl, Expr, Form, Handle, LawDecl, LetRec, OpDecl,
+    Pattern, PropDecl, RecBind, RefinesDecl, RequiresDecl, RetClause, SpecDecl, TopLevel, Type,
 };
 
 /// Where a name occurs.
@@ -311,10 +311,19 @@ impl Walk<'_, '_> {
                         sig: w.ty(&o.sig),
                     });
                 }
+                // A law row's name is not a binder; its body is walked as a law's is.
+                let mut laws = Vec::new();
+                for l in &e.laws {
+                    laws.push(LawDecl {
+                        name: l.name.clone(),
+                        body: w.expr(&l.body),
+                    });
+                }
                 TopLevel::Effect(EffectDecl {
                     name,
                     params: e.params.clone(),
                     ops,
+                    laws,
                 })
             }
         }
@@ -370,6 +379,26 @@ impl Walk<'_, '_> {
                     model,
                     via,
                     when,
+                })
+            }
+            // An effect law binds nothing: its effect is a reference and its name a row name.
+            Form::EffectLaw(l) => {
+                let effect = self.name(Site::Type, &l.effect);
+                Form::EffectLaw(EffectLawDecl {
+                    effect,
+                    law: LawDecl {
+                        name: l.law.name.clone(),
+                        body: self.expr(&l.law.body),
+                    },
+                })
+            }
+            Form::Conforms(c) => {
+                let handler = self.name(Site::Term, &c.handler);
+                let effect = self.name(Site::Type, &c.effect);
+                Form::Conforms(ConformsDecl {
+                    handler,
+                    effect,
+                    law: c.law.clone(),
                 })
             }
         }

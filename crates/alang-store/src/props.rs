@@ -216,6 +216,7 @@ pub(crate) fn property_expr(env: &Env, form: &Form) -> Res<(Expr, String)> {
             let root = format!("{}/body", prop_name(&s.name, &p.name));
             Ok((with_self(env, &s.name, &s.ty, &p.body), root))
         }
+        Form::EffectLaw(_) | Form::Conforms(_) => Err(vec![internal("V8: not yet")]),
         _ => Err(vec![internal("not a stored property's form")]),
     }
 }
@@ -387,6 +388,7 @@ fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
     match form {
         Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
         Form::Refines(r) => Ok(vec![prepare_refines(view, r)?]),
+        Form::EffectLaw(_) | Form::Conforms(_) => Err(vec![internal("V8: not yet")]),
         Form::Spec(_) | Form::Top(_) | Form::AssumeTotal(_) => Err(vec![internal(
             "prepare_all takes a law, not a spec, code or an assumption",
         )]),
@@ -1194,6 +1196,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             Form::Spec(s) => (Kind::Spec, s.name.as_str()),
             Form::Law(_) | Form::Refines(_) => (Kind::Law, f.name()),
             Form::Top(_) | Form::AssumeTotal(_) => continue,
+            Form::EffectLaw(_) | Form::Conforms(_) => return Err(vec![internal("V8: not yet")]),
         };
         let path = AstPath::root(name);
         if name.contains('#') {
@@ -1305,6 +1308,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
                 found
             }
             Form::Top(_) | Form::AssumeTotal(_) => None,
+            Form::EffectLaw(_) | Form::Conforms(_) => return Err(vec![internal("V8: not yet")]),
         };
         if let Some(what) = clash {
             errs.push(

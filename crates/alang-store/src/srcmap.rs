@@ -1035,6 +1035,9 @@ impl Codebase {
                 })?;
                 (AstPath::root(r.name).body(), refined.expr, false)
             }
+            (Kind::Law, Some(Form::EffectLaw(_) | Form::Conforms(_))) => {
+                return Err(no_map(&name, "V8: not yet"));
+            }
             (Kind::Spec, Some(Form::Spec(s))) if s.props.len() == 1 => {
                 let p = &s.props[0];
                 (

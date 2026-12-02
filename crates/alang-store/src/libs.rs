@@ -1432,8 +1432,12 @@ fn isolated_forms_reserving(
     let mut out = Vec::new();
     for f in &resolved {
         let form = f.name().to_string();
-        // A spec's (or an assumption's) target is an existing name, not a new one (as in `qualify_binders`).
-        let new_name = !matches!(f, Form::Spec(_) | Form::AssumeTotal(_));
+        // A spec's (or an assumption's) target is an existing name, not a new one (as in
+        // `qualify_binders`); an effect law and a conforms name existing code too.
+        let new_name = !matches!(
+            f,
+            Form::Spec(_) | Form::AssumeTotal(_) | Form::EffectLaw(_) | Form::Conforms(_)
+        );
         let r = map_form(f, &mut |site, n, _| {
             let (kind, what) = match site {
                 Site::Local => return Ok(n.to_string()),

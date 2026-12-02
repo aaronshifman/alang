@@ -144,6 +144,11 @@ impl AstPath {
     pub fn op(&self, i: usize) -> Self {
         self.indexed("op", i)
     }
+
+    /// Law row `i` of an effect declaration (V8); its body's paths are rooted at `EFFECT/LAW`.
+    pub fn law(&self, i: usize) -> Self {
+        self.indexed("law", i)
+    }
 }
 
 impl fmt::Display for AstPath {
@@ -197,12 +202,13 @@ mod tests {
             .clause(7)
             .clause_body()
             .ret()
-            .op(8);
+            .op(8)
+            .law(9);
         assert_eq!(
             p.to_string(),
             "d/body/type/param[0]/fn-body/head/arg[1]/bind[2]/let-body/cond/then/else/scrutinee/\
              arm[3]/pat/rhs/ann/expr/quoted/spliced/field[4]/ctor[5]/sig/result/var[6]/handled/\
-             clause[7]/clause-body/return/op[8]"
+             clause[7]/clause-body/return/op[8]/law[9]"
         );
     }
 

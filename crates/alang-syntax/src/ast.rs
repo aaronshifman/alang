@@ -19,12 +19,15 @@ impl TopLevel {
     }
 }
 
-/// `(effect NAME OP…)` / `(effect (NAME P…) OP…)`.
+/// `(effect NAME OP… LAW…)` / `(effect (NAME P…) OP… LAW…)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectDecl {
     pub name: Name,
     pub params: Vec<Name>,
     pub ops: Vec<OpDecl>,
+    /// `(law NAME (fn (x…) BOOL))` rows (V8). They are split off into `Form::EffectLaw` before
+    /// a batch is resolved (`split_effect_laws`), so the stored effect has none.
+    pub laws: Vec<LawDecl>,
 }
 
 /// `(op : (-> ARG… RESULT))`. `sig` is always `Type::Fun` (the parser checks).
@@ -254,6 +257,22 @@ pub struct RefinesDecl {
     pub when: Option<Name>,
 }
 
+/// One law of an effect, as stored: `(effect-law EFFECT NAME BODY)`, the row `EFFECT/NAME`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectLawDecl {
+    pub effect: Name,
+    pub law: LawDecl,
+}
+
+/// `(conforms HANDLER EFFECT [LAW])`: HANDLER satisfies EFFECT's laws (all of them, or LAW,
+/// which is how each stored row reads).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConformsDecl {
+    pub handler: Name,
+    pub effect: Name,
+    pub law: Option<Name>,
+}
+
 /// Anything `define` and `update` accept: code, or a spec or law about code.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Form {
@@ -264,10 +283,15 @@ pub enum Form {
     Refines(RefinesDecl),
     /// `(assume-total NAME)`: a claim that the definition NAME terminates.
     AssumeTotal(AssumeDecl),
+    /// `(effect-law E L BODY)`: one law of the effect E, split off its declaration.
+    EffectLaw(EffectLawDecl),
+    /// `(conforms H E [L])`: a claim that the handler H satisfies E's laws.
+    Conforms(ConformsDecl),
 }
 
 impl Form {
-    /// The data type, definition or law the form binds, or the definition a spec specifies.
+    /// The data type, definition or law the form binds, or the definition a spec specifies. An
+    /// effect law's rows hang off its effect, and a `conforms`'s off its handler.
     pub fn name(&self) -> &str {
         match self {
             Form::Top(t) => t.name(),
@@ -275,8 +299,32 @@ impl Form {
             Form::Law(l) => &l.name,
             Form::Refines(r) => &r.name,
             Form::AssumeTotal(a) => &a.name,
+            Form::EffectLaw(l) => &l.effect,
+            Form::Conforms(c) => &c.handler,
         }
     }
+}
+
+/// Moves each effect's law rows out into `Form::EffectLaw`s right after it, in order.
+pub fn split_effect_laws(forms: Vec<Form>) -> Vec<Form> {
+    let mut out = Vec::with_capacity(forms.len());
+    for f in forms {
+        match f {
+            Form::Top(TopLevel::Effect(mut e)) => {
+                let laws = std::mem::take(&mut e.laws);
+                let name = e.name.clone();
+                out.push(Form::Top(TopLevel::Effect(e)));
+                out.extend(laws.into_iter().map(|law| {
+                    Form::EffectLaw(EffectLawDecl {
+                        effect: name.clone(),
+                        law,
+                    })
+                }));
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// The reported (and stored) name of property `prop` of the spec for `target`.

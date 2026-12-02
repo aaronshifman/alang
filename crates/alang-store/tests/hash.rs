@@ -601,3 +601,31 @@ fn bytes_literals_move_no_existing_hash() {
         term(&hash("(def x \"a\")"), "x")
     );
 }
+
+#[test]
+fn letrec_moves_no_existing_hash() {
+    // Golden hashes recorded at main ca0b54d, before LR1 added `letrec` (hash tag 14): a `let`,
+    // a local `fn` that captures, and a top-level recursive group must not move.
+    let golden = [
+        (
+            "(def f (fn (x) (let ((y (+ x 1))) (* y y))))",
+            "f",
+            "b1dddc12fd3ebb7c7dd390aa55ebbc9e48c9956bdaeb479f7676f9c1c8f88652",
+        ),
+        (
+            "(def g (fn (n) (let ((h (fn (k) (+ k n)))) (h n))))",
+            "g",
+            "ccae13ddc042577f9d8ab46a40c2ee7addf0d1fcae493e46013a5c1268d4a52b",
+        ),
+        (
+            "(def even? (fn (n) (if (eq n 0) true (odd? (- n 1)))))\n\
+             (def odd? (fn (n) (if (eq n 0) false (even? (- n 1)))))",
+            "even?",
+            "20fc61306bd394f05480ffe64c7624eaf68ac98a3de3d373f406972716de3b3e",
+        ),
+    ];
+    for (src, name, want) in golden {
+        let (h, i) = term(&hash(src), name);
+        assert_eq!((h.to_string().as_str(), i), (want, 0), "{src}");
+    }
+}

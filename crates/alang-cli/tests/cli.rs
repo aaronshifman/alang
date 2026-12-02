@@ -686,6 +686,41 @@ fn specs_and_laws_survive_export_and_import() {
     assert!(stdout(&o).contains("append-nil: passed"), "{}", stdout(&o));
 }
 
+/// A `letrec` survives export and import with its hash, and its file holds the text `view`
+/// prints (LR1).
+#[test]
+fn a_letrec_survives_export_and_import() {
+    let tmp = temp_dir("letrec-export");
+    let dir = tmp.path();
+    let src = dir.join("prog.alang");
+    std::fs::write(
+        &src,
+        "(def parity (fn (n) (letrec ((ev (fn (k) (if (eq k 0) true (od (- k 1))))) \
+         (od : (-> Int Bool) (fn (k) (if (eq k 0) false (ev (- k 1)))))) (ev n))))\n",
+    )
+    .unwrap();
+    let db = dir.join("c.db");
+    let db = db.to_str().unwrap();
+    let o = alang(&["define", "--codebase", db, src.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let tree = dir.join("tree");
+    let o = alang(&["export", "--codebase", db, tree.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let text = std::fs::read_to_string(tree.join("terms/parity.al")).unwrap();
+    let viewed = alang_store::Codebase::open(db)
+        .unwrap()
+        .view("parity")
+        .unwrap()
+        .source;
+    assert_eq!(text.trim_end(), viewed, "{text}");
+    assert!(text.contains("(letrec ((ev (fn (k)"), "{text}");
+    let db2 = dir.join("c2.db");
+    let db2 = db2.to_str().unwrap();
+    let o = alang(&["import", "--codebase", db2, tree.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(snapshot(db), snapshot(db2));
+}
+
 const REFINES_PROGRAM: &str = "(data (List a) (Nil) (Cons a (List a)))
 (def ins (fn (x xs) (match xs ((Nil) (Cons x (Nil)))
   ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (ins x r)))))))

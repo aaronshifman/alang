@@ -10,7 +10,7 @@ use alang_store::Codebase;
 /// runs on its own thread, so the corpus doesn't serialise behind one test. `tls_stress` is
 /// native-only (it needs a TLS echo server's port and CA as arguments; N6 Task 12): alang-llvm's
 /// stress.rs and scripts/sanitize-linux.sh run it. So is `http_stress`: it uses std.http, and this
-/// corpus's codebases hold no std (N7a Task 15). alang-mcp's tests/http_stress.rs and
+/// corpus's codebases hold no std (N7a). alang-mcp's tests/http_stress.rs and
 /// scripts/sanitize-linux.sh run it.
 #[test]
 fn concurrent_corpus() {

@@ -1,4 +1,4 @@
-//! The HTTP server stress program (N7a plan Task 15, spec §8.10):
+//! The HTTP server stress program (N7a, spec §8.10):
 //! `alang-interp/tests/concurrent/http_stress.alang`, natively and under ThreadSanitizer and
 //! AddressSanitizer. It uses std.http, which neither concurrency corpus has (their codebases hold
 //! no std), so it runs here, from an image with std installed, and not in either corpus (N4

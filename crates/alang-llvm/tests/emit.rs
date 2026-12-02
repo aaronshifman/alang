@@ -95,8 +95,11 @@ fn emitted_ir_is_accepted_by_clang() {
         eprintln!("warning: clang not found; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("alang-emit-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-emit-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let cases = [
         ("", "(+ 1 2)"),
         (
@@ -122,7 +125,6 @@ fn emitted_ir_is_accepted_by_clang() {
             String::from_utf8_lossy(&o.stderr)
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A constructor's arity is stored in 16 bits: more fields is an emit error, not a truncation.
@@ -235,8 +237,11 @@ fn phis_after_invokes_compile() {
         eprintln!("warning: clang not found; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("alang-emit-phi-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-emit-phi-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let defs = "(def g (fn (n) (if (<= n 0) n (let ((k (/ 10 n)) (t (g (- n 1)))) (+ k (if (< t 3) (/ t 1) (g t)))))))";
     let path = dir.join("m.ll");
     std::fs::write(&path, emit(&program(defs, "(g 4)")).unwrap()).unwrap();
@@ -246,7 +251,6 @@ fn phis_after_invokes_compile() {
         .arg(&path)
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 

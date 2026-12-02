@@ -79,6 +79,7 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
         )
         .hint("install clang (LLVM 17 or newer) and retry, or set ALANG_CLANG to its path")
     })?;
+    #[allow(clippy::disallowed_methods)] // BuildDir removes itself (tests/driver.rs checks)
     let dir = BuildDir(std::env::temp_dir().join(format!(
         "alang-build-{}-{}",
         std::process::id(),

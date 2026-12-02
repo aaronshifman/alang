@@ -632,10 +632,12 @@ fn sanitizer_works(kind: &str, run: bool) -> bool {
     let Some(clang) = alang_llvm::find_clang() else {
         return false;
     };
-    let dir = std::env::temp_dir().join(format!("alang-hsan-{kind}-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let src = dir.join("probe.c");
-    let exe = dir.join("probe");
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("alang-hsan-{kind}-"))
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("probe.c");
+    let exe = dir.path().join("probe");
     let within = |cmd: &mut std::process::Command| -> bool {
         let Ok(mut child) = cmd
             .stdout(std::process::Stdio::null())
@@ -659,7 +661,7 @@ fn sanitizer_works(kind: &str, run: bool) -> bool {
             }
         }
     };
-    let ok = std::fs::write(&src, "int main(void) { return 0; }\n").is_ok()
+    std::fs::write(&src, "int main(void) { return 0; }\n").is_ok()
         && within(
             std::process::Command::new(clang)
                 .arg(format!("-fsanitize={kind}"))
@@ -667,7 +669,5 @@ fn sanitizer_works(kind: &str, run: bool) -> bool {
                 .arg("-o")
                 .arg(&exe),
         )
-        && (!run || within(&mut std::process::Command::new(&exe)));
-    let _ = std::fs::remove_dir_all(&dir);
-    ok
+        && (!run || within(&mut std::process::Command::new(&exe)))
 }

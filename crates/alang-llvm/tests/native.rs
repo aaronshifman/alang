@@ -4,12 +4,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alang_llvm::*;
 use alang_store::Codebase;
-
-static N: AtomicUsize = AtomicUsize::new(0);
 
 pub fn have_clang() -> bool {
     let ok = find_clang().is_some();
@@ -20,29 +17,11 @@ pub fn have_clang() -> bool {
 }
 
 /// A fresh temporary directory, removed when dropped.
-pub struct Scratch(PathBuf);
-
-impl std::ops::Deref for Scratch {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-pub fn scratch() -> Scratch {
-    let d = std::env::temp_dir().join(format!(
-        "alang-native-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&d).unwrap();
-    Scratch(d)
+pub fn scratch() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("alang-native-")
+        .tempdir()
+        .unwrap()
 }
 
 /// Builds `main` from `src` into `dir`; the binary's path.
@@ -57,7 +36,7 @@ fn build_in(dir: &Path, src: &str) -> PathBuf {
 /// Builds `main` from `src`, runs it with leak checks: (stdout, stderr, exit status).
 pub fn run(src: &str, args: &[&str]) -> (String, String, i32) {
     let dir = scratch();
-    let out = build_in(&dir, src);
+    let out = build_in(dir.path(), src);
     let o = Command::new(&out)
         .args(args)
         .env("ALANG_CHECK_LEAKS", "1")
@@ -133,7 +112,7 @@ fn main_may_not_perform_a_user_effect() {
     c.define("(effect Ask (ask : (-> Int)))").unwrap();
     c.define("(def main (fn () (let ((x (ask))) unit)))")
         .unwrap();
-    let ds = build(&c, "main", &scratch().join("p")).unwrap_err();
+    let ds = build(&c, "main", &scratch().path().join("p")).unwrap_err();
     assert_eq!(ds[0].code, "type.unhandled_effect");
 }
 
@@ -142,9 +121,9 @@ fn main_must_be_unit_to_unit() {
     let mut c = Codebase::open_in_memory().unwrap();
     c.define("(def main (fn (x) (+ x 1)))").unwrap();
     let dir = scratch();
-    let ds = build(&c, "main", &dir.join("p")).unwrap_err();
+    let ds = build(&c, "main", &dir.path().join("p")).unwrap_err();
     assert_eq!(ds[0].code, "build.main_type");
-    let ds = build(&c, "nope", &dir.join("p")).unwrap_err();
+    let ds = build(&c, "nope", &dir.path().join("p")).unwrap_err();
     assert!(
         ds[0].code.starts_with("resolve.") || ds[0].code == "store.not_found",
         "{ds:?}"
@@ -278,21 +257,21 @@ fn fmt_float_matches_rust_on_a_million_doubles() {
     assert!(bits.len() >= 1_000_000, "{n}");
 
     let dir = scratch();
-    std::fs::write(dir.join("driver.c"), FMT_DRIVER).unwrap();
+    std::fs::write(dir.path().join("driver.c"), FMT_DRIVER).unwrap();
     let input: String = bits.iter().map(|b| format!("{b:016x}\n")).collect();
-    std::fs::write(dir.join("in.txt"), input).unwrap();
+    std::fs::write(dir.path().join("in.txt"), input).unwrap();
     let o = Command::new(find_clang().unwrap())
         .args(["-O2", "-std=c11", "-DALANG_FMT_TEST", "-I"])
         .arg(env!("CARGO_MANIFEST_DIR"))
-        .arg(dir.join("driver.c"))
+        .arg(dir.path().join("driver.c"))
         .arg("-o")
-        .arg(dir.join("fmt"))
+        .arg(dir.path().join("fmt"))
         .args(["-lm", "-lpthread"])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let o = Command::new(dir.join("fmt"))
-        .stdin(std::fs::File::open(dir.join("in.txt")).unwrap())
+    let o = Command::new(dir.path().join("fmt"))
+        .stdin(std::fs::File::open(dir.path().join("in.txt")).unwrap())
         .output()
         .unwrap();
     assert!(o.status.success());
@@ -323,7 +302,7 @@ fn fmt_float_matches_rust_on_a_million_doubles() {
 #[test]
 fn scratch_dirs_are_removed() {
     let d = scratch();
-    let p = d.to_path_buf();
+    let p = d.path().to_path_buf();
     std::fs::write(p.join("f"), "x").unwrap();
     drop(d);
     assert!(!p.exists());
@@ -398,7 +377,7 @@ fn closed_stdout_is_ignored() {
     }
     let dir = scratch();
     let prog = build_in(
-        &dir,
+        dir.path(),
         "(def loop (fn (n) (if (<= n 0) unit (let ((u (println \"spam spam spam spam\"))) (loop (- n 1))))))\n\
          (def main (fn () (loop 100000)))",
     );
@@ -425,6 +404,6 @@ fn quotes_at_runtime_are_refused() {
     c.define("(def main (fn () (println (show (quote 1)))))")
         .unwrap();
     let d = scratch();
-    let ds = build(&c, "main", &d.join("p")).unwrap_err();
+    let ds = build(&c, "main", &d.path().join("p")).unwrap_err();
     assert_eq!(ds[0].code, "build.quote_at_runtime");
 }

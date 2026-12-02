@@ -14,10 +14,11 @@ fn real_path_matches_the_interpreter() {
     if !have_clang() {
         return;
     }
-    let guard =
-        TempDir(std::env::temp_dir().join(format!("alang-realpath-{}", std::process::id())));
-    let d = &guard.0;
-    let _ = std::fs::remove_dir_all(d);
+    let guard = tempfile::Builder::new()
+        .prefix("alang-realpath-")
+        .tempdir()
+        .unwrap();
+    let d = guard.path();
     std::fs::create_dir_all(d.join("sub")).unwrap();
     std::fs::write(d.join("f.txt"), "f").unwrap();
     symlink("f.txt", d.join("link")).unwrap();
@@ -80,17 +81,6 @@ fn real_path_matches_the_interpreter() {
     let out = agrees(&format!("(def main (fn () (let ({binds}) unit)))"));
     let want: String = cases.iter().map(|(_, w)| format!("{w}\n")).collect();
     assert_eq!(out, want);
-}
-
-/// A temporary directory, removed when dropped, so a failing assertion doesn't leave it behind.
-#[cfg(unix)]
-struct TempDir(std::path::PathBuf);
-
-#[cfg(unix)]
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 /// ENOTDIR, the same number on Linux and macOS.

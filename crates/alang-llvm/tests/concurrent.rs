@@ -359,9 +359,11 @@ fn file_io_from_many_tasks() {
     if !have_clang() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("alang-conc-files-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-conc-files-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let d = dir.display();
     let src = format!(
         "{LISTS}(def len (fn (r) (match r ((Ok s) (string-length s)) ((Err e) -1000))))\n\
@@ -374,8 +376,7 @@ fn file_io_from_many_tasks() {
             (println (show (Pair total l))))))"
     );
     // Each file holds "abc" then k: 3 + digits(k) bytes, read back and stat'ed: 2 * (40 + 30) = 140.
-    assert_eq!(agrees_in(&src, &dir), "(Pair 140 16)\n");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(agrees_in(&src, dir), "(Pair 140 16)\n");
 }
 
 /// A task blocked in read-line does not stop the others (it waits on the pool, not a worker).
@@ -553,7 +554,11 @@ fn concurrent_corpus_matches_the_interpreter() {
         let src = std::fs::read_to_string(p).unwrap();
         let expected = std::fs::read_to_string(p.with_extension("out")).unwrap();
         let c = codebase(&src);
-        let out = std::env::temp_dir().join(format!("alang-cc-{}", std::process::id()));
+        let tmp = tempfile::Builder::new()
+            .prefix("alang-cc-")
+            .tempdir()
+            .unwrap();
+        let out = tmp.path().join("prog");
         if let Err(ds) = alang_llvm::build(&c, "main", &out) {
             panic!("{}: {ds:#?}", p.display());
         }
@@ -568,7 +573,6 @@ fn concurrent_corpus_matches_the_interpreter() {
                 );
             }
         }
-        let _ = std::fs::remove_file(&out);
         ran += 1;
     }
     assert_eq!(ran, 16);

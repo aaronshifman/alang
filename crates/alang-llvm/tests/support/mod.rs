@@ -4,14 +4,11 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_llvm::{build, build_sanitized as build_sanitized_with, find_clang};
 use alang_store::Codebase;
-
-static N: AtomicUsize = AtomicUsize::new(0);
 
 pub fn have_clang() -> bool {
     let ok = find_clang().is_some();
@@ -32,14 +29,8 @@ pub fn sanitizer_skip(msg: &str) {
 
 /// A built program in a temporary directory, removed when dropped.
 pub struct Binary {
-    dir: PathBuf,
+    _dir: tempfile::TempDir,
     pub path: PathBuf,
-}
-
-impl Drop for Binary {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 pub fn codebase(src: &str) -> Codebase {
@@ -48,40 +39,37 @@ pub fn codebase(src: &str) -> Codebase {
     c
 }
 
-fn fresh_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "alang-conc-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn fresh_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("alang-conc-")
+        .tempdir()
+        .unwrap()
 }
 
 pub fn build_main(c: &Codebase) -> Binary {
     let dir = fresh_dir();
-    let path = dir.join("prog");
+    let path = dir.path().join("prog");
     build(c, "main", &path).unwrap_or_else(|ds| panic!("{ds:#?}"));
-    Binary { dir, path }
+    Binary { _dir: dir, path }
 }
 
 /// `build_main`, with the LLVM IR passed through `edit` before it is compiled.
 pub fn build_main_edited(c: &Codebase, edit: impl Fn(&str) -> String) -> Binary {
     let dir = fresh_dir();
-    let path = dir.join("prog");
+    let path = dir.path().join("prog");
     let ll = build(c, "main", &path)
         .unwrap_or_else(|ds| panic!("{ds:#?}"))
         .ll;
     alang_llvm::compile(&edit(&ll), &path).unwrap_or_else(|d| panic!("{d:#?}"));
-    Binary { dir, path }
+    Binary { _dir: dir, path }
 }
 
 /// `build_main` with the sanitizer `kind` (`thread` or `address`).
 pub fn build_sanitized(c: &Codebase, kind: &str) -> Binary {
     let dir = fresh_dir();
-    let path = dir.join("prog");
+    let path = dir.path().join("prog");
     build_sanitized_with(c, "main", &path, kind).unwrap_or_else(|ds| panic!("{ds:#?}"));
-    Binary { dir, path }
+    Binary { _dir: dir, path }
 }
 
 pub struct Run {

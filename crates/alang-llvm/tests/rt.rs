@@ -9,9 +9,11 @@ fn rt_test(name: &str, extra: &[&str], run_prefix: &[&str]) {
         eprintln!("warning: clang not found; skipping runtime unit tests");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("alang-rt-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let exe = dir.join(name);
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("alang-rt-{name}-"))
+        .tempdir()
+        .unwrap();
+    let exe = dir.path().join(name);
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/rt/{name}.c"));
     let o = Command::new(clang)
         .args(["-O2", "-std=c11", "-fexceptions", "-DALANG_FMT_TEST", "-I"])
@@ -33,7 +35,6 @@ fn rt_test(name: &str, extra: &[&str], run_prefix: &[&str]) {
         None => Command::new(&exe),
     };
     let o = cmd.output().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         (String::from_utf8_lossy(&o.stdout).as_ref(), o.status.code()),
         ("ok\n", Some(0)),

@@ -168,14 +168,13 @@ fn sanitizer_probe(kind: &str, run: bool) -> bool {
     let Some(clang) = alang_llvm::find_clang() else {
         return false;
     };
-    // Unique per call: sanitizer tests probe in parallel within one process.
-    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("alang-san-{kind}-{}-{n}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let src = dir.join("probe.c");
-    let exe = dir.join("probe");
-    let ok = std::fs::write(&src, "int main(void) { return 0; }\n").is_ok()
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("alang-san-{kind}-"))
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("probe.c");
+    let exe = dir.path().join("probe");
+    std::fs::write(&src, "int main(void) { return 0; }\n").is_ok()
         && succeeds_within(
             std::process::Command::new(clang)
                 .arg(format!("-fsanitize={kind}"))
@@ -184,9 +183,7 @@ fn sanitizer_probe(kind: &str, run: bool) -> bool {
                 .arg(&exe),
             limit,
         )
-        && (!run || succeeds_within(&mut std::process::Command::new(&exe), limit));
-    let _ = std::fs::remove_dir_all(&dir);
-    ok
+        && (!run || succeeds_within(&mut std::process::Command::new(&exe), limit))
 }
 
 fn sanitizer_works(kind: &str) -> bool {
@@ -244,9 +241,11 @@ fn runs_clean_under(kind: &str) {
         ),
         alang_tls_testkit::Mode::Echo,
     );
-    let pem_dir = std::env::temp_dir().join(format!("alang-san-tls-{kind}-{}", std::process::id()));
-    std::fs::create_dir_all(&pem_dir).unwrap();
-    let pem = pem_dir.join("ca.pem");
+    let pem_dir = tempfile::Builder::new()
+        .prefix(&format!("alang-san-tls-{kind}-"))
+        .tempdir()
+        .unwrap();
+    let pem = pem_dir.path().join("ca.pem");
     std::fs::write(&pem, &ca.pem).unwrap();
     let tls_args = vec![echo.port.to_string(), pem.display().to_string()];
     // False races inside the uninstrumented TLS archive (scripts/tsan.supp says which and why).
@@ -308,7 +307,6 @@ fn runs_clean_under(kind: &str) {
             r.stderr
         );
     }
-    let _ = std::fs::remove_dir_all(&pem_dir);
 }
 
 /// Cancellation storms: 20,000 parked tasks cancelled at once, and 2,000 timeouts expiring, all

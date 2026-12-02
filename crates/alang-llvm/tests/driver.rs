@@ -7,6 +7,7 @@ use alang_llvm::*;
 /// Build directories this process left in the temp dir.
 fn leftovers() -> Vec<std::path::PathBuf> {
     let prefix = format!("alang-build-{}-", std::process::id());
+    #[allow(clippy::disallowed_methods)] // where `compile`'s BuildDir goes, not a scratch dir
     std::fs::read_dir(std::env::temp_dir())
         .unwrap()
         .map(|e| e.unwrap())
@@ -21,8 +22,11 @@ fn clang_failures_and_overrides() {
         eprintln!("warning: clang not found; skipping driver tests");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("alang-driver-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-driver-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let cache = dir.join("cache");
     // SAFETY: this test binary runs this one test, on one thread.
     unsafe { std::env::set_var("XDG_CACHE_HOME", &cache) };
@@ -113,5 +117,4 @@ fn clang_failures_and_overrides() {
     assert!(size < small, "hello world is {size} bytes");
 
     unsafe { std::env::remove_var("XDG_CACHE_HOME") };
-    let _ = std::fs::remove_dir_all(&dir);
 }

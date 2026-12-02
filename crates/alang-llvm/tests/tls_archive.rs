@@ -11,15 +11,16 @@ fn the_tls_archive_is_embedded() {
 
 #[test]
 fn the_tls_archive_exports_the_abi() {
-    let dir = std::env::temp_dir().join(format!("alang-tlslib-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let lib = dir.join("libalang_tls.a");
+    let dir = tempfile::Builder::new()
+        .prefix("alang-tlslib-")
+        .tempdir()
+        .unwrap();
+    let lib = dir.path().join("libalang_tls.a");
     std::fs::write(&lib, TLS_LIB).unwrap();
     let out = std::process::Command::new("nm")
         .arg("-g")
         .arg(&lib)
         .output();
-    let _ = std::fs::remove_dir_all(&dir);
     let Ok(out) = out else {
         eprintln!("warning: nm not found; skipping");
         return;

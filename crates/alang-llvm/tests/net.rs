@@ -4,14 +4,11 @@
 #![allow(clippy::result_large_err)]
 
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_llvm::*;
 use alang_store::Codebase;
-
-static N: AtomicUsize = AtomicUsize::new(0);
 
 fn have_clang() -> bool {
     let ok = find_clang().is_some();
@@ -32,21 +29,19 @@ const WATCHDOG: Duration = Duration::from_secs(30);
 
 /// `main`, built into a directory of its own, which is removed on drop.
 struct Prog {
-    dir: std::path::PathBuf,
+    _dir: tempfile::TempDir,
     path: std::path::PathBuf,
 }
 
 impl Prog {
     fn build(c: &Codebase) -> Prog {
-        let dir = std::env::temp_dir().join(format!(
-            "alang-net-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("prog");
+        let dir = tempfile::Builder::new()
+            .prefix("alang-net-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("prog");
         build(c, "main", &path).unwrap_or_else(|ds| panic!("{ds:#?}"));
-        Prog { dir, path }
+        Prog { _dir: dir, path }
     }
 
     /// Runs the program with `ALANG_THREADS=threads`, the leak check and `env`: stdout, stderr,
@@ -94,12 +89,6 @@ impl Prog {
             status.code().unwrap_or(-1),
             took,
         )
-    }
-}
-
-impl Drop for Prog {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

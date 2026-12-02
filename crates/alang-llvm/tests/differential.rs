@@ -2,13 +2,10 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alang_interp::{CapturedIo, Config, EvalOutcome, eval};
 use alang_llvm::*;
 use alang_store::Codebase;
-
-static N: AtomicUsize = AtomicUsize::new(0);
 
 fn have_clang() -> bool {
     let ok = find_clang().is_some();
@@ -24,13 +21,11 @@ fn interp_dir() -> std::path::PathBuf {
 
 /// Builds and runs `main` from the interpreter crate's directory (for relative fixture paths).
 fn native(c: &Codebase, args: &[&str]) -> (String, String, i32) {
-    let d = std::env::temp_dir().join(format!(
-        "alang-diff-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&d).unwrap();
-    let out = d.join("prog");
+    let d = tempfile::Builder::new()
+        .prefix("alang-diff-")
+        .tempdir()
+        .unwrap();
+    let out = d.path().join("prog");
     build(c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
     let o = Command::new(&out)
         .args(args)
@@ -38,7 +33,6 @@ fn native(c: &Codebase, args: &[&str]) -> (String, String, i32) {
         .env("ALANG_CHECK_LEAKS", "1")
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&d);
     (
         String::from_utf8_lossy(&o.stdout).into_owned(),
         String::from_utf8_lossy(&o.stderr).into_owned(),
@@ -609,11 +603,11 @@ fn every_nan_is_one_value_in_both_backends() {
     assert_eq!(out, "true\n0\n1\n-1\ntrue\ntrue\n-1\nfalse\n");
 }
 
-fn io_dir(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("alang-io-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn io_dir(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-io-{name}-"))
+        .tempdir()
+        .unwrap()
 }
 
 #[test]
@@ -621,7 +615,8 @@ fn read_file_matches_the_interpreter() {
     if !have_clang() {
         return;
     }
-    let d = io_dir("rf");
+    let tmp = io_dir("rf");
+    let d = tmp.path();
     std::fs::write(d.join("ok.txt"), "héllo\n").unwrap();
     std::fs::write(d.join("bad.txt"), [0xff]).unwrap();
     let p = |f: &str| d.join(f).to_str().unwrap().to_string();
@@ -648,7 +643,6 @@ fn read_file_matches_the_interpreter() {
          (Err (Other {enotdir:?}))\n(Err (Other \"file name contained an unexpected NUL byte\"))\n"
     );
     assert_eq!(out, want);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -656,7 +650,8 @@ fn write_file_matches_the_interpreter() {
     if !have_clang() {
         return;
     }
-    let d = io_dir("wf");
+    let tmp = io_dir("wf");
+    let d = tmp.path();
     let f = d.join("out.txt").to_str().unwrap().to_string();
     let src = format!(
         "(def main (fn () (let ((a (println (show (write-file \"ab\" {f:?})))) \
@@ -669,7 +664,6 @@ fn write_file_matches_the_interpreter() {
         out,
         "(Ok unit)\n(Ok unit)\n(Ok \"abcd\")\n(Err (IsDirectory))\n"
     );
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -677,7 +671,8 @@ fn read_file_bytes_matches_the_interpreter() {
     if !have_clang() {
         return;
     }
-    let d = io_dir("rfb");
+    let tmp = io_dir("rfb");
+    let d = tmp.path();
     std::fs::write(d.join("ok.txt"), "héllo\n").unwrap();
     std::fs::write(d.join("bad.txt"), [0xff, 0x00]).unwrap();
     std::fs::write(d.join("empty.txt"), "").unwrap();
@@ -706,7 +701,6 @@ fn read_file_bytes_matches_the_interpreter() {
          (Err (Other {enotdir:?}))\n(Err (Other \"file name contained an unexpected NUL byte\"))\n"
     );
     assert_eq!(out, want);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -714,7 +708,8 @@ fn write_file_bytes_matches_the_interpreter() {
     if !have_clang() {
         return;
     }
-    let d = io_dir("wfb");
+    let tmp = io_dir("wfb");
+    let d = tmp.path();
     let f = d.join("out.bin").to_str().unwrap().to_string();
     let nul = "(string-append \"a\" (char->string (int->char 0)))";
     let src = format!(
@@ -730,7 +725,6 @@ fn write_file_bytes_matches_the_interpreter() {
         "(Ok unit)\n(Ok #x\"00ff0a\")\n(Ok unit)\n(Ok #x\"61\")\n(Err (IsDirectory))\n\
          (Err (Other \"file name contained an unexpected NUL byte\"))\n"
     );
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -738,7 +732,8 @@ fn list_dir_and_file_info_match_the_interpreter() {
     if !have_clang() {
         return;
     }
-    let d = io_dir("ld");
+    let tmp = io_dir("ld");
+    let d = tmp.path();
     std::fs::create_dir_all(d.join("sub")).unwrap();
     std::fs::write(d.join("z.txt"), "abc").unwrap();
     std::fs::write(d.join("A.txt"), "").unwrap();
@@ -755,7 +750,6 @@ fn list_dir_and_file_info_match_the_interpreter() {
         "(Ok (array \"A.txt\" \"sub\" \"z.txt\"))\n(Pair 3 false)\n(Err (Other {enotdir:?}))\n(Err (NotFound))\n"
     );
     assert_eq!(out, want);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -764,7 +758,8 @@ fn file_info_mtime_matches_the_interpreter() {
         return;
     }
     use std::time::{Duration, UNIX_EPOCH};
-    let d = io_dir("mt");
+    let tmp = io_dir("mt");
+    let d = tmp.path();
     let set = |name: &str, t: std::time::SystemTime| -> Option<String> {
         let path = d.join(name);
         let f = std::fs::File::create(&path).ok()?;
@@ -795,18 +790,15 @@ fn file_info_mtime_matches_the_interpreter() {
     let out = same_output(&format!("(def main (fn () (let ({binds}) unit)))"));
     let want: String = cases.iter().map(|(_, w)| format!("{w}\n")).collect();
     assert_eq!(out, want);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 fn native_stdin(c: &Codebase, input: &str) -> (String, String, i32) {
     use std::io::Write;
-    let d = std::env::temp_dir().join(format!(
-        "alang-diff-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&d).unwrap();
-    let out = d.join("prog");
+    let d = tempfile::Builder::new()
+        .prefix("alang-diff-")
+        .tempdir()
+        .unwrap();
+    let out = d.path().join("prog");
     build(c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
     let mut child = Command::new(&out)
         .current_dir(interp_dir())
@@ -823,7 +815,6 @@ fn native_stdin(c: &Codebase, input: &str) -> (String, String, i32) {
         .write_all(input.as_bytes())
         .unwrap();
     let o = child.wait_with_output().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
     (
         String::from_utf8_lossy(&o.stdout).into_owned(),
         String::from_utf8_lossy(&o.stderr).into_owned(),
@@ -952,13 +943,11 @@ fn read_line_invalid_utf8_faults_alike() {
     );
     let mut child_in = Vec::from(&b"ok\xff\n"[..]);
     child_in.push(b'x');
-    let d = std::env::temp_dir().join(format!(
-        "alang-diff-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&d).unwrap();
-    let out = d.join("prog");
+    let d = tempfile::Builder::new()
+        .prefix("alang-diff-")
+        .tempdir()
+        .unwrap();
+    let out = d.path().join("prog");
     build(&c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
     use std::io::Write;
     let mut child = Command::new(&out)
@@ -969,7 +958,6 @@ fn read_line_invalid_utf8_faults_alike() {
         .unwrap();
     child.stdin.take().unwrap().write_all(&child_in).unwrap();
     let o = child.wait_with_output().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(101), "{err}");
     assert!(err.starts_with("error[eval.io]"), "{err}");
@@ -1028,12 +1016,14 @@ fn native_corpus_timing() {
         })
         .collect();
     paths.sort();
-    let d = std::env::temp_dir().join(format!("alang-diff-timing-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
+    let d = tempfile::Builder::new()
+        .prefix("alang-diff-timing-")
+        .tempdir()
+        .unwrap();
     let mut bins = Vec::new();
     for p in &paths {
         let c = codebase(&std::fs::read_to_string(p).unwrap());
-        let out = d.join(p.file_stem().unwrap());
+        let out = d.path().join(p.file_stem().unwrap());
         build(&c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
         bins.push((p.clone(), out));
     }
@@ -1062,7 +1052,6 @@ fn native_corpus_timing() {
         "{:>10.1} ms  native corpus total (20 runs each)",
         total.as_secs_f64() * 1000.0
     );
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Four native seeds are not all equal. Native only: the values can't match the interpreter's.

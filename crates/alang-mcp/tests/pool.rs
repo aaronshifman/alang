@@ -505,24 +505,71 @@ fn a_change_during_a_check_marks_it_stale() {
     f.call("todo", json!({})).unwrap();
 }
 
-#[test]
-fn concurrent_checks_keep_the_stronger_evidence() {
-    let f = fx(2);
-    f.call("define", json!({"source": REFL})).unwrap();
-    check_time(&f, 3);
-    let slow = f.spawn("check", slow_check());
+/// A sampled re-run of `int-refl`, whatever is cached; few trials, so it passes well within
+/// its budget on a loaded machine. Its reply shows a stronger pass already cached when it
+/// started, so only a snapshot taken before the exhaustive merge shows its own run.
+fn sampled_check() -> Value {
+    json!({"name": "int-refl", "seed": 7, "trials": 10})
+}
+
+/// Checks `a` then `b` on one slot, each snapshot taken before either merges, `a` merging
+/// first; returns their results. Forced, not raced: both queue behind a busy eval before any
+/// check's clock starts, with a second eval between them, and slots go in arrival order, so
+/// the slot `a` frees goes to that eval, and `b` runs once it is halted.
+fn in_order(f: &Fx, a: Value, b: Value) -> (Value, Value) {
+    let (first, second) = (Halt::new(), Halt::new());
+    let busy = f.spawn_with("eval", slow("1", 30000), first.clone());
     f.running(1);
-    // Finishes first and merges a sampled pass; the exhaustive pass then replaces it.
-    let sampled = f.spawn("check", json!({"name": "int-refl", "seed": 7}));
-    let (rs, ts) = sampled.join().unwrap();
-    let (rx, tx) = slow.join().unwrap();
-    assert!(ts < tx, "the sampled check finished last");
-    assert_eq!(only(&rs.unwrap())["evidence"], "sampled");
-    let exhaustive = only(&rx.unwrap());
-    assert_eq!(exhaustive["evidence"], "exhaustive");
+    let ta = f.spawn("check", a);
+    f.until("the first check to queue", |_, q, _| q == 1);
+    let next = f.spawn_with("eval", slow("1", 30000), second.clone());
+    f.until("the eval to queue", |_, q, _| q == 2);
+    let tb = f.spawn("check", b);
+    f.until("the second check to queue", |_, q, _| q == 3);
+    first.request();
+    // Its reply comes after its merge.
+    let ra = only(&ta.join().unwrap().0.unwrap());
+    f.until("the eval to take the freed slot", |r, q, _| {
+        r == 1 && q == 1
+    });
+    second.request();
+    let rb = only(&tb.join().unwrap().0.unwrap());
+    for t in [busy, next] {
+        let ds = t.join().unwrap().0.unwrap_err();
+        assert_eq!(ds[0].code, "eval.cancelled", "{ds:#?}");
+    }
+    (ra, rb)
+}
+
+/// A plain check reports the cached pass: `exhaustive`'s, with its trials.
+fn assert_cached_exhaustive(f: &Fx, exhaustive: &Value) {
+    assert_eq!(exhaustive["evidence"], "exhaustive", "{exhaustive}");
     let plain = only(&f.call("check", json!({"name": "int-refl"})).unwrap());
     assert_eq!(plain["evidence"], "exhaustive", "{plain}");
-    assert_eq!(plain["trials"], exhaustive["trials"]);
+    assert_eq!(plain["trials"], exhaustive["trials"], "{plain}");
+}
+
+/// Concurrent checks, the sampled pass merging first: the exhaustive merge replaces it.
+#[test]
+fn concurrent_checks_keep_the_stronger_evidence_when_it_merges_last() {
+    let f = fx(1);
+    f.call("define", json!({"source": REFL})).unwrap();
+    check_time(&f, 3);
+    let (sampled, exhaustive) = in_order(&f, sampled_check(), slow_check());
+    assert_eq!(sampled["evidence"], "sampled", "{sampled}");
+    assert_cached_exhaustive(&f, &exhaustive);
+}
+
+/// Concurrent checks, the exhaustive pass merging first: the sampled merge keeps it, though
+/// the sampled reply shows its own run's evidence.
+#[test]
+fn concurrent_checks_keep_the_stronger_evidence_when_it_merges_first() {
+    let f = fx(1);
+    f.call("define", json!({"source": REFL})).unwrap();
+    check_time(&f, 3);
+    let (exhaustive, sampled) = in_order(&f, slow_check(), sampled_check());
+    assert_eq!(sampled["evidence"], "sampled", "{sampled}");
+    assert_cached_exhaustive(&f, &exhaustive);
 }
 
 const SORT: &str = "(data (List a) (Nil) (Cons a (List a)))

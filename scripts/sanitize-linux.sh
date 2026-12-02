@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Runs the native runtime's sanitizer checks in Linux, in Docker: alang-llvm's sanitizer tests
-# (ThreadSanitizer and AddressSanitizer), then each PROGRAM.alang given (its `main`) built with
-# ALANG_SANITIZE=thread and =address and run RUNS times (default 3) under ALANG_THREADS=8.
-# ALANG_CHECK_LEAKS and ASAN_OPTIONS are passed through to those runs. Exits non-zero if anything
-# fails or a sanitizer reports.
+# (ThreadSanitizer and AddressSanitizer) and alang-mcp's http_stress ones, then each
+# PROGRAM.alang given (its `main`) built with ALANG_SANITIZE=thread and =address and run RUNS
+# times (default 3) under ALANG_THREADS=8. ALANG_CHECK_LEAKS and ASAN_OPTIONS are passed through
+# to those runs. Exits non-zero if anything fails or a sanitizer reports.
 #
 # A program whose name contains `tls` needs a TLS peer, and alang has no `tls-accept`: for it the
 # script first starts the test kit's echo server (alang-tls-testkit's `tls-echo`, a fresh test CA
 # and Mode::Echo), runs the program as `PROGRAM PORT CA-PEM-FILE`, and afterwards kills that
 # server by its PID.
+#
+# A program may `use` std (http_stress uses std.http, for example). No step is needed for it: each
+# program goes into a fresh codebase file, and the CLI installs std (`builtin`) into every
+# codebase it creates, so `alang lib install builtin` there would only fail with lib.mount_taken.
 #
 #   scripts/sanitize-linux.sh [PROGRAM.alang ...]
 #
@@ -44,11 +48,13 @@ export CARGO_TARGET_DIR=/target
 export TSAN_OPTIONS=suppressions=/src/scripts/tsan.supp
 fail=0
 cd /src
-for t in "stress thread_sanitizer" "stress address_sanitizer" "stress sanitized_builds_link" \
-         "handlers handlers_run_clean_under_thread_sanitizer"; do
+for t in "alang-llvm stress thread_sanitizer" "alang-llvm stress address_sanitizer" \
+         "alang-llvm stress sanitized_builds_link" \
+         "alang-llvm handlers handlers_run_clean_under_thread_sanitizer" \
+         "alang-mcp http_stress thread_sanitizer" "alang-mcp http_stress address_sanitizer"; do
     set -- $t
-    echo "== test $1 $2"
-    cargo test --locked -q -p alang-llvm --test "$1" "$2" -- --exact 2>&1 | tail -n 30 \
+    echo "== test $1 $2 $3"
+    cargo test --locked -q -p "$1" --test "$2" "$3" -- --exact 2>&1 | tail -n 30 \
         | tee /tmp/test.log
     grep -q "test result: ok. 1 passed" /tmp/test.log || fail=1
 done

@@ -11,7 +11,11 @@ fn corpus_files() -> Vec<std::path::PathBuf> {
     for dir in ["tests/corpus", "tests/concurrent"] {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
-            if p.extension().is_some_and(|x| x == "alang") {
+            // `http_stress` uses std.http, and these codebases hold no std (alang-mcp's
+            // tests/http_stress.rs runs it).
+            if p.extension().is_some_and(|x| x == "alang")
+                && p.file_stem().is_some_and(|s| s != "http_stress")
+            {
                 v.push(p);
             }
         }

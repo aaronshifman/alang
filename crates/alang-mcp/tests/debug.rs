@@ -819,11 +819,10 @@ fn a_cancelled_debug_start_ends_its_session() {
         .unwrap();
 }
 
-/// In a polymorphic frame a local's type is a type variable (A13: the definition is checked at
-/// its scheme), so `(+ x 1)` is refused though `x` holds 3. The refusal says why, and what `x`
-/// holds.
+/// The bug report (repro/debug-eval-polymorphic): paused in `id`, `x` holds 3, so it is typed
+/// as an `Int` (D1.5), and the reply says which variable was read.
 #[test]
-fn a_mismatch_on_a_polymorphic_local_says_why() {
+fn debug_eval_types_a_polymorphic_local_at_its_value() {
     let f = fx("(def id (fn (x) x))");
     let id = f.start("(id 3)");
     f.ok("debug_break", json!({ "session": id, "name": "id" }));
@@ -832,68 +831,25 @@ fn a_mismatch_on_a_polymorphic_local_says_why() {
         "debug_eval",
         json!({ "session": id, "frame": 0, "expr": "x" }),
     );
-    assert_eq!(v, json!({ "value": "3", "type": "a", "effects": [] }));
-    let ds = f
-        .call(
-            "debug_eval",
-            json!({ "session": id, "frame": 0, "expr": "(+ x 1)" }),
-        )
-        .unwrap_err();
-    assert_eq!(ds[0].code, "type.mismatch", "{ds:#?}");
-    let hint = ds[0].hint.as_deref().unwrap_or_default();
-    for part in ["`x`", "`id`", "`a`", "`3`", "debug_frames"] {
-        assert!(hint.contains(part), "{part} not in {hint}");
-    }
-    // A mismatch that involves no type variable gets no such hint.
-    let ds = f
-        .call(
-            "debug_eval",
-            json!({ "session": id, "frame": 0, "expr": "(+ 1 true)" }),
-        )
-        .unwrap_err();
-    assert!(
-        !ds[0]
-            .hint
-            .as_deref()
-            .unwrap_or_default()
-            .contains("polymorphic"),
-        "{ds:#?}"
+    assert_eq!(
+        v,
+        json!({ "value": "3", "type": "Int", "effects": [], "instance": { "a": "Int" } })
     );
-    // Nor does one whose unification variable merely prints as `a`.
-    let ds = f
-        .call(
-            "debug_eval",
-            json!({ "session": id, "frame": 0, "expr": "(+ 1 (fn (y) y))" }),
-        )
-        .unwrap_err();
-    assert_eq!(ds[0].code, "type.mismatch", "{ds:#?}");
-    assert!(
-        !ds[0]
-            .hint
-            .as_deref()
-            .unwrap_or_default()
-            .contains("polymorphic"),
-        "{ds:#?}"
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "(+ x 1)" }),
     );
-
-    // Several locals of the variable's type.
-    let f = fx("(def either (fn (x y) (if true x y)))");
-    let id = f.start("(either 1 2)");
-    f.ok("debug_break", json!({ "session": id, "name": "either" }));
+    assert_eq!(v["value"], "4");
+    // A monomorphic frame's reply is as before.
+    let f = fx("(def g (fn (n) (* n 2)))");
+    let id = f.start("(g 1)");
+    f.ok("debug_break", json!({ "session": id, "name": "g" }));
     f.step(id, "continue").unwrap();
-    let ds = f
-        .call(
-            "debug_eval",
-            json!({ "session": id, "frame": 0, "expr": "(+ x 1)" }),
-        )
-        .unwrap_err();
-    let hint = ds[0].hint.as_deref().unwrap_or_default();
-    assert!(
-        hint.starts_with(
-            "`x`, `y` are polymorphic in `either` (`a`); their values here are `x` = `1`, `y` = `2`"
-        ),
-        "{hint}"
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "n" }),
     );
+    assert_eq!(v, json!({ "value": "1", "type": "Int", "effects": [] }));
 }
 
 /// A `debug_eval` value is bounded (review R4): the interpreter's debugger cuts a printed value

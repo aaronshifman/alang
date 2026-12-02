@@ -2304,6 +2304,20 @@ fn debug_repl_steps_breaks_prints_and_quits() {
     status(&o, 0);
 }
 
+/// Paused in a polymorphic definition, `p` types the expression at what the locals hold (D1.5).
+#[test]
+fn debug_repl_evaluates_at_the_paused_instance() {
+    let (dir, db) = debug_codebase("debug-instance", "(def id (fn (x) x))");
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "(id 3)"],
+        "b id\nc\np (+ x 1)\nc\n",
+    );
+    assert!(stdout(&o).contains("=> 4\n"), "{}", stdout(&o));
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn debug_repl_steps_finishes_and_evaluates_in_other_frames() {
     let (_dir, db) = debug_codebase("debug-frames", DEBUG_DEFS);

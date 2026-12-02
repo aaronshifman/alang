@@ -767,12 +767,14 @@ fn eval_prepare(
         let cx = cb
             .eval_context()
             .map_err(|d| DebugError::Diagnostics(one(d)))?;
+        // What the frame's locals hold, read once: the expression is typed at it (D1.5).
+        let shapes = cx.name_shapes(s.frame_shapes(site)?);
         let probe = cb
-            .debug_probe(&cx, at, site.node, &p.expr)
+            .debug_probe_held(&cx, at, site.node, &p.expr, &shapes)
             .map_err(|mut ds| {
                 let mut held = None;
                 for d in ds.iter_mut() {
-                    if let Some(poly) = cb.debug_polymorphic(&cx, at, site.node, d, &[]) {
+                    if let Some(poly) = cb.debug_polymorphic(&cx, at, site.node, d, &shapes) {
                         // The frame's locals, as `debug_frames` prints them.
                         let held = held.get_or_insert_with(|| {
                             let ts = s.frames().unwrap_or_default();
@@ -803,9 +805,22 @@ fn eval_prepare(
         )
         .map_err(DebugError::Diagnostics)?;
         let (scope, type_text, effects) = (probe.scope, probe.type_text, probe.effects.names());
+        let (instance, notes) = (probe.instance, probe.notes);
         let run: EvalRun = Box::new(move |s, halt| {
             let value = s.eval(site, ext, scope, halt)?;
-            Ok(json!({ "value": value, "type": type_text, "effects": effects }))
+            let mut v = json!({ "value": value, "type": type_text, "effects": effects });
+            // The type variables the locals' values showed, when there are any (D1.5).
+            if !instance.is_empty() {
+                let m: serde_json::Map<String, Value> = instance
+                    .into_iter()
+                    .map(|(a, t)| (a, Value::String(t)))
+                    .collect();
+                v["instance"] = Value::Object(m);
+            }
+            if !notes.is_empty() {
+                v["notes"] = json!(notes);
+            }
+            Ok(v)
         });
         Ok(run)
     });

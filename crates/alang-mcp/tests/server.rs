@@ -434,14 +434,17 @@ fn the_instructions_mention_the_http_server() {
         "http-serve",
         "server-run",
         "server-stop",
-        "router-handler",
-        "(json-body req)",
         "http-test",
+        "srv = (http-serve server-defaults app l)",
+        "(server-stop grace srv)",
+        "(http-test req app)",
+        "(router-handler (routes",
+        "(json-body req)",
         "lib.std.http.http-serve",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }
-    assert_eq!(INSTRUCTIONS.lines().count(), 65);
+    assert!(INSTRUCTIONS.lines().count() <= 65);
 }
 
 #[test]

@@ -109,6 +109,10 @@ pub struct ProveConfig {
     /// loaded machine does not turn a proof into a fallback.
     #[doc(hidden)]
     pub modular_cap: Duration,
+    /// Treats R9's pinned query (V5.1) as `sat`, for the test that no proof is kept after a
+    /// modular mismatch: a real pinned `sat` makes the inlined query `sat` too.
+    #[doc(hidden)]
+    pub force_pinned_sat: bool,
 }
 
 /// The per-property budget for an `ALANG_SMT_TIME_MS` value: a positive integer of
@@ -129,6 +133,7 @@ impl Default for ProveConfig {
             sabotage: false,
             dump: None,
             modular_cap: MODULAR_CAP,
+            force_pinned_sat: false,
         }
     }
 }
@@ -413,12 +418,12 @@ impl Prover {
                 // pinned to the model's inputs, also calls the property false there: then the
                 // shared encoding is wrong, which is reported. Either way, inline instead.
                 Attempt::TooWeak { svals, inputs } => {
-                    spent = Some(now.elapsed());
                     let built = mono::property(cb, p.member, &p.name, implementation);
                     if let Ok(inl) = &built {
                         self.confirm(cb, p, inl, &svals, &inputs, until);
                     }
                     inline = Some(built);
+                    spent = Some(now.elapsed());
                 }
                 // Undecided: inline instead.
                 Attempt::Mismatch(_)
@@ -485,13 +490,14 @@ impl Prover {
             return;
         }
         let q = query::pinned(&enc, &args);
-        if !matches!(
+        let sat = matches!(
             self.ask(&q, budget),
             Ok(Reply {
                 answer: Answer::Sat,
                 ..
             })
-        ) {
+        );
+        if !(sat || self.cfg.force_pinned_sat) {
             return;
         }
         self.mismatch = Some(format!(

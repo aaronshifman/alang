@@ -2603,3 +2603,92 @@ fn free_vars(e: &HCore, depth: u32, out: &mut BTreeSet<u32>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two laws over `Sh`, which holds a `Duo`: `la` reaches `Duo` first, `lb` reaches `Sh`
+    /// first, so the two programs number them differently.
+    const SRC: &str = "(data Duo (D Int Bool))
+(data Sh (Pt Int) (Box Bool Duo))
+(law la (fn (q s) (match q ((D n b) (match s ((Pt m) b) ((Box c r) c))))))
+(law lb (fn (s) (match s ((Pt m) true) ((Box c r) c))))";
+
+    fn program(c: &Codebase, law: &str) -> Program {
+        let p = c
+            .props()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == law)
+            .unwrap();
+        property(c, p.member, &p.name, None).unwrap()
+    }
+
+    fn data(p: &Program, display: &str) -> DataId {
+        p.datas.iter().position(|d| d.display == display).unwrap()
+    }
+
+    #[test]
+    fn a_literal_takes_the_target_programs_data_ids_and_positions() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define(SRC).unwrap_or_else(|d| panic!("{d:?}"));
+        let (a, b) = (program(&c, "la"), program(&c, "lb"));
+        let (duo_a, sh_a) = (data(&a, "Duo"), data(&a, "Sh"));
+        let (duo_b, sh_b) = (data(&b, "Duo"), data(&b, "Sh"));
+        assert_ne!((duo_a, sh_a), (duo_b, sh_b), "the programs must differ");
+        let duo = a.datas[duo_a].member;
+        let sh = a.datas[sh_a].member;
+        // `Box true (D 3 false)`, as decoded from program `a`'s model.
+        let v = SVal::Ctor {
+            ty: sh,
+            index: 1,
+            args: vec![
+                SVal::Bool(true),
+                SVal::Ctor {
+                    ty: duo,
+                    index: 0,
+                    args: vec![SVal::Int(3), SVal::Bool(false)],
+                },
+            ],
+        };
+        let want = MExpr::Ctor(
+            sh_b,
+            1,
+            vec![
+                MExpr::Bool(true),
+                MExpr::Ctor(duo_b, 0, vec![MExpr::Int(3), MExpr::Bool(false)]),
+            ],
+        );
+        assert_eq!(literal(&b, &MTy::Data(sh_b), &v), Some(want));
+        assert_eq!(
+            literal(&b, &MTy::Char, &SVal::Char('x')),
+            Some(MExpr::Char('x'))
+        );
+        assert_eq!(literal(&b, &MTy::Unit, &SVal::Unit), Some(MExpr::Unit));
+    }
+
+    #[test]
+    fn a_literal_that_does_not_fit_is_none() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define(SRC).unwrap_or_else(|d| panic!("{d:?}"));
+        let b = program(&c, "lb");
+        let sh_b = data(&b, "Sh");
+        let sh = b.datas[sh_b].member;
+        let duo = b.datas[data(&b, "Duo")].member;
+        let t = MTy::Data(sh_b);
+        let ctor = |ty, index, args| SVal::Ctor { ty, index, args };
+        // Another data member.
+        let wrong_member = ctor(duo, 0, vec![SVal::Int(1), SVal::Bool(true)]);
+        assert_eq!(literal(&b, &t, &wrong_member), None);
+        // A constructor index the instance does not have.
+        assert_eq!(literal(&b, &t, &ctor(sh, 7, vec![SVal::Int(1)])), None);
+        // `Pt` with two fields.
+        let arity = ctor(sh, 0, vec![SVal::Int(1), SVal::Int(2)]);
+        assert_eq!(literal(&b, &t, &arity), None);
+        // A field of the wrong type, and a scalar of the wrong type.
+        assert_eq!(literal(&b, &t, &ctor(sh, 0, vec![SVal::Bool(true)])), None);
+        assert_eq!(literal(&b, &MTy::Bool, &SVal::Int(0)), None);
+        assert_eq!(literal(&b, &MTy::Int, &wrong_member), None);
+    }
+}

@@ -333,6 +333,90 @@ fn a_modular_model_the_inlined_encoding_also_fails_is_a_mismatch() {
 }
 
 #[test]
+fn a_modular_model_over_an_input_is_pinned_with_its_literal() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // V5.1 R9 with an input, so the pinned query prints a real literal (a list). The law is
+    // true, so any model of the modular query passes when run; under sabotage the inlined
+    // `length` counts down and `f` subtracts 2, so (f (length xs)) /= (length xs) for every xs.
+    let mut c = cb("(def f (fn (x) (- (+ x 1) 1)))
+(spec f : (-> Int Int) (prop at0 (eq (f 0) 0)))
+(law at1 (fn (xs) (eq (f (length xs)) (length xs))))");
+    assert_eq!(
+        prove_one(&mut c, "f/at0", cfg()).status,
+        ProofStatus::Proved
+    );
+    let sab = ProveConfig {
+        sabotage: true,
+        ..cfg()
+    };
+    let check_cfg = CheckConfig {
+        time: Duration::from_secs(80),
+        prove: Some(sab),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::Named("at1".into()), &check_cfg).unwrap();
+    let r = rs.iter().find(|r| r.property == "at1").unwrap();
+    let w = r
+        .warnings
+        .iter()
+        .find(|w| w.code == "check.smt_mismatch" && w.message.contains("modular attempt"))
+        .unwrap_or_else(|| panic!("{r:?}"));
+    assert!(w.message.contains("(xs = "), "{w:?}");
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+}
+
+#[test]
+fn an_inlined_proof_after_a_modular_mismatch_is_not_kept() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // The too-weak scenario, with the pinned query forced to `sat`: the inlined attempt proves
+    // the law, but the (forced) mismatch contradicts it, so it is neither shown nor stored.
+    let mut c = cb("(def f (fn (x) x))
+(spec f : (-> Int Int) (prop at0 (eq (f 0) 0)))
+(law at1 (eq (f 1) 1))");
+    assert_eq!(
+        prove_one(&mut c, "f/at0", cfg()).status,
+        ProofStatus::Proved
+    );
+    let plain = CheckConfig {
+        time: Duration::from_secs(60),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::Named("at1".into()), &plain).unwrap();
+    assert_eq!(rs[0].status, Status::Passed, "{rs:?}");
+    let before = c.cache_rows().unwrap();
+    let forced = ProveConfig {
+        force_pinned_sat: true,
+        ..cfg()
+    };
+    let check_cfg = CheckConfig {
+        time: Duration::from_secs(80),
+        prove: Some(forced),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::Named("at1".into()), &check_cfg).unwrap();
+    let r = rs.iter().find(|r| r.property == "at1").unwrap();
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.code == "check.smt_mismatch" && w.message.contains("modular attempt")),
+        "{r:?}"
+    );
+    let p = r.proof.as_ref().unwrap();
+    assert_eq!(p.status, ProofStatus::Unknown, "{r:?}");
+    assert_eq!(
+        p.reason.as_deref(),
+        Some("the modular attempt found an encoding mismatch"),
+        "{r:?}"
+    );
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(c.cache_rows().unwrap(), before);
+}
+
+#[test]
 fn a_modular_proof_that_a_concrete_input_contradicts_names_its_callees() {
     if alang_smt::test_solver().is_none() {
         return;

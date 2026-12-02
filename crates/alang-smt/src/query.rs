@@ -24,28 +24,25 @@ pub fn plain(e: &Encoded) -> Query {
             let _ = writeln!(script, "(assert ({v} {x}))");
         }
     }
-    let call = if xs.is_empty() {
-        e.entry.clone()
-    } else {
-        format!("({} {})", e.entry, xs.join(" "))
-    };
-    let _ = writeln!(script, "(assert (not {call}))");
+    script.push_str(&negated(e, &xs));
     Query { script, values: xs }
+}
+
+/// `(assert (not (|prop| a0 a1 …)))`, or `(assert (not |prop|))` with no `args`, and a newline.
+fn negated(e: &Encoded, args: &[String]) -> String {
+    if args.is_empty() {
+        format!("(assert (not {}))\n", e.entry)
+    } else {
+        format!("(assert (not ({} {})))\n", e.entry, args.join(" "))
+    }
 }
 
 /// V5.1 R9: the negated property at the concrete inputs `args` (printed [`MExpr`]s of `e`'s
 /// program, one per input): `e.decls` and `(assert (not (|prop| a0 a1 …)))`, no values. `sat`
 /// says the encoding calls the property false at exactly those inputs.
 pub fn pinned(e: &Encoded, args: &[String]) -> Query {
-    let mut script = e.decls.clone();
-    let call = if args.is_empty() {
-        e.entry.clone()
-    } else {
-        format!("({} {})", e.entry, args.join(" "))
-    };
-    let _ = writeln!(script, "(assert (not {call}))");
     Query {
-        script,
+        script: format!("{}{}", e.decls, negated(e, args)),
         values: Vec::new(),
     }
 }

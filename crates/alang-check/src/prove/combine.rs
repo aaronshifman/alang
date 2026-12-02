@@ -22,6 +22,9 @@ use crate::val::{Val, args_json};
 
 pub(crate) const SMT_MISMATCH: &str = "check.smt_mismatch";
 
+/// The reason of an inlined proof that R9's modular mismatch (V5.1) contradicts: not kept.
+pub(crate) const MODULAR_MISMATCH: &str = "the modular attempt found an encoding mismatch";
+
 /// One `check` call's proving: its solver, and the constructor names its models are read with.
 pub(crate) struct Proving {
     pub(crate) prover: Prover,
@@ -188,12 +191,9 @@ impl Attempting<'_> {
         // V5.1 R9: the modular attempt's model passes when run, and the inlined encoding calls
         // the property false there too: the encoding is wrong. Reported, and a proof from the
         // fallback is neither shown nor stored, since that pinned `sat` contradicts it.
-        if let Some(m) = pv.prover.take_mismatch() {
-            mismatch(&mut r, m);
-            if matches!(a, Attempt::Proved { .. }) {
-                let why = "the modular attempt found an encoding mismatch";
-                return self.finish(cb, cache, r, unproved(ProofStatus::Unknown, why));
-            }
+        let modular_mismatch = pv.prover.take_mismatch();
+        if let Some(m) = &modular_mismatch {
+            mismatch(&mut r, m.clone());
         }
         match a {
             Attempt::Proved {
@@ -216,6 +216,8 @@ impl Attempting<'_> {
                     if let Some(row @ Row::Modular(_)) = self.relabel {
                         cache.forget(cb, p, implementation, row)?;
                     }
+                } else if modular_mismatch.is_some() {
+                    proof = unproved(ProofStatus::Unknown, MODULAR_MISMATCH);
                 } else {
                     // A sabotaged encoding (a test of mismatches) proves nothing worth keeping.
                     // A modular proof (V6 A9) is stored by its query's key.

@@ -428,6 +428,23 @@ fn the_instructions_explain_catch_fault_and_within() {
 }
 
 #[test]
+fn the_instructions_mention_the_http_server() {
+    // N7a: std.http's server side, on the Net line (no new line).
+    for s in [
+        "http-serve",
+        "server-run",
+        "server-stop",
+        "router-handler",
+        "(json-body req)",
+        "http-test",
+        "lib.std.http.http-serve",
+    ] {
+        assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+    assert_eq!(INSTRUCTIONS.lines().count(), 65);
+}
+
+#[test]
 fn the_instructions_say_real_path_obeys_the_file_sandbox() {
     // N7a: real-path is policed on its input and its result, like the other file builtins.
     for s in [

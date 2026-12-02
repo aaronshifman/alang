@@ -378,6 +378,161 @@ An https GET against a local server whose certificate comes from a private CA in
 With `(client-new)` instead, the same request is `(Err (Tls (UntrustedRoot)))`: the private CA
 isn't in the OS store.
 
+## HTTP server
+
+`std.http` also serves HTTP/1.1 (std 0.9.0), in the interpreter and in native builds. It has
+keep-alive, pipelining, chunked bodies, timeouts and limits, and it is plain HTTP only: there is no
+TLS server side. A handler is a function `(fn (req) …)` from a `ServerRequest` to a
+`(ServerResponse e)`:
+
+- **Responses.** `(text code s)`, `(ok s)`, `(html code s)`, `(bytes code ctype b)`,
+  `(json code j)`, `(stream code ctype producer)`, `(redirect code location)`, `(status code)` and
+  `not-found` build one; `(with-header k v resp)` adds a header.
+- **Requests.** `req-method`, `req-path`, `req-query-get name`, `req-header name`,
+  `req-param name`, `req-body` and `(json-body req)` read one; `(make-request method target headers
+  body)` builds one for tests.
+- **Routing.** `(route-get pattern h)`, and `route-post`, `route-put`, `route-patch`,
+  `route-delete`, `route-head`, `route-options`, `route-any` (or `(route method pattern h)`), make
+  routes. A pattern's `:name` segment captures one segment and `*name` the rest of the path.
+  `routes` collects them into a router; the most specific matching route wins, whatever the
+  order (ties go to the first declared).
+  `(mount prefix sub parent)` adds `sub`'s routes under `prefix`, and `router-handler` turns a
+  router into a handler: no route is 404, and a path matched only for other methods is 405 with
+  `Allow`.
+- **Middleware** is a function from handler to handler. `(wrap outer inner)` composes two,
+  outer first: `log-requests`, `recover`, `(timeout-each ms)`, `(limit-body n)`, `(cors origin)`.
+  `(router-wrap mw r)` wraps one router's routes only.
+
+A small API, defined with `define`:
+
+```lisp
+(namespace demo)
+(use std.http)
+(use std.json)
+(def show-user (fn (req) (text 200 #f"user {(unwrap-or "?" (req-param "id" req))}")))
+(def create-user (fn (req) (match (json-body req)
+  ((Ok j) (json 201 (JObj (Cons (Pair "created" j) (Nil)))))
+  ((Err (JsonError at why)) (text 400 why)))))
+; Streams "3\n2\n1\n", one chunk at a time.
+(def countdown (fn (req) (let ((n (ref 3)))
+  (stream 200 "text/plain" (fn () (let ((k (ref-get n)))
+    (if (eq k 0) (None) (let ((u (ref-set! (- k 1) n))) (Some (string->bytes #f"{(show k)}\n"))))))))))
+(def router (router-handler (mount "/api"
+  (routes (Cons (route-get "/users/:id" show-user)
+          (Cons (route-post "/users" create-user) (Nil))))
+  (routes (Cons (route-get "/" (fn (req) (ok "home")))
+          (Cons (route-get "/countdown" countdown) (Nil)))))))
+(def app (wrap log-requests (wrap recover (timeout-each 2000)) router))
+```
+
+`app` logs each request to stderr (`GET /api/users/42 200 0ms`), turns a fault in the handler
+into a logged 500 (`500 GET /boom: eval.panic: boom`), and answers 504 when the handler takes more
+than 2 s. `recover` sits inside `log-requests`, so a 500 is logged too. The server applies its own
+`recover` outermost anyway. A stream's producer is called by the server, piece by piece, until it
+gives `(None)`.
+
+**Testing.** `(http-test req app)` gives the exact bytes the server would write for `req`, with no
+socket, so it runs anywhere eval does and adds no io of its own:
+
+```lisp
+(namespace demo)
+(use std.http)
+(bytes->string (http-test (make-request "GET" "/api/users/42" (Nil) #x"") app))
+; GET /api/users/42 200 0ms     (stderr, from log-requests)
+; (Some "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nuser 42") : (Option String)
+```
+
+The same with other requests:
+
+| Request | Response |
+| --- | --- |
+| `POST /api/users` with body `{"name":"ada"}` | `HTTP/1.1 201 Created`, `Content-Type: application/json`, body `{"created":{"name":"ada"}}` |
+| `POST /api/users` with body `{oops` | `HTTP/1.1 400 Bad Request`, body `expected a string key` |
+| `GET /countdown` | `HTTP/1.1 200 OK`, `Transfer-Encoding: chunked`, body `2\r\n3\n\r\n2\r\n2\n\r\n2\r\n1\n\r\n0\r\n\r\n` |
+| `DELETE /api/users/1` | `HTTP/1.1 405 Method Not Allowed`, `Allow: GET, HEAD` |
+
+Because the bytes are exact (there is no `Date` header), laws can compare them. Test `router`, not
+`app`: a law may not do io, and `log-requests` and `recover` print.
+
+```lisp
+(namespace demo)
+(use std.http)
+; Any user id routes to show-user, which answers with it.
+(law users-answer-with-their-id (fn (n)
+  (eq (http-test (make-request "GET" #f"/api/users/{(show n)}" (Nil) #x"") router)
+      (http-test (make-request "GET" "/" (Nil) #x"") (fn (req) (text 200 #f"user {(show n)}"))))))
+; demo.users-answer-with-their-id : (forall (a) (-> a (! [st exn div async] Bool)))
+; demo.users-answer-with-their-id: passed (sampled, 100 trials, seed 16574790801684793954)
+```
+
+**Running and stopping.** `(http-serve opts app listener)` makes a server that serves nothing
+yet. `server-run` serves it until it is stopped, so run it in a task of its own. `server-stop
+grace srv` closes the listener and idle connections, lets requests in flight finish for up to
+`grace` ms, then cancels what is left, and gives true if `server-run` ended within the grace. One
+eval that serves `app` on a free port, fetches from it with the client and stops it:
+
+```lisp
+(namespace demo)
+(use std.http)
+(match (tcp-listen "127.0.0.1" 0)
+  ((Err e) (panic (show e)))
+  ((Ok l) (scope (fn (s)
+    (let ((srv (http-serve server-defaults app l))
+          (running (spawn (fn () (server-run srv)) s))
+          (port (match (server-addr srv) ((Pair _ p) p)))
+          (got (get #f"http://127.0.0.1:{(show port)}/api/users/7" (client-new)))
+          (stopped (server-stop 1000 srv)))
+      (match got
+        ((Ok (HttpResponse status reason headers body)) (Pair stopped (Pair status (bytes->string body))))
+        ((Err e) (panic (show e)))))))))
+; GET /api/users/7 200 0ms     (stderr)
+; (Pair true (Pair 200 (Some "user 7"))) : (Pair Bool (Pair Int (Option String)))
+```
+
+Don't call `server-stop` from one of the server's own handlers: it would wait out the grace for
+its own request. Signal another task (a Chan) instead.
+
+**Eval's budget.** An eval runs the server on its step budget: a typical request costs about 45k
+steps on the server side, so the default 10M-step eval serves about 220 requests, fewer when the
+client runs in the same eval (the example above, fetching in a loop, ran out between 100 and 200
+round trips). Raise MCP eval's `max_steps` and `timeout_ms` for a longer test. Build a
+long-running server natively with `alang build`: a built program has no step budget.
+
+**MCP eval.** The networking policy applies: MCP `eval` and debug sessions listen only on loopback
+(`tcp-listen "127.0.0.1" 0`; `0.0.0.0` is refused) unless the server runs as
+`alang serve --allow-net`. The sessions' 1024-socket limit counts the listener too, so give
+`server-opts` fewer than 1024 connections there.
+
+**Options.** `(server-opts max-head max-body request-timeout idle-timeout max-connections)` builds
+a `ServerOpts`; `server-defaults` is:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| max-head | 16384 | Bytes of a request's head (request line and headers); past it, 431. |
+| max-body | 16777216 | Bytes of a request's body; past it, 413. |
+| request-timeout | 30000 ms | From a request's first byte to its response's head, the handler included; past it, 408. |
+| idle-timeout | 5000 ms | How long a kept-alive connection waits for the next request before it closes quietly. |
+| max-connections | 1024 | Connections open at once; accepting waits for one to close. |
+
+**Static files.** `(files root)` is a handler serving `root/REST`, where REST is the route's `*rest`
+param: `(route-get "/static/*rest" (files "public"))`. The target is canonicalised (symlinks
+resolved) and must stay inside the canonical root, or it is 404. A REST with a segment starting
+with `.` (`.env`, `.git/config`, `..`) is 404 as well, so dotfiles are never served, even through a
+symlink. Content-Type comes from the extension. In MCP eval, the file sandbox (see File access)
+applies too: `files` sees only the codebase's directory tree, unless the server runs with
+`--allow-fs`. With `public/hi.txt` holding `hello` and a `public/.env` beside it:
+
+```lisp
+(namespace demo)
+(use std.http)
+(let ((h (router-handler (routes (Cons (route-get "/static/*rest" (files "public")) (Nil))))))
+  (Pair (bytes->string (http-test (make-request "GET" "/static/hi.txt" (Nil) #x"") h))
+        (bytes->string (http-test (make-request "GET" "/static/.env" (Nil) #x"") h))))
+; (Pair (Some "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 6\r\n\r\nhello\n") (Some "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9\r\n\r\nNot Found")) : (Pair (Option String) (Option String))
+```
+
+Each name's notes (`alang notes lib.std.http.http-serve`, or the `notes` tool) give the details.
+
 ## File access
 
 MCP `eval` and debug sessions confine the file builtins (`read-file`, `read-file-bytes`,

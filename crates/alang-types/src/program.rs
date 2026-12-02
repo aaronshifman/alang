@@ -87,12 +87,10 @@ fn finish_watched(
     core: Core,
     def: &str,
 ) -> (Core, Vec<SchemeVar>, Option<Watched>) {
-    let Some(w) = ck.watch.as_ref() else {
-        let (body, tyvars) = fin.finish(core);
-        return (body, tyvars, None);
-    };
-    let found = w.found.as_ref().filter(|(d, _, _)| d == def);
-    let Some((_, lam, row)) = found else {
+    let Some((w, (_, lam, row))) = ck.watch.as_ref().and_then(|w| {
+        let found = w.found.as_ref().filter(|(d, _, _)| d == def)?;
+        Some((w, found))
+    }) else {
         let (body, tyvars) = fin.finish(core);
         return (body, tyvars, None);
     };

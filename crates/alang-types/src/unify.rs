@@ -742,9 +742,10 @@ impl Tvs {
     }
 
     /// Assumes skolem `id` is `t` until `restore_local`, checked as a GADT equation is (D1.5:
-    /// a paused frame's instance, read from its locals' values). A skolem an enclosing arm
-    /// already equates is left alone (rebinding it would drop that equation on restore), and a
-    /// refused equation binds nothing: either way it is an error, and the skolem stays as it was.
+    /// a paused frame's instance, read from its locals' values). A refused equation binds
+    /// nothing. A skolem an enclosing arm already equates is refused too, since rebinding it
+    /// would drop that equation on restore; the guard is defensive: `assume_instance` zonks the
+    /// locals' types first, so a bound skolem never reaches here today.
     pub(crate) fn assume(&mut self, info: &dyn ConInfo, id: u32, t: &Ty) -> Result<(), UnifyError> {
         if let Some(b) = self.skolems[id as usize].binding.clone() {
             return Err(UnifyError::Mismatch(self.zonk(&b), self.zonk(t)));

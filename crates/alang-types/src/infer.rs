@@ -825,9 +825,18 @@ impl<'e> Checker<'e> {
     fn assume_instance(&mut self) -> Option<LocalMark> {
         let held = self
             .watch
-            .as_ref()
-            .map(|w| w.held.clone())
+            .as_mut()
+            .map(|w| std::mem::take(&mut w.held))
             .unwrap_or_default();
+        let r = self.assume_held(&held);
+        if let Some(w) = &mut self.watch {
+            w.held = held;
+        }
+        r
+    }
+
+    /// `assume_instance`, with the watch's `held` taken out of it.
+    fn assume_held(&mut self, held: &[(String, Shape<String>)]) -> Option<LocalMark> {
         // Only the definition's own type variables (rigid skolems) are assumed; row variables
         // and every other type are left as they are.
         let vars: Vec<(String, u32)> = self

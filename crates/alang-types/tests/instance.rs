@@ -5,23 +5,37 @@
 use alang_syntax::{AstPath, parse_program};
 use alang_types::*;
 
-/// `(def id : (forall (a) (-> a a)) (fn (x) ((fn (d) x) (fn () EXPR))))`, checked watching the
-/// thunk, as `debug_probe` does, with `held` as the paused locals.
-fn probe(expr: &str, held: &[(String, Shape<String>)]) -> Result<Watched, Vec<String>> {
+/// `def` after the test data types, checked watching the lambda at `at`, as `debug_probe`
+/// does, with `held` as the paused locals.
+fn probe_def(
+    def: &str,
+    at: AstPath,
+    held: &[(&str, Shape<String>)],
+) -> Result<Watched, Vec<String>> {
     let src = format!(
         "(data (Box a) (opaque) (MkBox a))\n\
-         (def id : (forall (a) (-> a a)) (fn (x) ((fn (d) x) (fn () {expr}))))"
+         (data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))))\n{def}"
     );
     let forms = parse_program(&src).unwrap();
-    let at = AstPath::root("id").body().fn_body().arg(0);
-    check_program_watching(&Env::new(), &forms, &at, held)
+    let held: Vec<(String, Shape<String>)> = held
+        .iter()
+        .map(|(n, s)| (n.to_string(), s.clone()))
+        .collect();
+    check_program_watching(&Env::new(), &forms, &at, &held)
         .map(|(_, w)| w.expect("the thunk is watched"))
         .map_err(|ds| ds.into_iter().map(|d| d.code).collect())
 }
 
+/// `(def id : (forall (a) (-> a a)) (fn (x) ((fn (d) x) (fn () EXPR))))`, watching the thunk.
+fn probe(expr: &str, held: &[(&str, Shape<String>)]) -> Result<Watched, Vec<String>> {
+    let def = format!("(def id : (forall (a) (-> a a)) (fn (x) ((fn (d) x) (fn () {expr}))))");
+    let at = AstPath::root("id").body().fn_body().arg(0);
+    probe_def(&def, at, held)
+}
+
 /// The paused frame holding `x`.
-fn held(x: Shape<String>) -> Vec<(String, Shape<String>)> {
-    vec![("x".to_string(), x)]
+fn held(x: Shape<String>) -> [(&'static str, Shape<String>); 1] {
+    [("x", x)]
 }
 
 /// The type of the watched thunk's body, as the definition's scheme is typed (`Gen(0)` is `a`).
@@ -65,32 +79,12 @@ fn an_opaque_type_refines_to_itself() {
 }
 
 #[test]
-fn the_instance_holds_only_inside_the_thunk() {
-    // The definition's own body still returns `x : a`: assuming `a = Int` outside the thunk
-    // would make no difference here, but a use of `x` at a *different* type in EXPR must fail.
+fn the_instance_is_an_equation_not_a_fresh_variable() {
+    // `a = Int` excludes `String`.
     assert_eq!(
         probe("(string-length x)", &held(Shape::Scalar("Int"))).unwrap_err(),
         ["type.mismatch"]
     );
-}
-
-/// `def`, checked watching the lambda at `at` with `held` as the paused locals.
-fn probe_def(
-    def: &str,
-    at: AstPath,
-    held: &[(&str, Shape<String>)],
-) -> Result<Watched, Vec<String>> {
-    let src = format!(
-        "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))))\n{def}"
-    );
-    let forms = parse_program(&src).unwrap();
-    let held: Vec<(String, Shape<String>)> = held
-        .iter()
-        .map(|(n, s)| (n.to_string(), s.clone()))
-        .collect();
-    check_program_watching(&Env::new(), &forms, &at, &held)
-        .map(|(_, w)| w.expect("the thunk is watched"))
-        .map_err(|ds| ds.into_iter().map(|d| d.code).collect())
 }
 
 #[test]
@@ -142,4 +136,19 @@ fn an_arms_equations_hold_on_after_the_thunk() {
     };
     let w = probe_def(def, at, &[("x", Shape::Scalar("Int")), ("e", lit)]).unwrap();
     assert_eq!(w.instance, vec![("a".to_string(), "Int".to_string())]);
+}
+
+#[test]
+fn a_splice_in_the_refined_thunk_is_refused() {
+    // The thunk is quoted: the splice would run when the quote is built, where `a = Int`
+    // doesn't hold.
+    let def = "(def q : (forall (a) (-> a (Code Int))) \
+               (fn (x) (quote ((fn (d) (d)) (fn () (splice (quote 1)))))))";
+    let at = || AstPath::root("q").body().fn_body().quoted().arg(0);
+    assert_eq!(
+        probe_def(def, at(), &held(Shape::Scalar("Int"))).unwrap_err(),
+        ["type.splice_under_refinement"]
+    );
+    // Without values nothing is assumed, and the splice is fine.
+    assert_eq!(probe_def(def, at(), &[]).err(), None);
 }

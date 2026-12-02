@@ -1152,12 +1152,15 @@ fn reverting_a_removal_clears_its_lib_removed_todo() {
         .unwrap();
     let todo: Vec<&str> = u.todo.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(todo, ["boxed"]);
+    assert!(u.cleared.is_empty(), "{u:?}");
     // `unbox` comes back as the same member.
     let u = c
         .upgrade("lib.mylib", &lib_v("(* 2 n)", "", "1"), "t", false)
         .unwrap();
     assert!(u.todo.is_empty(), "{u:?}");
     assert!(u.moved.is_empty(), "{u:?}");
+    assert_eq!(u.cleared, vec![(Kind::Term, "boxed".to_string())]);
+    assert!(c.todo().unwrap().iter().all(|t| t.name != "boxed"));
     assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
     assert_eq!(c.view("boxed").unwrap().item.hash, boxed);
 }
@@ -1168,8 +1171,11 @@ fn a_dry_run_of_a_reverted_removal_changes_nothing() {
     c.upgrade("lib.mylib", &lib_without_unbox(), "t", false)
         .unwrap();
     let before = c.todo().unwrap();
-    c.upgrade("lib.mylib", &lib_v("(* 2 n)", "", "1"), "t", true)
+    let u = c
+        .upgrade("lib.mylib", &lib_v("(* 2 n)", "", "1"), "t", true)
         .unwrap();
+    // The dry run reports what it would clear.
+    assert_eq!(u.cleared, vec![(Kind::Term, "boxed".to_string())]);
     assert_eq!(c.todo().unwrap(), before);
 }
 
@@ -1471,6 +1477,12 @@ fn users_of_a_removed_data_type_and_its_constructors_are_flagged() {
     assert!(
         u.todo.iter().all(|t| t.reason.starts_with("lib.removed: ")),
         "{u:?}"
+    );
+    // A constructor's user names the data type it belongs to.
+    let mk = u.todo.iter().find(|t| t.name == "mk").unwrap();
+    assert_eq!(
+        mk.reason,
+        "lib.removed: data `lib.mylib.Box` was removed from `lib.mylib`"
     );
 }
 

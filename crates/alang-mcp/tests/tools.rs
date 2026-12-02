@@ -1324,6 +1324,7 @@ fn library_tools() {
         json!({"mount": "lib.geo", "bundle": "geo2", "dry_run": true}),
     );
     assert_eq!(u["changed"][0]["name"], "lib.geo.area", "{u}");
+    assert_eq!(u["cleared"], json!([]), "{u}");
     assert_eq!(f.ok("libs", json!({}))["libs"][0]["version"], "1");
     f.ok("lib_upgrade", json!({"mount": "lib.geo", "bundle": "geo2"}));
     let libs = f.ok("libs", json!({}));

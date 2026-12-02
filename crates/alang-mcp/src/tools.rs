@@ -475,6 +475,7 @@ pub fn upgrade_json(u: &alang_store::Upgrade) -> Value {
         "removed": u.removed.iter().map(named).collect::<Vec<_>>(),
         "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
         "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
+        "cleared": u.cleared.iter().map(named).collect::<Vec<_>>(),
     })
 }
 

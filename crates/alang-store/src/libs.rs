@@ -503,6 +503,9 @@ pub struct Upgrade {
     pub moved: Vec<Moved>,
     /// Dependents outside every mount that need work: `lib.upgraded: …` or `lib.removed: …`.
     pub todo: Vec<TodoItem>,
+    /// Dependents outside every mount whose `lib.removed` todo entry for this mount the upgrade
+    /// cleared (it brought the name back and they check again), sorted.
+    pub cleared: Vec<(Kind, String)>,
 }
 
 type Snapshot = BTreeMap<(Kind, String), (MemberRef, String)>;
@@ -659,6 +662,25 @@ fn removed_reason(kind: Kind, name: &str, mount: &str) -> String {
 /// upgrade or install still revives such entries.
 fn legacy_removed_reason(name: &str, mount: &str) -> String {
     format!("lib.removed: `{name}` was removed from `{mount}`")
+}
+
+/// The todo entries of `conn` whose reason is a removal from `mount` (either spelling).
+fn removal_entries(conn: &Connection, mount: &str) -> DbResult<BTreeSet<(Kind, String)>> {
+    let from = format!(" was removed from `{mount}`");
+    Ok(todos(conn)?
+        .into_iter()
+        .filter(|(_, _, r)| r.starts_with("lib.removed: ") && r.ends_with(&from))
+        .map(|(k, n, _)| (k, n))
+        .collect())
+}
+
+/// The entries of `before` that are no longer in todo at all.
+fn cleared_since(
+    conn: &Connection,
+    before: BTreeSet<(Kind, String)>,
+) -> DbResult<Vec<(Kind, String)>> {
+    let now: BTreeSet<(Kind, String)> = todos(conn)?.into_iter().map(|(k, n, _)| (k, n)).collect();
+    Ok(before.into_iter().filter(|e| !now.contains(e)).collect())
 }
 
 /// What `Codebase::revived` finds: groups to re-check, and old members with their new ones.
@@ -846,6 +868,7 @@ impl Codebase {
                 );
             }
         }
+        let before = removal_entries(&self.conn, mount).map_err(one)?;
         unbind_mount(&self.conn, mount, "upgrade").map_err(one)?;
         self.install_at(b, mount, source, false)?;
         let new = snapshot(self, mount).map_err(one)?;
@@ -925,6 +948,7 @@ impl Codebase {
             .filter(|m| !under(mount, &m.name))
             .collect();
         up.todo = todo;
+        up.cleared = cleared_since(&self.conn, before).map_err(one)?;
         Ok(up)
     }
 }
@@ -1606,6 +1630,7 @@ impl Codebase {
             .map(|l| l.mount)
             .collect();
         let mut count = 0;
+        // (user kind, user name, removed kind, removed name, removed member)
         let mut users: Vec<(Kind, String, Kind, String, MemberRef)> = Vec::new();
         for kind in Kind::ALL {
             for (n, m) in names(&self.conn, kind).map_err(one)? {

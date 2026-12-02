@@ -719,7 +719,27 @@ pub fn eval(st: &mut State, p: DebugEvalParams, halt: &Halt) -> Answer {
             Some(s) => run(s, sub),
             None => Err(DebugError::Ended),
         });
-        Done::Reply(r.map_err(|e| match session_error(id, done, e) {
+        Done::Reply(eval_reply(id, r, done, ended))
+    }))
+}
+
+/// `debug_eval`'s reply. `done`: the session's program has ended; `ended`: this call ended
+/// the session (`debug_end` or eviction came while it ran). A sub-run that finished anyway
+/// still says `ended`, as a step's reply does; a halted one says why it was halted.
+fn eval_reply(
+    id: u64,
+    r: Result<Value, DebugError>,
+    done: bool,
+    ended: bool,
+) -> Result<Value, Vec<Diagnostic>> {
+    match r {
+        Ok(mut v) => {
+            if ended {
+                v["ended"] = json!(true);
+            }
+            Ok(v)
+        }
+        Err(e) => Err(match session_error(id, done, e) {
             mut ds if ended && ds.first().is_some_and(|d| d.code == "eval.cancelled") => {
                 ds[0].message =
                     "the session was ended while this ran (debug_end or eviction)".into();
@@ -727,8 +747,8 @@ pub fn eval(st: &mut State, p: DebugEvalParams, halt: &Halt) -> Answer {
                 ds
             }
             ds => ds,
-        }))
-    }))
+        }),
+    }
 }
 
 /// A prepared `debug_eval`: runs its sub-run in the session, halted by the `Halt`, and gives
@@ -1002,5 +1022,33 @@ mod tests {
         let printed = [("xs".to_string(), "…".to_string())];
         let hint = polymorphic_hint(&poly(&["a"], &["xs"]), &printed, &shapes);
         assert!(hint.contains("`xs`'s value can't be read here;"), "{hint}");
+    }
+
+    #[test]
+    fn a_successful_eval_in_a_session_ended_meanwhile_says_ended() {
+        let ok = || Ok(json!({ "value": "1", "type": "Int", "effects": [] }));
+        let v = eval_reply(7, ok(), false, true).unwrap();
+        assert_eq!(v["ended"], true, "{v}");
+        assert_eq!(v["value"], "1");
+        let v = eval_reply(7, ok(), false, false).unwrap();
+        assert!(v.get("ended").is_none(), "{v}");
+    }
+
+    #[test]
+    fn a_halted_eval_in_a_session_ended_meanwhile_says_why() {
+        let cancelled = Diagnostic::new("eval.cancelled", "cancelled");
+        let ds = eval_reply(
+            7,
+            Err(DebugError::Diagnostics(vec![cancelled])),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(ds[0].code, "eval.cancelled");
+        assert!(
+            ds[0].message.contains("debug_end or eviction"),
+            "{}",
+            ds[0].message
+        );
     }
 }

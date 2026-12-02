@@ -52,7 +52,7 @@ in the parent's `[deps.NAME]` entry, then the parent's own when it is refused in
 again. An export tree from before S1 is refused likewise, with `import.needs_rewrite`.
 A bundle packed by an alang before L1 can also be refused with `lib.state_mismatch`, since L1
 changed some definitions' hashes: re-pack it from its source with this alang.
-A format-5 or format-6 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
+A format-5, 6 or 7 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
 new file in the current format, leaving the old file untouched; an image without std gains the
 builtin std. Every source is resolved and inferred again (a heap read at a type variable now has
 `div`, so some hashes change; fresh locks and notes follow their definitions to the new ones).
@@ -62,7 +62,8 @@ builds one outside `std.map` or `std.set` goes to `todo` with `resolve.opaque_ct
 with their functions. Since 0.7.0, `std.net`'s readers and `write-string` take a Stream (wrap a
 Conn as `(NetPlain c)`), `write-string` takes the text first, `client-with` takes `extra-ca` first
 and `Url` has an `HttpsUrl` case (see TLS). It still refuses an image with `store.prelude_conflict` when a current name
-is now a builtin or prelude name (from format 6: `TlsError`, `TlsConn`, `tls-connect` and the like). It refuses with `parse.reserved_word`, listed up front, when a source (a library's included) uses `do`, `cond`, `else` or `->>` (keywords from format 8) as a local binder, a type variable, an un-namespaced top-level name or operation, or a library name at its bundle's root; namespaced names ending in one, such as `geo.do`, print in full and migrate.
+is now a builtin or prelude name (from format 6: `TlsError`, `TlsConn`, `tls-connect` and the like).
+Migrating an image older than format 8 is refused with `parse.reserved_word`, with every use listed, when a source (a library's included) uses `do`, `cond`, `else` or `->>` where a keyword can't stand: as a local binder, a type variable, an un-namespaced name or operation, a library's name at its root, or as the last segment of a name that also uses internal names. Other namespaced names such as `geo.do` print in full and migrate. Export refuses anything it can't write back with `export.unprintable`.
 
 ## Using it from Claude Code
 
@@ -417,7 +418,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | Command | What it does |
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
-| `alang migrate OLD NEW` | Copy a format-5, 6 or 7 or current (8) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
+| `alang migrate OLD NEW` | Copy a format-5, 6, 7 or current (8) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
 | `alang serve [--allow-net] [--allow-fs]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking); `--allow-fs` lets them use files outside the codebase's directory (see File access). |
 | `alang define <source-file\|->` | Add the forms in a file (or stdin, with `-`). Creates the codebase if missing. |
 | `alang update <name> <source-file\|->` | Replace one name with the single form in a file or stdin (a spec by its target's name), as the MCP `update` tool does. |

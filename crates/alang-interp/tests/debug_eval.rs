@@ -795,7 +795,7 @@ fn shapes_are_bounded_and_only_visible_binders_are_read() {
     let shapes = s.frame_shapes(site).unwrap();
     assert_eq!(shapes.len(), 1, "{shapes:?}");
     assert!(matches!(shapes[0].1, Shape::Ctor { .. }), "{shapes:?}");
-    /// The nodes `s` was read to.
+    /// How many nodes `s` has.
     fn nodes(s: &Shape<(alang_store::Hash, u32)>) -> usize {
         match s {
             Shape::Ctor { fields, .. } => 1 + fields.iter().map(nodes).sum::<usize>(),

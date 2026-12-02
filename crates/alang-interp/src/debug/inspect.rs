@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use alang_lower::{Fun, Var};
-use alang_store::{Binder, NO_NODE, NodeId, SourceMap};
+use alang_store::{Binder, NO_NODE};
 
 use super::hook::{DebugHook, Point, at, show_budget};
 use super::{FrameInfo, TaskFrames};
@@ -100,17 +100,17 @@ pub(super) fn cache_liveness(m: &mut Machine, frames: &[(TaskId, usize)]) {
     }
 }
 
-/// The binders in scope at `node` of `map` that `fr` (a frame of `fun`) holds, outermost first;
-/// binders it does not hold (not captured by this closure) are absent.
+/// The binders in `scope` that `fr` (a frame of `fun`) holds, outermost first; binders it does
+/// not hold (not captured by this closure) are absent.
 pub(super) fn locals(
     fun: &Fun,
-    map: &SourceMap,
-    node: NodeId,
+    scope: &[(Binder, String)],
     fr: &Frame,
     owned: &[Var],
 ) -> Vec<Local> {
-    map.scope(map.outermost(node))
-        .into_iter()
+    scope
+        .iter()
+        .cloned()
         .filter_map(|(binder, name)| {
             let &(var, _) = fun.binders.iter().find(|(_, b)| *b == binder)?;
             let w = fr.locals[var as usize];
@@ -123,10 +123,9 @@ pub(super) fn locals(
         .collect()
 }
 
-/// Of `held` (binders the frame holds at `node`), those an expression's names would resolve
-/// to: the innermost binder of each name in the node's whole scope (D1.5, N2).
-pub(super) fn visible(map: &SourceMap, node: NodeId, held: Vec<Local>) -> Vec<Local> {
-    let scope = map.scope(map.outermost(node));
+/// Of `held` (binders the frame holds of `scope`), those an expression's names would resolve
+/// to: the innermost binder of each name in `scope` (D1.5, N2).
+pub(super) fn visible(scope: &[(Binder, String)], held: Vec<Local>) -> Vec<Local> {
     held.into_iter()
         .filter(|l| {
             scope
@@ -228,7 +227,8 @@ impl DebugHook {
             };
         };
         let owned = owned(m, fr, p);
-        let mut locals: Vec<(String, String)> = locals(fun, map, node, fr, &owned)
+        let scope = map.scope(map.outermost(node));
+        let mut locals: Vec<(String, String)> = locals(fun, &scope, fr, &owned)
             .into_iter()
             .map(|l| {
                 let shown = match l.word {

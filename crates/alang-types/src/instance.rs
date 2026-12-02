@@ -39,7 +39,8 @@ pub enum Opacity {
     Object,
     /// Past `SHAPE_NODES`.
     Cut,
-    /// A local the frame no longer holds, or a data type the checker has no name for.
+    /// A local the frame no longer holds, a data type the checker has no name for, or a
+    /// constructor the program doesn't have.
     Unknown,
 }
 

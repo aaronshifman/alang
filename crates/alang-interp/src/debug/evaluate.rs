@@ -113,13 +113,17 @@ impl DebugHook {
         let m: &Machine = m;
         let (fun, p, map) = self.located(m, t, i)?;
         let fr = frame_ref(m, t, i);
-        let held = visible(map, p.node, locals(fun, map, p.node, fr, &owned(m, fr, p)));
+        let scope = map.scope(map.outermost(p.node));
+        let held = visible(&scope, locals(fun, &scope, fr, &owned(m, fr, p)));
         Ok(held
             .into_iter()
             .map(|l| {
                 let shape = match l.word {
                     // Each local has its own budget.
-                    Some(w) => shape(&m.heap, m.prog, w, &mut { SHAPE_NODES }),
+                    Some(w) => {
+                        let mut left = SHAPE_NODES;
+                        shape(&m.heap, m.prog, w, &mut left)
+                    }
                     None => Shape::Opaque(Opacity::Unknown),
                 };
                 (l.name, shape)
@@ -202,7 +206,8 @@ impl DebugHook {
             let m: &Machine = m;
             let (fun, p, map) = self.located(m, t, i)?;
             let fr = frame_ref(m, t, i);
-            let held = locals(fun, map, p.node, fr, &owned(m, fr, p));
+            let scope = map.scope(map.outermost(p.node));
+            let held = locals(fun, &scope, fr, &owned(m, fr, p));
             r.scope
                 .iter()
                 .map(|(binder, name, used)| {

@@ -270,7 +270,7 @@ fn two_effects_with_one_hash_used_together_in_one_batch_are_refused() {
     );
     assert_eq!(
         e[0].hint.as_deref(),
-        Some("they are the same effect by content: use one name, or make their operations differ")
+        Some("use one name, or make their operations differ")
     );
     assert!(cb.view("a.Ask").is_err(), "nothing was stored");
 }
@@ -744,9 +744,14 @@ fn an_update_that_makes_two_effects_twins_sends_their_joint_users_to_todo() {
         t.reason
     );
     assert!(
-        t.reason.contains(
-            "they are the same effect by content: use one name, or make their operations differ"
-        ),
+        t.reason
+            .contains("same effect by content; use one name, or make their operations differ"),
+        "{}",
+        t.reason
+    );
+    assert_eq!(
+        t.reason.matches("same effect by content").count(),
+        1,
         "{}",
         t.reason
     );

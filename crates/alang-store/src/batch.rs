@@ -49,9 +49,9 @@ pub enum HashError {
     DuplicateEffect { names: [String; 2] },
 }
 
-/// The hint of `store.duplicate_effect` (H25).
-pub(crate) const DUPLICATE_EFFECT_HINT: &str =
-    "they are the same effect by content: use one name, or make their operations differ";
+/// The hint of `store.duplicate_effect` (H25). The message already says why ("the same effect
+/// by content"), and the todo reason joins message and hint, so the hint is only the advice.
+pub(crate) const DUPLICATE_EFFECT_HINT: &str = "use one name, or make their operations differ";
 
 /// Fails if two of `names` share a hash (H25).
 fn distinct_effects<'a>(

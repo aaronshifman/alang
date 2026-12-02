@@ -1339,7 +1339,7 @@
     (Cons (eq (resp-headers ((timeout-each 1000 (fn (req) (with-header "X" "1" (status 201)))) (internal.get "/"))) (Cons (Pair "X" "1") (Nil)))
     (Nil)))))))
 ; (timeout-each ms h): h, but a response h has not given within ms milliseconds is 504
-; (text 504 "Gateway Timeout"), h's task being cancelled (within). A fault in h is not caught.
+; (text 504 "Gateway Timeout"), h being unwound on its own task (within). A fault in h is not caught.
 (def timeout-each : (forall (e) (-> Int (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn async | e] (ServerResponse [async | e])))))) (fn (ms h) (fn (req)
   (match (within ms (fn () (h req)))
     ((Some r) (internal.with-async r))
@@ -1422,7 +1422,7 @@
       (Cons (eq (hdr star (internal.options (Cons (Pair "Access-Control-Request-Method" "GET") (Cons (Pair "Access-Control-Request-Headers" (string-append "a" (char->string (int->char 1)))) (Nil)))))
                 (Cons (Pair "Access-Control-Allow-Methods" internal.cors-methods) (Cons (Pair "Access-Control-Max-Age" "600") (Cons (Pair "Access-Control-Allow-Origin" "*") (Cons (Pair "Vary" "Access-Control-Request-Headers") (Nil))))))
       (Nil)))))))))))))
-; (cors origin h): h with CORS headers (plan spec §8.4): Access-Control-Allow-Origin: origin on
+; (cors origin h): h with CORS headers (spec §8.4): Access-Control-Allow-Origin: origin on
 ; every response (replacing h's own), and Origin added to Vary unless origin is "*"; a preflight
 ; (an OPTIONS request with Access-Control-Request-Method) is answered here with 204, Allow-Methods,
 ; Allow-Headers echoing Access-Control-Request-Headers (when sent) and Max-Age 600, h not called,

@@ -852,6 +852,102 @@ fn debug_eval_types_a_polymorphic_local_at_its_value() {
     assert_eq!(v, json!({ "value": "1", "type": "Int", "effects": [] }));
 }
 
+/// A type variable no local's value shows stays rigid; refusing an expression over it names
+/// the local and why its value doesn't show the type (D1.5).
+#[test]
+fn a_variable_no_value_shows_says_which_local_and_why() {
+    // (Not `(fn (f x) (f x))`: that is std's `ident` by hash, and its frame names its binders.)
+    let f = fx("(def ap (fn (x f) (f x)))");
+    let id = f.start("(ap 3 (fn (k) (+ k 1)))");
+    f.ok("debug_break", json!({ "session": id, "name": "ap" }));
+    f.step(id, "continue").unwrap();
+    // `x` holds 3, so `a` is Int; `f` is a function, so its result type `b` stays rigid.
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(+ (f x) 1)" }),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.mismatch", "{ds:#?}");
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    for part in ["`f`", "`ap`", "`b`", "is a function", "debug_frames"] {
+        assert!(hint.contains(part), "{part} not in {hint}");
+    }
+
+    // An empty list.
+    let f = fx(
+        "(data (L a) (N) (C a (L a)))\n(def len (fn (xs) (match xs ((N) 0) ((C _ t) (+ 1 (len t))))))",
+    );
+    let id = f.start("(len (N))");
+    f.ok("debug_break", json!({ "session": id, "name": "len" }));
+    f.step(id, "continue").unwrap();
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(match xs ((C y _) (+ y 1)) ((N) 0))" }),
+        )
+        .unwrap_err();
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains("`xs` holds `(N)`, which doesn't show what `a` is"),
+        "{hint}"
+    );
+
+    // A mismatch that involves no type variable gets no such hint.
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(+ 1 true)" }),
+        )
+        .unwrap_err();
+    assert!(
+        !ds[0]
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("polymorphic"),
+        "{ds:#?}"
+    );
+    // Nor does one whose unification variable merely prints as `a`.
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(+ 1 (fn (y) y))" }),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.mismatch", "{ds:#?}");
+    assert!(
+        !ds[0]
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("polymorphic"),
+        "{ds:#?}"
+    );
+
+    // Several locals of the variable's type, none of whose values shows it.
+    let f = fx(
+        "(data (L a) (N) (C a (L a)))\n(def pick (fn (xs ys) (match xs ((N) ys) ((C _ _) xs))))",
+    );
+    let id = f.start("(pick (N) (N))");
+    f.ok("debug_break", json!({ "session": id, "name": "pick" }));
+    f.step(id, "continue").unwrap();
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "(match xs ((C y _) (+ y 1)) ((N) 0))" }),
+        )
+        .unwrap_err();
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.starts_with(
+            "`xs`, `ys` are polymorphic in `pick` (`a`); `xs` holds `(N)`, which doesn't show \
+             what `a` is; `ys` holds `(N)`, which doesn't show what `a` is; read values with"
+        ),
+        "{hint}"
+    );
+}
+
 /// A `debug_eval` value is bounded (review R4): the interpreter's debugger cuts a printed value
 /// at 10000 bytes (`debug/evaluate.rs`), well inside the 1 MiB an `eval` value may take.
 #[test]

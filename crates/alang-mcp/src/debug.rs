@@ -19,8 +19,9 @@ use alang_interp::debug::{
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
 };
-use alang_store::{HDef, Polymorphic, ProbeAt};
+use alang_store::{HDef, Held, Polymorphic, ProbeAt};
 use alang_syntax::{Diagnostic, parse_eval};
+use alang_types::{Opacity, Shape};
 use serde_json::{Value, json};
 
 use crate::tools::{
@@ -783,7 +784,7 @@ fn eval_prepare(
                                 .map(|f| f.locals)
                                 .unwrap_or_default()
                         });
-                        let hint = polymorphic_hint(&poly, held);
+                        let hint = polymorphic_hint(&poly, held, &shapes);
                         d.hint = Some(match d.hint.take() {
                             Some(h) => format!("{hint}; {h}"),
                             None => hint,
@@ -828,10 +829,10 @@ fn eval_prepare(
     Ok((cell, run))
 }
 
-/// The hint for a probe's type mismatch on the frame's own type variables: the type
-/// `debug_eval` checks with is the paused definition's, and what the locals hold (`held`, as
-/// `debug_frames` prints them).
-fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)]) -> String {
+/// The hint for a probe's type mismatch on the frame's own type variables that the locals'
+/// values didn't show (D1.5): which locals have them, and why each one's value doesn't show
+/// them. `held` is the locals as `debug_frames` prints them, `shapes` what their values show.
+fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)], shapes: &Held) -> String {
     let tick = |xs: &[String]| xs.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>();
     let (def, vars) = (&poly.def, tick(&poly.vars).join(", "));
     let advice = "read values with `debug_frames`, or break in a caller where the type is concrete";
@@ -840,6 +841,20 @@ fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)]) -> String {
     let value = |n: &str| {
         let v = &held.iter().rev().find(|(m, _)| m == n)?.1;
         (v != "<moved>" && v != "…").then_some(v)
+    };
+    // Why a local's value doesn't show the variables.
+    let why = |x: &str| -> String {
+        let shape = shapes.iter().rev().find(|(n, _)| n == x).map(|(_, s)| s);
+        match (shape, value(x)) {
+            (Some(Shape::Opaque(Opacity::Function)), _) => {
+                format!("`{x}` is a function, and a function's type can't be read from its value")
+            }
+            (Some(Shape::Opaque(Opacity::Cut)), _) => {
+                format!("`{x}`'s value is too large to read its type from")
+            }
+            (_, Some(v)) => format!("`{x}` holds `{v}`, which doesn't show what {vars} is"),
+            (_, None) => format!("`{x}`'s value can't be read here"),
+        }
     };
     match poly.locals.as_slice() {
         [] => {
@@ -853,21 +868,16 @@ fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)]) -> String {
                  used at a concrete type here; {advice}"
             )
         }
-        [x] => {
-            let v = value(x).map_or(String::new(), |v| format!("; its value here is `{v}`"));
-            format!("`{x}` is polymorphic in `{def}` ({vars}){v}; {advice}")
-        }
         xs => {
-            let vs: Vec<String> = xs
-                .iter()
-                .filter_map(|x| value(x).map(|v| format!("`{x}` = `{v}`")))
-                .collect();
-            let vs = match vs.is_empty() {
-                true => String::new(),
-                false => format!("; their values here are {}", vs.join(", ")),
+            let whys: Vec<String> = xs.iter().map(|x| why(x)).collect();
+            let (who, are) = match xs {
+                [x] => (format!("`{x}`"), "is"),
+                _ => (tick(xs).join(", "), "are"),
             };
-            let xs = tick(xs).join(", ");
-            format!("{xs} are polymorphic in `{def}` ({vars}){vs}; {advice}")
+            format!(
+                "{who} {are} polymorphic in `{def}` ({vars}); {}; {advice}",
+                whys.join("; ")
+            )
         }
     }
 }

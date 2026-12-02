@@ -17,17 +17,12 @@ use common::cb;
 #[test]
 fn only_prove_starts_a_solver() {
     // A fake solver that leaves a marker whenever it is started (even for `--version`).
-    let dir = std::env::temp_dir().join(format!(
-        "alang-no-solver-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("started");
-    let script = dir.join("fake-z3");
+    let dir = tempfile::Builder::new()
+        .prefix("alang-no-solver-")
+        .tempdir()
+        .unwrap();
+    let marker = dir.path().join("started");
+    let script = dir.path().join("fake-z3");
     std::fs::write(
         &script,
         format!(
@@ -93,5 +88,4 @@ fn only_prove_starts_a_solver() {
         marker.exists(),
         "check with prove did not start the fake solver"
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }

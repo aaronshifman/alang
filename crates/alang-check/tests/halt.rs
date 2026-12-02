@@ -136,10 +136,11 @@ fn member(c: &Codebase, name: &str) -> alang_store::MemberRef {
 /// for that property's row, then requests the halt while the next property runs.
 #[test]
 fn a_halt_keeps_the_properties_that_finished() {
-    let dir = std::env::temp_dir().join(format!("alang-check-halt-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("code.db");
+    let dir = tempfile::Builder::new()
+        .prefix("alang-check-halt-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("code.db");
     let mut c = Codebase::open(&path).unwrap();
     c.define(&format!(
         "{COUNT}\n(law a-fast (fn (b) (eq (not (not b)) b)))\n\
@@ -184,7 +185,6 @@ fn a_halt_keeps_the_properties_that_finished() {
     );
     no_cancelled_rows(&c);
     drop(c);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -23,10 +23,11 @@ const TYPES: &str = "(namespace h)
 /// a law not check, so the image is forged: `h.fn-n` is renamed behind the store's back, as a
 /// checker bug might leave it, and the law names a definition that is not there.
 fn broken() -> Codebase {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("alang-round-trip-{}-{n}.db", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = tempfile::Builder::new()
+        .prefix("alang-round-trip-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("c.db");
     let mut c = Codebase::open(&path).unwrap();
     c.define(common::BASE).unwrap();
     c.define(TYPES).unwrap();
@@ -40,12 +41,8 @@ fn broken() -> Codebase {
         .unwrap();
     assert_eq!(n, 1);
     drop(conn);
-    // Copied into memory, so the forged file can go.
-    let c = Codebase::open(&path).unwrap().snapshot().unwrap();
-    for ext in ["", "-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
-    }
-    c
+    // Copied into memory, so the forged file can go (with `dir`, on return).
+    Codebase::open(&path).unwrap().snapshot().unwrap()
 }
 
 fn status(rs: &[alang_check::CheckResult], name: &str) -> Status {

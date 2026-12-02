@@ -101,14 +101,10 @@ fn a_wrong_encoding_is_a_mismatch_not_a_proof_or_refutation() {
     if alang_smt::test_solver().is_none() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!(
-        "alang-smt-dump-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = tempfile::Builder::new()
+        .prefix("alang-smt-dump-")
+        .tempdir()
+        .unwrap();
     let mut c = cb("(law add-comm (fn (a) (eq (+ a 1) (+ 1 a))))");
     // Without a dump directory, the message says how to get one.
     let p = prove_one(
@@ -140,7 +136,7 @@ fn a_wrong_encoding_is_a_mismatch_not_a_proof_or_refutation() {
         "add-comm",
         ProveConfig {
             sabotage: true,
-            dump: Some(dir.clone()),
+            dump: Some(dir.path().to_path_buf()),
             ..cfg()
         },
     );
@@ -150,7 +146,7 @@ fn a_wrong_encoding_is_a_mismatch_not_a_proof_or_refutation() {
         .split_once("; SMT saved to ")
         .unwrap_or_else(|| panic!("{reason}"));
     let path = std::path::Path::new(saved);
-    assert_eq!(path.parent(), Some(dir.as_path()));
+    assert_eq!(path.parent(), Some(dir.path()));
     let name = path.file_name().unwrap().to_str().unwrap();
     assert!(
         name.starts_with("add-comm-") && name.ends_with(".smt2"),
@@ -167,7 +163,6 @@ fn a_wrong_encoding_is_a_mismatch_not_a_proof_or_refutation() {
     assert_eq!(rs[0].evidence, Some(alang_check::Evidence::Sampled));
     let member = c.props().unwrap()[0].member;
     assert!(c.proof_record(member, None).unwrap().is_none());
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -175,7 +170,10 @@ fn a_dump_name_replaces_slashes_and_dots() {
     if alang_smt::test_solver().is_none() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("alang-smt-dump-spec-{}", std::process::id()));
+    let dir = tempfile::Builder::new()
+        .prefix("alang-smt-dump-spec-")
+        .tempdir()
+        .unwrap();
     let mut c = cb("(def geo.inc (fn (n) (+ n 1)))
 (spec geo.inc : (-> Int Int) (prop grows (fn (n) (eq (geo.inc n) (+ 1 n)))))");
     let p = prove_one(
@@ -183,7 +181,7 @@ fn a_dump_name_replaces_slashes_and_dots() {
         "geo.inc/grows",
         ProveConfig {
             sabotage: true,
-            dump: Some(dir.clone()),
+            dump: Some(dir.path().to_path_buf()),
             ..cfg()
         },
     );
@@ -201,7 +199,6 @@ fn a_dump_name_replaces_slashes_and_dots() {
         .to_str()
         .unwrap();
     assert!(name.starts_with("geo_inc_grows-"), "{name}");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

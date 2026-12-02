@@ -1554,6 +1554,13 @@ const NO_MUTANTS: &[(&str, &str)] = &[
          Bytes literal have no mutants, and no variable swap type-checks",
     ),
     (
+        "http.http-test",
+        "(internal.answer server-defaults (now-ms unit) (internal.ref-io out) (internal.st-app \
+         app) req) over a Ref: an empty Bytes literal has no mutants, now-ms's unit has none, and \
+         no variable swap type-checks; the core is internal.answer, mutated under the laws \
+         (LAW_TARGETS)",
+    ),
+    (
         "http.http-test-raw",
         "(internal.serve-conn server-defaults (internal.ref-io out) (internal.st-app app) input) \
          over a Ref: an empty Bytes literal has no mutants and no variable swap type-checks; \

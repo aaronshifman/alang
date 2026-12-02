@@ -259,7 +259,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     // at once: f unwinds at its first yield point, unlike timeout 0, whose deadline is a timer
     // that a completion at that instant still beats. Among withins due at the same instant the
     // outermost wins: nested withins with equal deadlines give (None) in both backends, as the
-    // next yield point unwinds to the outermost expired one.
+    // next yield point unwinds to the outermost expired one. A within and a timeout inside it due
+    // at the same instant differ between the backends: (within 50 (fn () (timeout 50 f))) is
+    // (Some (None)) on the interpreter's virtual clock (the timeout's deadline fires first) and
+    // (None) natively (the within wins). A known gap, not to rely on.
     (
         "catch-fault",
         "(forall (a e) (-> (-> Unit (! [exn | e] a)) (! e (Result a (Pair String String)))))",

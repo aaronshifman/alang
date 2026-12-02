@@ -213,6 +213,16 @@ const ROWS: &[(&str, &str, &str, &str)] = &[
         "(timeout 50 (fn () (timeout 50 (fn () (sleep 1000)))))",
         "(Some (None))",
     ),
+    // A within and a timeout inside it, due at the same instant: on the virtual clock the
+    // timeout's deadline fires first (sched.rs, `schedule`), so the timeout gives (None) and the
+    // within (Some (None)). Natively the within wins and gives (None): the two backends differ
+    // here, a known gap (not in alang-llvm's tests/catch.rs).
+    (
+        "same_instant_within_around_timeout",
+        "",
+        "(within 50 (fn () (timeout 50 (fn () (sleep 1000)))))",
+        "(Some (None))",
+    ),
     (
         "within_fault_reaches_catch",
         "",
@@ -464,6 +474,12 @@ fn outer_within_passes_inner_catch() {
 fn same_instant_withins_outermost_wins_timeouts_newest_first() {
     check("same_instant_timeout");
     check("same_instant_within");
+}
+
+/// The interpreter's answer only: natively the within wins (see the row).
+#[test]
+fn a_timeout_due_with_its_within_fires_first_on_the_virtual_clock() {
+    check("same_instant_within_around_timeout");
 }
 
 #[test]

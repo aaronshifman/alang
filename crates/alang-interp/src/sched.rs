@@ -202,6 +202,11 @@ impl Machine<'_, '_, '_> {
     /// instant the outermost wins: the task's next yield point unwinds to its outermost expired
     /// one (`interrupt`), and nested withins with equal deadlines give `(None)`, as natively
     /// (runtime.c, rt_p_within). Withins of several tasks due at one instant wake them together.
+    ///
+    /// On the virtual clock `schedule` fires late timeouts (`fire_deadlines`) before withins, so
+    /// a timeout due at the same instant as a within around it ends first: `(within 50 (fn ()
+    /// (timeout 50 f)))` is `(Some (None))` here, but `(None)` natively, where the within wins.
+    /// A known gap (tests/catch.rs, `same_instant_within_around_timeout`).
     fn fire_withins(&mut self, one: bool) {
         let now = self.clock.now();
         let mut fired = None;

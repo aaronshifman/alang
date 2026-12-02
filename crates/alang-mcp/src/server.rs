@@ -507,6 +507,9 @@ mod tests {
     /// Task 0's measurement (Execution notes).
     const INSTRUCTIONS_LINES_BEFORE_S1: usize = 65;
 
+    /// The user's cap on INSTRUCTIONS' total length (2026-12-02).
+    const INSTRUCTIONS_MAX_CHARS: usize = 21_000;
+
     #[test]
     fn the_router_lists_every_tool() {
         let dir = std::env::temp_dir().join(format!("alang-mcp-server-{}", std::process::id()));
@@ -547,6 +550,13 @@ mod tests {
         // 64 lines with V6's requires and modular text folded in (replacing text, adding no
         // line), plus the one Net line networking (N4) adds.
         assert!(INSTRUCTIONS.lines().count() <= 65);
+        // A total cap too (user, 2026-12-02): lines grew long instead of many. Phases replace
+        // text to stay under it, as they do for lines.
+        let chars = INSTRUCTIONS.chars().count();
+        assert!(
+            chars <= INSTRUCTIONS_MAX_CHARS,
+            "INSTRUCTIONS is {chars} characters, over the {INSTRUCTIONS_MAX_CHARS} cap"
+        );
         // L1 replaces S1's interim clause inside the same line, adding none.
         for want in [
             "(opaque)",

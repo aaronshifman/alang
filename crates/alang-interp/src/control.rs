@@ -62,8 +62,16 @@ impl Halt {
     }
 
     /// Until the guard drops, a request of `self` also requests `to` (at once, if `self` is
-    /// already requested). Links must not form a cycle.
+    /// already requested). Panics if the link would close a cycle.
     pub fn link(&self, to: &Halt) -> Link {
+        // A cycle would deadlock `request`, which holds each halt's lock while requesting its
+        // targets. The check is not atomic with the push below: two links made at once could
+        // close a cycle unseen. The links made today form a fixed DAG (request → interrupt →
+        // sub-run), so this guards against a new cyclic use, not a race.
+        assert!(
+            !to.reaches(self),
+            "Halt::link would form a cycle: a request would deadlock"
+        );
         let mut g = lock(&self.0.lock);
         let id = g.next;
         g.next += 1;
@@ -78,6 +86,26 @@ impl Halt {
             from: self.clone(),
             id,
         }
+    }
+
+    /// Whether a request of `self` reaches `target`: `self` is `target`, or a halt it links to
+    /// reaches it. Takes one halt's lock at a time, never two.
+    fn reaches(&self, target: &Halt) -> bool {
+        let mut seen: Vec<*const HaltInner> = Vec::new();
+        let mut work = vec![self.clone()];
+        while let Some(h) = work.pop() {
+            if Arc::ptr_eq(&h.0, &target.0) {
+                return true;
+            }
+            let p = Arc::as_ptr(&h.0);
+            if seen.contains(&p) {
+                continue;
+            }
+            seen.push(p);
+            let next: Vec<Halt> = lock(&h.0.lock).to.iter().map(|(_, t)| t.clone()).collect();
+            work.extend(next);
+        }
+        false
     }
 
     pub fn is_requested(&self) -> bool {
@@ -262,6 +290,34 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[should_panic(expected = "cycle")]
+    fn a_halt_linked_to_itself_is_refused() {
+        let a = Halt::new();
+        let _l = a.link(&a);
+    }
+
+    #[test]
+    #[should_panic(expected = "cycle")]
+    fn a_link_closing_a_cycle_is_refused() {
+        let (a, b, c) = (Halt::new(), Halt::new(), Halt::new());
+        let _ab = a.link(&b);
+        let _bc = b.link(&c);
+        let _ca = c.link(&a);
+    }
+
+    #[test]
+    fn a_dropped_link_no_longer_counts_toward_a_cycle() {
+        let (a, b) = (Halt::new(), Halt::new());
+        drop(a.link(&b));
+        let _ba = b.link(&a);
+        // A diamond is not a cycle.
+        let (s, t, u, w) = (Halt::new(), Halt::new(), Halt::new(), Halt::new());
+        let _l = (s.link(&t), s.link(&u), t.link(&w), u.link(&w));
+        s.request();
+        assert!(w.is_requested());
+    }
 
     #[test]
     fn a_halt_is_shared_by_clones_and_take_clears_it() {

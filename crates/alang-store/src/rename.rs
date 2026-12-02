@@ -128,8 +128,9 @@ fn var_expr(e: &Expr, old: &str, new: &str, bound: &mut Vec<String>, captured: &
                 .binds
                 .iter()
                 .map(|b| RecBind {
+                    name: b.name.clone(),
+                    ann: b.ann.clone(),
                     value: go(&b.value, bound),
-                    ..b.clone()
                 })
                 .collect();
             let body = go(&lr.body, bound);

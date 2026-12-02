@@ -268,3 +268,49 @@ fn every_mutant_prints_and_parses_back() {
         }
     }
 }
+
+/// `children` and `child_mut` agree over a `letrec`: each mutant lands at the member value or
+/// body its path names, with every member in scope there. Built without a codebase (letrec
+/// does not type-check yet); none of these operators consult the environment.
+#[test]
+fn letrec_mutants_land_where_their_paths_say() {
+    let src = "(def r (fn (a) (letrec ((f (fn (x) (if x 1 2))) (g (fn (y) (f y)))) (g true))))";
+    let TopLevel::Def(d) = parse_program(src).unwrap().remove(0) else {
+        panic!("a def")
+    };
+    let ms = mutants(&Env::new(), &d);
+    let find = |op: &str, path: &str, to: &str| {
+        let m = ms
+            .iter()
+            .find(|m| m.operator == op && m.path == path && m.to == to)
+            .unwrap_or_else(|| panic!("no {op} {path} {to} in {:#?}", lines(&ms)));
+        TopLevel::Def(m.def.clone()).to_sexpr().to_string()
+    };
+    let at = "r/body/fn-body";
+    assert_eq!(
+        find("if.swap", &format!("{at}/bind[0]/fn-body"), "(if x 2 1)"),
+        "(def r (fn (a) (letrec ((f (fn (x) (if x 2 1))) (g (fn (y) (f y)))) (g true))))"
+    );
+    // `g` is in scope in `f`'s value although it is bound after it.
+    assert_eq!(
+        find("var.replace", &format!("{at}/bind[0]/fn-body/cond"), "g"),
+        "(def r (fn (a) (letrec ((f (fn (x) (if g 1 2))) (g (fn (y) (f y)))) (g true))))"
+    );
+    assert_eq!(
+        find("var.replace", &format!("{at}/bind[1]/fn-body/head"), "a"),
+        "(def r (fn (a) (letrec ((f (fn (x) (if x 1 2))) (g (fn (y) (a y)))) (g true))))"
+    );
+    assert_eq!(
+        find("lit.bool", &format!("{at}/let-body/arg[0]"), "false"),
+        "(def r (fn (a) (letrec ((f (fn (x) (if x 1 2))) (g (fn (y) (f y)))) (g false))))"
+    );
+    assert_eq!(
+        find("var.replace", &format!("{at}/let-body/head"), "f"),
+        "(def r (fn (a) (letrec ((f (fn (x) (if x 1 2))) (g (fn (y) (f y)))) (f true))))"
+    );
+    // The members' own parameters are not in scope in the body.
+    assert!(
+        !ms.iter()
+            .any(|m| m.path.starts_with(&format!("{at}/let-body")) && (m.to == "x" || m.to == "y"))
+    );
+}

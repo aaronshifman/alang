@@ -756,10 +756,17 @@ fn letrec_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
         if is_keyword(n) {
             return Err(reserved(n, "be bound", &bpath));
         }
-        if n == "_" || !is_var_name(n) {
+        if n == "_" {
             return Err(bad_letrec(
                 "it needs a name",
                 "name each letrec function: (NAME (fn …))",
+                &bpath,
+            ));
+        }
+        if !is_var_name(n) {
+            return Err(bad_letrec(
+                &format!("its name `{n}` must be a variable name (lowercase)"),
+                "name each letrec function with a lowercase name: (NAME (fn …))",
                 &bpath,
             ));
         }
@@ -771,10 +778,18 @@ fn letrec_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
             .at_path(&bpath));
         }
         let ann = ann.map(|t| type_from(t, &bpath.ty())).transpose()?;
-        let value = expr_at(e, &bpath, d + 1)?;
-        match &value {
-            Expr::Fn(..) => {}
-            Expr::The(..) => {
+        // The value's shape is checked before it is converted, so a malformed non-`fn` value is
+        // refused as a letrec binding rather than by its own form.
+        let head = match e {
+            Sexpr::List(items) => match items.first() {
+                Some(Sexpr::Symbol(h)) => Some(h.as_str()),
+                _ => None,
+            },
+            _ => None,
+        };
+        match head {
+            Some("fn") => {}
+            Some("the") => {
                 return Err(bad_letrec(
                     "this one is annotated with `the`",
                     "annotate a letrec binding as (NAME : TYPE (fn …))",
@@ -789,6 +804,7 @@ fn letrec_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
                 ));
             }
         }
+        let value = expr_at(e, &bpath, d + 1)?;
         out.push(RecBind {
             name: n.clone(),
             ann,

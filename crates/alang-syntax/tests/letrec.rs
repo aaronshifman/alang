@@ -104,21 +104,86 @@ fn malformed_groups_are_bad_forms() {
 fn paths_name_values_annotations_and_the_body() {
     // A type error inside an annotation points at bind[i]/type.
     let (code, path, _) = err("(letrec ((f : (-> 1) (fn (x) x))) f)");
-    assert_ne!(code, "parse.bad_letrec");
+    assert_eq!(code, "parse.bad_type");
     assert!(
         path.as_deref()
             .is_some_and(|p| p.starts_with("e/bind[0]/type")),
         "{path:?}"
     );
     // An error inside a value points under bind[i].
-    let (_, path, _) = err("(letrec ((f (fn (x) (if)))) f)");
+    let (code, path, _) = err("(letrec ((f (fn (x) (if)))) f)");
+    assert_eq!(code, "parse.bad_form");
     assert!(
         path.as_deref().is_some_and(|p| p.starts_with("e/bind[0]/")),
         "{path:?}"
     );
-    let (_, path, _) = err("(letrec ((f (fn (x) x))) (if))");
+    let (code, path, _) = err("(letrec ((f (fn (x) x))) (if))");
+    assert_eq!(code, "parse.bad_form");
     assert!(
         path.as_deref().is_some_and(|p| p.starts_with("e/let-body")),
         "{path:?}"
     );
+}
+
+#[test]
+fn a_constructor_style_name_is_refused() {
+    let (code, path, hint) = err("(letrec ((F (fn (x) x))) 1)");
+    assert_eq!(code, "parse.bad_letrec");
+    assert_eq!(path.as_deref(), Some("e/bind[0]"));
+    assert_eq!(
+        hint.as_deref(),
+        Some("name each letrec function with a lowercase name: (NAME (fn …))")
+    );
+    let d = ex("(letrec ((F (fn (x) x))) 1)").unwrap_err();
+    assert!(
+        d.message.contains("must be a variable name (lowercase)"),
+        "{}",
+        d.message
+    );
+    // `_` keeps its own hint.
+    assert_eq!(
+        err("(letrec ((_ (fn (x) x))) 1)").2.as_deref(),
+        Some("name each letrec function: (NAME (fn …))")
+    );
+}
+
+#[test]
+fn a_value_is_refused_by_its_shape_before_it_is_converted() {
+    // A malformed non-`fn` value is a letrec refusal, not its own form's.
+    for src in [
+        "(letrec ((x (if))) x)",
+        "(letrec ((x (let))) x)",
+        "(letrec ((x ())) x)",
+        "(letrec ((x y)) x)",
+    ] {
+        let (code, path, hint) = err(src);
+        assert_eq!(code, "parse.bad_letrec", "{src}");
+        assert_eq!(path.as_deref(), Some("e/bind[0]"), "{src}");
+        assert_eq!(
+            hint.as_deref(),
+            Some("letrec binds functions; use let for values"),
+            "{src}"
+        );
+    }
+    let (code, _, hint) = err("(letrec ((f (the))) f)");
+    assert_eq!(code, "parse.bad_letrec");
+    assert_eq!(
+        hint.as_deref(),
+        Some("annotate a letrec binding as (NAME : TYPE (fn …))")
+    );
+    // A malformed `fn` is still the `fn`'s own refusal.
+    assert_eq!(err("(letrec ((f (fn x))) f)").0, "parse.bad_form");
+}
+
+#[test]
+fn too_many_bindings_are_too_large() {
+    // MAX_WIDTH (1024) bindings pass; one more is refused.
+    let group = |n: usize| {
+        let binds: Vec<String> = (0..n).map(|i| format!("(f{i} (fn (x) x))")).collect();
+        format!("(letrec ({}) 1)", binds.join(" "))
+    };
+    assert!(ex(&group(1024)).is_ok());
+    let (code, path, _) = err(&group(1025));
+    assert_eq!(code, "parse.too_large");
+    assert_eq!(path.as_deref(), Some("e"));
 }

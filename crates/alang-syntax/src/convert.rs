@@ -1412,16 +1412,48 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
 }
 
 /// `(->> x s1 ... sn)` (Y1): thread `x` through as each step's last argument. A list step
-/// `(h a ...)` becomes `(h a ... acc)`, any other step `f` becomes `(f acc)`. The expansion
-/// is converted once, as written, so its paths, depth and errors are the calls'.
+/// `(h a ...)` becomes `(h a ... acc)`, any other step `f` becomes `(f acc)`. Paths, depths
+/// and errors are those of the expansion as written, but the expansion is never built: `x`
+/// is converted once, in place, at the innermost call's hole, so a `->>` nested in another
+/// `->>`'s input costs nothing extra.
 fn thread_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
-    expr_at(&thread_expand(rest, path)?, path, d)
+    let open = thread_open(rest, path, d)?;
+    let x = expr_at(open.x, &open.path, open.depth)?;
+    thread_close(open.calls, x)
 }
 
-/// The Sexpr `(->> x s1 ... sn)` stands for, validated. Out of line so `thread_from`, which
-/// sits on the `expr_at` recursion path, keeps a small frame.
+/// One call of a `->>`'s expansion.
+struct ThreadCall<'a> {
+    /// The step's head: a constructor's name, or the function and where it converts.
+    head: ThreadHead<'a>,
+    /// The arguments before the hole the previous call (or `x`) fills, converted.
+    args: Vec<Expr>,
+}
+
+enum ThreadHead<'a> {
+    Ctor(&'a str),
+    Fn(&'a Sexpr, AstPath, usize),
+}
+
+/// A `->>` with its steps converted up to the innermost hole, where `x` goes.
+struct ThreadOpen<'a> {
+    x: &'a Sexpr,
+    path: AstPath,
+    depth: usize,
+    /// Outermost (the last step) first.
+    calls: Vec<ThreadCall<'a>>,
+}
+
+/// Validates `(->> x s1 ... sn)`, then converts each call's leading arguments from the
+/// outermost in, as `app_from` and `ctor_from` would convert the expansion: a call's
+/// arguments come before its hole, and a function head after it (in `thread_close`). Out of
+/// line so `thread_from`, which sits on the `expr_at` recursion path, keeps a small frame.
 #[inline(never)]
-fn thread_expand(rest: &[Sexpr], path: &AstPath) -> Result<Sexpr, Diagnostic> {
+fn thread_open<'a>(
+    rest: &'a [Sexpr],
+    path: &AstPath,
+    d: usize,
+) -> Result<ThreadOpen<'a>, Diagnostic> {
     let Some((x, steps)) = rest.split_first() else {
         return Err(bad_form("->>", "(->> EXPR STEP ...)", path));
     };
@@ -1431,19 +1463,62 @@ fn thread_expand(rest: &[Sexpr], path: &AstPath) -> Result<Sexpr, Diagnostic> {
             path,
         ));
     }
-    let mut acc = x.clone();
     for (i, s) in steps.iter().enumerate() {
         if let Some(what) = step_problem(s) {
             return Err(bad_step(i, &what, path));
         }
-        acc = match s {
-            Sexpr::List(items) => {
-                let mut call = Vec::with_capacity(items.len() + 1);
-                call.extend_from_slice(items);
-                call.push(acc);
-                Sexpr::List(call)
-            }
-            f => Sexpr::List(vec![f.clone(), acc]),
+    }
+    let mut calls = Vec::with_capacity(steps.len());
+    let mut path = path.clone();
+    let mut d = d;
+    for s in steps.iter().rev() {
+        // `expr_at`'s check on the call node itself.
+        if d > MAX_DEPTH {
+            return Err(too_deep(&path));
+        }
+        let (head, lead) = match s {
+            Sexpr::List(items) => (&items[0], &items[1..]),
+            f => (f, &[][..]),
+        };
+        // `(C a ... acc)` is `ctor_from`: every argument one level down. `(h a ... acc)` is
+        // `app_from` over n = lead + 1 arguments: argument i at n - i, the head at n.
+        let n = lead.len() + 1;
+        let ctor = match head {
+            Sexpr::Symbol(h) if is_ctor_name(h) => Some(h.as_str()),
+            _ => None,
+        };
+        let mut args = Vec::with_capacity(n);
+        for (i, a) in lead.iter().enumerate() {
+            let ad = if ctor.is_some() { d + 1 } else { d + n - i };
+            args.push(expr_at(a, &path.arg(i), ad)?);
+        }
+        let head = match ctor {
+            Some(c) => ThreadHead::Ctor(c),
+            None => ThreadHead::Fn(head, path.head(), d + n),
+        };
+        calls.push(ThreadCall { head, args });
+        // The hole is the last argument: one level down either way.
+        path = path.arg(lead.len());
+        d += 1;
+    }
+    Ok(ThreadOpen {
+        x,
+        path,
+        depth: d,
+        calls,
+    })
+}
+
+/// Wraps the converted `x` in the calls `thread_open` started, innermost first, converting
+/// each function head after its arguments as `app_from` does.
+#[inline(never)]
+fn thread_close(calls: Vec<ThreadCall<'_>>, x: Expr) -> Result<Expr, Diagnostic> {
+    let mut acc = x;
+    for ThreadCall { head, mut args } in calls.into_iter().rev() {
+        args.push(acc);
+        acc = match head {
+            ThreadHead::Ctor(c) => Expr::Ctor(c.to_string(), args),
+            ThreadHead::Fn(h, hpath, hd) => Expr::App(bx(expr_at(h, &hpath, hd)?), args),
         };
     }
     Ok(acc)

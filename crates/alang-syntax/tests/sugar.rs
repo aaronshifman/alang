@@ -375,8 +375,7 @@ fn thread_last_width_limit_wins_over_depth() {
 #[test]
 fn thread_last_nested_deep_in_an_argument_errors_without_overflowing() {
     // 2000 levels is 4000 Sexpr levels, past the reader's MAX_DEPTH, so only a hand-built
-    // tree gets here. Each `->>` clones its subtree, which sits on top of the converter's
-    // frames, so this also keeps that clone-and-drop recursion honest.
+    // tree gets here.
     let sym = |n: &str| Sexpr::Symbol(n.into());
     let mut e = sym("x");
     for _ in 0..2000 {

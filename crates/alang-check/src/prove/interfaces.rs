@@ -53,7 +53,8 @@ impl Memo {
 /// Whether `q`'s inlined program (V5's, no specs) against `callee` fills `callee`'s all-`Int`
 /// instance with its body: then a valid proof of `q` discharged that body's definedness
 /// obligations and recorded its assume-total, so abstracting `callee` loses neither (A6, as
-/// refined after the final review). A prop that ignores its subject never reaches it.
+/// refined after the final review). A prop that ignores its subject never reaches it. A copy
+/// specialised for function arguments (V5.1 P-1) is not that body: it does not count.
 fn reaches(cb: &Codebase, q: &PropInfo, callee: MemberRef) -> bool {
     mono::property(cb, q.member, &q.name, Some(callee)).is_ok_and(|prog| {
         prog.funs.iter().any(|f| {
@@ -61,6 +62,8 @@ fn reaches(cb: &Codebase, q: &PropInfo, callee: MemberRef) -> bool {
             f.member == callee
                 && f.lifted.is_none()
                 && !f.opaque
+                && f.fns.is_empty()
+                && !f.lambda
                 && f.inst.iter().all(|t| *t == mono::MTy::Int)
         })
     })

@@ -493,10 +493,14 @@ fn function_values_and_quotes_are_refused() {
 (def qq (fn (n) (eq (quote 1) (quote 1))))
 (law lq (fn (n) (eq (fcaf n) n)))
 (law lam (fn (n) (eq ((fn (x) x) n) n)))
+(law fv (fn (n) (let ((g halve)) (eq (g n) (g n)))))
 (law qlaw (fn (n) (qq n)))");
     let why = |l| attempt(&c, l).unwrap_err().0;
     assert_eq!(why("lq"), "uses a function value in lq");
     assert_eq!(why("lam"), "uses a function value in lam");
+    // A function value used as a value (not called, not passed) stays refused (V5.1 P-1, D2);
+    // `halve`, not `fid`, which would make a polymorphic let.
+    assert_eq!(why("fv"), "uses a function value in fv");
     assert_eq!(why("qlaw"), "uses quote/splice in qq");
 }
 
@@ -843,4 +847,45 @@ fn a_clause_or_return_clause_using_the_thunk_stays_refused() {
             format!("uses a handler in {h}")
         );
     }
+}
+
+#[test]
+fn a_definition_passing_a_function_with_requires_is_not_attempted() {
+    // V5.1 P-1: `map`'s copy calls `pred`, but that call is no site of `all-pred`, so nothing
+    // would check `pred`'s rows there. A function without rows is specialised as usual.
+    let c = cb("(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))
+(def dec (fn (n) (- n 2)))
+(def all-pred (fn (xs) (map pred xs)))
+(def all-dec (fn (xs) (map dec xs)))");
+    let member = |n| {
+        c.current_member(alang_store::Kind::Term, n)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        mono::definition(&c, member("all-pred"), "all-pred", &mut Rows(&c))
+            .unwrap_err()
+            .0,
+        "passes pred, which has requires rows, as a function argument in all-pred"
+    );
+    let p = mono::definition(&c, member("all-dec"), "all-dec", &mut Rows(&c)).unwrap();
+    assert!(
+        p.funs.iter().any(|f| f.display == "map<Int,Int>{dec}"),
+        "{:?}",
+        p.funs.iter().map(|f| &f.display).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_function_argument_outside_the_fragment_names_itself() {
+    // V5.1 P-1: a builtin outside the whitelist, or a function whose type is outside the
+    // fragment, is the offender rather than the call it is passed to.
+    let c = cb(
+        "(law sl (fn (xs) (eq (map string-length xs) (map string-length xs))))
+(law nl (fn (xs) (eq (map name-len xs) (map name-len xs))))",
+    );
+    let why = |l| attempt(&c, l).unwrap_err().0;
+    assert_eq!(why("sl"), "uses String in sl");
+    assert_eq!(why("nl"), "uses String in nl");
 }

@@ -155,6 +155,26 @@ pub struct MFun {
     /// member's value is walked under (the enclosing instance's, plus the group's type
     /// parameters), and the leading `params` are the captured outer variables.
     pub lifted: Option<(NodeId, u32)>,
+    /// V5.1 P-1: the known function arguments this instance is specialised for, by function
+    /// parameter position; empty for an ordinary instance. Its `params` are the captured
+    /// values of those arguments (in parameter order), then the non-function parameters.
+    pub fns: Vec<(usize, FnKey)>,
+    /// V5.1 P-1: a lifted lambda, not a definition's body.
+    pub lambda: bool,
+    /// V5.1 P-1 (D1): the specialisation depth, 1 + the largest depth its function arguments
+    /// carry; 0 for an ordinary instance.
+    pub depth: u32,
+}
+
+/// V5.1 P-1: a function argument mono knows statically, as its specialisation key gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FnKey {
+    /// A definition at an instance.
+    Named(MemberRef, Vec<MTy>),
+    /// A whitelisted builtin (`+`, `eq`, …) at its type instance (`eq`/`compare` only).
+    Builtin(String, Vec<MTy>),
+    /// A lifted lambda: its function instance.
+    Lambda(FunId),
 }
 
 /// A callee's proved prop as an axiom (V6 A10): its inputs, and its body with `self` bound to
@@ -220,6 +240,12 @@ pub struct NotAttempted(pub String);
 /// A4's caps.
 const MAX_DATAS: usize = 64;
 const MAX_FUNS: usize = 256;
+/// V5.1 P-1 (D1): the deepest specialised instance attempted.
+const MAX_SPEC_DEPTH: u32 = 4;
+
+/// A function instance's identity: its member, its type instance and (V5.1 P-1) the known
+/// function arguments it is specialised for.
+type InstKey = (MemberRef, Vec<MTy>, Vec<(usize, FnKey)>);
 
 type R<T> = Result<T, NotAttempted>;
 
@@ -373,6 +399,12 @@ fn ints(n: usize) -> Vec<MTy> {
 enum Entry {
     Val(MTy),
     Alias(MemberRef, Vec<MTy>),
+    /// V5.1 P-1: a known function value (a specialised instance's function parameter): only
+    /// ever called or passed on, never a value binder.
+    Fn(FnVal),
+    /// V5.1 P-1: a synthetic scope filler below a lifted lambda's captures; never looked up.
+    #[allow(dead_code)]
+    Hole,
     /// Member `j` of the `letrec` group `group` (an index into `Mono::groups`), only ever called
     /// (LR1): a call is a call of its lifted instance. `at` is the substitution of a body inside
     /// the group's own values, where uses are monomorphic (`inst: []`); None in its body.
@@ -411,6 +443,44 @@ struct RecGroup {
     axiom: bool,
     /// The enclosing body is a definition's own (V6 A12), or a member lifted from one.
     checked: bool,
+    /// V5.1 P-1 (D1): the enclosing instance's specialisation depth, which its lifted
+    /// instances carry.
+    depth: u32,
+}
+
+/// Whether `e` is a value binder, one the de Bruijn value indices count.
+fn is_value(e: &Entry) -> bool {
+    matches!(e, Entry::Val(_))
+}
+
+/// The de Bruijn value index of the value binder at absolute scope position `pos`.
+fn var_at(scope: &[Entry], pos: usize) -> MExpr {
+    let k = scope[pos + 1..].iter().filter(|e| is_value(e)).count();
+    MExpr::Var(k as u32)
+}
+
+/// A known function value in scope (V5.1 P-1): its key, its signature, and for a lambda the
+/// scope positions (absolute, bottom = 0) of the values it captured, passed first.
+#[derive(Debug, Clone)]
+struct FnVal {
+    key: FnKey,
+    params: Vec<MTy>,
+    ret: MTy,
+    captures: Vec<usize>,
+    /// The specialisation depth it carries (D1): 0 for named functions and builtins.
+    depth: u32,
+}
+
+/// The number of leading `Fun`s of a function type: the arity a known function passed for it
+/// must have (V5.1 P-1).
+fn fun_arity(t: &HTy) -> usize {
+    let mut n = 0;
+    let mut t = t;
+    while let HTy::Fun(_, _, r) = t {
+        n += 1;
+        t = r;
+    }
+    n
 }
 
 /// The body being walked: the member it belongs to (None for a closed expression), the function
@@ -485,6 +555,30 @@ impl Builtin {
             Builtin::Prim(_, n) => *n,
             Builtin::Div(_) | Builtin::Eq | Builtin::Compare => 2,
         }
+    }
+
+    /// Its parameter and result types at instance `inst` (`eq`/`compare` take one type, the
+    /// rest none), or None when `inst` does not fit.
+    fn signature(&self, inst: &[MTy]) -> Option<(Vec<MTy>, MTy)> {
+        Some(match self {
+            Builtin::Prim(Prim::Add | Prim::Sub | Prim::Mul, _) | Builtin::Div(_) => {
+                (vec![MTy::Int; 2], MTy::Int)
+            }
+            Builtin::Prim(Prim::Lt | Prim::Le | Prim::Gt | Prim::Ge, _) => {
+                (vec![MTy::Int; 2], MTy::Bool)
+            }
+            Builtin::Prim(Prim::Not, _) => (vec![MTy::Bool], MTy::Bool),
+            Builtin::Prim(Prim::CharToInt, _) => (vec![MTy::Char], MTy::Int),
+            Builtin::Eq | Builtin::Compare => {
+                let [t] = inst else { return None };
+                let ret = if matches!(self, Builtin::Eq) {
+                    MTy::Bool
+                } else {
+                    MTy::Int
+                };
+                (vec![t.clone(); 2], ret)
+            }
+        })
     }
 }
 
@@ -585,7 +679,11 @@ struct Mono<'a, 'p> {
     /// (`true`), or None.
     reach: HashMap<(DataId, bool), Option<DataId>>,
     funs: Vec<MFun>,
-    fun_ix: HashMap<(MemberRef, Vec<MTy>), FunId>,
+    /// Instances by member, type instance and (V5.1 P-1) known function arguments.
+    fun_ix: HashMap<InstKey, FunId>,
+    /// V5.1 P-1: a specialised instance's known function arguments by parameter position,
+    /// their captures rebased to the instance's leading parameters; `fill` binds them.
+    spec_fns: HashMap<FunId, Vec<(usize, FnVal)>>,
     /// Every `letrec` walk (LR1).
     groups: Vec<Rc<RecGroup>>,
     /// Lifted instances by (group walk, member, substitution), and each one's group walk.
@@ -643,6 +741,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             groups: Vec::new(),
             lifted_ix: HashMap::new(),
             lifted_group: HashMap::new(),
+            spec_fns: HashMap::new(),
             fresh: Vec::new(),
             active,
             assumed: Vec::new(),
@@ -991,13 +1090,27 @@ impl<'a, 'p> Mono<'a, 'p> {
         self.effects(m, def, &who)?;
         let mut b = Body::new(Some(m), Some(f), &who, self.funs[f].inst.clone(), &def.body);
         let mut scope = Vec::new();
+        // V5.1 P-1: a specialised instance takes its arguments' captured values first, and
+        // binds each function parameter to its known function.
+        let fns = self.spec_fns.get(&f).cloned().unwrap_or_default();
+        let ncaps: usize = fns.iter().map(|(_, fv)| fv.captures.len()).sum();
+        for t in &self.funs[f].params[..ncaps] {
+            scope.push(Entry::Val(t.clone()));
+        }
+        let (mut k, mut j) = (0, ncaps);
         let mut e = &def.body;
         while let HCore::Lam { param_ty, body } = e {
-            let t = self.ty(param_ty, &b.subst, None, &who)?;
-            if self.funs[f].params.get(scope.len()) != Some(&t) {
-                return Err(cannot_follow(&who));
+            if let Some((_, fv)) = fns.iter().find(|(p, _)| *p == k) {
+                scope.push(Entry::Fn(fv.clone()));
+            } else {
+                let t = self.ty(param_ty, &b.subst, None, &who)?;
+                if self.funs[f].params.get(j) != Some(&t) {
+                    return Err(cannot_follow(&who));
+                }
+                scope.push(Entry::Val(t));
+                j += 1;
             }
-            scope.push(Entry::Val(t));
+            k += 1;
             e = body;
         }
         let (body, t) = self.expr(&mut b, e, &mut scope)?;
@@ -1008,6 +1121,11 @@ impl<'a, 'p> Mono<'a, 'p> {
         self.reached.entry(m).or_default().extend(b.callees);
         // V6 A19: in a definition's program, a callee's divisions are posed under its requires.
         if self.inline_only {
+            // V5.1 P-1: a specialised copy's parameters are not its member's, so its rows
+            // cannot be applied to them: as before specialisation, not attempted.
+            if !fns.is_empty() && !self.rows_of(m).is_empty() {
+                return Err(fn_value(&who));
+            }
             let params = self.funs[f].params.clone();
             self.assume_requires(m, Some(f), &params, &who)?;
         }
@@ -1332,10 +1450,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             .len()
             .checked_sub(1 + index as usize)
             .ok_or_else(|| cannot_follow(who))?;
-        let vals = scope[pos + 1..]
-            .iter()
-            .filter(|e| matches!(e, Entry::Val(_)))
-            .count();
+        let vals = scope[pos + 1..].iter().filter(|e| is_value(e)).count();
         Ok((&scope[pos], vals as u32))
     }
 
@@ -1369,8 +1484,9 @@ impl<'a, 'p> Mono<'a, 'p> {
             HCore::Lit(l) => self.lit(l, &b.who),
             HCore::Var { index, .. } => match self.lookup(scope, *index, &b.who)? {
                 (Entry::Val(t), k) => Ok((MExpr::Var(k), t.clone())),
-                (Entry::Alias(..) | Entry::Rec { .. }, _) => Err(fn_value(&b.who)),
-                (Entry::Hidden, _) => Err(cannot_follow(&b.who)),
+                // V5.1 P-1: a known function is only called or passed on, never a value.
+                (Entry::Alias(..) | Entry::Fn(_) | Entry::Rec { .. }, _) => Err(fn_value(&b.who)),
+                (Entry::Hole | Entry::Hidden, _) => Err(cannot_follow(&b.who)),
             },
             HCore::Ref { .. } | HCore::Builtin { .. } => self.apply(b, e, e, &[], scope),
             HCore::App(..) => {
@@ -1598,49 +1714,11 @@ impl<'a, 'p> Mono<'a, 'p> {
                     return Err(fn_value(&b.who));
                 }
                 let (es, ts) = self.args(b, args, scope)?;
-                let (want, ret): (Vec<MTy>, MTy) = match &op {
-                    Builtin::Prim(Prim::Add | Prim::Sub | Prim::Mul, _) | Builtin::Div(_) => {
-                        (vec![MTy::Int; 2], MTy::Int)
-                    }
-                    Builtin::Prim(Prim::Lt | Prim::Le | Prim::Gt | Prim::Ge, _) => {
-                        (vec![MTy::Int; 2], MTy::Bool)
-                    }
-                    Builtin::Prim(Prim::Not, _) => (vec![MTy::Bool], MTy::Bool),
-                    Builtin::Prim(Prim::CharToInt, _) => (vec![MTy::Char], MTy::Int),
-                    Builtin::Eq | Builtin::Compare => {
-                        let [t] = inst.as_slice() else {
-                            return Err(cannot_follow(&b.who));
-                        };
-                        let t = self.ty(t, &b.subst, None, &b.who)?;
-                        let ret = if matches!(op, Builtin::Eq) {
-                            MTy::Bool
-                        } else {
-                            MTy::Int
-                        };
-                        (vec![t; 2], ret)
-                    }
-                };
-                if ts != want {
-                    return Err(cannot_follow(&b.who));
+                let mut minst = Vec::with_capacity(inst.len());
+                for t in inst {
+                    minst.push(self.ty(t, &b.subst, None, &b.who)?);
                 }
-                let e = match op {
-                    Builtin::Prim(p, _) => MExpr::Prim(p, es),
-                    Builtin::Div(d) => {
-                        let site = self.site(b, node);
-                        let [x, y]: [MExpr; 2] = es.try_into().expect("two arguments");
-                        MExpr::Div(d, site, Box::new(x), Box::new(y))
-                    }
-                    Builtin::Eq | Builtin::Compare => {
-                        let [x, y]: [MExpr; 2] = es.try_into().expect("two arguments");
-                        let t = want[0].clone();
-                        if matches!(op, Builtin::Eq) {
-                            MExpr::Eq(t, Box::new(x), Box::new(y))
-                        } else {
-                            MExpr::Compare(t, Box::new(x), Box::new(y))
-                        }
-                    }
-                };
-                Ok((e, ret))
+                self.builtin_call(b, node, op, &minst, es, ts)
             }
             HCore::Ref { target, inst } => {
                 let m = match target {
@@ -1664,13 +1742,196 @@ impl<'a, 'p> Mono<'a, 'p> {
                     let (group, j, at) = (*group, *j, at.clone());
                     self.call_local(b, group, j, at, vinst, args, scope)
                 }
+                (Entry::Fn(fv), _) => {
+                    let fv = fv.clone();
+                    self.call_fn(b, node, &fv, args, scope)
+                }
                 (Entry::Val(_), _) => Err(fn_value(&b.who)),
-                (Entry::Hidden, _) => Err(cannot_follow(&b.who)),
+                (Entry::Hole | Entry::Hidden, _) => Err(cannot_follow(&b.who)),
             },
             // Performing an operation, or applying a handler's result.
             HCore::Op { .. } | HCore::Handle { .. } => self.expr(b, head, scope),
             // Applying anything else (a lambda, say) applies a function value.
             _ => Err(fn_value(&b.who)),
+        }
+    }
+
+    /// Whitelisted builtin `op` (A3) at instance `inst`, applied to the converted arguments
+    /// `es` of types `ts` (exactly its arity); `node` is the call, a division's site.
+    fn builtin_call(
+        &mut self,
+        b: &mut Body,
+        node: &HCore,
+        op: Builtin,
+        inst: &[MTy],
+        es: Vec<MExpr>,
+        ts: Vec<MTy>,
+    ) -> R<(MExpr, MTy)> {
+        let (want, ret) = op.signature(inst).ok_or_else(|| cannot_follow(&b.who))?;
+        if ts != want {
+            return Err(cannot_follow(&b.who));
+        }
+        let e = match op {
+            Builtin::Prim(p, _) => MExpr::Prim(p, es),
+            Builtin::Div(d) => {
+                let site = self.site(b, node);
+                let [x, y]: [MExpr; 2] = es.try_into().expect("two arguments");
+                MExpr::Div(d, site, Box::new(x), Box::new(y))
+            }
+            Builtin::Eq | Builtin::Compare => {
+                let [x, y]: [MExpr; 2] = es.try_into().expect("two arguments");
+                let t = want[0].clone();
+                if matches!(op, Builtin::Eq) {
+                    MExpr::Eq(t, Box::new(x), Box::new(y))
+                } else {
+                    MExpr::Compare(t, Box::new(x), Box::new(y))
+                }
+            }
+        };
+        Ok((e, ret))
+    }
+
+    /// V5.1 P-1: the known function `fv` applied to `args` (exactly its arity); `node` is the
+    /// call.
+    fn call_fn(
+        &mut self,
+        b: &mut Body,
+        node: &HCore,
+        fv: &FnVal,
+        args: &[&HCore],
+        scope: &mut Vec<Entry>,
+    ) -> R<(MExpr, MTy)> {
+        if args.len() != fv.params.len() {
+            return Err(fn_value(&b.who));
+        }
+        match &fv.key {
+            FnKey::Named(m, inst) => self.call(b, node, *m, Inst::Mono(inst.clone()), args, scope),
+            FnKey::Builtin(name, inst) => {
+                let op = builtin(name).ok_or_else(|| cannot_follow(&b.who))?;
+                let (es, ts) = self.args(b, args, scope)?;
+                self.builtin_call(b, node, op, inst, es, ts)
+            }
+            FnKey::Lambda(f) => {
+                let (es, ts) = self.args(b, args, scope)?;
+                if ts != fv.params {
+                    return Err(cannot_follow(&b.who));
+                }
+                let mut all: Vec<MExpr> = fv.captures.iter().map(|&p| var_at(scope, p)).collect();
+                all.extend(es);
+                Ok((MExpr::Call(*f, all), fv.ret.clone()))
+            }
+        }
+    }
+
+    /// V5.1 P-1: definition `m` at `inst` as a known function argument passed from body `b`.
+    /// In a definition's program (V6 A12) one with requires rows is not attempted: the copy's
+    /// call of it is no call site, so nothing would check its rows, yet its own divisions are
+    /// posed under them (A19).
+    fn named_fn(&mut self, b: &mut Body, m: MemberRef, def: &HDef, inst: Vec<MTy>) -> R<FnVal> {
+        if self.inline_only && !self.rows_of(m).is_empty() {
+            return Err(no(format!(
+                "passes {}, which has requires rows, as a function argument in {}",
+                self.term_name(m)?,
+                b.who
+            )));
+        }
+        let (params, ret) = self.signature(m, def, &inst)?;
+        // The copy calls it: it is reached from here.
+        if Some(m.hash) != b.group() {
+            b.callees.push(m);
+        }
+        Ok(FnVal {
+            key: FnKey::Named(m, inst),
+            params,
+            ret,
+            captures: Vec::new(),
+            depth: 0,
+        })
+    }
+
+    /// V5.1 P-1 (D2): the known function argument `a`, passed where the callee expects a
+    /// function of type `want` (an `HTy::Fun` chain), or None when it is not one: a definition
+    /// or a whitelisted builtin of `want`'s arity, or a variable bound to a known function or
+    /// to a spec's subject. Lambdas are not lifted yet: the lambda itself is the offender.
+    fn known_fn(
+        &mut self,
+        b: &mut Body,
+        a: &HCore,
+        want: &HTy,
+        scope: &[Entry],
+    ) -> R<Option<FnVal>> {
+        let n = fun_arity(want);
+        match a {
+            HCore::Var { index, .. } => match self.lookup(scope, *index, &b.who)? {
+                (Entry::Fn(fv), _) if fv.params.len() == n => Ok(Some(fv.clone())),
+                (Entry::Alias(m, inst), _) => {
+                    let (m, inst) = (*m, inst.clone());
+                    let (g, i) = self.def(m)?;
+                    if arity(&g[i].body) != n {
+                        return Ok(None);
+                    }
+                    self.named_fn(b, m, &g[i], inst).map(Some)
+                }
+                _ => Ok(None),
+            },
+            HCore::Ref { target, inst } => {
+                let m = match target {
+                    TermRef::Def { group, index } => MemberRef {
+                        hash: *group,
+                        idx: *index,
+                    },
+                    TermRef::Local(i) => MemberRef {
+                        hash: b.group().ok_or_else(|| cannot_follow(&b.who))?,
+                        idx: *i,
+                    },
+                };
+                let (g, i) = self.def(m)?;
+                let def = &g[i];
+                // A reference of another arity is a constant that computes a function.
+                // A same-group reference without its instance (the arguments fix it at a
+                // call) is not followed.
+                if arity(&def.body) != n || inst.len() != def.scheme.first_order.len() {
+                    return Ok(None);
+                }
+                let mut minst = Vec::with_capacity(inst.len());
+                for t in inst {
+                    minst.push(self.ty(t, &b.subst, None, &b.who)?);
+                }
+                self.named_fn(b, m, def, minst).map(Some)
+            }
+            HCore::Builtin { name, inst } => {
+                // Outside the whitelist (A3) the builtin is the offender, as at a direct call.
+                let Some(op) = builtin(name) else {
+                    return Err(no(format!("uses `{name}` in {}", b.who)));
+                };
+                if op.arity() != n {
+                    return Ok(None);
+                }
+                let mut minst = Vec::with_capacity(inst.len());
+                for t in inst {
+                    minst.push(self.ty(t, &b.subst, None, &b.who)?);
+                }
+                // L1 A4, as at a direct call.
+                if let ("eq" | "compare", [t]) = (name.as_str(), minst.as_slice())
+                    && let Some(d) = self.reaches(t, true)
+                {
+                    return Err(no(format!(
+                        "uses {name} on {}, which has canonical-via, in {}",
+                        self.datas[d].display, b.who
+                    )));
+                }
+                let (params, ret) = op.signature(&minst).ok_or_else(|| cannot_follow(&b.who))?;
+                Ok(Some(FnVal {
+                    key: FnKey::Builtin(name.clone(), minst),
+                    params,
+                    ret,
+                    captures: Vec::new(),
+                    depth: 0,
+                }))
+            }
+            // Lifted in P-1's second part; until then the lambda is the offender, as before.
+            HCore::Lam { .. } => Err(fn_value(&b.who)),
+            _ => Ok(None),
         }
     }
 
@@ -1692,8 +1953,12 @@ impl<'a, 'p> Mono<'a, 'p> {
     }
 
     /// A call of member `m` (A3: exactly its arity) at the instance `inst` gives. The arguments
-    /// are walked before the arity check, so an offending argument (a lambda passed to `map`) is
-    /// the first offender, not the call.
+    /// are walked (left to right) before the arity check, so an offending argument (a lambda
+    /// passed to `map`) is the first offender, not the call.
+    ///
+    /// V5.1 P-1: an argument for a function-typed parameter must be a known function
+    /// ([`Self::known_fn`]); the call is then to `m`'s copy specialised for those arguments,
+    /// passed their captured values and the other arguments.
     fn call(
         &mut self,
         b: &mut Body,
@@ -1703,11 +1968,44 @@ impl<'a, 'p> Mono<'a, 'p> {
         args: &[&HCore],
         scope: &mut Vec<Entry>,
     ) -> R<(MExpr, MTy)> {
-        let (es, ts) = self.args(b, args, scope)?;
         let (g, i) = self.def(m)?;
         let def = &g[i];
         if arity(&def.body) != args.len() {
+            self.args(b, args, scope)?;
             return Err(fn_value(&b.who));
+        }
+        // The parameter types, in `m`'s own variables.
+        let mut ptys = Vec::with_capacity(args.len());
+        let mut t = &def.scheme.ty;
+        while let HTy::Fun(p, _, r) = t
+            && ptys.len() < args.len()
+        {
+            ptys.push(&**p);
+            t = r;
+        }
+        let mut fns: Vec<(usize, FnVal)> = Vec::new();
+        let mut es = Vec::with_capacity(args.len());
+        let mut ts = Vec::with_capacity(args.len());
+        for (k, a) in args.iter().enumerate() {
+            match ptys.get(k) {
+                Some(want @ HTy::Fun(..)) => match self.known_fn(b, a, want, scope)? {
+                    Some(fv) => fns.push((k, fv)),
+                    None => {
+                        return Err(no(format!(
+                            "uses a function value in {} (argument {} of {} is not a known \
+                             function)",
+                            b.who,
+                            k + 1,
+                            self.term_name(m)?
+                        )));
+                    }
+                },
+                _ => {
+                    let (e, t) = self.expr(b, a, scope)?;
+                    es.push(e);
+                    ts.push(t);
+                }
+            }
         }
         let vars = def.scheme.first_order.len();
         let inst = match inst {
@@ -1719,18 +2017,22 @@ impl<'a, 'p> Mono<'a, 'p> {
                 }
                 v
             }
-            // A monomorphic use inside its own recursive group: the arguments fix the instance.
+            // A monomorphic use inside its own recursive group: the arguments fix the instance,
+            // a known function's signature included (V5.1 P-1).
             Inst::Stored([]) => {
                 let mut binds = vec![None; vars];
-                let mut t = &def.scheme.ty;
-                for a in &ts {
-                    let HTy::Fun(p, _, r) = t else {
-                        return Err(cannot_follow(&b.who));
+                let mut vals = ts.iter();
+                for (k, p) in ptys.iter().enumerate() {
+                    let ok = match fns.iter().find(|(j, _)| *j == k) {
+                        Some((_, fv)) => self.unify_fn(p, fv, &mut binds, &b.who)?,
+                        None => match vals.next() {
+                            Some(a) => self.unify(p, a, &mut binds, None, &b.who)?,
+                            None => false,
+                        },
                     };
-                    if !self.unify(p, a, &mut binds, None, &b.who)? {
+                    if !ok {
                         return Err(cannot_follow(&b.who));
                     }
-                    t = r;
                 }
                 binds
                     .into_iter()
@@ -1739,9 +2041,44 @@ impl<'a, 'p> Mono<'a, 'p> {
             }
             Inst::Stored(_) => return Err(cannot_follow(&b.who)),
         };
-        let opaque = self.abstracts(b, m, g.len(), &inst)?;
-        let f = self.instance(m, def, inst, opaque)?;
-        if self.funs[f].params != ts {
+        let (f, caps) = if fns.is_empty() {
+            let opaque = self.abstracts(b, m, g.len(), &inst)?;
+            (self.instance(m, def, inst, opaque)?, Vec::new())
+        } else {
+            // V5.1 P-1: each known function must have the type its parameter has here.
+            for (k, fv) in &fns {
+                let mut t = ptys[*k];
+                for want in &fv.params {
+                    let HTy::Fun(p, _, r) = t else {
+                        return Err(cannot_follow(&b.who));
+                    };
+                    if self.ty(p, &inst, None, &b.who)? != *want {
+                        return Err(cannot_follow(&b.who));
+                    }
+                    t = r;
+                }
+                if self.ty(t, &inst, None, &b.who)? != fv.ret {
+                    return Err(cannot_follow(&b.who));
+                }
+            }
+            // A definition's own call sites (V6 A12) pose the callee's rows over its
+            // parameters, which a copy does not have: as before specialisation, not attempted.
+            if b.calls && !self.rows_of(m).is_empty() {
+                return Err(fn_value(&b.who));
+            }
+            let mut caps = Vec::new();
+            let mut cap_tys = Vec::new();
+            for &p in fns.iter().flat_map(|(_, fv)| &fv.captures) {
+                let Some(Entry::Val(t)) = scope.get(p) else {
+                    return Err(cannot_follow(&b.who));
+                };
+                cap_tys.push(t.clone());
+                caps.push(var_at(scope, p));
+            }
+            (self.specialised(m, def, inst, fns, cap_tys, &b.who)?, caps)
+        };
+        let params = &self.funs[f].params;
+        if params.len() != caps.len() + ts.len() || params[caps.len()..] != ts[..] {
             return Err(cannot_follow(&b.who));
         }
         if Some(m.hash) != b.group() {
@@ -1755,13 +2092,29 @@ impl<'a, 'p> Mono<'a, 'p> {
             )));
         }
         let ret = self.funs[f].ret.clone();
-        let call = MExpr::Call(f, es);
+        let call = MExpr::Call(f, caps.into_iter().chain(es).collect());
         if b.calls
             && let Some(site) = self.call_site(b, node, m, &ts)?
         {
             return Ok((MExpr::Site(site, Box::new(call)), ret));
         }
         Ok((call, ret))
+    }
+
+    /// V5.1 P-1: matches function type `h` (in `m`'s variables, bound in `binds`) against the
+    /// known function `fv`'s signature: one `Fun` per parameter, the rest its result.
+    fn unify_fn(&self, h: &HTy, fv: &FnVal, binds: &mut [Option<MTy>], who: &str) -> R<bool> {
+        let mut t = h;
+        for want in &fv.params {
+            let HTy::Fun(p, _, r) = t else {
+                return Ok(false);
+            };
+            if !self.unify(p, want, binds, None, who)? {
+                return Ok(false);
+            }
+            t = r;
+        }
+        self.unify(t, &fv.ret, binds, None, who)
     }
 
     /// Whether a call of `m` (whose group has `group_len` members) at `inst`, from body `b`,
@@ -1799,7 +2152,7 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// Function instance `(m, inst)`, registered (with its signature) on first sight; an
     /// `opaque` one (V6 A10) has no body to fill. One instance is never both.
     fn instance(&mut self, m: MemberRef, def: &HDef, inst: Vec<MTy>, opaque: bool) -> R<FunId> {
-        if let Some(f) = self.fun_ix.get(&(m, inst.clone())) {
+        if let Some(f) = self.fun_ix.get(&(m, inst.clone(), Vec::new())) {
             if self.funs[*f].opaque != opaque {
                 return Err(cannot_follow(&self.funs[*f].display));
             }
@@ -1809,19 +2162,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             return Err(no("needs too many instances"));
         }
         let name = self.term_name(m)?;
-        let mut params = Vec::new();
-        let mut t = &def.scheme.ty;
-        for _ in 0..arity(&def.body) {
-            let HTy::Fun(p, _, r) = t else {
-                return Err(cannot_follow(&name));
-            };
-            let pt = self.ty(p, &inst, None, &name)?;
-            self.sort(&pt, &name)?;
-            params.push(pt);
-            t = r;
-        }
-        let ret = self.ty(t, &inst, None, &name)?;
-        self.sort(&ret, &name)?;
+        let (params, ret) = self.signature(m, def, &inst)?;
         let f = self.funs.len();
         self.funs.push(MFun {
             member: m,
@@ -1831,9 +2172,12 @@ impl<'a, 'p> Mono<'a, 'p> {
             ret,
             body: MExpr::Unit,
             opaque,
+            fns: Vec::new(),
+            lambda: false,
+            depth: 0,
             lifted: None,
         });
-        self.fun_ix.insert((m, inst), f);
+        self.fun_ix.insert((m, inst, Vec::new()), f);
         if !opaque {
             self.fresh.push(f);
         }
@@ -1891,9 +2235,11 @@ impl<'a, 'p> Mono<'a, 'p> {
                     caps.insert(pos);
                 }
                 Entry::Rec { group, .. } => caps.extend(self.groups[*group].caps.iter().copied()),
+                // V5.1 P-1: a known function brings its captured values along.
+                Entry::Fn(fv) => caps.extend(fv.captures.iter().copied()),
                 // An alias is copied; a hidden value is not this body's to pass (a use of it
-                // fails the walk).
-                Entry::Alias(..) | Entry::Hidden => {}
+                // fails the walk), nor is a hole (V5.1 P-1), which nothing free refers to.
+                Entry::Alias(..) | Entry::Hidden | Entry::Hole => {}
             }
         }
         let snapshot = scope
@@ -1925,6 +2271,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             display,
             axiom: b.axiom,
             checked: b.calls || b.local_calls,
+            depth: b.fun.map_or(0, |f| self.funs[f].depth),
         }));
         let mark = scope.len();
         scope.extend((0..binds.len()).map(|j| Entry::Rec {
@@ -2047,9 +2394,116 @@ impl<'a, 'p> Mono<'a, 'p> {
             body: MExpr::Unit,
             opaque: false,
             lifted: Some((g.node, j as u32)),
+            fns: Vec::new(),
+            lambda: false,
+            depth: g.depth,
         });
         self.lifted_ix.insert((gid, j, subst), f);
         self.lifted_group.insert(f, gid);
+        self.fresh.push(f);
+        Ok(f)
+    }
+
+    /// Member `m`'s parameter and result types at `inst`, each a value sort (A4), skipping
+    /// the parameters at `skip` (V5.1 P-1: a specialised copy's function parameters).
+    fn params_at(
+        &mut self,
+        m: MemberRef,
+        def: &HDef,
+        inst: &[MTy],
+        skip: &[usize],
+    ) -> R<(Vec<MTy>, MTy)> {
+        let name = self.term_name(m)?;
+        let mut params = Vec::new();
+        let mut t = &def.scheme.ty;
+        for k in 0..arity(&def.body) {
+            let HTy::Fun(p, _, r) = t else {
+                return Err(cannot_follow(&name));
+            };
+            if !skip.contains(&k) {
+                let pt = self.ty(p, inst, None, &name)?;
+                self.sort(&pt, &name)?;
+                params.push(pt);
+            }
+            t = r;
+        }
+        let ret = self.ty(t, inst, None, &name)?;
+        self.sort(&ret, &name)?;
+        Ok((params, ret))
+    }
+
+    /// Member `m`'s signature at `inst`: its parameter and result types.
+    fn signature(&mut self, m: MemberRef, def: &HDef, inst: &[MTy]) -> R<(Vec<MTy>, MTy)> {
+        self.params_at(m, def, inst, &[])
+    }
+
+    /// V5.1 P-1: member `m`'s copy at `inst` specialised for the known function arguments
+    /// `fns` (by parameter position), registered on first sight. Its parameters are `caps`
+    /// (the arguments' captured values' types, in order), then the non-function parameters.
+    /// Deeper than [`MAX_SPEC_DEPTH`] (D1) is not attempted; `who` names the caller.
+    fn specialised(
+        &mut self,
+        m: MemberRef,
+        def: &HDef,
+        inst: Vec<MTy>,
+        fns: Vec<(usize, FnVal)>,
+        caps: Vec<MTy>,
+        who: &str,
+    ) -> R<FunId> {
+        let keys: Vec<(usize, FnKey)> = fns.iter().map(|(k, fv)| (*k, fv.key.clone())).collect();
+        let key = (m, inst, keys);
+        if let Some(f) = self.fun_ix.get(&key) {
+            return Ok(*f);
+        }
+        let (m, inst, keys) = key;
+        let depth = 1 + fns.iter().map(|(_, fv)| fv.depth).max().unwrap_or(0);
+        if depth > MAX_SPEC_DEPTH {
+            return Err(no(format!(
+                "specialises function arguments too deeply in {who}"
+            )));
+        }
+        if self.funs.len() >= MAX_FUNS {
+            return Err(no("needs too many instances"));
+        }
+        let name = self.term_name(m)?;
+        let skip: Vec<usize> = fns.iter().map(|(k, _)| *k).collect();
+        let (rest, ret) = self.params_at(m, def, &inst, &skip)?;
+        let mut shown = Vec::with_capacity(keys.len());
+        for (_, k) in &keys {
+            shown.push(match k {
+                FnKey::Named(n, _) => self.term_name(*n)?,
+                FnKey::Builtin(n, _) => n.clone(),
+                FnKey::Lambda(l) => format!("fn@{}", self.funs[*l].display),
+            });
+        }
+        let display = format!("{}{{{}}}", self.with_args(&name, &inst), shown.join(","));
+        // The captures become the copy's leading parameters, in order.
+        let mut next = 0;
+        let rebased = fns
+            .into_iter()
+            .map(|(k, mut fv)| {
+                let n = fv.captures.len();
+                fv.captures = (next..next + n).collect();
+                next += n;
+                (k, fv)
+            })
+            .collect();
+        let f = self.funs.len();
+        self.funs.push(MFun {
+            member: m,
+            display,
+            inst: inst.clone(),
+            params: caps.into_iter().chain(rest).collect(),
+            ret,
+            body: MExpr::Unit,
+            opaque: false,
+            fns: keys.clone(),
+            lambda: false,
+            depth,
+            lifted: None,
+        });
+        self.fun_ix.insert((m, inst, keys), f);
+        self.spec_fns.insert(f, rebased);
         self.fresh.push(f);
         Ok(f)
     }

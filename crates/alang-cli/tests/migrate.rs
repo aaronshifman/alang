@@ -3,9 +3,10 @@
 //! `store.needs_rewrite`, by migrate too, before anything is written: their stored sources call
 //! builtins and std in the old order, and no migration rewrites them (S1 spec O-4). So most copy
 //! tests run on a current image; the pre-L1 ones on a format-5 image and the pre-N6 ones on a
-//! format-6 image, and the pre-N7a ones on a format-7 image. The late-builtin refusals
+//! format-6 image, the pre-Y1 ones on a format-7 image (`KEYWORDS_SINCE - 1`) and the pre-N7a
+//! ones on a format-8 image (`IMAGE_VERSION - 1`). The late-builtin refusals
 //! (`refuse_late_builtins`) run on every migrate, and their images are current ones (or
-//! format-7 ones) with names renamed in SQL.
+//! format-8 ones) with names renamed in SQL.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1811,10 +1812,11 @@ fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
     let d = temp("std-within");
     let old = old_image_with(&d, IMAGE_VERSION, "", "");
     // A term group's bytes don't contain its name: renaming in SQL (and in the sources that
-    // mention it) is the std 0.8.0 a format-7 image holds.
+    // mention it) is the std 0.8.0 an image from before N7a holds.
     edit(
         &old,
-        "UPDATE names SET name = 'lib.std.queue.internal.within' \
+        &format!(
+            "UPDATE names SET name = 'lib.std.queue.internal.within' \
            WHERE kind = 'term' AND name = 'lib.std.queue.internal.balanced';
          UPDATE names SET source = replace(source, 'internal.balanced', 'internal.within') \
            WHERE name LIKE 'lib.std.queue.%';
@@ -1822,7 +1824,9 @@ fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
            display_name = replace(display_name, 'internal.balanced', 'internal.within'), \
            source = replace(source, 'internal.balanced', 'internal.within') \
            WHERE display_name LIKE 'lib.std.queue.%';
-         PRAGMA user_version = 7;",
+         PRAGMA user_version = {};",
+            IMAGE_VERSION - 1
+        ),
     );
     let new = d.join("new.alang");
     migrate_ok(&old, &new);

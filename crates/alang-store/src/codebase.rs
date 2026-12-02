@@ -3442,7 +3442,9 @@ impl Codebase {
                 let source = display_source(&scope, &name, &form);
                 // As `pack` checks a bundle: export must not write text that imports differently
                 // or not at all (a `geo.do` printed at the root can't use `geo.internal.…`).
-                if let Err(why) = crate::libs::reads_back(&scope, &source, &form) {
+                // These are user names, so they read back with the reservation, as import reads
+                // them; a mounted library is packed instead, without it (`row.is_none()` there).
+                if let Err(why) = crate::libs::reads_back(&scope, &source, &form, true) {
                     unprintable.push(format!("`{name}` ({why})"));
                     continue;
                 }
@@ -3462,7 +3464,7 @@ impl Codebase {
             };
             let form = Form::Spec(spec);
             let source = display_source(&scope, &t, &form);
-            if let Err(why) = crate::libs::reads_back(&scope, &source, &form) {
+            if let Err(why) = crate::libs::reads_back(&scope, &source, &form, true) {
                 unprintable.push(format!("the spec of `{t}` ({why})"));
                 continue;
             }

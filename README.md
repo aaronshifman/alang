@@ -33,8 +33,9 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 
 ### Upgrading
 
-The current image format is 7 (N6: the prelude type `TlsError`, the type `TlsConn` and the TLS
-builtins; std 0.7.0). Format 6 is L1's (data options, `(opaque)`, `(generate-via f)` and
+The current image format is 9 (N7a: the builtins `catch-fault`, `within` and `real-path`).
+Format 8 is Y1's (the keywords `do`, `cond`, `else` and `->>`). Format 7 is N6's (the prelude
+type `TlsError`, the type `TlsConn` and the TLS builtins; std 0.7.0). Format 6 is L1's (data options, `(opaque)`, `(generate-via f)` and
 `(canonical-via g)`; std 0.5.0 made Map and Set opaque, and 0.6.0 gives every public std definition
 its type). Format 5 is S1's: every builtin and
 std function takes the value it works on last, except math and comparison operators and symmetric

@@ -188,14 +188,14 @@ CREATE TABLE IF NOT EXISTS libs (
 /// 4 = N4's prelude names (NetError, Conn, Listener) and net builtins, 5 = S1's argument order
 /// (builtins and std take their subject last), 6 = data options (L1), 7 = N6's prelude names
 /// (TlsError, TlsConn) and TLS builtins, 8 = Y1's keywords (`do cond else ->>`), 9 = N7a's
-/// builtins catch-fault and within. Images below `REWRITE_BELOW` (0 to 4) are
+/// builtins catch-fault, within and real-path. Images below `REWRITE_BELOW` (0 to 4) are
 /// `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one before the current format
 /// (5 to 8) are `store.needs_migration`, and `alang migrate` copies them by export and import, so
 /// every source is resolved and inferred again by this alang.
 ///
-/// Format 9 adds no table or column: it marks the images written since `catch-fault` and
-/// `within` became built-ins, so `alang migrate` refuses a format-8 or older image whose names
-/// clash with them (`refuse_late_builtins`), and no hash moves.
+/// Format 9 adds no table or column: it marks the images written since `catch-fault`, `within`
+/// and `real-path` became built-ins, so `alang migrate` refuses a format-8 or older image whose
+/// names clash with them (`refuse_late_builtins`), and no hash moves.
 ///
 /// Format 8 adds no table or column and moves no hash: it marks the images written since `do`,
 /// `cond`, `else` and `->>` became keywords. An older image's sources may use them as names, and

@@ -97,6 +97,15 @@ fn geo_image(dir: &Path) -> PathBuf {
     p
 }
 
+/// SQL that renames the `kind` name `from` to `to`, with source `src`, in an old image: for a
+/// name this alang refuses to define (a later built-in's), defined under another name first.
+fn rename_sql(kind: &str, from: &str, to: &str, src: &str) -> String {
+    format!(
+        "UPDATE names SET name = '{to}', source = '{src}' WHERE kind = '{kind}' AND name = '{from}';\n\
+         UPDATE members SET display_name = '{to}', source = '{src}' WHERE display_name = '{from}';\n"
+    )
+}
+
 #[test]
 fn an_old_image_is_refused_with_the_rewrite_hint() {
     let d = temp("refused");
@@ -1073,17 +1082,11 @@ fn migrate_refuses_names_that_are_now_net_builtins() {
     // refuses them all, so they are defined under other names and renamed in SQL (a group's
     // bytes hold its constructors' and operations' names but not its own name).
     let d = temp("net-builtins");
-    let rename = |kind: &str, from: &str, to: &str, src: &str| {
-        format!(
-            "UPDATE names SET name = '{to}', source = '{src}' WHERE kind = '{kind}' AND name = '{from}';\n\
-             UPDATE members SET display_name = '{to}', source = '{src}' WHERE display_name = '{from}';\n"
-        )
-    };
     let sql = [
-        rename("term", "side", "tcp-read", "(def tcp-read 2)"),
-        rename("data", "Cone", "Conn", "(data Conn (Cn Int))"),
-        rename("data", "NetErrox", "NetError", "(data NetError (Nx Int))"),
-        rename(
+        rename_sql("term", "side", "tcp-read", "(def tcp-read 2)"),
+        rename_sql("data", "Cone", "Conn", "(data Conn (Cn Int))"),
+        rename_sql("data", "NetErrox", "NetError", "(data NetError (Nx Int))"),
+        rename_sql(
             "data",
             "geo.Listenex",
             "geo.Listener",
@@ -1201,15 +1204,9 @@ fn migrate_refuses_names_that_are_now_tls_builtins() {
     // (`geo.Handshake`) is reserved. This alang refuses them all, so they are defined under other
     // names and renamed or patched in SQL.
     let d = temp("tls-builtins");
-    let rename = |kind: &str, from: &str, to: &str, src: &str| {
-        format!(
-            "UPDATE names SET name = '{to}', source = '{src}' WHERE kind = '{kind}' AND name = '{from}';\n\
-             UPDATE members SET display_name = '{to}', source = '{src}' WHERE display_name = '{from}';\n"
-        )
-    };
     let sql = [
-        rename("term", "side", "tls-read", "(def tls-read 2)"),
-        rename("data", "TlsConx", "TlsConn", "(data TlsConn (Tc Int))"),
+        rename_sql("term", "side", "tls-read", "(def tls-read 2)"),
+        rename_sql("data", "TlsConx", "TlsConn", "(data TlsConn (Tc Int))"),
     ]
     .concat();
     let old = old_image_with(
@@ -1304,16 +1301,10 @@ fn migrate_refuses_names_that_are_now_catch_builtins() {
     // names clashes, and a namespaced name ending in one (`geo.within`) is reserved. This alang
     // refuses them all, so they are defined under other names and renamed in SQL.
     let d = temp("catch-builtins");
-    let rename = |from: &str, to: &str, src: &str| {
-        format!(
-            "UPDATE names SET name = '{to}', source = '{src}' WHERE kind = 'term' AND name = '{from}';\n\
-             UPDATE members SET display_name = '{to}', source = '{src}' WHERE display_name = '{from}';\n"
-        )
-    };
     let sql = [
-        rename("side", "catch-fault", "(def catch-fault 2)"),
-        rename("other", "within", "(def within 3)"),
-        rename("geo.withix", "geo.within", "(def geo.within 4)"),
+        rename_sql("term", "side", "catch-fault", "(def catch-fault 2)"),
+        rename_sql("term", "other", "within", "(def within 3)"),
+        rename_sql("term", "geo.withix", "geo.within", "(def geo.within 4)"),
     ]
     .concat();
     // The format before N7a.
@@ -1335,15 +1326,14 @@ fn migrate_refuses_names_that_are_now_real_path() {
     // N7a (its format still): `real-path` is now a built-in too, so a user `real-path` clashes
     // and `geo.real-path` is reserved, as for catch-fault and within.
     let d = temp("real-path-builtin");
-    let rename = |from: &str, to: &str, src: &str| {
-        format!(
-            "UPDATE names SET name = '{to}', source = '{src}' WHERE kind = 'term' AND name = '{from}';\n\
-             UPDATE members SET display_name = '{to}', source = '{src}' WHERE display_name = '{from}';\n"
-        )
-    };
     let sql = [
-        rename("side", "real-path", "(def real-path 2)"),
-        rename("geo.realx", "geo.real-path", "(def geo.real-path 4)"),
+        rename_sql("term", "side", "real-path", "(def real-path 2)"),
+        rename_sql(
+            "term",
+            "geo.realx",
+            "geo.real-path",
+            "(def geo.real-path 4)",
+        ),
     ]
     .concat();
     // The format before N7a.

@@ -489,9 +489,9 @@ pub(crate) fn late_builtin_clashes(conn: &Connection) -> DbResult<Vec<String>> {
     Ok(clashes(conn)?.into_iter().map(|c| c.what).collect())
 }
 
-/// `Err` when the image's current names outside a library's mount clash with anything built in since it may
-/// have been written (`clashes`). The import would refuse them, so `alang migrate` refuses such
-/// an image before writing anything (B1 spec §11). Reads only.
+/// `Err` when the image's current names outside a library's mount clash with anything built in
+/// since it may have been written (`clashes`). The import would refuse them, so `alang migrate`
+/// refuses such an image before writing anything (B1 spec §11). Reads only.
 pub(crate) fn refuse_late_builtins(conn: &Connection) -> DbResult<()> {
     let found = clashes(conn)?;
     if found.is_empty() {
@@ -522,7 +522,7 @@ pub(crate) fn refuse_late_builtins(conn: &Connection) -> DbResult<()> {
         (false, _) => format!("end in {name}"),
         (true, true) => format!("are now {many}, or end in one"),
     };
-    let described: Vec<String> = late_builtin_clashes(conn)?;
+    let described: Vec<String> = found.into_iter().map(|c| c.what).collect();
     Err(Diagnostic::new(
         "store.prelude_conflict",
         format!(

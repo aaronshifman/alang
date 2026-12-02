@@ -5,6 +5,7 @@ mod evaluate;
 mod hook;
 mod inspect;
 mod maps;
+mod shape;
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,6 +15,7 @@ use std::time::Duration;
 use alang_lower::{Lowered, Program};
 use alang_store::{Binder, Hash, NodeId};
 use alang_syntax::Diagnostic;
+use alang_types::Shape;
 
 use crate::budget::{Config, Fault};
 use crate::control::{Halt, RUN_STACK, Slots};
@@ -155,6 +157,10 @@ pub enum DebugError {
     Diagnostics(Vec<Diagnostic>),
 }
 
+/// A frame's visible locals by source name, outermost first, with what their values show of
+/// their types, data types named by `(group, member)` (D1.5).
+pub type LocalShapes = Vec<(String, Shape<(Hash, u32)>)>;
+
 /// Builds the arguments to apply to the entry's value.
 pub type Args = Box<dyn FnOnce(&mut Inputs) -> Result<Vec<Word>, Fault> + Send>;
 
@@ -274,6 +280,13 @@ impl Session {
     /// `debug_eval` needs to type an expression there (A18).
     pub fn frame_site(&mut self, task: Option<u32>, frame: usize) -> Result<FrameSite, DebugError> {
         self.ask(|reply| Cmd::Site(task, frame, reply))
+    }
+
+    /// The visible locals of the frame at `site` (from `frame_site`), outermost first, with what
+    /// their values show of their types: what `Codebase::debug_probe_held` types an expression
+    /// at (D1.5). `BadFrame` if the session has moved on from `site`.
+    pub fn frame_shapes(&mut self, site: FrameSite) -> Result<LocalShapes, DebugError> {
+        self.ask(|reply| Cmd::Shapes(site, reply))
     }
 
     /// Runs `ext` (a `lower_extension` of `program()` whose entry is a `Probe`'s def) applied to

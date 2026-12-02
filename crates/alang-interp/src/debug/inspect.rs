@@ -123,6 +123,22 @@ pub(super) fn locals(
         .collect()
 }
 
+/// Of `held` (binders the frame holds at `node`), those an expression's names would resolve
+/// to: the innermost binder of each name in the node's whole scope (D1.5, N2).
+pub(super) fn visible(map: &SourceMap, node: NodeId, held: Vec<Local>) -> Vec<Local> {
+    let scope = map.scope(map.outermost(node));
+    held.into_iter()
+        .filter(|l| {
+            scope
+                .iter()
+                .rev()
+                .find(|(_, n)| *n == l.name)
+                .map(|(b, _)| *b)
+                == Some(l.binder)
+        })
+        .collect()
+}
+
 impl DebugHook {
     /// Every live task's frames, in task order. The paused task's locals are shown first, so
     /// they get the show budget first.

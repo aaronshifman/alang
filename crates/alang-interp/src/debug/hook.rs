@@ -13,7 +13,9 @@ use alang_syntax::Diagnostic;
 
 use super::evaluate::EvalRequest;
 use super::inspect::resting_point;
-use super::{DebugError, FrameSite, Location, Maps, Mode, Report, Start, Stop, TaskFrames};
+use super::{
+    DebugError, FrameSite, LocalShapes, Location, Maps, Mode, Report, Start, Stop, TaskFrames,
+};
 use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
 use crate::locate::trace_lines;
@@ -35,6 +37,8 @@ pub(crate) enum Cmd {
     Frames(Reply<Vec<TaskFrames>>),
     /// Where a frame is, for typing an expression there: task (default: the paused one), frame.
     Site(Option<u32>, usize, Reply<FrameSite>),
+    /// The shapes of a frame's visible locals (D1.5), the frame given by its site.
+    Shapes(FrameSite, Reply<LocalShapes>),
     /// Evaluates a probe in a frame.
     Eval(Box<EvalRequest>, Reply<String>),
     End,
@@ -299,6 +303,9 @@ impl DebugHook {
                 }
                 Ok(Cmd::Site(task, frame, reply)) => {
                     let _ = reply.send(self.site(m, task, frame));
+                }
+                Ok(Cmd::Shapes(site, reply)) => {
+                    let _ = reply.send(self.shapes(m, site));
                 }
                 Ok(Cmd::Eval(req, reply)) => {
                     // The sub-run holds a slot while it runs; a halted one waits for none.

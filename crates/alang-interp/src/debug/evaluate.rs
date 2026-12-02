@@ -4,10 +4,12 @@
 use alang_lower::{Fun, Program};
 use alang_store::{Binder, NO_NODE, SourceMap};
 use alang_syntax::Diagnostic;
+use alang_types::{Opacity, SHAPE_NODES, Shape};
 
 use super::hook::{DebugHook, Point};
-use super::inspect::{cache_liveness, locals, owned, task_frames};
-use super::{DebugError, FrameSite};
+use super::inspect::{cache_liveness, locals, owned, task_frames, visible};
+use super::shape::shape;
+use super::{DebugError, FrameSite, LocalShapes};
 use crate::budget::{Budget, Config, Fault, Site};
 use crate::control::Halt;
 use crate::locate::trace_lines;
@@ -92,6 +94,37 @@ impl DebugHook {
             member: fun.origin,
             node: p.node,
         })
+    }
+
+    /// The visible locals of the frame at `site`, outermost first, with what their values show
+    /// of their types (D1.5). A local the frame no longer holds is `Opaque(Unknown)`.
+    pub(super) fn shapes(
+        &self,
+        m: &mut Machine,
+        site: FrameSite,
+    ) -> Result<LocalShapes, DebugError> {
+        let (t, i) = (site.task, site.frame);
+        if self.site(m, Some(t), i).ok() != Some(site) {
+            return Err(DebugError::BadFrame(format!(
+                "frame {i} of task {t} changed since its site was read"
+            )));
+        }
+        cache_liveness(m, &[(t, i)]);
+        let m: &Machine = m;
+        let (fun, p, map) = self.located(m, t, i)?;
+        let fr = frame_ref(m, t, i);
+        let held = visible(map, p.node, locals(fun, map, p.node, fr, &owned(m, fr, p)));
+        Ok(held
+            .into_iter()
+            .map(|l| {
+                let shape = match l.word {
+                    // Each local has its own budget.
+                    Some(w) => shape(&m.heap, m.prog, w, &mut { SHAPE_NODES }),
+                    None => Shape::Opaque(Opacity::Unknown),
+                };
+                (l.name, shape)
+            })
+            .collect())
     }
 
     /// Why `ext` cannot be an extension of the session's program, if it cannot: it must keep

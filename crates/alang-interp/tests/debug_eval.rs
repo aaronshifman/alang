@@ -8,7 +8,7 @@ use std::time::Duration;
 use alang_interp::debug::*;
 use alang_interp::*;
 use alang_store::{Codebase, ProbeAt};
-use alang_types::Labels;
+use alang_types::{Labels, Opacity, Shape};
 use common::*;
 
 /// Evaluates `expr` in frame `frame` (from the innermost) of the paused task, the way the
@@ -706,4 +706,104 @@ fn an_effect_is_refused_statically_at_the_entry() {
         "{r:?}"
     );
     assert_eq!(eval_at(&cb, &e, &mut s, 0, "(g 4)").unwrap(), "4");
+}
+
+/// A paused frame's visible locals, with what their values show of their types (D1.5). The
+/// body uses every parameter, so the frame still holds each at its entry.
+#[test]
+fn a_frame_s_locals_have_shapes() {
+    let (cb, mut s, _, _) = session_cb(
+        "(data (L a) (N) (C a (L a)))\n\
+         (def g (fn (x xs ys f r) (Pair x (Pair xs (Pair ys (Pair f r))))))",
+        "(g 3 (C (Pair 1 \"s\") (N)) (N) (fn (k) k) (ref 2.5))",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let site = s.frame_site(None, 0).unwrap();
+    let shapes = s.frame_shapes(site).unwrap();
+    let names: Vec<&str> = shapes.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["x", "xs", "ys", "f", "r"]);
+    assert_eq!(shapes[0].1, Shape::Scalar("Int"));
+    let Shape::Ctor {
+        index: 1, fields, ..
+    } = &shapes[1].1
+    else {
+        panic!("{:?}", shapes[1].1)
+    };
+    let Shape::Ctor {
+        index: 0,
+        fields: pair,
+        ..
+    } = &fields[0]
+    else {
+        panic!("{fields:?}")
+    };
+    assert_eq!(pair, &[Shape::Scalar("Int"), Shape::Scalar("String")]);
+    assert!(matches!(&shapes[2].1, Shape::Ctor { index: 0, fields, .. } if fields.is_empty()));
+    assert_eq!(shapes[3].1, Shape::Opaque(Opacity::Function));
+    assert_eq!(
+        shapes[4].1,
+        Shape::Holds("Ref", vec![Shape::Scalar("Float")])
+    );
+}
+
+/// A mutex shows what it holds, and a scope its own type; a task shows nothing (amendment Q3).
+#[test]
+fn runtime_objects_show_what_their_type_records() {
+    let (cb, mut s, _, _) = session_cb(
+        "(def g (fn (m sc t) (Pair m (Pair sc t))))",
+        "(scope (fn (s) (g (mutex 1) s (spawn (fn () 2) s))))",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let site = s.frame_site(None, 0).unwrap();
+    let shapes = s.frame_shapes(site).unwrap();
+    let shapes: Vec<_> = shapes.into_iter().map(|(_, s)| s).collect();
+    assert_eq!(
+        shapes,
+        [
+            Shape::Holds("Mutex", vec![Shape::Scalar("Int")]),
+            Shape::Scalar("Scope"),
+            Shape::Opaque(Opacity::Object),
+        ]
+    );
+}
+
+/// A long value is read only up to `SHAPE_NODES` nodes; a shadowed binder is not read.
+#[test]
+fn shapes_are_bounded_and_only_visible_binders_are_read() {
+    let (cb, mut s, _, _) = session_cb(
+        "(data (L a) (N) (C a (L a)))\n\
+         (def build (fn (n acc) (if (< n 1) acc (build (- n 1) (C n acc)))))\n\
+         (def k (fn (l) l))\n\
+         (def g (fn (x) (let ((x (build 500 (N)))) (k x))))",
+        "(g 1)",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    // Over the call to `build`, into the let's body, where the inner `x` shadows the parameter
+    // (an `Int`, so the frame still holds it).
+    let mut stops = Vec::new();
+    while stops
+        .last()
+        .is_none_or(|l: &String| !l.ends_with(": (k x)"))
+    {
+        assert!(stops.len() < 20, "{stops:?}");
+        stops.push(at(&s.step(Mode::Next).unwrap()));
+    }
+    let site = s.frame_site(None, 0).unwrap();
+    let shapes = s.frame_shapes(site).unwrap();
+    assert_eq!(shapes.len(), 1, "{shapes:?}");
+    assert!(matches!(shapes[0].1, Shape::Ctor { .. }), "{shapes:?}");
+    /// The nodes `s` was read to.
+    fn nodes(s: &Shape<(alang_store::Hash, u32)>) -> usize {
+        match s {
+            Shape::Ctor { fields, .. } => 1 + fields.iter().map(nodes).sum::<usize>(),
+            Shape::Holds(_, xs) => 1 + xs.iter().map(nodes).sum::<usize>(),
+            _ => 1,
+        }
+    }
+    let n = nodes(&shapes[0].1);
+    assert!(n <= alang_types::SHAPE_NODES + 2, "{n}");
+    assert!(n >= alang_types::SHAPE_NODES, "{n}");
 }

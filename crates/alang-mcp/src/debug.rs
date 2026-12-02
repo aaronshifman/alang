@@ -190,6 +190,9 @@ struct Open {
     /// Set once the session's program has read an env var: every later logged reply on it is
     /// redacted (F1 spec §6).
     env_read: Arc<AtomicBool>,
+    /// The `debug_start` request's halt until the client uses the id; requested later means
+    /// the reply was dropped.
+    start_halt: Option<Halt>,
 }
 
 impl Open {
@@ -267,6 +270,7 @@ impl Sessions {
     /// ended or gone idle, then the least recently used. (An evicted busy session's program
     /// lives on until its in-flight call pauses and ends it.)
     fn make_room(&mut self) {
+        self.retire_cancelled_starts();
         let gone: Vec<(u64, &'static str)> = self
             .open
             .iter()
@@ -312,6 +316,7 @@ impl Sessions {
     /// or it idled out), `debug.stale` (and ended) if the image changed since it started,
     /// `debug.no_session` if it never existed.
     fn get(&mut self, id: u64, generation: u64) -> Result<&mut Open, Vec<Diagnostic>> {
+        self.retire_cancelled_starts();
         // A pooled call whose program finished could not tidy the registry.
         self.tidy(id);
         match self.open.get(&id) {
@@ -333,6 +338,8 @@ impl Sessions {
                 let o = self.open.get_mut(&id).expect("just found");
                 o.tick = tick;
                 o.used = Instant::now();
+                // The client has the id, so it had the reply.
+                o.start_halt = None;
                 Ok(o)
             }
             None => match self.ended.iter().find(|(e, _)| *e == id) {
@@ -369,6 +376,23 @@ impl Sessions {
         let gone = self.open.get(&id).is_none_or(|o| o.cell.is_ended());
         self.tidy(id);
         r.map_err(|e| session_error(id, gone, e))
+    }
+
+    /// Retires every session whose `debug_start` was cancelled after its run's own check, so
+    /// its reply was dropped and no client knows its id (A-race, F2). A busy one is left to its
+    /// in-flight start, which retires it itself.
+    fn retire_cancelled_starts(&mut self) {
+        let gone: Vec<u64> = self
+            .open
+            .iter()
+            .filter(|(_, o)| {
+                !o.cell.is_busy() && o.start_halt.as_ref().is_some_and(Halt::is_requested)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            self.retire(id, CANCELLED);
+        }
     }
 
     /// Forgets session `id` if its program has ended (its thread is gone). A busy session is
@@ -564,7 +588,9 @@ fn prepare_start(
 
 /// Prepares the session on the worker and registers it, busy; its run to the first stop
 /// happens off the worker (C5 plan, A7). A cancellation interrupts that run, and then ends the
-/// session on the worker: a cancelled request's reply is dropped, so no one knows its id.
+/// session on the worker: a cancelled request's reply is dropped, so no one knows its id. A
+/// cancellation after the run's own check is caught by the registry: the session keeps the
+/// request's halt until its id is used, and the next debug call retires it.
 pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
     // Its run goes to the pool like an eval's, so it is admitted the same way (R5).
     if let Err(d) = st.pool.admit() {
@@ -588,6 +614,7 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         entry,
         config: config.clone(),
         env_read,
+        start_halt: Some(halt.clone()),
     });
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
@@ -928,6 +955,7 @@ fn polymorphic_hint(poly: &Polymorphic, printed: &[(String, String)], shapes: &H
 /// Ends the session. A session the codebase changed under ends here too, without an error. A
 /// busy one is interrupted, and its in-flight call ends it and replies `"ended": true`.
 pub fn end(st: &mut State, p: DebugSessionParams) -> Reply {
+    st.debug.retire_cancelled_starts();
     st.debug.tidy(p.session);
     if let Some(o) = st.debug.open.get(&p.session) {
         st.redact = Some(o.env_read.clone());
@@ -1050,5 +1078,75 @@ mod tests {
             "{}",
             ds[0].message
         );
+    }
+
+    /// Registers a session as `start` does: its cell busy with the start's run, so `add`'s
+    /// `tidy` keeps it (a cell with no `Session` that is not busy counts as ended). Dropping the
+    /// `Running` is the run finishing.
+    fn add_started(s: &mut Sessions, start_halt: Option<Halt>) -> (u64, Running) {
+        let o = Open {
+            cell: Cell::new(),
+            generation: 0,
+            tick: 0,
+            used: Instant::now(),
+            entry: None,
+            config: Config::default(),
+            env_read: Arc::new(AtomicBool::new(false)),
+            start_halt,
+        };
+        let running = Running::claim(&o.cell).expect("a new cell is idle");
+        (s.add(o), running)
+    }
+
+    #[test]
+    fn a_start_cancelled_after_its_reply_is_retired_at_the_next_call() {
+        let mut s = Sessions::default();
+        let h = Halt::new();
+        let (id, run) = add_started(&mut s, Some(h.clone()));
+        drop(run);
+        // The cancellation lands after the run's check: the reply was dropped.
+        h.request();
+        let e = s.get(id, 0).err().expect("retired");
+        assert_eq!(e[0].code, "debug.ended");
+        assert!(e[0].message.contains("was cancelled"), "{}", e[0].message);
+        assert!(!s.open.contains_key(&id));
+    }
+
+    #[test]
+    fn a_used_session_forgets_its_start_halt() {
+        let mut s = Sessions::default();
+        let h = Halt::new();
+        let (id, run) = add_started(&mut s, Some(h.clone()));
+        assert!(s.get(id, 0).is_ok());
+        drop(run);
+        // The client used the id, so it had the reply; a late request changes nothing.
+        h.request();
+        s.retire_cancelled_starts();
+        assert!(s.open.contains_key(&id));
+    }
+
+    #[test]
+    fn make_room_retires_cancelled_starts_first() {
+        let mut s = Sessions::default();
+        let h = Halt::new();
+        let (id, run) = add_started(&mut s, Some(h.clone()));
+        drop(run);
+        h.request();
+        s.make_room();
+        assert!(!s.open.contains_key(&id));
+        // Retired as cancelled, not as finished, though it has no program either.
+        let e = s.get(id, 0).err().expect("retired");
+        assert!(e[0].message.contains("was cancelled"), "{}", e[0].message);
+    }
+
+    #[test]
+    fn a_busy_start_is_left_to_retire_itself() {
+        let mut s = Sessions::default();
+        let h = Halt::new();
+        let (id, _run) = add_started(&mut s, Some(h.clone()));
+        // Requested while its run is in flight: the start sees it and retires the session.
+        h.request();
+        s.retire_cancelled_starts();
+        assert!(s.open.contains_key(&id));
     }
 }

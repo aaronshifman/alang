@@ -43,7 +43,7 @@ pub struct Probe {
     /// The labels of EXPR's effect row: what evaluating it may do. A tail the row may have
     /// (effects of a function in scope that the checker cannot name, such as a parameter's
     /// row variable) is not included; those are caught when they happen (`Machine.guard`).
-    /// Never `io` or `async`: `debug_probe` refuses those.
+    /// Never `io` or `async`: `debug_probe_held` refuses those.
     pub effects: Labels,
     /// The frame definition's type variables the locals' values showed, with their types
     /// here, in scheme order: EXPR was typed with them (D1.5).

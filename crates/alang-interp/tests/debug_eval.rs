@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use alang_interp::debug::*;
 use alang_interp::*;
-use alang_store::{Codebase, ProbeAt};
+use alang_store::{Codebase, Probe, ProbeAt};
 use alang_types::{Labels, Opacity, Shape};
 use common::*;
 
@@ -198,6 +198,8 @@ fn an_empty_list_and_a_function_stay_rigid() {
     let probe = probe_at(&cb, &mut s, "xs");
     assert_eq!(probe.type_text, "(List a)");
     assert!(probe.instance.is_empty(), "{:?}", probe.instance);
+    // A function's value shows nothing of its type, so `f` stays at the rigid variable.
+    assert_eq!(probe_at(&cb, &mut s, "f").type_text, "(-> a Int)");
     let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(f 1)") else {
         panic!()
     };
@@ -250,7 +252,7 @@ fn effects_are_still_refused_at_the_instance() {
 }
 
 /// `debug_probe_held` of `expr` in the paused task's innermost frame, which is in a member.
-fn probe_at(cb: &Codebase, s: &mut Session, expr: &str) -> alang_store::Probe {
+fn probe_at(cb: &Codebase, s: &mut Session, expr: &str) -> Probe {
     let site = s.frame_site(None, 0).unwrap();
     let cx = cb.eval_context().unwrap();
     let held = cx.name_shapes(s.frame_shapes(site).unwrap());
@@ -305,6 +307,10 @@ fn a_probe_reports_its_type() {
         .debug_probe(&cx, ProbeAt::Member(h, i), site.node, "2")
         .unwrap();
     assert!(!p.scope[0].2);
+    // A monomorphic frame has no type variables for its values to show.
+    let p = probe_at(&cb, &mut s, "n");
+    assert_eq!(p.type_text, "Int");
+    assert!(p.instance.is_empty(), "{:?}", p.instance);
 }
 
 #[test]

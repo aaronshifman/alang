@@ -110,15 +110,18 @@ pub(super) fn locals(
 ) -> Vec<Local> {
     scope
         .iter()
-        .cloned()
         .filter_map(|(binder, name)| {
-            let &(var, _) = fun.binders.iter().find(|(_, b)| *b == binder)?;
+            let &(var, _) = fun.binders.iter().find(|(_, b)| b == binder)?;
             let w = fr.locals[var as usize];
             let word = match w.decode() {
                 Decoded::Ptr(_) if !owned.contains(&var) => None,
                 _ => Some(w),
             };
-            Some(Local { binder, name, word })
+            Some(Local {
+                binder: *binder,
+                name: name.clone(),
+                word,
+            })
         })
         .collect()
 }

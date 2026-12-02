@@ -2982,6 +2982,7 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("http.html", "no subject", "code s"),
     ("http.bytes", "no subject", "code ctype b"),
     ("http.stream", "no subject", "code ctype producer"),
+    ("http.json", "no subject", "code j"),
     ("http.redirect", "no subject", "code location"),
     ("http.with-header", "subject-last", "k v resp"),
     (
@@ -3366,7 +3367,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // send-pieces-says-whole and a-stop-during-the-handler-closes-after-it); then 17 for
         // http-test (9 terms: http-test, http-test-raw, with-st, st-app, ref-io, client-reads-full,
         // sample-status, sample-server-response and headers-kept, less the retired run-mem; 4 spec
-        // properties; and 5 laws).
+        // properties; and 5 laws); then 9 for the JSON builders (json, json-body and the test-only
+        // internal.json-500 and internal.post-of; 5 spec properties).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3375,7 +3377,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1963, 0, 1, 0),
+            (1, 1972, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

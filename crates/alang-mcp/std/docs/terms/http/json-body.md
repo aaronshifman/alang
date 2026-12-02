@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @d5f5cfa1ebcd7f32617ccc98e29a2f3f9d6a95e54b8fff5c84dbf795a0ec2cae.0
+(json-body req) is req's body parsed as JSON (json-parse, std.json): (Ok j), or (Err (JsonError offset why)) with json-parse's error. The body must be UTF-8: a body that is not is (Err (JsonError 0 "body is not UTF-8")). An empty body is json-parse's error for "". The Content-Type header is not checked: check it with req-header first if the handler needs to. Answer a bad body yourself, for example with (text 400 why).

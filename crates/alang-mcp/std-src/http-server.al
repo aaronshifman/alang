@@ -17,6 +17,7 @@
 (use std.int)
 (use std.net)
 (use std.path)
+(use std.json)
 
 ; ---------------------------------------------------------------- types
 
@@ -473,6 +474,29 @@
 (def stream : (forall (e) (-> Int String (-> Unit (! [div exn | e] (Option Bytes))) (! [] (ServerResponse e)))) (fn (code ctype producer)
   (SrvResponse code (Cons (Pair "Content-Type" ctype) (Nil)) (BodyChunks producer))))
 
+; Test-only: the response json gives when it cannot print its value.
+(def internal.json-500 (fn (r) (internal.resp-is r 500 (internal.text-type "text/plain") (string->bytes "cannot encode JSON"))))
+
+(spec json : (forall (e) (-> Int Json (! [exn] (ServerResponse e))))
+  ; j printed as the body (a generated j may hold NaN or infinity: then a 500).
+  (prop printed (fn (c j) (match (json-print j)
+    ((Ok t) (internal.resp-is (json c j) c (Cons (Pair "Content-Type" "application/json") (Nil)) (string->bytes t)))
+    ((Err _) (internal.json-500 (json c j))))))
+  (prop non-finite (fn (c x) (internal.json-500 (json c (JObj (Cons (Pair "a" (JArr (Cons (JInt 1) (Cons (JFloat (if x #nan #-inf)) (Nil))))) (Nil)))))))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (internal.resp-is (json 201 (JObj (Cons (Pair "é" (JArr (Cons (JInt 1) (Cons (JNull) (Nil))))) (Nil)))) 201
+            (Cons (Pair "Content-Type" "application/json") (Nil)) (string->bytes "{\"é\":[1,null]}"))
+    (Cons (internal.json-500 (json 200 (JFloat #inf)))
+    (Cons (internal.json-500 (json 200 (JFloat #nan)))
+    (Nil))))))))
+; (json code j): j printed compactly by json-print as the body, with Content-Type
+; application/json (no charset: RFC 8259 §11 defines none, and JSON is UTF-8); a j json-print
+; refuses (NaN or an infinity in it) is (text 500 "cannot encode JSON").
+(def json : (forall (e) (-> Int Json (! [exn] (ServerResponse e)))) (fn (code j)
+  (match (json-print j)
+    ((Ok t) (bytes code "application/json" (string->bytes t)))
+    ((Err _) (text 500 "cannot encode JSON")))))
+
 ; The redirect statuses.
 (def internal.redirects (Cons 301 (Cons 302 (Cons 303 (Cons 307 (Cons 308 (Nil)))))))
 
@@ -648,6 +672,29 @@
       (Cons (Pair "Id" (None)) (Cons (Pair "y" (None)) (Nil))))))))))))
 ; (req-query-get name req): the value of the first query pair named exactly name (decoded).
 (def req-query-get : (-> String ServerRequest (! [] (Option String))) (fn (name req) (internal.first-named name (req-query req))))
+
+; Test-only: a POST of body b.
+(def internal.post-of (fn (b) (make-request "POST" "/" (Nil) b)))
+
+(spec json-body : (-> ServerRequest (! [exn] (Result Json JsonError)))
+  ; a printed j reads back as j.
+  (prop round-trips (fn (j) (match (json-print j)
+    ((Ok t) (eq (json-body (internal.post-of (string->bytes t))) (Ok j)))
+    ((Err _) true))))
+  (prop examples (fn () (all (fn (x) (match x ((Pair b r) (eq (json-body (internal.post-of b)) r))))
+    (Cons (Pair #x"ff" (Err (JsonError 0 "body is not UTF-8")))
+    (Cons (Pair (string->bytes "x") (json-parse "x"))
+    (Cons (Pair (string->bytes " [1, \"é\"] ") (Ok (JArr (Cons (JInt 1) (Cons (JStr "é") (Nil))))))
+    (Cons (Pair #x"" (json-parse ""))
+    (Cons (Pair (string->bytes "{\"a\":") (json-parse "{\"a\":"))
+    (Cons (Pair #x"5b31ff5d" (Err (JsonError 0 "body is not UTF-8")))
+    (Nil)))))))))))
+; (json-body req): req's body read as UTF-8 and parsed with json-parse; a body that is not
+; UTF-8 is (Err (JsonError 0 "body is not UTF-8")).
+(def json-body : (-> ServerRequest (! [exn] (Result Json JsonError))) (fn (req)
+  (match (bytes->string (req-body req))
+    ((Some s) (json-parse s))
+    ((None) (Err (JsonError 0 "body is not UTF-8"))))))
 
 ; ---------------------------------------------------------------- the router
 

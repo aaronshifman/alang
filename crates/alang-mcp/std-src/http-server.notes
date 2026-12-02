@@ -31,7 +31,7 @@ total: req-run recurses only on (Left q), and req-step gives (Left q) only after
 A response body: (BodyFull bytes), all of it, or (BodyChunks producer), sent chunked. The server calls the producer for the next piece until it gives None, and skips the empty pieces it gives (an empty chunk would end the body). It calls the producer on the connection's own task, so the producer may hold Refs and keep its place in one; the row e is the handler's (its effects besides div and exn), so a producer may do what the handler may. A Body holds a function, so eq and show refuse a Body and a ServerResponse: to compare responses, compare their resp-status and resp-headers, or the bytes http-test gives for them. Build one with the response builders (text, html, bytes, stream, ...).
 
 == http.ServerResponse
-(SrvResponse status headers body): what a handler gives. status, the status code; headers in order as (Pair name value); body, a Body. The server adds the framing headers (Content-Length or Transfer-Encoding, Connection) and drops the handler's own; it writes the other headers as given. e is the handler's row (see Body). Build one with status, ok, text, html, bytes, stream, redirect or not-found, and add headers with with-header; read it with resp-status and resp-headers. A Body holds a function, so eq and show refuse a ServerResponse.
+(SrvResponse status headers body): what a handler gives. status, the status code; headers in order as (Pair name value); body, a Body. The server adds the framing headers (Content-Length or Transfer-Encoding, Connection) and drops the handler's own; it writes the other headers as given. e is the handler's row (see Body). Build one with status, ok, text, html, json, bytes, stream, redirect or not-found, and add headers with with-header; read it with resp-status and resp-headers. A Body holds a function, so eq and show refuse a ServerResponse.
 
 == http.status
 (status code) is a response with that status, no headers and an empty body: (status 204).
@@ -50,6 +50,9 @@ A response body: (BodyFull bytes), all of it, or (BodyChunks producer), sent chu
 
 == http.stream
 (stream code ctype producer) is a response with status code, the header Content-Type: ctype, and a body the server sends chunked (Transfer-Encoding: chunked), piece by piece as producer gives them: the server calls (producer) for the next piece until it gives None, and skips empty pieces. stream does not call producer; the server does, on the connection's own task, so producer may hold Refs. Its row is the handler's: it may do what the handler may (io, say), may fail (exn) and may diverge (div).
+
+== http.json
+(json code j) is a response with status code, the header Content-Type: application/json (no charset parameter: RFC 8259 defines none, JSON being UTF-8), and j printed compactly by json-print (std.json) as the body: (json 200 (JObj (Cons (Pair "ok" (JBool true)) (Nil)))) sends {"ok":true}. A j that json-print refuses (a JFloat that is NaN or an infinity, anywhere in it) is answered with (text 500 "cannot encode JSON") instead, whatever code was. For indented output, build the body with json-pretty and send it with bytes.
 
 == http.redirect
 (redirect code location) is a response with status code, the header Location: location, and an empty body. code must be a redirect status: 301 (moved permanently), 302 (found), 303 (see other: the client fetches location with GET), 307 (temporary) or 308 (permanent; 307 and 308 keep the method and body); any other code panics, and so does a location with a control byte other than tab (a CR or LF would split the header). location is sent as given: a relative reference ("/login") is resolved by the client against the request's URL.
@@ -104,6 +107,9 @@ not-found is (text 404 "Not Found").
 
 == http.req-query-get
 (req-query-get name req) is the decoded value of the first query pair whose decoded key is exactly name (case matters), or None: for "?id=1&id=2", "1"; for "?flag", "".
+
+== http.json-body
+(json-body req) is req's body parsed as JSON (json-parse, std.json): (Ok j), or (Err (JsonError offset why)) with json-parse's error. The body must be UTF-8: a body that is not is (Err (JsonError 0 "body is not UTF-8")). An empty body is json-parse's error for "". The Content-Type header is not checked: check it with req-header first if the handler needs to. Answer a bad body yourself, for example with (text 400 why).
 
 == http.Route
 (HttpRoute method segments handler): one route of a Router: its method ("*" for any), its pattern's segments, and its handler, a (-> ServerRequest (! [div exn | e] (ServerResponse e))) (a handler's effects are its row e plus div and exn, so pure, st and io handlers share one Router). Build one with route or route-get … route-any; the pattern's segments are internal, so build routes with those, not with HttpRoute.

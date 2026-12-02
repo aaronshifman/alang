@@ -116,6 +116,7 @@ dependencies = [
  "alang-types",
  "blake3",
  "rusqlite",
+ "tempfile",
 ]
 
 [[package]]

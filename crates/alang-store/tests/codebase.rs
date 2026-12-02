@@ -102,9 +102,11 @@ fn later_definitions_build_on_earlier_ones() {
 
 #[test]
 fn codebases_persist_on_disk() {
-    let path =
-        std::env::temp_dir().join(format!("alang-test-{}-persist.alang", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = tempfile::Builder::new()
+        .prefix("alang-test-persist-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("c.alang");
     {
         let mut c = Codebase::open(&path).unwrap();
         c.define(&format!("{LIST}\n{LENGTH}")).unwrap();
@@ -114,7 +116,6 @@ fn codebases_persist_on_disk() {
         c.view("length").unwrap().item.type_text,
         "(forall (a) (-> (List a) Int))"
     );
-    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]

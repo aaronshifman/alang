@@ -749,8 +749,11 @@ fn an_upgrade_that_keeps_the_via_functions_keeps_the_checks() {
 /// behind the store's back.
 #[test]
 fn renaming_onto_an_unbound_via_name_invalidates_checks_of_the_types_users() {
-    let path = std::env::temp_dir().join(format!("alang-opaque-unbound-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = tempfile::Builder::new()
+        .prefix("alang-opaque-unbound-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("c.db");
     let mut c = Codebase::open(&path).unwrap();
     c.define(GEO).unwrap();
     c.define("(law geo.law-size (fn (s) (>= (geo.radius s) -1000000)))")
@@ -774,9 +777,6 @@ fn renaming_onto_an_unbound_via_name_invalidates_checks_of_the_types_users() {
     assert_eq!(n, 1);
     drop(conn);
     let mut c = Codebase::open(&path).unwrap().snapshot().unwrap();
-    for ext in ["", "-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
-    }
     plant(&mut c, law);
     plant(&mut c, plain);
     c.rename(Kind::Term, "geo.other-of", "geo.shape-of")

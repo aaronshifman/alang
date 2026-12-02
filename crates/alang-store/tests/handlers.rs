@@ -665,10 +665,11 @@ const LEGACY_V1: &str = include_str!("fixtures/legacy-v1.sql");
 
 #[test]
 fn a_v1_image_needs_a_rewrite() {
-    let d = std::env::temp_dir().join(format!("alang-v1-needs-rewrite-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    let p = d.join("old.alang");
+    let d = tempfile::Builder::new()
+        .prefix("alang-v1-needs-rewrite-")
+        .tempdir()
+        .unwrap();
+    let p = d.path().join("old.alang");
     rusqlite::Connection::open(&p)
         .unwrap()
         .execute_batch(LEGACY_V1)
@@ -688,7 +689,6 @@ fn a_v1_image_needs_a_rewrite() {
         .expect("open_legacy refuses it too");
     assert_eq!(e.code, "store.needs_rewrite", "{e:?}");
     assert_eq!(std::fs::read(&p).unwrap(), before, "neither open writes");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

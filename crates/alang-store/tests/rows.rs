@@ -41,17 +41,17 @@ fn ade(trials: u32, result: &str) -> AdequacyRow {
     }
 }
 
-fn temp(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("alang-store-rows-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-store-rows-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 #[test]
 fn a_snapshot_is_an_independent_copy() {
     let dir = temp("copy");
-    let mut cb = Codebase::open(dir.join("c.db")).unwrap();
+    let mut cb = Codebase::open(dir.path().join("c.db")).unwrap();
     cb.define("(def a 1)").unwrap();
     let mut snap = cb.snapshot().unwrap();
     assert!(
@@ -67,9 +67,8 @@ fn a_snapshot_is_an_independent_copy() {
     assert_eq!(cb.check_record(m(1), None).unwrap(), None);
     drop(cb);
     // The file was never written by the copy.
-    let cb = Codebase::open(dir.join("c.db")).unwrap();
+    let cb = Codebase::open(dir.path().join("c.db")).unwrap();
     assert!(cb.view("only-in-copy").is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

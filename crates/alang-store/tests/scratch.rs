@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use alang_store::{Codebase, Hash, Kind, MemberRef};
 
@@ -12,11 +12,11 @@ const BASE: &str = "(data (List a) (Nil) (Cons a (List a)))
 (spec id : (forall (a) (-> (List a) (List a))) (prop same (fn (xs) (eq (id xs) xs))))
 (law grows (fn (x) (> (twice x) x)))";
 
-fn temp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("alang-scratch-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn temp(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-scratch-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 /// Every row of every table, as text, for comparing whole databases.
@@ -51,7 +51,7 @@ fn dump(path: &Path) -> Vec<String> {
 #[test]
 fn scratch_changes_nothing() {
     let dir = temp("nothing");
-    let path = dir.join("c.db");
+    let path = dir.path().join("c.db");
     let mut c = Codebase::open(&path).unwrap();
     c.define(BASE).unwrap();
     c.lock("id").unwrap();
@@ -72,7 +72,6 @@ fn scratch_changes_nothing() {
     c.define("(def kept 2)").unwrap();
     drop(c);
     assert!(Codebase::open(&path).unwrap().view("kept").is_ok());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -227,7 +226,7 @@ fn check_records_keep_discards() {
 #[test]
 fn an_old_checks_table_gains_the_column() {
     let dir = temp("migrate");
-    let path = dir.join("c.db");
+    let path = dir.path().join("c.db");
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch(
@@ -249,5 +248,4 @@ fn an_old_checks_table_gains_the_column() {
         c.check_record(p.member, None).unwrap().unwrap().discarded,
         Some(3)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

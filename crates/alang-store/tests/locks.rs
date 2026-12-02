@@ -62,10 +62,11 @@ fn a_name_without_a_spec_says_so() {
 
 #[test]
 fn locks_survive_reopening() {
-    let dir = std::env::temp_dir().join(format!("alang-locks-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("c.db");
+    let dir = tempfile::Builder::new()
+        .prefix("alang-locks-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("c.db");
     {
         let mut c = Codebase::open(&path).unwrap();
         c.define(BASE).unwrap();
@@ -76,7 +77,6 @@ fn locks_survive_reopening() {
     assert_eq!(ls.len(), 1);
     assert_eq!(ls[0].name, "l");
     assert!(ls[0].locked_at.ends_with('Z'), "{}", ls[0].locked_at);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const TY: &str = "(forall (a) (-> (List a) (List a)))";

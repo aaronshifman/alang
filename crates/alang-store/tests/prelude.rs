@@ -40,10 +40,11 @@ fn prelude_names_cannot_be_defined() {
 
 #[test]
 fn opening_an_image_that_defines_a_prelude_name_fails() {
-    let dir = std::env::temp_dir().join(format!("alang-prelude-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("old.alang");
-    let _ = std::fs::remove_file(&path);
+    let dir = tempfile::Builder::new()
+        .prefix("alang-prelude-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("old.alang");
     {
         let mut c = Codebase::open(&path).unwrap();
         c.define("(data (Pear a) (MkPear a))").unwrap();
@@ -64,30 +65,29 @@ fn opening_an_image_that_defines_a_prelude_name_fails() {
     };
     assert_eq!(d.code, "store.prelude_conflict");
     assert!(d.message.contains("`Pair`"), "{}", d.message);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn temp_path(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("alang-prelude-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("img.alang");
-    let _ = std::fs::remove_file(&path);
+fn temp_path(tag: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("alang-prelude-{tag}-"))
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("img.alang");
     (dir, path)
 }
 
 #[test]
 fn opening_the_same_file_twice_works() {
-    let (dir, path) = temp_path("twice");
+    let (_dir, path) = temp_path("twice");
     drop(Codebase::open(&path).unwrap());
     let c = Codebase::open(&path).unwrap();
     assert_eq!(c.data_group(&prelude_hash()).unwrap().len(), 6);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_read_only_image_with_the_prelude_opens() {
     use std::os::unix::fs::PermissionsExt;
-    let (dir, path) = temp_path("ro");
+    let (_dir, path) = temp_path("ro");
     drop(Codebase::open(&path).unwrap());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
     let writable = std::fs::OpenOptions::new().write(true).open(&path).is_ok();
@@ -96,12 +96,11 @@ fn a_read_only_image_with_the_prelude_opens() {
         assert!(Codebase::open(&path).is_ok());
     }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn opening_an_image_with_a_prelude_constructor_name_fails() {
-    let (dir, path) = temp_path("ctor");
+    let (_dir, path) = temp_path("ctor");
     {
         let mut c = Codebase::open(&path).unwrap();
         c.define("(data (Pear a) (MkPear a))").unwrap();
@@ -169,7 +168,6 @@ fn opening_an_image_with_a_prelude_constructor_name_fails() {
         })
         .unwrap();
     assert_eq!(n, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -279,7 +277,7 @@ fn sendable_flags_survive_storage() {
 
 #[test]
 fn opening_an_image_with_a_concurrency_type_name_fails() {
-    let (dir, path) = temp_path("chan");
+    let (_dir, path) = temp_path("chan");
     {
         let mut c = Codebase::open(&path).unwrap();
         c.define("(data Pipe (Pipe Int))").unwrap();
@@ -295,12 +293,11 @@ fn opening_an_image_with_a_concurrency_type_name_fails() {
     };
     assert_eq!(d.code, "store.prelude_conflict");
     assert!(d.message.contains("`Chan`"), "{}", d.message);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn opening_an_image_with_a_bytes_type_name_fails() {
-    let (dir, path) = temp_path("bytes");
+    let (_dir, path) = temp_path("bytes");
     {
         let mut c = Codebase::open(&path).unwrap();
         c.define("(data Blob (Blob Int))").unwrap();
@@ -316,5 +313,4 @@ fn opening_an_image_with_a_bytes_type_name_fails() {
     };
     assert_eq!(d.code, "store.prelude_conflict");
     assert!(d.message.contains("`Bytes`"), "{}", d.message);
-    let _ = std::fs::remove_dir_all(&dir);
 }

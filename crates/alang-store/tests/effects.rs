@@ -5,11 +5,11 @@ use alang_syntax::Diagnostic;
 
 const LEGACY: &str = include_str!("fixtures/legacy-v0.sql");
 
-fn temp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("alang-effects-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn temp(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-effects-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 /// An image in the format before V3, built from the fixture's SQL dump.
@@ -30,7 +30,7 @@ fn user_version(p: &Path) -> i64 {
 #[test]
 fn an_old_image_needs_a_rewrite() {
     let d = temp("old");
-    let p = legacy_image(&d);
+    let p = legacy_image(d.path());
     let e = Codebase::open(&p).err().expect("an old image is refused");
     assert_eq!(e.code, "store.needs_rewrite");
     assert!(
@@ -50,7 +50,7 @@ fn an_old_image_needs_a_rewrite() {
 #[test]
 fn a_new_image_is_stamped_with_the_current_version() {
     let d = temp("new");
-    let p = d.join("new.alang");
+    let p = d.path().join("new.alang");
     Codebase::open(&p).unwrap();
     assert_eq!(user_version(&p), alang_store::IMAGE_VERSION);
     // And it opens again.
@@ -62,7 +62,7 @@ fn open_legacy_refuses_an_old_image_without_changing_it() {
     // S1: a format-0 image's sources call builtins in the old argument order, so `alang
     // migrate`'s opener refuses it too, before reading anything.
     let d = temp("legacy");
-    let p = legacy_image(&d);
+    let p = legacy_image(d.path());
     let before = std::fs::read(&p).unwrap();
     let e = Codebase::open_legacy(&p)
         .err()

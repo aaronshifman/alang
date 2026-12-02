@@ -1,11 +1,10 @@
 use alang_store::{CheckRecord, Codebase, Hash, MemberRef};
 
-fn temp(tag: &str) -> std::path::PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("alang-store-evidence-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-store-evidence-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn record(prop: MemberRef, evidence: &str, bound: Option<u32>, complete: bool) -> CheckRecord {
@@ -57,7 +56,7 @@ fn check_records_keep_their_evidence() {
 #[test]
 fn an_old_checks_table_gains_the_columns() {
     let dir = temp("migrate");
-    let path = dir.join("c.db");
+    let path = dir.path().join("c.db");
     let ex = MemberRef {
         hash: Hash([1; 32]),
         idx: 0,
@@ -105,5 +104,4 @@ fn an_old_checks_table_gains_the_columns() {
         "example"
     );
     drop(c);
-    let _ = std::fs::remove_dir_all(&dir);
 }

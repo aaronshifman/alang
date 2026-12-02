@@ -1,0 +1,5 @@
+# Tests made scratch dirs under $TMPDIR and never removed them (about 18G once, F2). Use
+# tempfile::TempDir (or tempfile::Builder for a name prefix), which removes the dir on drop.
+disallowed-methods = [
+    { path = "std::env::temp_dir", reason = "use tempfile::TempDir, which cleans up on drop" },
+]

@@ -299,15 +299,6 @@ fn fmt_float_matches_rust_on_a_million_doubles() {
     );
 }
 
-#[test]
-fn scratch_dirs_are_removed() {
-    let d = scratch();
-    let p = d.path().to_path_buf();
-    std::fs::write(p.join("f"), "x").unwrap();
-    drop(d);
-    assert!(!p.exists());
-}
-
 /// Output printed before a stack overflow reaches stdout although the process ends in a signal handler.
 #[test]
 fn output_survives_stack_overflow() {

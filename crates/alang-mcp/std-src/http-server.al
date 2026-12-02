@@ -1641,25 +1641,25 @@
 (def internal.refuse : (forall (e) (-> (internal.Io e) Int String (! [div exn | e] Unit))) (fn (io c why)
   (let ((u (internal.write-plan io internal.no-request (internal.plan true internal.no-request (internal.error-response c why))))) unit)))
 
-; Answers req on io (plan A16, A17): marks the connection busy, runs app, recovered outermost
-; with io's log (A26), under within the time left of request-timeout since the request's first
-; byte at t0 (408 when it runs out, closing), marks it busy again once app has answered (which
-; says whether the server is stopping: a stop during the handler closes the connection after
-; this answer, with Connection: close), logs a response the server cannot write as it is
-; (internal.bad-response; it is sent as a 500), and writes its plan. Whether the connection
-; stays open.
+; Answers req on io (plan A16, A17): runs app, recovered outermost with io's log (A26), under
+; within the time left of request-timeout since the request's first byte at t0 (408 when it
+; runs out, closing), marks the connection busy once app has answered (which says whether the
+; server is stopping: a stop during the handler closes the connection after this answer, with
+; Connection: close), logs a response the server cannot write as it is (internal.bad-response;
+; it is sent as a 500), and writes its plan. Whether the connection stays open. The caller has
+; marked the connection busy already (internal.request-loop, at ReqDone if not before; http-test
+; has no stop to see).
 (def internal.answer : (forall (e) (-> ServerOpts Int (internal.Io e) (-> ServerRequest (! [div exn | e] (ServerResponse e))) ServerRequest (! [div exn async | e] Bool)))
   (fn (opts t0 io app req) (match io ((internal.Io _ _ mark log _)
-    (let ((u (mark false)))
-      (let ((left (- (internal.request-timeout opts) (- (now-ms unit) t0))))
-        (match (match (within left (fn () ((internal.recover-with log app) req)))
-                 ((Some r) (Pair (mark false) r))
-                 ((None) (Pair true (internal.error-response 408 "request timeout"))))
-          ((Pair closing resp)
-            (let ((u (match (internal.bad-response resp)
-                       ((Some why) (log (internal.fault-line (req-method req) (req-path req) "http.bad_response" why)))
-                       ((None) unit))))
-              (internal.write-plan io req (internal.plan closing req resp)))))))))))
+    (let ((left (- (internal.request-timeout opts) (- (now-ms unit) t0))))
+      (match (match (within left (fn () ((internal.recover-with log app) req)))
+               ((Some r) (Pair (mark false) r))
+               ((None) (Pair true (internal.error-response 408 "request timeout"))))
+        ((Pair closing resp)
+          (let ((u (match (internal.bad-response resp)
+                     ((Some why) (log (internal.fault-line (req-method req) (req-path req) "http.bad_response" why)))
+                     ((None) unit))))
+            (internal.write-plan io req (internal.plan closing req resp))))))))))
 
 (spec internal.head-done? : (-> ReqParser (! [] Bool))
   (prop examples (fn () (let ((at (fn (s) (match (parse-request (string->bytes s) (request-parser 999 99)) ((ReqNeedMore p) (Some (internal.head-done? p))) ((ReqContinue p) (Some (internal.head-done? p))) (_ (None))))))
@@ -1896,6 +1896,67 @@
               ((Some t) (match (timeout grace (fn () (recv done)))
                 ((Some _) true)
                 ((None) (let ((x (cancel t))) (let ((y (timeout grace (fn () (recv done))))) false))))))))))))))
+
+; ---------------------------------------------------------------- testing without sockets
+
+; r with its row widened by st, as internal.with-io (http-test's Io writes to a Ref).
+(def internal.with-st : (forall (e) (-> (ServerResponse e) (! [] (ServerResponse [st | e])))) (fn (r)
+  (match r ((SrvResponse c hs body) (SrvResponse c hs (match body
+    ((BodyFull b) (BodyFull b))
+    ((BodyChunks f) (BodyChunks (the (-> Unit (! [div exn st | e] (Option Bytes))) (fn () (f unit)))))))))))
+
+; The internal.Io http-test and http-test-raw run the core on (plan A16): no input (a read is
+; Eof), each write appended to out (never failing), never stopping, a silent log, no linger.
+(def internal.ref-io : (forall (e) (-> (Ref Bytes) (! [] (internal.Io [st | e])))) (fn (out)
+  (internal.Io
+    (the (-> Bool (! [div exn st | e] internal.Read)) (fn (idle) (internal.Eof)))
+    (the (-> Bytes (! [div exn st | e] Bool)) (fn (b) (let ((u (ref-set! (bytes-append (ref-get out) b) out))) true)))
+    (the (-> Bool (! [div exn st | e] Bool)) (fn (idle) false))
+    (the (-> String (! [div exn st | e] Unit)) (fn (line) unit))
+    (the (-> Unit (! [div exn st | e] Unit)) (fn () unit)))))
+
+(spec http-test : (forall (e) (-> ServerRequest (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [st div exn async | e] Bytes)))
+  (prop echo (fn (w) (let ((p (string-append "/" (internal.word w))))
+    (eq (http-test (internal.get p) internal.echo) (internal.expect-text 200 p false)))))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (eq (http-test (internal.get "/a") internal.boom) (internal.expect-text 500 "Internal Server Error" false))
+    (Cons (eq (http-test (internal.get "/a") (fn (req) (status 99))) (internal.expect-text 500 "Internal Server Error" false))
+    (Cons (eq (http-test (make-request "HEAD" "/ab" (Nil) #x"") internal.echo)
+              (string->bytes "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n\r\n"))
+    (Cons (eq (http-test (make-request "GET" "/a" internal.conn-close #x"") internal.echo) (internal.expect-text 200 "/a" true))
+    (Cons (eq (http-test (internal.get "/") (fn (req) (stream 200 "x/y" (fn () (None)))))
+              (string->bytes "HTTP/1.1 200 OK\r\nContent-Type: x/y\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
+    (Cons (eq (http-test (internal.get "/") (fn (req) (status 204))) (string->bytes "HTTP/1.1 204 No Content\r\n\r\n"))
+    (Nil)))))))))))
+; (http-test req app): the bytes the server writes answering req with app on a kept-alive
+; HTTP/1.1 connection: app recovered outermost (a fault is a 500), the response planned and
+; written as the server writes it (internal.answer under server-defaults, with a silent log).
+; No socket: the connection is in memory (internal.ref-io).
+(def http-test : (forall (e) (-> ServerRequest (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [st div exn async | e] Bytes))) (fn (req app)
+  (let ((out (ref #x"")))
+    (let ((u (internal.answer server-defaults (now-ms unit) (internal.ref-io out) (the (-> ServerRequest (! [div exn st | e] (ServerResponse [st | e]))) (fn (r) (internal.with-st (app r)))) req)))
+      (ref-get out)))))
+
+(spec http-test-raw : (forall (e) (-> Bytes (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [st div exn async | e] Bytes)))
+  (prop two (fn (w v) (let ((a (internal.word w)) (b (internal.word v)))
+    (eq (http-test-raw (internal.two-requests a b) internal.echo)
+        (bytes-append (internal.expect-text 200 (string-append "/" a) false) (internal.expect-text 200 (string-append "/" b) false))))))
+  (prop examples (fn () (all (fn (x) x)
+    (Cons (eq (http-test-raw #x"" internal.echo) #x"")
+    (Cons (eq (http-test-raw (string->bytes "GET /a HTTP/1.1\r\nHo") internal.echo) (internal.expect-error 400 "connection closed early"))
+    (Cons (eq (http-test-raw (string->bytes "G") internal.echo) (internal.expect-error 400 "connection closed early"))
+    (Cons (eq (http-test-raw (string->bytes "GET /a HTTP/1.0\r\n\r\nGET /b HTTP/1.0\r\n\r\n") internal.echo) (internal.expect-text 200 "/a" true))
+    (Cons (eq (http-test-raw (string->bytes "GET / HTTP/1.1\r\n\r\n") internal.echo) (internal.expect-error 400 "missing or repeated host"))
+    (Cons (eq (http-test-raw (internal.one-request "/a") internal.boom) (internal.expect-text 500 "Internal Server Error" false))
+    (Nil)))))))))))
+; (http-test-raw input app): every byte the server writes serving app on one connection whose
+; client sends input at once and then closes its side: the responses to the requests in input,
+; pipelined, answered in order, until the connection would close (internal.serve-conn under
+; server-defaults, with a silent log). No socket: the connection is in memory (internal.ref-io).
+(def http-test-raw : (forall (e) (-> Bytes (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [st div exn async | e] Bytes))) (fn (input app)
+  (let ((out (ref #x"")))
+    (let ((u (internal.serve-conn server-defaults (internal.ref-io out) (the (-> ServerRequest (! [div exn st | e] (ServerResponse [st | e]))) (fn (r) (internal.with-st (app r)))) input)))
+      (ref-get out)))))
 
 ; ---------------------------------------------------------------- request parser properties
 
@@ -2311,11 +2372,6 @@
     (Pair (ref-get out) (reverse (ref-get lines)))))))
 ; Test-only: run-io without gaps, a write limit or a trace.
 (def internal.run-reads (fn (opts idle-stop busy-stop reads app) (internal.run-io opts 0 4611686018427387903 false idle-stop busy-stop reads app)))
-; Test-only: the bytes the server writes for input (read at once, then EOF), serving app with
-; server-defaults.
-(def internal.run-mem (fn (input app)
-  (match (internal.run-reads server-defaults false false (if (eq (bytes-length input) 0) (Nil) (Cons (internal.Got input) (Nil))) app)
-    ((Pair out _) out))))
 ; Test-only: reads of the pieces of s.
 (def internal.gots (fn (ss) (map (fn (s) (internal.Got (string->bytes s))) ss)))
 ; Test-only: run-reads with server-defaults, nobody stopping.
@@ -2338,16 +2394,16 @@
 ; Two requests on one connection get two answers, in order, the connection kept open between
 ; them (plan A13).
 (law internal.keep-alive-answers-each-request (fn (w v) (let ((a (internal.word w)) (b (internal.word v)))
-  (eq (internal.run-mem (internal.two-requests a b) internal.echo)
+  (eq (http-test-raw (internal.two-requests a b) internal.echo)
       (bytes-append (internal.expect-text 200 (string-append "/" a) false) (internal.expect-text 200 (string-append "/" b) false))))))
 
 ; A bad request is refused and the connection closed: no handler runs, and the request after it
 ; is never answered.
-(law internal.bad-requests-close-without-the-handler (fn () (eq (internal.run-mem (string->bytes "GET / HTTP/1.1\r\n\r\nGET /x HTTP/1.1\r\nHost: h\r\n\r\n") (internal.tag 299))
+(law internal.bad-requests-close-without-the-handler (fn () (eq (http-test-raw (string->bytes "GET / HTTP/1.1\r\n\r\nGET /x HTTP/1.1\r\nHost: h\r\n\r\n") (internal.tag 299))
   (internal.expect-error 400 "missing or repeated host"))))
 
 ; An HTTP/1.0 request without Connection: keep-alive is answered, then the connection closes.
-(law internal.http-1-0-closes (fn () (eq (internal.run-mem (string->bytes "GET /a HTTP/1.0\r\n\r\nGET /b HTTP/1.0\r\n\r\n") internal.echo)
+(law internal.http-1-0-closes (fn () (eq (http-test-raw (string->bytes "GET /a HTTP/1.0\r\n\r\nGET /b HTTP/1.0\r\n\r\n") internal.echo)
   (internal.expect-text 200 "/a" true))))
 
 ; Pipelined requests, cut into reads anywhere, are answered in order, one each.
@@ -2411,13 +2467,13 @@
     (Nil))))))))))))))))
 
 ; Reads in the idle phase are idle reads (idle-timeout), reads within a request are not (the
-; marks: idle before the idle read, busy once the head is in, as the handler is called and as it
-; answers); a request's time runs from its first byte, through later reads, to the handler's
+; marks: idle before the idle read, busy once the head is in and again once the handler has
+; answered); a request's time runs from its first byte, through later reads, to the handler's
 ; answer: a 60 ms read and a 50 ms handler fit 120 ms of request-timeout, not 100.
 (law internal.request-time-starts-at-the-first-byte (fn () (let ((reads (internal.gots (Cons "GET /a HTTP/1.1\r\nHo" (Cons "st: h\r\n\r\n" (Nil))))) (big 4611686018427387903))
   (all (fn (x) x)
     (Cons (eq (internal.run-io server-defaults 0 big true false false reads internal.echo)
-              (Pair (internal.expect-text 200 "/a" false) (Cons "idle" (Cons "idle read" (Cons "read" (Cons "busy" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil)))))))))))
+              (Pair (internal.expect-text 200 "/a" false) (Cons "idle" (Cons "idle read" (Cons "read" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil))))))))))
     (Cons (eq (internal.run-io (server-opts 999 999 120 999 1) 60 big false false false reads internal.slow) (Pair (internal.expect-text 200 "late" false) (Nil)))
     (Cons (eq (internal.run-io (server-opts 999 999 100 999 1) 60 big false false false reads internal.slow) (Pair (internal.expect-error 408 "request timeout") (Nil)))
     (Nil))))))))
@@ -2463,7 +2519,10 @@
 ; response to method: (Some (Pair status body)) when out is one whole response and nothing after
 ; it, else None.
 (def internal.client-reads (fn (method out)
-  (let ((done (fn (s) (match s ((HttpDone (HttpResponse c _ _ b) rest) (if (eq (bytes-length rest) 0) (Some (Pair c b)) (None))) (_ (None))))))
+  (option-map (fn (r) (match r ((HttpResponse c _ _ b) (Pair c b)))) (internal.client-reads-full method out))))
+; Test-only: internal.client-reads, keeping the whole HttpResponse.
+(def internal.client-reads-full (fn (method out)
+  (let ((done (fn (s) (match s ((HttpDone r rest) (if (eq (bytes-length rest) 0) (Some r) (None))) (_ (None))))))
     (match (parse-response out (response-parser method 1000000))
       ((HttpNeedMore q) (done (parse-response #x"" q)))
       (s (done s))))))
@@ -2479,12 +2538,12 @@
 ; A Chunks body goes out chunked (plan A12), and N4's client reads it back as the pieces joined:
 ; the empty ones are skipped, not sent as a last chunk.
 (law internal.chunked-responses-parse-back (fn (pieces) (let ((bs (map string->bytes pieces)))
-  (eq (internal.client-reads "GET" (internal.run-mem (internal.one-request "/") (fn (req) (stream 200 "text/plain" (internal.pieces bs)))))
+  (eq (internal.client-reads "GET" (http-test-raw (internal.one-request "/") (fn (req) (stream 200 "text/plain" (internal.pieces bs)))))
       (Some (Pair 200 (fold bytes-append #x"" bs)))))))
 
 ; A fault in the producer mid-stream ends the body without its last chunk (spec §4): N4's client
 ; reads "1\r\na\r\n", then EOF, which is no whole response.
-(law internal.a-fault-mid-stream-has-no-terminator (fn () (let ((out (internal.run-mem (internal.one-request "/")
+(law internal.a-fault-mid-stream-has-no-terminator (fn () (let ((out (http-test-raw (internal.one-request "/")
        (fn (req) (stream 200 "text/plain" (let ((n (ref 0))) (fn () (if (eq (ref-get n) 0) (let ((u (ref-set! 1 n))) (Some #x"61")) (panic "mid")))))))))
   (eq (internal.client-reads "GET" out) (None)))))
 
@@ -2551,21 +2610,71 @@
   (all (fn (x) x)
     (Cons (eq (run (Cons "GET / HTTP/1.1\r\n\r\n" (Nil))) (Cons "idle" (Cons "idle read" (Cons "linger" (Nil)))))
     (Cons (eq (run (Cons "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 99999999\r\n\r\nabc" (Nil))) (Cons "idle" (Cons "idle read" (Cons "linger" (Nil)))))
-    (Cons (eq (run (Cons "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n" (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "busy" (Cons "linger" (Nil))))))))
-    (Cons (eq (run (Cons (internal.get-text "/f") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "busy" (Cons "abort GET /f: eval.panic: mid" (Cons "linger" (Nil)))))))))
-    (Cons (eq (run (Cons (internal.get-text "/a") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil)))))))))
+    (Cons (eq (run (Cons "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n" (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "linger" (Nil)))))))
+    (Cons (eq (run (Cons (internal.get-text "/f") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "abort GET /f: eval.panic: mid" (Cons "linger" (Nil))))))))
+    (Cons (eq (run (Cons (internal.get-text "/a") (Nil))) (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil))))))))
     (Cons (eq (run (Nil)) (Cons "idle" (Cons "idle read" (Nil))))
     (Nil)))))))))))
 
-; A body read in many pieces marks the connection busy once, when its head is in (and again as
-; the handler is called and once it has answered), not at every read; a head in two pieces is
+; A body read in many pieces marks the connection busy once, when its head is in (and again once
+; the handler has answered), not at every read; a head in two pieces is
 ; not in flight before its end.
 (law internal.a-body-marks-busy-once (fn () (let ((run (fn (ss) (internal.run-io server-defaults 0 4611686018427387903 true false false (internal.gots ss) internal.body-length))))
   (all (fn (x) x)
     (Cons (eq (run (Cons "POST /e HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\n" (Cons "a" (Cons "b" (Cons "c" (Nil))))))
               (Pair (internal.expect-text 200 "3" false)
-                    (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "read" (Cons "read" (Cons "read" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil)))))))))))))
+                    (Cons "idle" (Cons "idle read" (Cons "busy" (Cons "read" (Cons "read" (Cons "read" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil))))))))))))
     (Cons (eq (run (Cons "POST /e HTTP/1.1\r\nHo" (Cons "st: h\r\nContent-Length: 2\r\n\r\n" (Cons "a" (Cons "b" (Nil))))))
               (Pair (internal.expect-text 200 "2" false)
-                    (Cons "idle" (Cons "idle read" (Cons "read" (Cons "busy" (Cons "read" (Cons "read" (Cons "busy" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil)))))))))))))
+                    (Cons "idle" (Cons "idle read" (Cons "read" (Cons "busy" (Cons "read" (Cons "read" (Cons "busy" (Cons "idle" (Cons "idle read" (Nil))))))))))))
     (Nil)))))))
+
+; ---------------------------------------------------------------- http-test laws
+
+; Test-only: the status internal.sample-server-response gives for n: 200 .. 599 but not 204 or
+; 304 (which have no body), as N4's internal.sample-response.
+(def internal.sample-status (fn (n) (let ((c (+ 200 (internal.below n 400)))) (if (eq c 204) 200 (if (eq c 304) 200 c)))))
+; Test-only: a response from generated values: status internal.sample-status, at most 4 headers
+; named X- and a token with clean values between < and >, and body as a Full body or, when
+; chunked, a Chunks body of its pieces cut by cuts (internal.cut-into).
+(def internal.sample-server-response (fn (cuts body hs n chunked)
+  (SrvResponse (internal.sample-status n)
+    (map (fn (p) (match p ((Pair k v) (Pair (string-append "X-" (internal.as-token k)) (string-append "<" (string-append (internal.as-value v) ">")))))) (take 4 hs))
+    (if chunked (BodyChunks (internal.pieces (internal.cut-into body cuts))) (BodyFull body)))))
+; Test-only: whether the headers a client read, hs2, are hs once the framing and Connection
+; headers the server adds are taken out.
+(def internal.headers-kept (fn (hs hs2) (eq (internal.without internal.framing-names hs2) hs)))
+
+; What http-test writes is one whole response N4's client reads back to the handler's status,
+; headers (with the server's framing) and body, Full or chunked; for HEAD, without the body.
+(law internal.http-test-is-well-formed (fn (n hs body cuts chunked head)
+  (let ((method (if head "HEAD" "GET")) (body2 (if head #x"" body))
+        (want (resp-headers (internal.sample-server-response cuts body hs n chunked))))
+    (match (internal.client-reads-full method (http-test (make-request method "/" (Nil) #x"")
+                                                         (fn (req) (internal.sample-server-response cuts body hs n chunked))))
+      ((Some (HttpResponse s _ hs2 b)) (if (eq s (internal.sample-status n)) (if (eq b body2) (internal.headers-kept want hs2) false) false))
+      ((None) false)))))
+
+; Any status and any header text give a response a client can read (plan A12: what the server
+; cannot write as it is becomes a 500).
+(law internal.any-response-is-well-formed (fn (n k v)
+  (match (internal.client-reads "GET" (http-test (make-request "GET" "/" (Nil) #x"") (fn (req) (SrvResponse n (Cons (Pair k v) (Nil)) (BodyFull #x"61")))))
+    ((Some _) true)
+    ((None) false))))
+
+; Pipelined requests are answered as each would be alone.
+(law internal.pipelined-is-sequential (fn (w v) (let ((a (internal.word w)) (b (internal.word v)))
+  (eq (http-test-raw (internal.two-requests a b) internal.echo)
+      (bytes-append (http-test (make-request "GET" (string-append "/" a) (Cons (Pair "Host" "h") (Nil)) #x"") internal.echo)
+                    (http-test (make-request "GET" (string-append "/" b) (Cons (Pair "Host" "h") (Nil)) #x"") internal.echo))))))
+
+; http-test runs a router's handler as the server would.
+(law internal.http-test-runs-the-router (fn (w) (let ((s (internal.word w)))
+  (eq (internal.client-reads "GET" (http-test (make-request "GET" (string-append "/u/" s) (Nil) #x"")
+         (router-handler (routes (Cons (route-get "/u/:id" (fn (req) (ok (unwrap-or "" (req-param "id" req))))) (Nil))))))
+      (Some (Pair 200 (string->bytes s)))))))
+
+; internal.wrap-is-associative, with http-test's bytes compared.
+(law internal.wrap-is-associative-under-http-test (fn (a b c w) (let ((req (make-request "GET" (string-append "/" (internal.word w)) (Nil) #x"")))
+  (eq (http-test req ((wrap (wrap (internal.add a) (internal.add b)) (internal.add c)) internal.echo))
+      (http-test req ((wrap (internal.add a) (wrap (internal.add b) (internal.add c))) internal.echo))))))

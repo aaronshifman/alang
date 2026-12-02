@@ -1,0 +1,2 @@
+(namespace http.internal)
+(def ref-io : (forall (e) (-> (Ref Bytes) (! [] (Io [st | e])))) (fn (out) (Io (the (-> Bool (! [div exn st | e] Read)) (fn (idle) (Eof))) (the (-> Bytes (! [div exn st | e] Bool)) (fn (b) (let ((u (ref-set! (bytes-append (ref-get out) b) out))) true))) (the (-> Bool (! [div exn st | e] Bool)) (fn (idle) false)) (the (-> String (! [div exn st | e] Unit)) (fn (line) unit)) (the (-> Unit (! [div exn st | e] Unit)) (fn () unit)))))

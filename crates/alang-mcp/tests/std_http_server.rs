@@ -1075,7 +1075,7 @@ fn server_stop_closes_idle_keep_alive_connections_at_once() {
                (let ((r (match (get (string-append base \"/say/a\") cl) ((Ok (HttpResponse st _ _ b)) (Pair st b)) ((Err e) (panic (show e))))))
                  (match (tcp-connect \"127.0.0.1\" port)
                    ((Err e) (panic \"connect\"))
-                   ((Ok raw) (let ((u (sleep 50)))
+                   ((Ok raw) (let ((u (sleep 50))) ; lets the server park raw as idle; if the stop comes first, raw reads EOF all the same
                      (let ((t0 (now-ms unit)))
                        (let ((ok (server-stop 5000 srv)))
                          (let ((took (- (now-ms unit) t0)))
@@ -1135,7 +1135,7 @@ fn server_stop_before_run_and_twice_is_harmless() {
                      (let ((quick (< (- (now-ms unit) t0) 1000)))
                        (let ((b (mk unit)))
                          (scope (fn (s) (let ((t (spawn (fn () (server-run b)) s)))
-                           (let ((u (sleep 50)))
+                           (let ((u (sleep 50))) ; lets server-run start; a stop before it gives true all the same
                              (let ((t1 (now-ms unit)))
                                (let ((s3 (server-stop 1000 b)))
                                  (let ((s4 (server-stop 1000 b)))

@@ -167,6 +167,14 @@ const DIVERGENT: &[(&str, &str)] = &[
          tasks to end",
     ),
     (
+        "http.http-test",
+        "drains the app's producers, which may not end",
+    ),
+    (
+        "http.http-test-raw",
+        "drains the app's producers, which may not end",
+    ),
+    (
         "http.post",
         "request's read loop: it ends when the response is complete or the peer closes, \
          which rests on the peer",
@@ -532,6 +540,13 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: after EOF (the Eof arm feeds the empty chunk) parse-request never gives \
          ReqNeedMore (EOF ends the request: ReqEof, ReqBad or ReqDone), so request-loop never \
          reads the busy flag again",
+    ),
+    (
+        "http.http-test",
+        "lib.std.http.http-test/body/fn-body/let-body/bind[0]/arg[3]/expr/fn-body/arg[0]/arg[0]",
+        "- r\n+ req",
+        "equivalent: the widened app is called only by internal.answer, which calls it (through \
+         recover-with) with req itself, so r is req",
     ),
     (
         "int.abs",
@@ -1213,6 +1228,18 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.serve-conn",
     ),
     (
+        "http.internal.http-test-is-well-formed",
+        "http.internal.plan",
+    ),
+    (
+        "http.internal.http-test-is-well-formed",
+        "http.internal.answer",
+    ),
+    (
+        "http.internal.any-response-is-well-formed",
+        "http.internal.plan",
+    ),
+    (
         "http.internal.keep-alive-answers-each-request",
         "http.internal.send-body",
     ),
@@ -1532,6 +1559,13 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "http.status",
         "(SrvResponse code (Nil) (BodyFull #x\"\")): a nullary constructor and an empty \
          Bytes literal have no mutants, and no variable swap type-checks",
+    ),
+    (
+        "http.http-test-raw",
+        "(internal.serve-conn server-defaults (internal.ref-io out) app' input) over a Ref: an \
+         empty Bytes literal has no mutants and no variable swap type-checks (the app's r is \
+         its only ServerRequest); the core is internal.serve-conn, mutated under the laws \
+         (LAW_TARGETS)",
     ),
     (
         "net.reader",
@@ -2988,6 +3022,8 @@ const ORDER: &[(&str, &str, &str)] = &[
     ),
     ("http.http-serve", "subject-last", "opts app l"),
     ("http.server-stop", "subject-last", "grace srv"),
+    ("http.http-test", "subject-last", "req app"),
+    ("http.http-test-raw", "subject-last", "input app"),
     ("http.response-parser", "no subject", "method mx"),
     ("http.url-resolve", "already compliant", "base ref"),
     ("int.min", "exempt", "a b"),
@@ -3335,7 +3371,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // stream-shutdown, drain, linger-ms, linger-bytes, backoff, client-reads, one-request and
         // streamer; 5 spec properties: hex-size's 3 and backoff's 2; and 6 laws); then 6 for
         // server-stop (server-stop, abort-line, its 2 spec properties, and the laws
-        // send-pieces-says-whole and a-stop-during-the-handler-closes-after-it).
+        // send-pieces-says-whole and a-stop-during-the-handler-closes-after-it); then 16 for
+        // http-test (8 terms: http-test, http-test-raw, with-st, ref-io, client-reads-full,
+        // sample-status, sample-server-response and headers-kept, less the retired run-mem; 4 spec
+        // properties; and 5 laws).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3344,7 +3383,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1946, 0, 1, 0),
+            (1, 1962, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

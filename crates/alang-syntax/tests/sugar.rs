@@ -2,6 +2,7 @@
 #![allow(clippy::result_large_err)]
 
 use alang_syntax::*;
+use proptest::prelude::*;
 
 fn ex(src: &str) -> Result<Expr, Diagnostic> {
     expr_from(&read_all(src).unwrap()[0], &AstPath::root("e"))
@@ -383,6 +384,174 @@ fn thread_last_nested_deep_in_an_argument_errors_without_overflowing() {
     }
     let d = expr_from(&e, &AstPath::root("e")).unwrap_err();
     assert_eq!(d.code, "parse.too_deep");
+}
+
+/// The expansion `(->> x s1 ... sn)` stands for, built here independently of the converter: a
+/// list step `(h a ...)` becomes `(h a ... acc)`, any other step `f` becomes `(f acc)`. Every
+/// nested `->>` is expanded too, so the result has none.
+fn expand_threads(s: &Sexpr) -> Sexpr {
+    match s {
+        Sexpr::List(items) if matches!(items.first(), Some(Sexpr::Symbol(h)) if h == "->>") => {
+            let mut acc = expand_threads(&items[1]);
+            for step in &items[2..] {
+                acc = match expand_threads(step) {
+                    Sexpr::List(mut call) => {
+                        call.push(acc);
+                        Sexpr::List(call)
+                    }
+                    f => Sexpr::List(vec![f, acc]),
+                };
+            }
+            acc
+        }
+        Sexpr::List(items) => Sexpr::List(items.iter().map(expand_threads).collect()),
+        Sexpr::Bracket(items) => Sexpr::Bracket(items.iter().map(expand_threads).collect()),
+        other => other.clone(),
+    }
+}
+
+mod thread_gen {
+    use alang_syntax::Sexpr;
+    use proptest::prelude::*;
+
+    fn sym(s: &str) -> Sexpr {
+        Sexpr::Symbol(s.into())
+    }
+
+    /// Values, and values that fail to convert: a bare constructor, an out-of-range integer, a
+    /// bracket.
+    fn leaf() -> impl Strategy<Value = Sexpr> {
+        prop_oneof![
+            8 => Just(sym("f")),
+            4 => Just(sym("x")),
+            2 => Just(Sexpr::Int(1)),
+            1 => Just(Sexpr::Str("s".into())),
+            1 => Just(sym("Some")),
+            1 => Just(Sexpr::Int(i64::MAX)),
+            1 => Just(Sexpr::Bracket(vec![])),
+        ]
+    }
+
+    /// Steps `step_problem` accepts: bare functions and constructors, literals and brackets as
+    /// functions, `(f)`, `(C)`, calls and constructor applications with arguments, and calls
+    /// whose head is any expression (a nested `->>` included).
+    fn step(inner: BoxedStrategy<Sexpr>) -> impl Strategy<Value = Sexpr> {
+        let call = |h: &'static str, inner: BoxedStrategy<Sexpr>| {
+            prop::collection::vec(inner, 0..4).prop_map(move |mut a| {
+                a.insert(0, sym(h));
+                Sexpr::List(a)
+            })
+        };
+        prop_oneof![
+            3 => Just(sym("f")),
+            1 => Just(sym("C")),
+            1 => Just(Sexpr::Int(3)),
+            1 => Just(Sexpr::Bracket(vec![])),
+            2 => Just(Sexpr::List(vec![sym("f")])),
+            1 => Just(Sexpr::List(vec![sym("C")])),
+            3 => call("g", inner.clone()),
+            2 => call("C", inner.clone()),
+            2 => (inner.clone(), prop::collection::vec(inner, 0..3)).prop_map(|(h, mut a)| {
+                a.insert(0, h);
+                Sexpr::List(a)
+            }),
+        ]
+    }
+
+    /// Expressions rich in `->>`: as an input, an argument, a step's head and a whole step's
+    /// argument.
+    pub fn expr() -> impl Strategy<Value = Sexpr> {
+        leaf().prop_recursive(10, 200, 5, |inner| {
+            let b = inner.clone().boxed();
+            prop_oneof![
+                5 => (inner.clone(), prop::collection::vec(step(b), 0..5)).prop_map(|(x, st)| {
+                    let mut v = vec![sym("->>"), x];
+                    v.extend(st);
+                    Sexpr::List(v)
+                }),
+                2 => prop::collection::vec(inner.clone(), 0..4).prop_map(|mut a| {
+                    a.insert(0, sym("f"));
+                    Sexpr::List(a)
+                }),
+                1 => prop::collection::vec(inner, 0..3).prop_map(|mut a| {
+                    a.insert(0, sym("C"));
+                    Sexpr::List(a)
+                }),
+            ]
+        })
+    }
+}
+
+/// `e` desugared `k` levels down, with a short path: the body of a `fn` with `k` parameters.
+fn under_params(e: &Sexpr, k: usize) -> Sexpr {
+    if k == 0 {
+        return e.clone();
+    }
+    let params = vec![Sexpr::Symbol("_".into()); k];
+    Sexpr::List(vec![
+        Sexpr::Symbol("fn".into()),
+        Sexpr::List(params),
+        e.clone(),
+    ])
+}
+
+#[test]
+fn thread_last_converts_exactly_as_its_expansion() {
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+    type Outcome = Result<Expr, (String, Option<String>, String)>;
+    let conv = |e: &Sexpr| -> Outcome {
+        expr_from(e, &AstPath::root("e")).map_err(|d| (d.code, d.path, d.message))
+    };
+    let config = Config {
+        cases: 300,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
+    let mut runner = TestRunner::new_with_rng(config, rng);
+    let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    runner
+        .run(&thread_gen::expr(), |e| {
+            let x = expand_threads(&e);
+            // Both at `k` levels down.
+            let same = |k: usize| -> Result<bool, TestCaseError> {
+                let got = conv(&under_params(&e, k));
+                seen.borrow_mut().insert(match &got {
+                    Ok(_) => "ok".to_string(),
+                    Err((code, _, _)) => code.clone(),
+                });
+                let ok = got.is_ok();
+                prop_assert_eq!(got, conv(&under_params(&x, k)), "{} levels down: {}", k, e);
+                Ok(ok)
+            };
+            if same(0)? {
+                // Where the expansion first hits the depth limit (it does by MAX_DEPTH + 1
+                // levels down), both must agree on each side of it: off-by-one depths show.
+                let (mut lo, mut hi) = (0, MAX_DEPTH + 1);
+                while hi - lo > 1 {
+                    let mid = (lo + hi) / 2;
+                    if conv(&under_params(&x, mid)).is_ok() {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                same(lo)?;
+                same(hi)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // The generator reaches success, the depth limit and the leaves' own errors.
+    let seen = seen.into_inner();
+    for want in [
+        "ok",
+        "parse.too_deep",
+        "parse.bare_constructor",
+        "parse.int_out_of_range",
+    ] {
+        assert!(seen.contains(want), "no case gave {want}: {seen:?}");
+    }
 }
 
 fn read1(src: &str) -> Result<Sexpr, Diagnostic> {

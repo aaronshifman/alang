@@ -467,6 +467,7 @@ fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
     Ok(Expr::Handle(Box::new(Handle { body, clauses, ret })))
 }
 
+// `thread_open` reproduces these paths and depths for `->>`; keep them in step (sugar.rs proptest).
 fn ctor_from(name: &str, args: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     let mut out = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
@@ -477,6 +478,7 @@ fn ctor_from(name: &str, args: &[Sexpr], path: &AstPath, d: usize) -> Result<Exp
 
 /// `(f a1 ... aN)` desugars to N nested applications: `aN` is one level down, `a1` and `f` are
 /// N levels down.
+// `thread_open` reproduces these paths and depths for `->>`; keep them in step (sugar.rs proptest).
 fn app_from(head: &Sexpr, args: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     let n = args.len().max(1);
     // An explicit loop (not `map().collect()`): iterator adapter frames are large in debug builds
@@ -1424,7 +1426,8 @@ fn thread_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
 
 /// One call of a `->>`'s expansion.
 struct ThreadCall<'a> {
-    /// The step's head: a constructor's name, or the function and where it converts.
+    /// The step's head: a constructor's name, or the function with the call's path and the
+    /// head's depth.
     head: ThreadHead<'a>,
     /// The arguments before the hole the previous call (or `x`) fills, converted.
     args: Vec<Expr>,
@@ -1492,13 +1495,14 @@ fn thread_open<'a>(
             let ad = if ctor.is_some() { d + 1 } else { d + n - i };
             args.push(expr_at(a, &path.arg(i), ad)?);
         }
+        // The hole is the last argument: one level down either way.
+        let hole = path.arg(lead.len());
+        let call = std::mem::replace(&mut path, hole);
         let head = match ctor {
             Some(c) => ThreadHead::Ctor(c),
-            None => ThreadHead::Fn(head, path.head(), d + n),
+            None => ThreadHead::Fn(head, call, d + n),
         };
         calls.push(ThreadCall { head, args });
-        // The hole is the last argument: one level down either way.
-        path = path.arg(lead.len());
         d += 1;
     }
     Ok(ThreadOpen {
@@ -1518,7 +1522,7 @@ fn thread_close(calls: Vec<ThreadCall<'_>>, x: Expr) -> Result<Expr, Diagnostic>
         args.push(acc);
         acc = match head {
             ThreadHead::Ctor(c) => Expr::Ctor(c.to_string(), args),
-            ThreadHead::Fn(h, hpath, hd) => Expr::App(bx(expr_at(h, &hpath, hd)?), args),
+            ThreadHead::Fn(h, call, hd) => Expr::App(bx(expr_at(h, &call.head(), hd)?), args),
         };
     }
     Ok(acc)

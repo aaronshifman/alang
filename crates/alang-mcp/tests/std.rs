@@ -542,13 +542,6 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          reads the busy flag again",
     ),
     (
-        "http.http-test",
-        "lib.std.http.http-test/body/fn-body/let-body/bind[0]/arg[3]/expr/fn-body/arg[0]/arg[0]",
-        "- r\n+ req",
-        "equivalent: the widened app is called only by internal.answer, which calls it (through \
-         recover-with) with req itself, so r is req",
-    ),
-    (
         "int.abs",
         "lib.std.int.abs/body/fn-body/cond",
         "- (< x 0)\n+ (<= x 0)",
@@ -1562,10 +1555,9 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     ),
     (
         "http.http-test-raw",
-        "(internal.serve-conn server-defaults (internal.ref-io out) app' input) over a Ref: an \
-         empty Bytes literal has no mutants and no variable swap type-checks (the app's r is \
-         its only ServerRequest); the core is internal.serve-conn, mutated under the laws \
-         (LAW_TARGETS)",
+        "(internal.serve-conn server-defaults (internal.ref-io out) (internal.st-app app) input) \
+         over a Ref: an empty Bytes literal has no mutants and no variable swap type-checks; \
+         the core is internal.serve-conn, mutated under the laws (LAW_TARGETS)",
     ),
     (
         "net.reader",
@@ -3371,8 +3363,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // stream-shutdown, drain, linger-ms, linger-bytes, backoff, client-reads, one-request and
         // streamer; 5 spec properties: hex-size's 3 and backoff's 2; and 6 laws); then 6 for
         // server-stop (server-stop, abort-line, its 2 spec properties, and the laws
-        // send-pieces-says-whole and a-stop-during-the-handler-closes-after-it); then 16 for
-        // http-test (8 terms: http-test, http-test-raw, with-st, ref-io, client-reads-full,
+        // send-pieces-says-whole and a-stop-during-the-handler-closes-after-it); then 17 for
+        // http-test (9 terms: http-test, http-test-raw, with-st, st-app, ref-io, client-reads-full,
         // sample-status, sample-server-response and headers-kept, less the retired run-mem; 4 spec
         // properties; and 5 laws).
         assert_eq!(
@@ -3383,7 +3375,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1962, 0, 1, 0),
+            (1, 1963, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.8.0");

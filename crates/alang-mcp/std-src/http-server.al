@@ -1899,11 +1899,17 @@
 
 ; ---------------------------------------------------------------- testing without sockets
 
-; r with its row widened by st, as internal.with-io (http-test's Io writes to a Ref).
+; r with its row widened by st, as internal.with-io (http-test's Io writes to a Ref). with-st,
+; with-io and with-async are copies because a row label can't be abstracted over.
 (def internal.with-st : (forall (e) (-> (ServerResponse e) (! [] (ServerResponse [st | e])))) (fn (r)
   (match r ((SrvResponse c hs body) (SrvResponse c hs (match body
     ((BodyFull b) (BodyFull b))
     ((BodyChunks f) (BodyChunks (the (-> Unit (! [div exn st | e] (Option Bytes))) (fn () (f unit)))))))))))
+
+; app with its row widened by st (internal.with-st on each response): the app http-test and
+; http-test-raw run.
+(def internal.st-app : (forall (e) (-> (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [] (-> ServerRequest (! [div exn st | e] (ServerResponse [st | e])))))) (fn (app)
+  (fn (req) (internal.with-st (app req)))))
 
 ; The internal.Io http-test and http-test-raw run the core on (plan A16): no input (a read is
 ; Eof), each write appended to out (never failing), never stopping, a silent log, no linger.
@@ -1934,28 +1940,32 @@
 ; No socket: the connection is in memory (internal.ref-io).
 (def http-test : (forall (e) (-> ServerRequest (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [st div exn async | e] Bytes))) (fn (req app)
   (let ((out (ref #x"")))
-    (let ((u (internal.answer server-defaults (now-ms unit) (internal.ref-io out) (the (-> ServerRequest (! [div exn st | e] (ServerResponse [st | e]))) (fn (r) (internal.with-st (app r)))) req)))
+    (let ((u (internal.answer server-defaults (now-ms unit) (internal.ref-io out) (internal.st-app app) req)))
       (ref-get out)))))
 
 (spec http-test-raw : (forall (e) (-> Bytes (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [st div exn async | e] Bytes)))
-  (prop two (fn (w v) (let ((a (internal.word w)) (b (internal.word v)))
-    (eq (http-test-raw (internal.two-requests a b) internal.echo)
-        (bytes-append (internal.expect-text 200 (string-append "/" a) false) (internal.expect-text 200 (string-append "/" b) false))))))
+  ; Expect: 100-continue with the body already sent: no 100 Continue, the request is answered.
+  (prop continue-with-body (fn (w) (let ((b (internal.word w)))
+    (eq (http-test-raw (string->bytes (string-append "POST /a HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: "
+                         (string-append (from-int (string-length b)) (string-append "\r\n\r\n" b)))) internal.body-length)
+        (internal.expect-text 200 (from-int (string-length b)) false)))))
   (prop examples (fn () (all (fn (x) x)
+    (Cons (eq (http-test-raw (string->bytes "POST /a HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n") internal.body-length)
+              (bytes-append (string->bytes "HTTP/1.1 100 Continue\r\n\r\n") (internal.expect-error 400 "connection closed early")))
     (Cons (eq (http-test-raw #x"" internal.echo) #x"")
     (Cons (eq (http-test-raw (string->bytes "GET /a HTTP/1.1\r\nHo") internal.echo) (internal.expect-error 400 "connection closed early"))
     (Cons (eq (http-test-raw (string->bytes "G") internal.echo) (internal.expect-error 400 "connection closed early"))
     (Cons (eq (http-test-raw (string->bytes "GET /a HTTP/1.0\r\n\r\nGET /b HTTP/1.0\r\n\r\n") internal.echo) (internal.expect-text 200 "/a" true))
     (Cons (eq (http-test-raw (string->bytes "GET / HTTP/1.1\r\n\r\n") internal.echo) (internal.expect-error 400 "missing or repeated host"))
     (Cons (eq (http-test-raw (internal.one-request "/a") internal.boom) (internal.expect-text 500 "Internal Server Error" false))
-    (Nil)))))))))))
+    (Nil))))))))))))
 ; (http-test-raw input app): every byte the server writes serving app on one connection whose
 ; client sends input at once and then closes its side: the responses to the requests in input,
 ; pipelined, answered in order, until the connection would close (internal.serve-conn under
 ; server-defaults, with a silent log). No socket: the connection is in memory (internal.ref-io).
 (def http-test-raw : (forall (e) (-> Bytes (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [st div exn async | e] Bytes))) (fn (input app)
   (let ((out (ref #x"")))
-    (let ((u (internal.serve-conn server-defaults (internal.ref-io out) (the (-> ServerRequest (! [div exn st | e] (ServerResponse [st | e]))) (fn (r) (internal.with-st (app r)))) input)))
+    (let ((u (internal.serve-conn server-defaults (internal.ref-io out) (internal.st-app app) input)))
       (ref-get out)))))
 
 ; ---------------------------------------------------------------- request parser properties

@@ -171,9 +171,7 @@ impl Reader<'_> {
     /// `parse.unbalanced`.
     fn read_seq(&mut self, start: usize, close: char) -> Result<Vec<Sexpr>, Diagnostic> {
         if self.depth >= MAX_DEPTH {
-            return Err(self
-                .err("parse.too_deep", "expression is nested too deeply", start)
-                .hint(format!("maximum nesting depth is {MAX_DEPTH}")));
+            return Err(self.too_deep(start));
         }
         let open = if close == ')' { '(' } else { '[' };
         self.depth += 1;

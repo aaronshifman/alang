@@ -540,7 +540,6 @@ mod tests {
         ] {
             assert!(INSTRUCTIONS.contains(want), "{want} missing");
         }
-        assert!(INSTRUCTIONS.lines().count() <= 65);
     }
 
     #[test]

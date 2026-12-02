@@ -1271,6 +1271,31 @@ fn opening_a_format_6_image_needs_migration() {
 }
 
 #[test]
+fn opening_an_image_from_before_y1_needs_migration() {
+    let format = alang_store::KEYWORDS_SINCE - 1;
+    let d = temp("pre-y1-open");
+    let old = old_image_with(&d, format, "", "");
+    let before = std::fs::read(&old).unwrap();
+    let e = Codebase::open(&old)
+        .err()
+        .expect("an image from before Y1 is refused");
+    assert_eq!(e.code, "store.needs_migration");
+    assert!(
+        e.message
+            .contains(&format!("format {format}, now {IMAGE_VERSION}")),
+        "{}",
+        e.message
+    );
+    assert_eq!(
+        std::fs::read(&old).unwrap(),
+        before,
+        "refusing writes nothing"
+    );
+    migrate_ok(&old, &d.join("new.alang"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn opening_an_image_from_before_s1_needs_a_rewrite() {
     use std::os::unix::fs::PermissionsExt;
     for f in 1..=4 {

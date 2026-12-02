@@ -40,25 +40,17 @@ use crate::resolve::visible;
 /// The keywords Y1 added.
 pub(crate) const LATE_KEYWORDS: &[&str] = &["do", "cond", "else", "->>"];
 
-/// The late keywords among `forms`' symbols, each once, in `LATE_KEYWORDS` order. A symbol is
-/// one when it is the keyword, or when it is under one of `mounts` and is the keyword relative to
-/// it (its library's bundle writes it so).
-fn late_words(forms: &[Sexpr], mounts: &[&str]) -> Vec<&'static str> {
+/// The late keywords among `syms` (a source's `symbols`), each once, in `LATE_KEYWORDS` order.
+/// A symbol is one when it is the keyword, or when it is under one of `mounts` and is the
+/// keyword relative to it (its library's bundle writes it so).
+fn late_words(syms: &[&str], mounts: &[&str]) -> Vec<&'static str> {
     let mut found = [false; LATE_KEYWORDS.len()];
-    let mut work: Vec<&Sexpr> = forms.iter().collect();
-    while let Some(s) = work.pop() {
-        match s {
-            Sexpr::Symbol(n) => {
-                let spellings =
-                    std::iter::once(n.as_str()).chain(mounts.iter().filter_map(|m| relative(m, n)));
-                for w in spellings {
-                    if let Some(i) = LATE_KEYWORDS.iter().position(|k| *k == w) {
-                        found[i] = true;
-                    }
-                }
+    for n in syms {
+        let spellings = std::iter::once(*n).chain(mounts.iter().filter_map(|m| relative(m, n)));
+        for w in spellings {
+            if let Some(i) = LATE_KEYWORDS.iter().position(|k| *k == w) {
+                found[i] = true;
             }
-            Sexpr::List(xs) | Sexpr::Bracket(xs) => work.extend(xs),
-            _ => {}
         }
     }
     LATE_KEYWORDS
@@ -150,7 +142,7 @@ fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
             .filter(|m| under(m, name))
             .collect();
         let syms = symbols(&forms);
-        let mut uses: Vec<String> = late_words(&forms, &within)
+        let mut uses: Vec<String> = late_words(&syms, &within)
             .iter()
             .map(|w| format!("`{w}`"))
             .collect();
@@ -267,7 +259,7 @@ mod tests {
     use super::*;
 
     fn words(src: &str) -> Vec<&'static str> {
-        late_words(&read_all(src).unwrap(), &[])
+        late_words(&symbols(&read_all(src).unwrap()), &[])
     }
 
     #[test]
@@ -304,7 +296,8 @@ mod tests {
     fn a_name_that_is_a_keyword_relative_to_its_library_is_a_use() {
         let forms =
             read_all("(def lib.geo.twice (fn (x) (lib.geo.do (lib.geo.sub.cond x))))").unwrap();
-        assert_eq!(late_words(&forms, &["lib.geo"]), ["do"]);
-        assert!(late_words(&forms, &[]).is_empty());
+        let syms = symbols(&forms);
+        assert_eq!(late_words(&syms, &["lib.geo"]), ["do"]);
+        assert!(late_words(&syms, &[]).is_empty());
     }
 }

@@ -1155,11 +1155,24 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
         let one = |d| vec![d];
         let lines: Vec<String> = match (sub.as_str(), bundle) {
             ("install", Some((b, source))) => {
-                let rows = st.cb.install(&b, mount_as.as_deref(), &source)?;
+                let i = st.cb.install_report(&b, mount_as.as_deref(), &source)?;
                 st.changed();
-                rows.iter()
+                let mut lines: Vec<String> = i
+                    .rows
+                    .iter()
                     .map(|l| format!("{} {} {}", l.mount, l.name, l.version))
-                    .collect()
+                    .collect();
+                lines.extend(
+                    i.cleared
+                        .iter()
+                        .map(|(k, n)| format!("cleared {} {n}", k.as_str())),
+                );
+                lines.extend(
+                    i.todo
+                        .iter()
+                        .map(|t| format!("{} {}: {}", t.kind.as_str(), t.name, t.reason)),
+                );
+                lines
             }
             ("upgrade", Some((b, source))) => {
                 let u = st.cb.upgrade(&args[0], &b, &source, dry_run)?;

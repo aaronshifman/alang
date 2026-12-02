@@ -461,9 +461,13 @@ fn todo_json(t: &TodoItem) -> Value {
     json!({ "kind": t.kind.as_str(), "name": t.name, "reason": t.reason })
 }
 
+/// A kind and a name, as `{kind, name}`.
+fn named_json((k, n): &(Kind, String)) -> Value {
+    json!({ "kind": k.as_str(), "name": n })
+}
+
 /// An upgrade's report (namespaces spec §5.5), for the `lib_upgrade` tool and `alang lib upgrade`.
 pub fn upgrade_json(u: &alang_store::Upgrade) -> Value {
-    let named = |(k, n): &(Kind, String)| json!({ "kind": k.as_str(), "name": n });
     json!({
         "changed": u.changed.iter().map(|c| json!({
             "kind": c.kind.as_str(),
@@ -471,11 +475,11 @@ pub fn upgrade_json(u: &alang_store::Upgrade) -> Value {
             "old_type": c.old_type,
             "new_type": c.new_type,
         })).collect::<Vec<_>>(),
-        "added": u.added.iter().map(named).collect::<Vec<_>>(),
-        "removed": u.removed.iter().map(named).collect::<Vec<_>>(),
+        "added": u.added.iter().map(named_json).collect::<Vec<_>>(),
+        "removed": u.removed.iter().map(named_json).collect::<Vec<_>>(),
         "moved": u.moved.iter().map(moved_json).collect::<Vec<_>>(),
         "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
-        "cleared": u.cleared.iter().map(named).collect::<Vec<_>>(),
+        "cleared": u.cleared.iter().map(named_json).collect::<Vec<_>>(),
     })
 }
 
@@ -1710,9 +1714,13 @@ fn lib_json(l: &Lib) -> Value {
 
 pub fn lib_install(st: &mut State, p: LibInstallParams) -> Reply {
     let (b, source) = crate::stdlib::bundle_arg(&p.bundle, &st.dir)?;
-    let rows = st.cb.install(&b, p.mount.as_deref(), &source)?;
+    let i = st.cb.install_report(&b, p.mount.as_deref(), &source)?;
     st.changed();
-    Ok(json!({ "installed": rows.iter().map(lib_json).collect::<Vec<_>>() }))
+    Ok(json!({
+        "installed": i.rows.iter().map(lib_json).collect::<Vec<_>>(),
+        "cleared": i.cleared.iter().map(named_json).collect::<Vec<_>>(),
+        "todo": i.todo.iter().map(todo_json).collect::<Vec<_>>(),
+    }))
 }
 
 pub fn lib_upgrade(st: &mut State, p: LibUpgradeParams) -> Reply {

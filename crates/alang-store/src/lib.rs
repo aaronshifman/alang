@@ -52,7 +52,7 @@ pub use encode::{
 pub use group::{HashedGroup, hash_data_group, hash_term_group};
 pub use hash::Hash;
 pub use hir::*;
-pub use libs::{Bundle, Changed, DepEntry, Lib, Listing, Manifest, Removed, Upgrade};
+pub use libs::{Bundle, Changed, DepEntry, Installed, Lib, Listing, Manifest, Removed, Upgrade};
 pub use locks::{Lock, LockState, LockView};
 pub use modular::ModularRecord;
 pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};

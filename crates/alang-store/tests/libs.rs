@@ -1166,6 +1166,27 @@ fn reverting_a_removal_clears_its_lib_removed_todo() {
 }
 
 #[test]
+fn installing_again_after_a_forced_remove_clears_its_removal_entries() {
+    let mut c = user();
+    let r = c.remove_lib("lib.mylib", true).unwrap();
+    assert!(r.todo.iter().any(|t| t.name == "quad"));
+    let i = c
+        .install_report(&lib_v("(* 2 n)", "", "1"), None, "t")
+        .unwrap();
+    assert_eq!(
+        i.cleared,
+        vec![
+            (Kind::Term, "boxed".to_string()),
+            (Kind::Term, "quad".to_string())
+        ]
+    );
+    assert!(i.todo.is_empty(), "{i:?}");
+    assert!(c.todo().unwrap().is_empty());
+    // `quad` points at the reinstalled member again.
+    assert!(c.view("quad").is_ok());
+}
+
+#[test]
 fn a_dry_run_of_a_reverted_removal_changes_nothing() {
     let mut c = user();
     c.upgrade("lib.mylib", &lib_without_unbox(), "t", false)

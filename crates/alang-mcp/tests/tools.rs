@@ -1276,6 +1276,8 @@ fn library_tools() {
     assert_eq!(r["installed"][0]["mount"], "lib.geo", "{r}");
     assert_eq!(r["installed"][0]["name"], "geo");
     assert_eq!(r["installed"][0]["version"], "1");
+    assert_eq!(r["cleared"], json!([]), "{r}");
+    assert_eq!(r["todo"], json!([]), "{r}");
     let source = r["installed"][0]["source"].as_str().unwrap();
     assert!(std::path::Path::new(source).is_absolute(), "{source}");
     assert!(source.ends_with("geo1"), "{source}");
@@ -1356,6 +1358,16 @@ fn library_tools() {
     let reason = r["todo"][0]["reason"].as_str().unwrap();
     assert!(reason.starts_with("lib.removed: "), "{reason}");
     assert_eq!(mounts(&f.ok("libs", json!({}))), vec!["lib.std"]);
+    // Installing it again brings `area` back, and `big` checks again (F2).
+    let r = f.ok("lib_install", json!({"bundle": "geo2"}));
+    assert_eq!(
+        r["cleared"],
+        json!([{"kind": "term", "name": "big"}]),
+        "{r}"
+    );
+    assert_eq!(r["todo"], json!([]), "{r}");
+    assert_eq!(f.ok("todo", json!({}))["items"], json!([]));
+    assert_eq!(f.ok("eval", json!({"expr": "big"}))["value"], "18.0");
     // A missing bundle is `lib.bad_bundle`.
     assert_eq!(
         f.err("lib_install", json!({"bundle": "nowhere"})),

@@ -1474,6 +1474,19 @@ fn isolated_forms_reserving(
     if errs.is_empty() { Ok(out) } else { Err(errs) }
 }
 
+/// What `install_report` did: the rows added (outermost first), and for the users a forced
+/// `lib remove` of the mount put in todo, which ones check again and which still need work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub rows: Vec<Lib>,
+    /// Dependents outside every mount whose `lib.removed` todo entry for this mount is gone
+    /// after the install (typically because it brought the name back and they check again),
+    /// sorted.
+    pub cleared: Vec<(Kind, String)>,
+    /// Revived dependents that still need work: `lib.installed: …`.
+    pub todo: Vec<TodoItem>,
+}
+
 impl Codebase {
     /// Installs `b` at `mount` (default `lib.<name>`), its dependencies first at
     /// `mount.lib.<key>`, all or nothing (namespaces spec §5.3). Returns the rows it added,
@@ -1484,11 +1497,61 @@ impl Codebase {
         mount: Option<&str>,
         source: &str,
     ) -> Result<Vec<Lib>, Vec<Diagnostic>> {
+        self.install_report(b, mount, source).map(|i| i.rows)
+    }
+
+    /// `install`, and then, as `upgrade` does, re-checks the users that a forced `lib remove`
+    /// of this mount put in todo (`lib.removed: …`) against the names the install brings back
+    /// (F2). Those that check again leave todo (`cleared`); the rest stay, with reason
+    /// `lib.installed: …`.
+    pub fn install_report(
+        &mut self,
+        b: &Bundle,
+        mount: Option<&str>,
+        source: &str,
+    ) -> Result<Installed, Vec<Diagnostic>> {
         let mount = match mount {
             Some(m) => m.to_string(),
             None => format!("lib.{}", b.manifest.name),
         };
-        self.atomically(|cb| cb.watching_libs(|cb| cb.install_at(b, &mount, source, false)))
+        self.atomically(|cb| {
+            cb.watching_libs(|cb| {
+                let one = |d| vec![d];
+                let before = removal_entries(&cb.conn, &mount).map_err(one)?;
+                let rows = cb.install_at(b, &mount, source, false)?;
+                if before.is_empty() {
+                    return Ok(Installed {
+                        rows,
+                        cleared: Vec::new(),
+                        todo: Vec::new(),
+                    });
+                }
+                let new = snapshot(cb, &mount).map_err(one)?;
+                let added: Vec<(Kind, String)> = new.keys().cloned().collect();
+                let mounts: Vec<String> = all_libs(&cb.conn)
+                    .map_err(one)?
+                    .into_iter()
+                    .map(|l| l.mount)
+                    .collect();
+                let (revive, renames) = cb.revived(&mount, &added, &new, &mounts).map_err(one)?;
+                let (mut moved, mut todo) = (Vec::new(), Vec::new());
+                let cap = move_cap(&cb.conn).map_err(one)?;
+                propagate_reviving(
+                    &cb.conn, &mut moved, &mut todo, cap, &mounts, revive, &renames,
+                )
+                .map_err(one)?;
+                for t in &mut todo {
+                    t.reason = format!("lib.installed: {}", t.reason);
+                    crate::db::set_todo(&cb.conn, t.kind, &t.name, &t.reason).map_err(one)?;
+                }
+                let cleared = cleared_since(&cb.conn, before).map_err(one)?;
+                Ok(Installed {
+                    rows,
+                    cleared,
+                    todo,
+                })
+            })
+        })
     }
 
     /// `install`, recomputing the bundle's state instead of verifying it: for `alang migrate`,
@@ -1747,6 +1810,35 @@ mod tests {
         assert_eq!(dep.sources[0].source, "(def inc (fn (n) (+ n one)))");
         // The dependency's names stay out of the library's own state and sources.
         assert!(b.sources.iter().all(|s| !s.name.starts_with("lib.")));
+    }
+
+    /// A todo entry with the pre-F2 reason spelling (no kind) is still revived, and cleared,
+    /// by reinstalling the library (F2).
+    #[test]
+    fn a_reinstall_clears_a_legacy_removal_reason() {
+        let b = with_dep().pack("mylib", None, Some("1.0.0")).unwrap();
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.install(&b, None, "t").unwrap();
+        c.define("(def user (fn (b) (lib.mylib.unbox b)))").unwrap();
+        let r = c.remove_lib("lib.mylib", true).unwrap();
+        assert!(r.todo.iter().any(|t| t.name == "user"), "{r:?}");
+        let legacy = legacy_removed_reason("lib.mylib.unbox", "lib.mylib");
+        let n = c
+            .conn
+            .execute(
+                "UPDATE todo SET reason = ?1 WHERE name = 'user'",
+                params![legacy],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(
+            removal_entries(&c.conn, "lib.mylib").unwrap(),
+            BTreeSet::from([(Kind::Term, "user".to_string())])
+        );
+        let i = c.install_report(&b, None, "t").unwrap();
+        assert_eq!(i.cleared, vec![(Kind::Term, "user".to_string())]);
+        assert!(i.todo.is_empty(), "{i:?}");
+        assert!(c.todo().unwrap().is_empty(), "{:?}", c.todo().unwrap());
     }
 
     fn mount(c: &Codebase, mount: &str, name: &str, version: &str) {

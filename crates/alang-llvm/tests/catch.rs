@@ -550,3 +550,35 @@ fn a_stack_overflow_under_catch_fault_ends_the_run_in_both_backends() {
 fn a_within_with_the_largest_deadline_completes() {
     check("within_huge");
 }
+
+/// A within that expires on a `recv` is handled on the timer thread, which pins the channel while
+/// it takes the receiver off it. The task can unwind and retire before the timer drops that pin,
+/// so the run must wait for the timer before the leak check, or the channel shows as leaked (or
+/// is freed during it). ALANG_TEST_EXPIRE_PAUSE_MS (test-only) holds the timer thread before that
+/// last drop, so a run that does not wait fails every time, not once in a while. Also run in a
+/// loop of withins in tasks, unpaused.
+#[test]
+fn a_within_expiring_on_recv_is_waited_for_before_the_leak_check() {
+    if !have_clang() {
+        return;
+    }
+    let src = program("", "(within 20 (fn () (recv (chan 1))))");
+    let c = codebase(&src);
+    assert_eq!(interp(&c), Ok("(None)\n".to_string()), "interpreter");
+    let b = build_main(&c);
+    for threads in ["1", "8"] {
+        let pause = [("ALANG_TEST_EXPIRE_PAUSE_MS", "300".to_string())];
+        let r = run_with_args(&b.path, threads, &[], &pause, &here(), LIMIT);
+        assert_eq!(
+            (r.stdout.as_str(), r.stderr.as_str(), r.code),
+            ("(None)\n", "", 0),
+            "ALANG_THREADS={threads}"
+        );
+    }
+    let looped = "(def one (fn (i) (match (within (% i 3) (fn () (recv (chan 1)))) \
+                    ((None) 1) ((Some v) 0))))\n\
+                  (def go (fn (i acc) (if (eq i 0) acc (go (- i 1) (+ acc (one i))))))\n\
+                  (def main (fn () (println (show (scope (fn (s) (let ((a (spawn (fn () (go 200 0)) s)) \
+                    (b (spawn (fn () (go 200 0)) s))) (+ (await a) (await b)))))))))";
+    same_output(looped, "400");
+}

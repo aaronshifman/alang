@@ -1226,8 +1226,11 @@ static _Atomic int injected_n;
 static _Atomic int nidle;
 static _Atomic int64_t pending;    /* armed timers and pool requests in flight (A11) */
 static _Atomic int64_t tasks_alive; /* tasks not yet retired, the root included */
+/* Expired withins the timer thread has popped but not yet finished with (timer_main): its
+ * interrupt_wake may still drop a channel reference after the task itself has retired. */
+static _Atomic int64_t expiring;
 static _Atomic uint64_t next_id = 1;  /* spawned tasks' ids; the root is 0 */
-/* The main thread waits on these for tasks_alive to reach 0. */
+/* The main thread waits on these for tasks_alive and expiring to reach 0. */
 static pthread_mutex_t done_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
 
@@ -1741,12 +1744,12 @@ static void set_receiving(Task *t, W c) {
     t->receiving = c;
     unlock(&t->rlock);
 }
-static void leave_channel(Task *t);
+static void leave_channel(Task *t, long pause_ms);
 /* `t` has an interrupt to act on at its next yield point (a cancellation, a faulted scope's or an
  * expired within): a registered receiver leaves its channel at once, since it will never take a
  * value (interpreter: leave_channel), and a parked `t` is woken. The caller keeps `t` alive. */
 static void interrupt_wake(Task *t) {
-    leave_channel(t);
+    leave_channel(t, 0);
     wake(t);
 }
 /* Asks `t` to unwind at its next yield point (spec 6.1), waking it if it waits (interpreter:
@@ -2216,10 +2219,14 @@ W rt_p_recv(int32_t fid, W c) {
 /* A cancelled receiver leaves its channel at once (interpreter: leave_channel), so a later send
  * doesn't count on it. `t` is kept alive by the caller (plan B6). While `t` is registered it is
  * inside rt_p_recv and holds a reference to the channel, so under `rlock` the channel can be
- * pinned; `receiving` is then re-checked under the channel's lock. The final rt_dec never frees
- * the channel: the reference it drops was taken while `t`, registered, still held its own, which
- * it keeps until it leaves rt_p_recv. */
-static void leave_channel(Task *t) {
+ * pinned; `receiving` is then re-checked under the channel's lock. The final rt_dec may free the
+ * channel: once `rlock` is released, `t` can leave rt_p_recv and drop its own reference first.
+ * So a caller that is not a task which retires after this returns (the timer thread) must be
+ * waited for before the leak check (timer_main: expiring).
+ *
+ * `pause_ms` is test-only: the timer thread passes ALANG_TEST_EXPIRE_PAUSE_MS (unsupported), a
+ * pause before that rt_dec, so tests/catch.rs can widen the window the task retires in. */
+static void leave_channel(Task *t, long pause_ms) {
     lock(&t->rlock);
     W c = t->receiving;
     if (c) rt_inc(c); /* 0 is not a word */
@@ -2237,6 +2244,10 @@ static void leave_channel(Task *t) {
         wake_all(&ch->recvs);
     }
     unlock(&ch->lock);
+    if (pause_ms > 0) {
+        struct timespec ts = { pause_ms / 1000, (pause_ms % 1000) * 1000000L };
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    }
     rt_dec(c);
 }
 
@@ -2801,11 +2812,13 @@ static void on_overflow(int sig) {
     _exit(101);
 }
 
-/* Waits for every task to retire, then flushes, checks for leaks and exits. The leak check runs
+/* Waits for every task to retire and for the timer thread to finish with every expired within
+ * (timer_main: expiring), then flushes, checks for leaks and exits. The leak check runs
  * after a fault in main too: unwinding must have released everything (C4 plan, B5). */
 __attribute__((noreturn)) static void run_to_end(void) {
     pthread_mutex_lock(&done_mx);
-    while (atomic_load(&tasks_alive) > 0) pthread_cond_wait(&done_cv, &done_mx);
+    while (atomic_load(&tasks_alive) > 0 || atomic_load(&expiring) > 0)
+        pthread_cond_wait(&done_cv, &done_mx);
     pthread_mutex_unlock(&done_mx);
     pthread_mutex_lock(&out_mx);
     out_flush();
@@ -3767,11 +3780,20 @@ static Timer theap_remove(size_t i) {
  * task's frames, or in a continuation, which holds a reference to the task). Its task, pinned by a
  * reference, is then told to unwind as for a cancellation: it leaves its channel and is woken
  * (interpreter: expire_within, interrupt_wake). That is done after tlock is released, so tlock
- * stays a short spinlock and no tlock -> rlock or channel-lock order is added. */
+ * stays a short spinlock and no tlock -> rlock or channel-lock order is added.
+ *
+ * The task can leave its wait, unwind and retire while this thread is still inside
+ * interrupt_wake, whose leave_channel then drops the last channel reference here. So each expiry
+ * counts in `expiring` from tlock (while its task is still alive, so before tasks_alive can reach
+ * 0) to the end of its task_unref, and run_to_end waits for both counts before the leak check.
+ * A scope's fault (task_finish) and a cancel (request_cancel) need no such count: their
+ * interrupt_wake runs on a task that retires only after it returns. */
 #define EXPIRE_BATCH 16
 static void *timer_main(void *arg) {
     (void)arg;
     thr_register();
+    const char *pause = getenv("ALANG_TEST_EXPIRE_PAUSE_MS"); /* see leave_channel */
+    long pause_ms = pause ? strtol(pause, NULL, 10) : 0;
     for (;;) {
         lock(&tlock);
         int64_t now = mono_ms(), next = -1;
@@ -3784,6 +3806,7 @@ static void *timer_main(void *arg) {
                 atomic_store(&x.w->expired, 1);
                 atomic_fetch_add(&o->interrupts, 1);
                 atomic_fetch_add(&o->refs, 1);
+                atomic_fetch_add(&expiring, 1);
                 expired[nexp++] = o;
                 continue;
             }
@@ -3793,11 +3816,16 @@ static void *timer_main(void *arg) {
         if (tn > 0) next = theap[0].at;
         unlock(&tlock);
         for (int i = 0; i < nexp; i++) {
-            interrupt_wake(expired[i]);
+            leave_channel(expired[i], pause_ms); /* as interrupt_wake */
+            wake(expired[i]);
             pending_done();
             /* This may free the Task here, on the timer thread, after retire() has signalled
              * done_cv: harmless, the task is off the live list by then and nothing reads it. */
             task_unref(expired[i]);
+            pthread_mutex_lock(&done_mx);
+            atomic_fetch_sub(&expiring, 1);
+            pthread_cond_broadcast(&done_cv);
+            pthread_mutex_unlock(&done_mx);
         }
         if (nexp == EXPIRE_BATCH) continue; /* more may be due */
         pthread_mutex_lock(&tmx);

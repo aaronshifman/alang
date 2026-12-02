@@ -63,14 +63,16 @@ impl<'a> Finalizer<'a> {
     }
 
     /// Finalizes a definition body. Returns it with the definition-wide type parameters: the
-    /// `top` ones first, then those of generalized `let`s in traversal order.
+    /// `top` ones first, then those of generalized `let`s and `letrec` members in traversal order:
+    /// for a `letrec`, every member's first (a variable they share once), then the `let`s inside
+    /// its values.
     pub fn finish(mut self, core: Core) -> (Core, Vec<SchemeVar>) {
         let core = self.core(core);
         (core, self.tyvars)
     }
 
     /// `finish`, also mapping `extra` (a type inside the body) as `scheme_ty` does, once the
-    /// body's generalized `let`s have their `Gen` indices.
+    /// body's generalized `let`s and `letrec` members have their `Gen` indices.
     pub fn finish_with(mut self, core: Core, extra: &Ty) -> (Core, Vec<SchemeVar>, Ty) {
         let core = self.core(core);
         let extra = self.scheme_ty(extra);

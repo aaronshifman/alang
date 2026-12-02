@@ -4,7 +4,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use alang_syntax::{last_segment, namespace_of};
-use alang_types::{BUILTIN_TYPES, CPat, CheckedDef, Core, DataInfo, LocalId, Ty, ULabel};
+use alang_types::{
+    BUILTIN_TYPES, CPat, CheckedDef, Core, DataInfo, LocalId, RecBinding, Ty, ULabel,
+};
 
 use crate::batch::{HashError, Resolve};
 use crate::hash::Hash;
@@ -214,12 +216,7 @@ impl Ctx<'_> {
     }
 
     /// A `letrec`'s members and body, with the members already on `stack`.
-    fn letrec(
-        &self,
-        binds: &[alang_types::RecBinding],
-        body: &Core,
-        stack: &mut Vec<LocalId>,
-    ) -> R<HCore> {
+    fn letrec(&self, binds: &[RecBinding], body: &Core, stack: &mut Vec<LocalId>) -> R<HCore> {
         let mut out = Vec::with_capacity(binds.len());
         for b in binds {
             out.push(HRecBind {

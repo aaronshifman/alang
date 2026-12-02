@@ -120,6 +120,8 @@ pub(crate) struct Checker<'e> {
     pub effects_done: HashMap<String, Labels>,
     /// Paths (as text) of references that may not terminate: each adds `div` (`total.rs`).
     pub div_sites: HashSet<String>,
+    /// The locals bound by a `letrec` (LR1): a refused call to one that diverges says why.
+    pub letrec_locals: HashSet<LocalId>,
     /// The parameter count of each batch definition whose body is a syntactic lambda (at least
     /// one). A use refreshes the rows of its partial applications, which are pure.
     pub lambda_arity: HashMap<String, usize>,
@@ -206,6 +208,7 @@ impl<'e> Checker<'e> {
             latent_refs: Vec::new(),
             effects_done: HashMap::new(),
             div_sites: HashSet::new(),
+            letrec_locals: HashSet::new(),
             lambda_arity: HashMap::new(),
             closed_rows: HashSet::new(),
             heap_reads: Vec::new(),
@@ -515,9 +518,9 @@ impl<'e> Checker<'e> {
             let scheme = self.local_schemes[id as usize].clone();
             let (ty, inst, rows) = self.tvs.instantiate_with_rows(&scheme, self.level, name);
             self.record_use(Owner::Local(id), &inst, rows, path);
-            if self.div_sites.contains(&path.to_string()) {
+            if !self.div_sites.is_empty() && self.div_sites.contains(&path.to_string()) {
                 self.add_labels(Labels::DIV, path).map_err(|d| {
-                    d.hint("this call to a letrec function may recurse forever (it is not a call on a strict subterm of a parameter), so it has `div`; recurse structurally, or move the function to a top-level definition to claim (assume-total NAME)")
+                    d.hint("this reference to a letrec function may recurse forever (it is not a call on a strict subterm of a parameter), so it has `div`; recurse structurally, or move the function to a top-level definition to claim (assume-total NAME)")
                 })?;
             }
             return Ok((Core::Local { id, inst }, ty));
@@ -768,6 +771,13 @@ impl<'e> Checker<'e> {
 
     fn app(&mut self, f: &Expr, args: &[Expr], path: &AstPath) -> Result<(Core, Ty), Diagnostic> {
         let (mut core, mut fty) = self.synth(f, None, &path.head())?;
+        // A `letrec` member at the head: a refused call to it explains its `div`.
+        let head_local = match (&core, f) {
+            (Core::Local { id, .. }, Expr::Var(name)) if self.letrec_locals.contains(id) => {
+                Some(name.clone())
+            }
+            _ => None,
+        };
         let unit = [Expr::Lit(Lit::Unit)];
         let zero_args = args.is_empty();
         let args: &[Expr] = if zero_args { &unit } else { args };
@@ -787,11 +797,26 @@ impl<'e> Checker<'e> {
                 }
                 _ => row,
             };
-            self.unify_effect(&row, path)?;
+            self.unify_effect(&row, path)
+                .map_err(|d| self.explain_letrec_div(head_local.as_deref(), &row, d))?;
             core = Core::App(Box::new(core), Box::new(ac));
             fty = res;
         }
         Ok((core, fty))
+    }
+
+    /// `d` (refusing a call's effects) with why a call to the `letrec` member `name` has `div`
+    /// when its row does: the generic hint's `assume-total` cannot apply to a local function.
+    fn explain_letrec_div(&self, name: Option<&str>, row: &Ty, d: Diagnostic) -> Diagnostic {
+        let Some(name) = name else { return d };
+        if d.code != "type.effect_mismatch" || !self.tvs.row_parts(row).0.contains(Labels::DIV) {
+            return d;
+        }
+        d.hint(format!(
+            "`{name}` is a letrec function that may recurse forever, so calling it has `div`; \
+             recurse structurally on a parameter, add div to the enclosing annotation's row, or \
+             move `{name}` to a top-level definition and claim (assume-total {name})"
+        ))
     }
 
     /// `d` (from an argument to `f`) with the reason a closed row there is fixed, when `f` names
@@ -1155,7 +1180,9 @@ impl<'e> Checker<'e> {
                 Some(a) => self.annotation(a, &path.bind(i).ty())?,
                 None => self.tvs.fresh(self.level),
             };
-            ids.push(self.new_local(&b.name, Scheme::mono(t.clone())));
+            let id = self.new_local(&b.name, Scheme::mono(t.clone()));
+            self.letrec_locals.insert(id);
+            ids.push(id);
             tys.push(t);
         }
         let mut values = Vec::with_capacity(lr.binds.len());

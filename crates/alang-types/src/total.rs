@@ -254,12 +254,12 @@ fn decreasing(arities: &[usize], calls: &[Call]) -> bool {
 
 /// One member of a recursive group: its name, its parameters, its arity (0 when it is not a
 /// lambda), its body (inside the lambda, if any) and the body's path.
-pub(crate) struct GroupFn<'a> {
-    pub name: &'a str,
-    pub params: &'a [String],
-    pub arity: usize,
-    pub body: &'a Expr,
-    pub body_path: AstPath,
+struct GroupFn<'a> {
+    name: &'a str,
+    params: &'a [String],
+    arity: usize,
+    body: &'a Expr,
+    body_path: AstPath,
 }
 
 /// The paths (as text) of every reference, in `defs`' recursive groups, that may diverge.
@@ -300,15 +300,26 @@ pub(crate) fn letrec_div_sites(lr: &LetRec, path: &AstPath) -> HashSet<String> {
         .binds
         .iter()
         .enumerate()
-        .filter_map(|(i, b)| match &b.value {
-            Expr::Fn(ps, body) => Some(GroupFn {
+        .map(|(i, b)| match &b.value {
+            Expr::Fn(ps, body) => GroupFn {
                 name: &b.name,
                 params: ps,
                 arity: ps.len().max(1),
                 body,
                 body_path: path.bind(i).fn_body(),
-            }),
-            _ => None,
+            },
+            // The parser makes every letrec value a `fn`. Were one not, it would be a member of
+            // arity 0, as a top-level non-lambda is: every reference to it may diverge.
+            other => {
+                debug_assert!(false, "a letrec value that is not a fn: {other:?}");
+                GroupFn {
+                    name: &b.name,
+                    params: &[],
+                    arity: 0,
+                    body: other,
+                    body_path: path.bind(i),
+                }
+            }
         })
         .collect();
     group_sites(&members)

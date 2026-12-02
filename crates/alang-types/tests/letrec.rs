@@ -241,14 +241,21 @@ fn a_local_member_used_as_a_value_may_diverge() {
 
 #[test]
 fn a_closed_row_refuses_local_divergence_with_a_hint() {
-    // The definition's row is closed: the call into the group is refused.
-    let (code, path) = errors(
-        "(def down : (-> Int (! [] Int)) \
-           (fn (n) (letrec ((go (fn (k) (if (eq k 0) 0 (go (- k 1)))))) (go n))))",
-    )[0]
-    .clone();
-    assert_eq!(code, "type.effect_mismatch");
-    assert_eq!(path, "down/body/fn-body/let-body");
+    // The definition's row is closed: the call into the group is refused, saying why it has
+    // `div` (the generic hint's assume-total cannot apply to a local function).
+    let src = "(def down : (-> Int (! [] Int)) \
+                 (fn (n) (letrec ((go (fn (k) (if (eq k 0) 0 (go (- k 1)))))) (go n))))";
+    let d = check_program(&Env::new(), &parse_program(src).unwrap()).unwrap_err();
+    assert_eq!(d[0].code, "type.effect_mismatch");
+    assert_eq!(d[0].path.as_deref(), Some("down/body/fn-body/let-body"));
+    assert_eq!(
+        d[0].hint.as_deref(),
+        Some(
+            "`go` is a letrec function that may recurse forever, so calling it has `div`; \
+             recurse structurally on a parameter, add div to the enclosing annotation's row, or \
+             move `go` to a top-level definition and claim (assume-total go)"
+        )
+    );
     // The member's own row is closed: the recursive reference is refused, with the local hint.
     let src = "(def down2 (fn (n) (letrec ((go : (-> Int (! [] Int)) \
                                            (fn (k) (if (eq k 0) 0 (go (- k 1)))))) (go n))))";
@@ -261,7 +268,7 @@ fn a_closed_row_refuses_local_divergence_with_a_hint() {
     assert!(
         d[0].hint
             .as_deref()
-            .is_some_and(|h| h.contains("letrec function")),
+            .is_some_and(|h| h.starts_with("this reference to a letrec function")),
         "{:?}",
         d[0]
     );
@@ -289,4 +296,47 @@ fn a_top_level_member_called_from_a_local_lambda_may_diverge() {
                   ((Cons _ r) (letrec ((h (fn (u) (walk r)))) (h 0))))))"
     );
     assert_eq!(types(&src)[0].1, "(forall (a) (-> (List a) (! [div] Int)))");
+}
+
+#[test]
+fn a_nested_group_is_analysed_on_its_own() {
+    // The outer `go` recurses structurally; the inner `dn` does not, so only calling `dn` adds
+    // `div`.
+    let src = format!(
+        "{LIST}(def n1 (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0) \
+                   ((Cons _ r) (+ (go r) (letrec ((dn (fn (k) (if (eq k 0) 0 (dn (- k 1)))))) \
+                                          (dn 3)))))))) \
+                 (go xs))))\n\
+         (def n2 (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0) \
+                   ((Cons _ r) (+ (go r) (letrec ((dn (fn (k) (if (eq k 0) 0 (dn (- k 1)))))) \
+                                          0))))))) \
+                 (go xs))))"
+    );
+    assert_eq!(
+        types(&src),
+        pairs(&[
+            ("n1", "(forall (a) (-> (List a) (! [div] Int)))"),
+            ("n2", "(forall (a) (-> (List a) Int))"),
+        ])
+    );
+}
+
+#[test]
+fn an_inner_member_shadowing_an_outer_one_is_analysed_on_its_own() {
+    // Inner non-structural `go` under a structural outer `go`: the inner one is never called,
+    // and its recursion is not the outer group's.
+    let src = format!(
+        "{LIST}(def s1 (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0) ((Cons _ r) (go r)))))) \
+                 (+ (go xs) (letrec ((go (fn (k) (if (eq k 0) 0 (go (- k 1)))))) 0)))))\n\
+         (def s2 (fn (n) (letrec ((go (fn (k) (if (eq k 0) 0 (go (- k 1)))))) \
+                 (letrec ((go (fn (ys) (match ys ((Nil) 0) ((Cons _ r) (go r)))))) \
+                   (go (Cons n (Nil)))))))"
+    );
+    assert_eq!(
+        types(&src),
+        pairs(&[
+            ("s1", "(forall (a) (-> (List a) Int))"),
+            ("s2", "(forall (a) (-> a Int))"),
+        ])
+    );
 }

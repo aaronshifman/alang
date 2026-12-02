@@ -633,7 +633,7 @@ fn a_div_mismatch_points_at_assume_total_and_drops_a_lone_tail() {
     );
     let hint = ds[0].hint.as_deref().unwrap();
     assert!(
-        hint.contains("if it terminates, `(assume-total NAME)` removes div; define the claim before code that relies on it"),
+        hint.contains("if a top-level definition terminates, `(assume-total NAME)` removes div; define the claim before code that relies on it"),
         "{hint}"
     );
     // Without div, no word about assume-total.

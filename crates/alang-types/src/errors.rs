@@ -186,8 +186,8 @@ pub(crate) fn effect_error(
         hint = BUILTIN_ONLY.to_string();
     } else if extra.contains(Labels::DIV) {
         hint.push_str(
-            "; if it terminates, `(assume-total NAME)` removes div; define the claim before code \
-             that relies on it",
+            "; if a top-level definition terminates, `(assume-total NAME)` removes div; define \
+             the claim before code that relies on it",
         );
     }
     Diagnostic::new(

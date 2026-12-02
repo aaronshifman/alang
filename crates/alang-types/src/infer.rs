@@ -2,11 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use alang_syntax::{Arm, AstPath, Diagnostic, Expr, Lit, Pattern, Type as SType};
+use alang_syntax::{Arm, AstPath, Diagnostic, Expr, LetRec, Lit, Pattern, Type as SType};
 
 use crate::annot::{VarKind, convert_type};
 use crate::builtins::{HEAP_READS, TASK_ROWS, split_spine};
-use crate::core::{CPat, Core, CoreArm, LocalId};
+use crate::core::{CPat, Core, CoreArm, LocalId, RecBinding};
 use crate::effects::{Labels, RowLabels};
 use crate::env::Env;
 use crate::env::OPAQUE_TYPES;
@@ -173,6 +173,8 @@ pub(crate) fn is_value(e: &Expr) -> bool {
         Expr::Lit(_) | Expr::Var(_) | Expr::Fn(..) | Expr::Quote(_) => true,
         Expr::Ctor(_, args) => args.iter().all(is_value),
         Expr::The(_, e) => is_value(e),
+        // Binding lambdas has no effect (LR1 AM5).
+        Expr::LetRec(lr) => is_value(&lr.body),
         _ => false,
     }
 }
@@ -682,8 +684,11 @@ impl<'e> Checker<'e> {
                 )
             }
             Expr::Handle(h) => self.handle(h, expected, path),
-            Expr::LetRec(_) => {
-                Err(Diagnostic::new("internal", "letrec is not checked yet").at_path(path))
+            Expr::LetRec(lr) => {
+                let mark = self.locals_mark();
+                let r = self.letrec_expr(lr, expected, path);
+                self.truncate_locals(mark);
+                r
             }
             Expr::Splice(inner) => {
                 let t = self.tvs.fresh(self.level);
@@ -1056,6 +1061,100 @@ impl<'e> Checker<'e> {
             q.into_iter().map(Ty::Var).collect(),
             qr.into_iter().map(Ty::Var).collect(),
         ))
+    }
+
+    /// `(letrec …)` (LR1), like a top-level group: the members are monomorphic while their
+    /// values are checked one level deeper, then each is generalized (they are all lambdas) for
+    /// the body. The steps follow `binding`'s. The caller truncates `locals` afterwards.
+    fn letrec_expr(
+        &mut self,
+        lr: &LetRec,
+        expected: Option<&Ty>,
+        path: &AstPath,
+    ) -> Result<(Core, Ty), Diagnostic> {
+        let handles = self.handle_rows.len();
+        self.level += 1;
+        let r = self.letrec_values(lr, path);
+        self.level -= 1;
+        let (ids, tys, values) = r?;
+        if let Some((_, d)) = self.check_handle_rows(handles, false).into_iter().next() {
+            return Err(d);
+        }
+        let env = self.env;
+        for (i, t) in tys.iter().enumerate() {
+            self.tvs
+                .merge_nested(env, t)
+                .map_err(|e| duplicate_labels(&self.tvs, t, e, &path.bind(i)))?;
+        }
+        if let Some(d) = self.decide_heap_reads(Some(self.level)).into_iter().next() {
+            return Err(d);
+        }
+        self.tvs
+            .collapse_links(env, self.level, &tys)
+            .map_err(|(e, task, call, at)| unify_error(&self.tvs, &task, &call, e, &at))?;
+        // Every member's quantifiable set is taken before any pinned row is lowered: members
+        // constrain each other.
+        let quantified: Vec<_> = tys
+            .iter()
+            .map(|t| {
+                let q = self.tvs.quantifiable(t, self.level);
+                let qr = self.tvs.quantifiable_rows(t, self.level);
+                (self.tvs.close_over(t, &q, &qr), q, qr)
+            })
+            .collect();
+        // As `binding`: unquantified pinned rows live on at this level (H37).
+        for t in &tys {
+            self.tvs.lower_pinned(t, self.level);
+        }
+        let mut binds = Vec::with_capacity(ids.len());
+        for (((id, ty), value), (scheme, q, qr)) in
+            ids.into_iter().zip(tys).zip(values).zip(quantified)
+        {
+            self.local_schemes[id as usize] = scheme;
+            let tparams: Vec<Ty> = q.into_iter().map(Ty::Var).collect();
+            let rows: Vec<Ty> = qr.into_iter().map(Ty::Var).collect();
+            self.record_owners(Owner::Local(id), &tparams);
+            self.record_row_owners(Owner::Local(id), &rows);
+            binds.push(RecBinding {
+                id,
+                tparams,
+                ty,
+                value,
+            });
+        }
+        let (bc, bt) = self.synth(&lr.body, expected, &path.let_body())?;
+        Ok((
+            Core::LetRec {
+                binds,
+                body: Box::new(bc),
+            },
+            bt,
+        ))
+    }
+
+    /// `letrec_expr`'s members, one level deeper: each bound monomorphically (to its annotation,
+    /// converted like `(the T e)`, or a fresh variable), then every value checked against it.
+    #[allow(clippy::type_complexity)]
+    fn letrec_values(
+        &mut self,
+        lr: &LetRec,
+        path: &AstPath,
+    ) -> Result<(Vec<LocalId>, Vec<Ty>, Vec<Core>), Diagnostic> {
+        let mut ids = Vec::with_capacity(lr.binds.len());
+        let mut tys = Vec::with_capacity(lr.binds.len());
+        for (i, b) in lr.binds.iter().enumerate() {
+            let t = match &b.ann {
+                Some(a) => self.annotation(a, &path.bind(i).ty())?,
+                None => self.tvs.fresh(self.level),
+            };
+            ids.push(self.new_local(&b.name, Scheme::mono(t.clone())));
+            tys.push(t);
+        }
+        let mut values = Vec::with_capacity(lr.binds.len());
+        for (i, (b, t)) in lr.binds.iter().zip(&tys).enumerate() {
+            values.push(self.synth(&b.value, Some(t), &path.bind(i))?.0);
+        }
+        Ok((ids, tys, values))
     }
 
     fn ctor_app(

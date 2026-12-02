@@ -84,6 +84,12 @@ impl<'a> Finalizer<'a> {
         let scheme = &schemes[id as usize];
         let mut params = Vec::new();
         for (i, t) in tparams.iter().enumerate() {
+            // `letrec` members are monomorphic in each other's values, so they generalize shared
+            // variables: one index each, which every member's type and value then agree on.
+            if let Some(&idx) = self.map.get(&tv_ref(t)) {
+                params.push(Ty::Gen(idx));
+                continue;
+            }
             let idx = self.tyvars.len() as u32;
             self.tyvars.push(SchemeVar {
                 name: letter_name(idx as usize),

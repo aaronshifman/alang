@@ -58,7 +58,7 @@ pub use modular::ModularRecord;
 pub use notes::{MAX_NOTE, Note, NoteSet, NoteSummary};
 pub use preconds::PreconditionRecord;
 pub use prelude::{net_prelude_hash, prelude_hash, tls_prelude_hash};
-pub use probe::{Polymorphic, Probe, ProbeAt};
+pub use probe::{Held, Polymorphic, Probe, ProbeAt};
 pub use proofs::ProofRecord;
 pub use props::{Implementation, PropInfo};
 pub use requires::{calls_subject_on_inputs, is_guard_condition};

@@ -772,7 +772,7 @@ fn eval_prepare(
             .map_err(|mut ds| {
                 let mut held = None;
                 for d in ds.iter_mut() {
-                    if let Some(poly) = cb.debug_polymorphic(&cx, at, site.node, d) {
+                    if let Some(poly) = cb.debug_polymorphic(&cx, at, site.node, d, &[]) {
                         // The frame's locals, as `debug_frames` prints them.
                         let held = held.get_or_insert_with(|| {
                             let ts = s.frames().unwrap_or_default();

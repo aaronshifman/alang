@@ -5,7 +5,7 @@ use alang_syntax::{
     AstPath, DefDecl, Diagnostic, Expr, Form, Lit, TopLevel, parse_eval, parse_forms, prop_name,
 };
 use alang_types::{
-    CheckedDef, Env, Labels, Scheme, Ty, Watched, check_expr_at, check_expr_watching,
+    CheckedDef, Env, Labels, Scheme, Shape, Ty, Watched, check_expr_at, check_expr_watching,
     check_program, check_program_watching, type_text,
 };
 
@@ -25,6 +25,10 @@ pub enum ProbeAt<'a> {
     Entry(&'a str, &'a HDef),
 }
 
+/// A paused frame's visible locals with what their values show of their types (D1.5),
+/// outermost first: what `debug_probe_held` types an expression at.
+pub type Held = [(String, Shape<String>)];
+
 /// An expression checked at a frame's node.
 #[derive(Debug, Clone)]
 pub struct Probe {
@@ -41,6 +45,11 @@ pub struct Probe {
     /// row variable) is not included; those are caught when they happen (`Machine.guard`).
     /// Never `io` or `async`: `debug_probe` refuses those.
     pub effects: Labels,
+    /// The frame definition's type variables the locals' values showed, with their types
+    /// here, in scheme order: EXPR was typed with them (D1.5).
+    pub instance: Vec<(String, String)>,
+    /// Notes for the reply: `debug.internal` when two locals' values disagreed on a variable.
+    pub notes: Vec<Diagnostic>,
 }
 
 /// A probe's type error that involves the frame definition's own type variables, which are
@@ -337,6 +346,18 @@ fn find_probe_value(
 }
 
 impl Codebase {
+    /// `debug_probe_held` without the frame's values: EXPR is typed for every instance of the
+    /// frame's definition.
+    pub fn debug_probe(
+        &self,
+        cx: &EvalContext,
+        at: ProbeAt,
+        node: NodeId,
+        expr: &str,
+    ) -> Result<Probe, Vec<Diagnostic>> {
+        self.debug_probe_held(cx, at, node, expr, &[])
+    }
+
     /// Checks `expr` at node `node` of the frame's member (A13): the member's source is
     /// re-checked with the node's expression `E` replaced by `((fn (%debug) E) (fn () EXPR))`.
     /// The lambda (rather than a `let`) makes the checked code record EXPR's type. The thunk
@@ -345,13 +366,15 @@ impl Codebase {
     /// The thunk's row is EXPR's effects, refused here when they include io or async (A16).
     /// EXPR's names are resolved as if the binders in scope were locals. Errors come back at
     /// `expr/…` paths (see `explain`), unless the member itself no longer checks, which their
-    /// hint says.
-    pub fn debug_probe(
+    /// hint says. Each of the definition's type variables that `held` shows is concrete while
+    /// EXPR is checked (D1.5); the rest of the definition is checked as before.
+    pub fn debug_probe_held(
         &self,
         cx: &EvalContext,
         at: ProbeAt,
         node: NodeId,
         expr: &str,
+        held: &Held,
     ) -> Result<Probe, Vec<Diagnostic>> {
         let (map, original) = match at {
             ProbeAt::Member(h, i) => {
@@ -398,8 +421,8 @@ impl Codebase {
                 map.name()
             ))));
         }
-        let (checked, thunk_info) = check(cx, &code, Some(&thunk_path)).map_err(|ds| {
-            let stale = check(cx, &original, None).is_err();
+        let (checked, thunk_info) = check(cx, &code, Some(&thunk_path), held).map_err(|ds| {
+            let stale = check(cx, &original, None, &[]).is_err();
             explain(ds, &expr_path, &original.reroots(), stale)
         })?;
         let thunk_info =
@@ -407,6 +430,19 @@ impl Codebase {
         let effects = thunk_info.labels;
         refuse_effects(effects)?;
         refuse_user_effects(&thunk_info.user)?;
+        let notes = thunk_info
+            .clashes
+            .iter()
+            .map(|v| {
+                Diagnostic::new(
+                    "debug.internal",
+                    format!(
+                        "the frame's locals disagree on what `{v}` is, so it was left as a type variable"
+                    ),
+                )
+            })
+            .collect();
+        let instance = thunk_info.instance;
         let type_text = expr_type_text(&checked, thunk_info.ty);
         let hdef = cx.convert(&checked).map_err(one)?;
         let thunk = find_probe_value(self, &hdef, code.root_mut().clone(), &steps)?;
@@ -448,20 +484,23 @@ impl Codebase {
             scope,
             type_text,
             effects,
+            instance,
+            notes,
         })
     }
 
-    /// Why `d`, a `debug_probe` error at the same frame, may surprise: it mentions a type
-    /// variable the frame's definition is quantified over (a skolem in the probe, A13), though
-    /// at run time the frame has a concrete instance of it. The variables, and the locals in
-    /// scope whose type mentions them. `None` when it mentions none, or the frame is not in a
-    /// definition.
+    /// Why `d`, a `debug_probe_held` error at the same frame (with the same `held`), may
+    /// surprise: it mentions a type variable the frame's definition is quantified over (a
+    /// skolem in the probe, A13), though at run time the frame has a concrete instance of it.
+    /// The variables, and the locals in scope whose type, typed at `held`, still mentions them.
+    /// `None` when it mentions none, or the frame is not in a definition.
     pub fn debug_polymorphic(
         &self,
         cx: &EvalContext,
         at: ProbeAt,
         node: NodeId,
         d: &Diagnostic,
+        held: &Held,
     ) -> Option<Polymorphic> {
         let ProbeAt::Member(h, i) = at else {
             return None;
@@ -514,7 +553,7 @@ impl Codebase {
         let locals = names
             .into_iter()
             .filter(|n| {
-                self.debug_probe(cx, at, node, n)
+                self.debug_probe_held(cx, at, node, n, held)
                     .is_ok_and(|p| vars.iter().any(|v| mentions(&p.type_text, v)))
             })
             .collect();
@@ -593,20 +632,22 @@ impl Codebase {
 }
 
 /// Checks the probe (or the unchanged member), with what was found about the lambda at `at`
-/// when it is given and there is one.
+/// when it is given and there is one; the lambda's body is typed at `held` (D1.5).
 fn check(
     cx: &EvalContext,
     code: &Checkable,
     at: Option<&AstPath>,
+    held: &Held,
 ) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
     let env = cx.env();
-    check_unhinted(env, code, at).map_err(|ds| crate::resolve::with_std_hints(env, ds))
+    check_unhinted(env, code, at, held).map_err(|ds| crate::resolve::with_std_hints(env, ds))
 }
 
 fn check_unhinted(
     env: &Env,
     code: &Checkable,
     at: Option<&AstPath>,
+    held: &Held,
 ) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
     match code {
         Checkable::Def(d) => {
@@ -615,7 +656,7 @@ fn check_unhinted(
                 ..d.clone()
             })];
             let (mut c, watched) = match at {
-                Some(at) => check_program_watching(env, &forms, at, &[])?,
+                Some(at) => check_program_watching(env, &forms, at, held)?,
                 None => (check_program(env, &forms)?, None),
             };
             let def = c
@@ -625,7 +666,7 @@ fn check_unhinted(
             Ok((def, watched))
         }
         Checkable::Expr { expr, root, .. } => match at {
-            Some(at) => check_expr_watching(env, expr, root, at, &[]),
+            Some(at) => check_expr_watching(env, expr, root, at, held),
             None => Ok((check_expr_at(env, expr, root)?, None)),
         },
     }

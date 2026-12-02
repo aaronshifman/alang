@@ -26,8 +26,9 @@ fn eval_at(
         Some((h, i)) => ProbeAt::Member(h, i),
         None => ProbeAt::Entry(&entry.0, &entry.1),
     };
+    let held = cx.name_shapes(s.frame_shapes(site)?);
     let probe = cb
-        .debug_probe(&cx, at, site.node, expr)
+        .debug_probe_held(&cx, at, site.node, expr, &held)
         .map_err(DebugError::Diagnostics)?;
     let cfg = Config::default();
     let ext = prepare_extension(
@@ -144,27 +145,118 @@ fn type_errors_and_missing_locals_are_reported() {
     assert_eq!(ds[0].path.as_deref(), Some("expr"), "{ds:?}");
 }
 
+/// The bug report (repro/debug-eval-polymorphic): in `id`, `x : a` holds 3, so `a` is `Int`
+/// here (D1.5).
 #[test]
-fn a_polymorphic_local_keeps_its_type() {
-    let (cb, mut s, _, e) = session_cb("(def id : (forall (a) (-> a a)) (fn (x) x))", "(id 3)");
-    s.set_break(member(&cb, "id"), true).unwrap();
-    s.step(Mode::Continue).unwrap();
-    let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(+ x 1)") else {
-        panic!()
-    };
-    assert!(ds[0].code.starts_with("type."), "{ds:?}");
+fn a_polymorphic_local_is_typed_at_its_value() {
+    for def in [
+        "(def id : (forall (a) (-> a a)) (fn (x) x))",
+        "(def id (fn (x) x))",
+    ] {
+        let (cb, mut s, _, e) = session_cb(def, "(id 3)");
+        s.set_break(member(&cb, "id"), true).unwrap();
+        s.step(Mode::Continue).unwrap();
+        assert_eq!(
+            eval_at(&cb, &e, &mut s, 0, "(+ x 1)").unwrap(),
+            "4",
+            "{def}"
+        );
+    }
 }
 
 #[test]
-fn an_inferred_polymorphic_definition_keeps_its_type() {
-    let (cb, mut s, _, e) = session_cb("(def id (fn (x) x))", "(id \"s\")");
-    s.set_break(member(&cb, "id"), true).unwrap();
+fn nested_data_refines_its_arguments() {
+    let (cb, mut s, _, e) = session_cb(
+        "(data (List a) (Nil) (Cons a (List a)))\n(def hd (fn (xs d) (match xs ((Cons y _) y) ((Nil) d))))",
+        "(hd (Cons (Pair 1 \"s\") (Nil)) (Pair 0 \"\"))",
+    );
+    s.set_break(member(&cb, "hd"), true).unwrap();
     s.step(Mode::Continue).unwrap();
-    let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(+ x 1)") else {
+    let probe = probe_at(&cb, &mut s, "xs");
+    assert_eq!(probe.type_text, "(List (Pair Int String))");
+    assert_eq!(
+        eval_at(
+            &cb,
+            &e,
+            &mut s,
+            0,
+            "(match d ((Pair n t) (+ n (string-length t))))"
+        )
+        .unwrap(),
+        "0"
+    );
+}
+
+#[test]
+fn an_empty_list_and_a_function_stay_rigid() {
+    let (cb, mut s, _, e) = session_cb(
+        "(data (List a) (Nil) (Cons a (List a)))\n(def ap (fn (f xs) (match xs ((Nil) 0) ((Cons y _) (f y)))))",
+        "(ap (fn (k) k) (Nil))",
+    );
+    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let probe = probe_at(&cb, &mut s, "xs");
+    assert_eq!(probe.type_text, "(List a)");
+    assert!(probe.instance.is_empty(), "{:?}", probe.instance);
+    let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(f 1)") else {
         panic!()
     };
-    assert!(ds[0].code.starts_with("type."), "{ds:?}");
-    assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "\"s\"");
+    assert_eq!(ds[0].code, "type.mismatch", "{ds:?}");
+}
+
+#[test]
+fn locals_that_share_a_variable_refine_it_together() {
+    let (cb, mut s, _, e) = session_cb(
+        "(data (List a) (Nil) (Cons a (List a)))\n(def push (fn (xs y) (Cons y xs)))",
+        "(push (Nil) 3)",
+    );
+    s.set_break(member(&cb, "push"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    // `xs` (Nil) says nothing; `y` (3) says `a` is Int, so `xs` is a `(List Int)` too.
+    assert_eq!(probe_at(&cb, &mut s, "xs").type_text, "(List Int)");
+    assert_eq!(
+        eval_at(&cb, &e, &mut s, 0, "(Cons (+ y 1) xs)").unwrap(),
+        "(Cons 4 (Nil))"
+    );
+}
+
+#[test]
+fn an_opaque_type_refines_to_itself() {
+    let (cb, mut s, _, e) = session_cb(
+        "(data (Box a) (opaque) (MkBox a))\n(def id (fn (x) x))",
+        "(id (MkBox 3))",
+    );
+    s.set_break(member(&cb, "id"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let probe = probe_at(&cb, &mut s, "x");
+    assert_eq!(probe.type_text, "(Box Int)");
+    assert_eq!(
+        probe.instance,
+        vec![("a".to_string(), "(Box Int)".to_string())]
+    );
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "(MkBox 3)");
+}
+
+#[test]
+fn effects_are_still_refused_at_the_instance() {
+    let (cb, mut s, _, e) = session_cb("(def id (fn (x) x))", "(id 3)");
+    s.set_break(member(&cb, "id"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(println (show (+ x 1)))")
+    else {
+        panic!()
+    };
+    assert_eq!(ds[0].code, "debug.eval_effect", "{ds:?}");
+}
+
+/// `debug_probe_held` of `expr` in the paused task's innermost frame, which is in a member.
+fn probe_at(cb: &Codebase, s: &mut Session, expr: &str) -> alang_store::Probe {
+    let site = s.frame_site(None, 0).unwrap();
+    let cx = cb.eval_context().unwrap();
+    let held = cx.name_shapes(s.frame_shapes(site).unwrap());
+    let (h, i) = site.member.unwrap();
+    cb.debug_probe_held(&cx, ProbeAt::Member(h, i), site.node, expr, &held)
+        .unwrap()
 }
 
 #[test]

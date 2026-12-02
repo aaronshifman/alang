@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use alang_syntax::{AstPath, Diagnostic, Directives, Expr};
-use alang_types::{CheckedDef, Env, Scheme};
+use alang_types::{CheckedDef, Env, Scheme, Shape};
 
 use crate::batch::Resolve;
 use crate::convert::Ctx;
-use crate::db::internal;
+use crate::db::{MemberRef, internal};
 use crate::hash::Hash;
 use crate::hir::HDef;
 use crate::resolve::{Resolver, Scope};
@@ -72,6 +72,23 @@ impl EvalContext {
         };
         ctx.def(d)
             .map_err(|e| internal(format!("cannot convert the expression: {e:?}")))
+    }
+
+    /// The shapes of a paused frame's locals (`Session::frame_shapes`), their data types named
+    /// as `env()` names them (D1.5). A type the view has no name for reads as unknown.
+    pub fn name_shapes(
+        &self,
+        held: Vec<(String, Shape<(Hash, u32)>)>,
+    ) -> Vec<(String, Shape<String>)> {
+        let names = &self.view.data_names;
+        held.into_iter()
+            .map(|(n, s)| {
+                let s = s.named(&mut |&(hash, idx): &(Hash, u32)| {
+                    names.get(&MemberRef { hash, idx }).cloned()
+                });
+                (n, s)
+            })
+            .collect()
     }
 
     /// The scheme of `def`, a member of term group `group` (current or an old version), as the

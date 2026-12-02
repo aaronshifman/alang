@@ -158,6 +158,10 @@ fn uses(h: &HCore, depth: u32, j: u32) -> bool {
         HCore::App(f, a) => uses(f, depth, j) || uses(a, depth, j),
         HCore::Lam { body, .. } => uses(body, depth + 1, j),
         HCore::Let { value, body, .. } => uses(value, depth, j) || uses(body, depth + 1, j),
+        HCore::LetRec { binds, body } => {
+            let d = depth + binds.len() as u32;
+            binds.iter().any(|b| uses(&b.value, d, j)) || uses(body, d, j)
+        }
         HCore::If(c, t, e) => uses(c, depth, j) || uses(t, depth, j) || uses(e, depth, j),
         HCore::Match { scrut, arms, .. } => {
             uses(scrut, depth, j)

@@ -114,6 +114,13 @@ impl Lowerer<'_> {
                     def: cx.name.clone(),
                 });
             }
+            // Permanent (LR1, spec §6 AM3): `Code` has no recursive binding form.
+            HCore::LetRec { .. } => {
+                return Err(LowerError::Unsupported {
+                    what: "`letrec` inside `quote`",
+                    def: cx.name.clone(),
+                });
+            }
         })
     }
 

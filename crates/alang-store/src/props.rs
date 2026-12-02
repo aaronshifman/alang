@@ -759,6 +759,9 @@ fn calls_builtin(c: &Core, name: &str) -> bool {
             calls_builtin(body, name)
         }
         Core::Let { value, body, .. } => calls_builtin(value, name) || calls_builtin(body, name),
+        Core::LetRec { binds, body } => {
+            binds.iter().any(|b| calls_builtin(&b.value, name)) || calls_builtin(body, name)
+        }
         Core::If(a, b, c) => {
             calls_builtin(a, name) || calls_builtin(b, name) || calls_builtin(c, name)
         }

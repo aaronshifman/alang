@@ -281,6 +281,19 @@ impl Enc {
                 self.core(value);
                 self.core(body);
             }
+            HCore::LetRec { binds, body } => {
+                self.u8(14);
+                self.len(binds.len());
+                for b in binds {
+                    self.len(b.tparams.len());
+                    for t in &b.tparams {
+                        self.u32(*t);
+                    }
+                    self.ty(&b.ty);
+                    self.core(&b.value);
+                }
+                self.core(body);
+            }
             HCore::If(a, b, c) => {
                 self.u8(8);
                 self.core(a);

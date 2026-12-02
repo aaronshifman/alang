@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::core::{Core, CoreArm};
+use crate::core::{Core, CoreArm, RecBinding};
 use crate::infer::{TvRef, tv_ref};
 use crate::ty::{Scheme, SchemeVar, Tvs, Ty, letter_name, map_labels};
 
@@ -77,6 +77,25 @@ impl<'a> Finalizer<'a> {
         (core, self.tyvars, extra)
     }
 
+    /// Registers a generalized local's own type parameters as definition type parameters, in
+    /// order, and returns them as `Gen`s.
+    fn own_tparams(&mut self, id: u32, tparams: &[Ty]) -> Vec<Ty> {
+        let schemes = self.local_schemes;
+        let scheme = &schemes[id as usize];
+        let mut params = Vec::new();
+        for (i, t) in tparams.iter().enumerate() {
+            let idx = self.tyvars.len() as u32;
+            self.tyvars.push(SchemeVar {
+                name: letter_name(idx as usize),
+                first_order: scheme.vars[i].first_order,
+                sendable: scheme.vars[i].sendable,
+            });
+            self.map.insert(tv_ref(t), idx);
+            params.push(Ty::Gen(idx));
+        }
+        params
+    }
+
     fn core(&mut self, c: Core) -> Core {
         match c {
             Core::Lit(l) => Core::Lit(l),
@@ -130,23 +149,32 @@ impl<'a> Finalizer<'a> {
                 value,
                 body,
             } => {
-                let schemes = self.local_schemes;
-                let scheme = &schemes[id as usize];
-                let mut params = Vec::new();
-                for (i, t) in tparams.iter().enumerate() {
-                    let idx = self.tyvars.len() as u32;
-                    self.tyvars.push(SchemeVar {
-                        name: letter_name(idx as usize),
-                        first_order: scheme.vars[i].first_order,
-                        sendable: scheme.vars[i].sendable,
-                    });
-                    self.map.insert(tv_ref(t), idx);
-                    params.push(Ty::Gen(idx));
-                }
+                let params = self.own_tparams(id, &tparams);
                 Core::Let {
                     id,
                     tparams: params,
                     value: Box::new(self.core(*value)),
+                    body: Box::new(self.core(*body)),
+                }
+            }
+            Core::LetRec { binds, body } => {
+                // Every member's tparams first: a member's value may mention another's.
+                let params: Vec<Vec<Ty>> = binds
+                    .iter()
+                    .map(|b| self.own_tparams(b.id, &b.tparams))
+                    .collect();
+                let binds = binds
+                    .into_iter()
+                    .zip(params)
+                    .map(|(b, tparams)| RecBinding {
+                        id: b.id,
+                        tparams,
+                        ty: self.ty(&b.ty),
+                        value: self.core(b.value),
+                    })
+                    .collect();
+                Core::LetRec {
+                    binds,
                     body: Box::new(self.core(*body)),
                 }
             }

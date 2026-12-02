@@ -20,6 +20,10 @@ fn uses(e: &HCore, depth: u32) -> bool {
         HCore::Var { index, .. } => *index == depth,
         HCore::Lam { body, .. } => uses(body, depth + 1),
         HCore::Let { value, body, .. } => uses(value, depth) || uses(body, depth + 1),
+        HCore::LetRec { binds, body } => {
+            let d = depth + binds.len() as u32;
+            binds.iter().any(|b| uses(&b.value, d)) || uses(body, d)
+        }
         HCore::Match { scrut, arms, .. } => {
             uses(scrut, depth) || arms.iter().any(|(p, b)| uses(b, depth + binders(p)))
         }
@@ -67,6 +71,9 @@ fn has_local(c: &HCore) -> bool {
         HCore::App(f, x) => has_local(f) || has_local(x),
         HCore::Lam { body, .. } => has_local(body),
         HCore::Let { value, body, .. } => has_local(value) || has_local(body),
+        HCore::LetRec { binds, body } => {
+            binds.iter().any(|b| has_local(&b.value)) || has_local(body)
+        }
         HCore::If(a, b, d) => has_local(a) || has_local(b) || has_local(d),
         HCore::Match { scrut, arms, .. } => {
             has_local(scrut) || arms.iter().any(|(_, r)| has_local(r))

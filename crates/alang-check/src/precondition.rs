@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use alang_smt::{Answer, ENCODING_VERSION, Query, Sexp, decode, encode, mono, query};
-use alang_store::{Codebase, EvalContext, HCore, Hash, MemberRef, PreconditionRecord, TermRef};
+use alang_store::{
+    Codebase, EvalContext, HCore, HRecBind, Hash, MemberRef, PreconditionRecord, TermRef,
+};
 use alang_syntax::{Diagnostic, Lit};
 use serde::{Deserialize, Serialize};
 
@@ -667,6 +669,21 @@ fn rebuild(
             HCore::Let {
                 tparams: tparams.clone(),
                 value,
+                body: go(body),
+            }
+        }
+        // Values in order, then the body: `preorder`'s order, so node indices agree.
+        HCore::LetRec { binds, body } => {
+            let binds = binds
+                .iter()
+                .map(|b| HRecBind {
+                    tparams: b.tparams.clone(),
+                    ty: b.ty.clone(),
+                    value: *go(&b.value),
+                })
+                .collect();
+            HCore::LetRec {
+                binds,
                 body: go(body),
             }
         }

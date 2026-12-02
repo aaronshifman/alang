@@ -278,6 +278,12 @@ impl Refs {
                 self.core(value);
                 self.core(body);
             }
+            HCore::LetRec { binds, body } => {
+                for b in binds {
+                    self.core(&b.value);
+                }
+                self.core(body);
+            }
             HCore::If(a, b, c) => {
                 self.core(a);
                 self.core(b);

@@ -213,6 +213,27 @@ impl Ctx<'_> {
         })
     }
 
+    /// A `letrec`'s members and body, with the members already on `stack`.
+    fn letrec(
+        &self,
+        binds: &[alang_types::RecBinding],
+        body: &Core,
+        stack: &mut Vec<LocalId>,
+    ) -> R<HCore> {
+        let mut out = Vec::with_capacity(binds.len());
+        for b in binds {
+            out.push(HRecBind {
+                tparams: gen_indices(&b.tparams)?,
+                ty: self.ty(&b.ty)?,
+                value: self.core(&b.value, stack)?,
+            });
+        }
+        Ok(HCore::LetRec {
+            binds: out,
+            body: Box::new(self.core(body, stack)?),
+        })
+    }
+
     fn core(&self, c: &Core, stack: &mut Vec<LocalId>) -> R<HCore> {
         let bx = |c: HCore| Box::new(c);
         Ok(match c {
@@ -277,18 +298,19 @@ impl Ctx<'_> {
                 stack.push(*id);
                 let b = self.core(body, stack);
                 stack.pop();
-                let tparams = tparams
-                    .iter()
-                    .map(|t| match t {
-                        Ty::Gen(i) => Ok(*i),
-                        _ => Err(HashError::Unfinalized),
-                    })
-                    .collect::<R<Vec<_>>>()?;
                 HCore::Let {
-                    tparams,
+                    tparams: gen_indices(tparams)?,
                     value: bx(v),
                     body: bx(b?),
                 }
+            }
+            Core::LetRec { binds, body } => {
+                // The members are binders in order: member `j` of `n` is index `n - 1 - j` in
+                // every value and in the body.
+                stack.extend(binds.iter().map(|b| b.id));
+                let r = self.letrec(binds, body, stack);
+                stack.truncate(stack.len() - binds.len());
+                r?
             }
             Core::If(a, b, c) => HCore::If(
                 bx(self.core(a, stack)?),
@@ -364,6 +386,17 @@ impl Ctx<'_> {
             },
         })
     }
+}
+
+/// A generalized local's own type parameters, which finalizing made `Gen`s.
+fn gen_indices(tparams: &[Ty]) -> R<Vec<u32>> {
+    tparams
+        .iter()
+        .map(|t| match t {
+            Ty::Gen(i) => Ok(*i),
+            _ => Err(HashError::Unfinalized),
+        })
+        .collect()
 }
 
 /// 0 is the innermost binder.

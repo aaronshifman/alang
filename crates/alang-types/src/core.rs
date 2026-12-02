@@ -59,6 +59,13 @@ pub enum Core {
         value: Box<Core>,
         body: Box<Core>,
     },
+    /// `(letrec …)` (LR1): every binding is in scope in every value and in `body`. Each value is
+    /// a `Lam`. Inside the values the members are monomorphic (their uses have empty `inst`);
+    /// in `body` each is generalized over its own `tparams`.
+    LetRec {
+        binds: Vec<RecBinding>,
+        body: Box<Core>,
+    },
     If(Box<Core>, Box<Core>, Box<Core>),
     Match {
         scrut: Box<Core>,
@@ -80,6 +87,16 @@ pub enum Core {
         clauses: Vec<Core>,
         ret: Option<Box<Core>>,
     },
+}
+
+/// One `letrec` member: its binder, its own type parameters (as for `Let`), its type (in terms
+/// of the definition's type parameters after finalizing), and its lambda.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecBinding {
+    pub id: LocalId,
+    pub tparams: Vec<Ty>,
+    pub ty: Ty,
+    pub value: Core,
 }
 
 #[derive(Debug, Clone, PartialEq)]

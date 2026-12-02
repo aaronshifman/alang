@@ -23,6 +23,11 @@ fn go(e: &HCore, depth: u32, out: &mut BTreeSet<u32>) {
             go(value, depth, out);
             go(body, depth + 1, out);
         }
+        HCore::LetRec { binds, body } => {
+            let d = depth + binds.len() as u32;
+            binds.iter().for_each(|b| go(&b.value, d, out));
+            go(body, d, out);
+        }
         HCore::Match { scrut, arms, .. } => {
             go(scrut, depth, out);
             for (p, b) in arms {
@@ -67,7 +72,7 @@ pub(crate) fn binders(p: &HPat) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alang_store::HTy;
+    use alang_store::{HRecBind, HTy};
 
     fn var(i: u32) -> HCore {
         HCore::Var {
@@ -91,5 +96,27 @@ mod tests {
             Box::new(var(3)),
         ));
         assert_eq!(free_vars(&e).into_iter().collect::<Vec<_>>(), [0, 2]);
+    }
+
+    #[test]
+    fn a_letrec_binds_its_members_in_every_value_and_the_body() {
+        // letrec f = λ. (f (g o0)), g = λ. o1 in (f o2): inside f's λ, 0 = x, 1 = g, 2 = f and
+        // outer o0 is 3; in g's λ, outer o1 is 4; in the body, 0 = g, 1 = f and outer o2 is 4.
+        let rec = |v| HRecBind {
+            tparams: vec![],
+            ty: HTy::Gen(0),
+            value: v,
+        };
+        let e = HCore::LetRec {
+            binds: vec![
+                rec(lam(HCore::App(
+                    Box::new(var(2)),
+                    Box::new(HCore::App(Box::new(var(1)), Box::new(var(3)))),
+                ))),
+                rec(lam(var(4))),
+            ],
+            body: Box::new(HCore::App(Box::new(var(1)), Box::new(var(4)))),
+        };
+        assert_eq!(free_vars(&e).into_iter().collect::<Vec<_>>(), [0, 1, 2]);
     }
 }

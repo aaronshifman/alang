@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use alang_lower::{
     Collected, LowerError, LowerOptions, Member, Program, collect, lower_collected, lower_extension,
 };
-use alang_store::{Codebase, EvalContext, HCore, HDef, Hash, TermRef};
+use alang_store::{Codebase, EvalContext, HCore, HDef, HRecBind, Hash, TermRef};
 use alang_syntax::{AstPath, DefDecl, Diagnostic, Lit, TopLevel};
 use alang_types::{Labels, Scheme, check_program};
 
@@ -468,6 +468,10 @@ fn stage0_refs(e: &HCore, group: Option<Hash>, level: u32, out: &mut Vec<Key>) {
             go(value, out);
             go(body, out);
         }
+        HCore::LetRec { binds, body } => {
+            binds.iter().for_each(|b| go(&b.value, out));
+            go(body, out);
+        }
         HCore::If(a, b, c) => {
             go(a, out);
             go(b, out);
@@ -535,6 +539,10 @@ fn refs(e: &HCore, group: Option<Hash>, out: &mut Vec<Key>) {
             go(value, out);
             go(body, out);
         }
+        HCore::LetRec { binds, body } => {
+            binds.iter().for_each(|b| go(&b.value, out));
+            go(body, out);
+        }
         HCore::If(a, b, c) => {
             go(a, out);
             go(b, out);
@@ -595,6 +603,17 @@ fn globalize(e: &HCore, group: Hash) -> HCore {
         } => HCore::Let {
             tparams: tparams.clone(),
             value: Box::new(go(value)),
+            body: Box::new(go(body)),
+        },
+        HCore::LetRec { binds, body } => HCore::LetRec {
+            binds: binds
+                .iter()
+                .map(|b| HRecBind {
+                    tparams: b.tparams.clone(),
+                    ty: b.ty.clone(),
+                    value: go(&b.value),
+                })
+                .collect(),
             body: Box::new(go(body)),
         },
         HCore::If(a, b, c) => HCore::If(Box::new(go(a)), Box::new(go(b)), Box::new(go(c))),

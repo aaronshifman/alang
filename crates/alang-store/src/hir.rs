@@ -133,6 +133,13 @@ pub enum HCore {
         value: Box<HCore>,
         body: Box<HCore>,
     },
+    /// `(letrec …)` (LR1), expression tag 14. The members are binders in order: inside every
+    /// value and in `body`, member `j` of `n` is de Bruijn index `n - 1 - j` (plus any binders
+    /// inside). `tparams` as for `Let`, per member; `ty` is the member's type.
+    LetRec {
+        binds: Vec<HRecBind>,
+        body: Box<HCore>,
+    },
     If(Box<HCore>, Box<HCore>, Box<HCore>),
     Match {
         scrut: Box<HCore>,
@@ -157,6 +164,14 @@ pub enum HCore {
         clauses: Vec<HCore>,
         ret: Option<Box<HCore>>,
     },
+}
+
+/// One `letrec` member in the hashed IR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HRecBind {
+    pub tparams: Vec<u32>,
+    pub ty: HTy,
+    pub value: HCore,
 }
 
 /// One operation of a stored effect: its name (relative to the effect's namespace), argument
@@ -204,8 +219,9 @@ pub type NodeId = u32;
 /// No node (synthesized code, or code from no definition).
 pub const NO_NODE: NodeId = u32::MAX;
 
-/// A binding site: the `Lam` or `Let` node `node` (arm 0, index 0), or binder `index` (left to
-/// right) of arm `arm` of the `Match` node `node`.
+/// A binding site: the `Lam` or `Let` node `node` (arm 0, index 0), binder `index` (left to
+/// right) of arm `arm` of the `Match` node `node`, or member `index` of the `LetRec` node `node`
+/// (arm 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Binder {
     pub node: NodeId,
@@ -224,10 +240,10 @@ impl Binder {
 impl HCore {
     /// Every node, parent first, children in evaluation-walk order: constructor arguments;
     /// an application's function, then its argument; a lambda's body; a let's value, then its
-    /// body; if's condition, then, else; match's scrutinee, then each arm's body; a quote's or
-    /// splice's inner expression; a handle's body, then each clause in operation order, then
-    /// its return clause. A node's index here is its `NodeId`. Iterative: member bodies can be
-    /// deep.
+    /// body; a letrec's values in order, then its body; if's condition, then, else; match's
+    /// scrutinee, then each arm's body; a quote's or splice's inner expression; a handle's body,
+    /// then each clause in operation order, then its return clause. A node's index here is its
+    /// `NodeId`. Iterative: member bodies can be deep.
     pub fn preorder(&self) -> Vec<&HCore> {
         let mut out = Vec::new();
         let mut stack = vec![self];
@@ -239,6 +255,10 @@ impl HCore {
                 HCore::App(f, a) => stack.extend([&**f, &**a]),
                 HCore::Lam { body, .. } => stack.push(body),
                 HCore::Let { value, body, .. } => stack.extend([&**value, &**body]),
+                HCore::LetRec { binds, body } => {
+                    stack.extend(binds.iter().map(|b| &b.value));
+                    stack.push(body);
+                }
                 HCore::If(a, b, c) => stack.extend([&**a, &**b, &**c]),
                 HCore::Match { scrut, arms, .. } => {
                     stack.push(scrut);
@@ -342,6 +362,43 @@ mod tests {
             [
                 "Handle {", "Op { eff", "Lam { pa", "Lit(Int(", "Lam { pa", "Lit(Int(", "Lam { pa",
                 "Lit(Int("
+            ]
+        );
+        let lits: Vec<_> = e
+            .preorder()
+            .into_iter()
+            .filter_map(|n| match n {
+                HCore::Lit(Lit::Int(i)) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lits, [1, 2, 3]);
+    }
+
+    #[test]
+    fn preorder_visits_a_letrecs_values_in_order_then_its_body() {
+        let lit = |n| HCore::Lit(Lit::Int(n));
+        let rec = |n| HRecBind {
+            tparams: vec![],
+            ty: HTy::Gen(0),
+            value: HCore::Lam {
+                param_ty: HTy::Gen(0),
+                body: Box::new(lit(n)),
+            },
+        };
+        let e = HCore::LetRec {
+            binds: vec![rec(1), rec(2)],
+            body: Box::new(lit(3)),
+        };
+        let order: Vec<String> = e
+            .preorder()
+            .iter()
+            .map(|n| format!("{n:?}").chars().take(8).collect())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "LetRec {", "Lam { pa", "Lit(Int(", "Lam { pa", "Lit(Int(", "Lit(Int("
             ]
         );
         let lits: Vec<_> = e

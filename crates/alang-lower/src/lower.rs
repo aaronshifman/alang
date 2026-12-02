@@ -729,6 +729,11 @@ impl<'a> Lowerer<'a> {
                 what: "splice",
                 def: cx.name.clone(),
             }),
+            // Temporary until LR1 Task 6 lowers the group.
+            HCore::LetRec { .. } => Err(LowerError::Unsupported {
+                what: "letrec",
+                def: cx.name.clone(),
+            }),
             HCore::Handle {
                 effect,
                 body,

@@ -142,6 +142,12 @@ fn renumber_core(c: &mut HCore, idx: &[u32]) {
             renumber_core(value, idx);
             renumber_core(body, idx);
         }
+        HCore::LetRec { binds, body } => {
+            binds
+                .iter_mut()
+                .for_each(|b| renumber_core(&mut b.value, idx));
+            renumber_core(body, idx);
+        }
         HCore::If(a, b, c) => {
             renumber_core(a, idx);
             renumber_core(b, idx);
@@ -197,6 +203,7 @@ fn no_local_tys(c: &HCore) -> bool {
         HCore::Ctor { ty, inst, .. } => !matches!(ty, TyRef::Local(_)) && tys_ok(inst),
         HCore::Lam { param_ty, .. } => !ty_has_local(param_ty),
         HCore::Let { .. } => true,
+        HCore::LetRec { binds, .. } => !binds.iter().any(|b| ty_has_local(&b.ty)),
         HCore::Match { scrut_ty, arms, .. } => {
             !ty_has_local(scrut_ty) && !arms.iter().any(|(p, _)| pat_has_local(p))
         }

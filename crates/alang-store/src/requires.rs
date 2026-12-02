@@ -183,6 +183,11 @@ pub fn calls_subject_on_inputs(def: &HDef, n: usize) -> bool {
                 stack.push((value, d));
                 stack.push((body, d + 1));
             }
+            HCore::LetRec { binds, body } => {
+                let d = d + binds.len();
+                stack.extend(binds.iter().map(|b| (&b.value, d)));
+                stack.push((body, d));
+            }
             HCore::If(a, b, c) => stack.extend([(&**a, d), (&**b, d), (&**c, d)]),
             HCore::Match { scrut, arms, .. } => {
                 stack.push((scrut, d));

@@ -317,6 +317,10 @@ fn global_names(c: &Core, out: &mut BTreeSet<String>) {
             global_names(value, out);
             global_names(body, out);
         }
+        Core::LetRec { binds, body } => {
+            binds.iter().for_each(|b| global_names(&b.value, out));
+            global_names(body, out);
+        }
         Core::If(a, b, c) => {
             global_names(a, out);
             global_names(b, out);

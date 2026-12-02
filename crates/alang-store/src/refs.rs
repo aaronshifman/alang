@@ -177,6 +177,13 @@ fn core_refs(c: &HCore, group: Hash, out: &mut Refs) {
             core_refs(value, group, out);
             core_refs(body, group, out);
         }
+        HCore::LetRec { binds, body } => {
+            for b in binds {
+                ty_walk(&b.ty, group, out);
+                core_refs(&b.value, group, out);
+            }
+            core_refs(body, group, out);
+        }
         HCore::If(a, b, c) => {
             core_refs(a, group, out);
             core_refs(b, group, out);

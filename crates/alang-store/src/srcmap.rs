@@ -215,6 +215,7 @@ fn hir_kind(h: &HCore) -> &'static str {
         HCore::App(..) => "an application",
         HCore::Lam { .. } => "a lambda",
         HCore::Let { .. } => "a let",
+        HCore::LetRec { .. } => "a letrec",
         HCore::If(..) => "an if",
         HCore::Match { .. } => "a match",
         HCore::Quote(_) => "a quote",

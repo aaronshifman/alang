@@ -779,3 +779,93 @@ fn data_options_bytes_are_strict() {
         assert!(decode_data_group(&b).is_err(), "options {bad}");
     }
 }
+
+fn var(index: u32) -> HCore {
+    HCore::Var {
+        index,
+        inst: vec![],
+    }
+}
+
+/// `letrec f = λ. (f g), g = λ. x0 in (g f)` (LR1): inside each λ, 0 is its parameter, 1 is
+/// `g` and 2 is `f`; in the body, 0 is `g` and 1 is `f`. `f` quantifies `Gen(0)`.
+fn sample_letrec() -> HCore {
+    let lam = |b| HCore::Lam {
+        param_ty: HTy::Gen(0),
+        body: Box::new(b),
+    };
+    HCore::LetRec {
+        binds: vec![
+            HRecBind {
+                tparams: vec![0],
+                ty: HTy::Gen(0),
+                value: lam(HCore::App(Box::new(var(2)), Box::new(var(1)))),
+            },
+            HRecBind {
+                tparams: vec![],
+                ty: HTy::Gen(0),
+                value: lam(var(0)),
+            },
+        ],
+        body: Box::new(HCore::App(Box::new(var(0)), Box::new(var(1)))),
+    }
+}
+
+/// `sample_letrec`'s expected bytes: tag 14, the member count, then per member its tparams,
+/// type and value, then the body.
+fn letrec_bytes() -> Vec<u8> {
+    let var = |i: u32| {
+        let mut b = vec![1];
+        b.extend(le(i));
+        b.extend(le(0));
+        b
+    };
+    let lam = |body: Vec<u8>| {
+        let mut b = vec![6];
+        b.extend(gen0());
+        b.extend(body);
+        b
+    };
+    let app = |f: Vec<u8>, a: Vec<u8>| {
+        let mut b = vec![5];
+        b.extend(f);
+        b.extend(a);
+        b
+    };
+    let mut b = vec![14];
+    b.extend(le(2));
+    b.extend(le(1));
+    b.extend(le(0));
+    b.extend(gen0());
+    b.extend(lam(app(var(2), var(1))));
+    b.extend(le(0));
+    b.extend(gen0());
+    b.extend(lam(var(0)));
+    b.extend(app(var(0), var(1)));
+    b
+}
+
+#[test]
+fn letrec_round_trips_under_tag_14() {
+    let def = HDef {
+        scheme: HScheme {
+            first_order: vec![],
+            sendable: vec![],
+            rows: 0,
+            task_rows: vec![],
+            ty: HTy::Gen(0),
+        },
+        tyvars: vec![],
+        effects: vec![],
+        body: sample_letrec(),
+    };
+    let bytes = encode_term_group(std::slice::from_ref(&def));
+    assert_eq!(bytes, def_bytes(&le(0), &gen0(), &letrec_bytes()));
+    assert_eq!(decode_term_group(&bytes).unwrap(), vec![def]);
+}
+
+#[test]
+fn legacy_groups_have_no_letrec() {
+    assert!(decode_term_group(&def_bytes(&le(0), &gen0(), &letrec_bytes())).is_ok());
+    assert!(decode_term_group(&legacy_def_bytes(&gen0(), &letrec_bytes())).is_err());
+}

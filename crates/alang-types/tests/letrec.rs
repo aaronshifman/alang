@@ -39,14 +39,14 @@ fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
 
 #[test]
 fn mutual_even_odd_is_typed() {
-    // Task 4 adds `div`: `ev`/`od` recurse on `(- n 1)`, which is not structural.
+    // `ev`/`od` recurse on `(- n 1)`, which is not structural, so the call has `div`.
     assert_eq!(
         types(
             "(def ev10 (fn () (letrec ((ev (fn (n) (if (eq n 0) true (od (- n 1))))) \
                                        (od (fn (n) (if (eq n 0) false (ev (- n 1)))))) \
                                 (ev 10))))"
         ),
-        pairs(&[("ev10", "(-> Unit Bool)")])
+        pairs(&[("ev10", "(-> Unit (! [div] Bool))")])
     );
 }
 
@@ -196,4 +196,97 @@ fn a_shared_first_order_variable_holds_for_a_body_use() {
         ),
         pairs(&[("type.not_first_order", "bad/body/fn-body/let-body/arg[0]")])
     );
+}
+
+#[test]
+fn structural_local_recursion_is_total() {
+    let src = format!(
+        "{LIST}(def len2 (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0) ((Cons _ r) (+ 1 (go r))))))) (go xs))))"
+    );
+    assert_eq!(types(&src)[0].1, "(forall (a) (-> (List a) Int))");
+}
+
+#[test]
+fn mutual_structural_local_recursion_is_total() {
+    let src = format!(
+        "{LIST}(def alt (fn (xs) (letrec ((a (fn (ys) (match ys ((Nil) 0) ((Cons _ r) (b r))))) \
+                                          (b (fn (ys) (match ys ((Nil) 1) ((Cons _ r) (a r)))))) (a xs))))"
+    );
+    assert_eq!(types(&src)[0].1, "(forall (a) (-> (List a) Int))");
+}
+
+#[test]
+fn non_structural_local_recursion_puts_div_in_its_callers() {
+    assert_eq!(
+        types(
+            "(def down (fn (n) (letrec ((go (fn (k) (if (eq k 0) 0 (go (- k 1)))))) (go n))))\n\
+               (def use (fn (n) (+ 1 (down n))))"
+        ),
+        pairs(&[
+            ("down", "(-> Int (! [div] Int))"),
+            ("use", "(-> Int (! [div] Int))"),
+        ])
+    );
+}
+
+#[test]
+fn a_local_member_used_as_a_value_may_diverge() {
+    // Not a call: passing `go` on is never structural, as for a top-level member.
+    let src = format!(
+        "{LIST}(def ap (fn (f x) (f x)))\n\
+         (def g (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0) ((Cons _ r) (ap go r)))))) (go xs))))"
+    );
+    assert_eq!(types(&src)[1].1, "(forall (a) (-> (List a) (! [div] Int)))");
+}
+
+#[test]
+fn a_closed_row_refuses_local_divergence_with_a_hint() {
+    // The definition's row is closed: the call into the group is refused.
+    let (code, path) = errors(
+        "(def down : (-> Int (! [] Int)) \
+           (fn (n) (letrec ((go (fn (k) (if (eq k 0) 0 (go (- k 1)))))) (go n))))",
+    )[0]
+    .clone();
+    assert_eq!(code, "type.effect_mismatch");
+    assert_eq!(path, "down/body/fn-body/let-body");
+    // The member's own row is closed: the recursive reference is refused, with the local hint.
+    let src = "(def down2 (fn (n) (letrec ((go : (-> Int (! [] Int)) \
+                                           (fn (k) (if (eq k 0) 0 (go (- k 1)))))) (go n))))";
+    let d = check_program(&Env::new(), &parse_program(src).unwrap()).unwrap_err();
+    assert_eq!(d[0].code, "type.effect_mismatch");
+    assert_eq!(
+        d[0].path.as_deref(),
+        Some("down2/body/fn-body/bind[0]/fn-body/else/head")
+    );
+    assert!(
+        d[0].hint
+            .as_deref()
+            .is_some_and(|h| h.contains("letrec function")),
+        "{:?}",
+        d[0]
+    );
+}
+
+#[test]
+fn a_local_name_shadows_a_top_level_member() {
+    // `go` inside the letrec is the local one; the top-level `go` is not recursive.
+    assert_eq!(
+        types(&format!(
+            "{LIST}(def go (fn (n) n))\n\
+             (def f (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0) ((Cons _ r) (go r)))))) (go xs))))"
+        ))[1]
+            .1,
+        "(forall (a) (-> (List a) Int))"
+    );
+}
+
+#[test]
+fn a_top_level_member_called_from_a_local_lambda_may_diverge() {
+    // Inside a letrec member the call is under a lambda, so the top-level group's analysis
+    // counts it as non-structural, as for any nested `fn`.
+    let src = format!(
+        "{LIST}(def walk (fn (xs) (match xs ((Nil) 0) \
+                  ((Cons _ r) (letrec ((h (fn (u) (walk r)))) (h 0))))))"
+    );
+    assert_eq!(types(&src)[0].1, "(forall (a) (-> (List a) (! [div] Int)))");
 }

@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use alang_syntax::{AstPath, DefDecl, Expr, Pattern};
+use alang_syntax::{AstPath, DefDecl, Expr, LetRec, Pattern};
 
 use crate::program::{free_globals, sccs};
 
@@ -188,7 +188,7 @@ impl Walk<'_> {
                 }
             }
             // The group's names shadow outer members; each value is a `fn`, so its body is
-            // nested.
+            // nested. The group's own analysis is `letrec_div_sites`, run by inference.
             Expr::LetRec(lr) => {
                 let mark = self.scope.len();
                 self.scope
@@ -252,14 +252,78 @@ fn decreasing(arities: &[usize], calls: &[Call]) -> bool {
     go(0, arities, calls, &mut vec![None; arities.len()], &mut 0)
 }
 
+/// One member of a recursive group: its name, its parameters, its arity (0 when it is not a
+/// lambda), its body (inside the lambda, if any) and the body's path.
+pub(crate) struct GroupFn<'a> {
+    pub name: &'a str,
+    pub params: &'a [String],
+    pub arity: usize,
+    pub body: &'a Expr,
+    pub body_path: AstPath,
+}
+
 /// The paths (as text) of every reference, in `defs`' recursive groups, that may diverge.
 pub(crate) fn div_sites(defs: &[&DefDecl]) -> HashSet<String> {
-    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-    let deps: Vec<Vec<usize>> = defs
+    let members: Vec<GroupFn<'_>> = defs
         .iter()
         .map(|d| {
+            let mut path = AstPath::root(d.name.clone()).body();
+            let mut body = &d.body;
+            while let Expr::The(_, inner) = body {
+                path = path.expr();
+                body = inner;
+            }
+            match body {
+                Expr::Fn(ps, b) => GroupFn {
+                    name: &d.name,
+                    params: ps,
+                    arity: ps.len().max(1),
+                    body: b,
+                    body_path: path.fn_body(),
+                },
+                other => GroupFn {
+                    name: &d.name,
+                    params: &[],
+                    arity: 0,
+                    body: other,
+                    body_path: path,
+                },
+            }
+        })
+        .collect();
+    group_sites(&members)
+}
+
+/// `group_sites` for one `letrec` at `path` (LR1): its members are `fn`s at `bind[i]`.
+pub(crate) fn letrec_div_sites(lr: &LetRec, path: &AstPath) -> HashSet<String> {
+    let members: Vec<GroupFn<'_>> = lr
+        .binds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match &b.value {
+            Expr::Fn(ps, body) => Some(GroupFn {
+                name: &b.name,
+                params: ps,
+                arity: ps.len().max(1),
+                body,
+                body_path: path.bind(i).fn_body(),
+            }),
+            _ => None,
+        })
+        .collect();
+    group_sites(&members)
+}
+
+/// The paths (as text) of the references among `members` that may recurse forever: in each
+/// recursive component, every reference that is not a call under no lambda, plus every call when
+/// no choice of decreasing parameter positions covers them all.
+fn group_sites(members: &[GroupFn<'_>]) -> HashSet<String> {
+    let names: Vec<&str> = members.iter().map(|m| m.name).collect();
+    let deps: Vec<Vec<usize>> = members
+        .iter()
+        .map(|m| {
             let mut out = BTreeSet::new();
-            free_globals(&d.body, &mut Vec::new(), &mut out);
+            free_globals(m.body, &mut m.params.to_vec(), &mut out);
             out.iter()
                 .filter_map(|n| names.iter().position(|m| m == n))
                 .collect()
@@ -271,33 +335,19 @@ pub(crate) fn div_sites(defs: &[&DefDecl]) -> HashSet<String> {
         if !recursive {
             continue;
         }
-        // Each member's body path, parameters and arity.
-        let shapes: Vec<(AstPath, &Expr, Vec<String>, usize)> = scc
-            .iter()
-            .map(|&i| {
-                let mut path = AstPath::root(defs[i].name.clone()).body();
-                let mut body = &defs[i].body;
-                while let Expr::The(_, inner) = body {
-                    path = path.expr();
-                    body = inner;
-                }
-                match body {
-                    Expr::Fn(ps, b) => (path.fn_body(), &**b, ps.clone(), ps.len().max(1)),
-                    other => (path, other, Vec::new(), 0),
-                }
-            })
-            .collect();
-        let members: HashMap<&str, (usize, usize)> = scc
+        let group: HashMap<&str, (usize, usize)> = scc
             .iter()
             .enumerate()
-            .map(|(j, &i)| (names[i], (j, shapes[j].3)))
+            .map(|(j, &i)| (names[i], (j, members[i].arity)))
             .collect();
         let mut calls = Vec::new();
-        for (j, (path, body, params, _)) in shapes.iter().enumerate() {
+        for (j, &i) in scc.iter().enumerate() {
+            let m = &members[i];
             let mut w = Walk {
-                members: &members,
+                members: &group,
                 caller: j,
-                scope: params
+                scope: m
+                    .params
                     .iter()
                     .enumerate()
                     .map(|(k, p)| (p.clone(), Local::Param(k)))
@@ -306,11 +356,11 @@ pub(crate) fn div_sites(defs: &[&DefDecl]) -> HashSet<String> {
                 calls: Vec::new(),
                 sites: Vec::new(),
             };
-            w.expr(body, path);
+            w.expr(m.body, &m.body_path);
             out.extend(w.sites);
             calls.extend(w.calls);
         }
-        let arities: Vec<usize> = shapes.iter().map(|s| s.3).collect();
+        let arities: Vec<usize> = scc.iter().map(|&i| members[i].arity).collect();
         if !decreasing(&arities, &calls) {
             out.extend(calls.into_iter().map(|c| c.path));
         }

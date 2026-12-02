@@ -515,6 +515,11 @@ impl<'e> Checker<'e> {
             let scheme = self.local_schemes[id as usize].clone();
             let (ty, inst, rows) = self.tvs.instantiate_with_rows(&scheme, self.level, name);
             self.record_use(Owner::Local(id), &inst, rows, path);
+            if self.div_sites.contains(&path.to_string()) {
+                self.add_labels(Labels::DIV, path).map_err(|d| {
+                    d.hint("this call to a letrec function may recurse forever (it is not a call on a strict subterm of a parameter), so it has `div`; recurse structurally, or move the function to a top-level definition to claim (assume-total NAME)")
+                })?;
+            }
             return Ok((Core::Local { id, inst }, ty));
         }
         if let Some(scheme) = self.batch.get(name).cloned() {
@@ -1072,6 +1077,9 @@ impl<'e> Checker<'e> {
         expected: Option<&Ty>,
         path: &AstPath,
     ) -> Result<(Core, Ty), Diagnostic> {
+        // The group's own totality (as a top-level group's): its non-structural references.
+        self.div_sites
+            .extend(crate::total::letrec_div_sites(lr, path));
         let handles = self.handle_rows.len();
         self.level += 1;
         let r = self.letrec_values(lr, path);

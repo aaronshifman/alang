@@ -64,7 +64,6 @@ impl<D> Shape<D> {
 }
 
 /// A type read from a shape, with holes where the value says nothing.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Read {
     /// Nothing is known here.
@@ -73,7 +72,6 @@ pub(crate) enum Read {
     Con(String, Vec<Read>),
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Read {
     /// `self` and `other` together, holes filled from either side; `None` if they clash.
     fn merge(&self, other: &Read) -> Option<Read> {
@@ -100,8 +98,8 @@ impl Read {
 }
 
 /// The type `s` shows. A constructor's type is its result type, its scheme variables read
-/// from its fields; a clash inside one value (impossible in a well-typed run) is a hole.
-#[cfg_attr(not(test), allow(dead_code))]
+/// from its fields; a clash inside one value (impossible in a well-typed run) is a hole, and
+/// stays one whatever a later field shows.
 pub(crate) fn read(env: &Env, s: &Shape<String>) -> Read {
     match s {
         Shape::Scalar(n) => Read::Con(n.to_string(), vec![]),
@@ -119,10 +117,11 @@ pub(crate) fn read(env: &Env, s: &Shape<String>) -> Read {
             if c.fields.len() != fields.len() {
                 return Read::Hole;
             }
-            let mut vars = vec![Read::Hole; c.scheme.vars.len()];
+            let mut vars = vec![Some(Read::Hole); c.scheme.vars.len()];
             for (ft, f) in c.fields.iter().zip(fields) {
                 bind_gens(ft, &read(env, f), &mut vars);
             }
+            let vars: Vec<Read> = vars.into_iter().map(|v| v.unwrap_or(Read::Hole)).collect();
             Read::Con(
                 ty.clone(),
                 c.result.iter().map(|r| instantiate(r, &vars)).collect(),
@@ -132,14 +131,14 @@ pub(crate) fn read(env: &Env, s: &Shape<String>) -> Read {
     }
 }
 
-/// Reads scheme variables (`Gen(i)`) from `r`, which a field of type `t` shows.
-#[cfg_attr(not(test), allow(dead_code))]
-fn bind_gens(t: &Ty, r: &Read, vars: &mut [Read]) {
+/// Reads scheme variables (`Gen(i)`) from `r`, which a field of type `t` shows. A variable
+/// two readings clash on is `None` from then on.
+fn bind_gens(t: &Ty, r: &Read, vars: &mut [Option<Read>]) {
     match (t, r) {
         (_, Read::Hole) => {}
         (Ty::Gen(i), r) => {
             if let Some(v) = vars.get_mut(*i as usize) {
-                *v = v.merge(r).unwrap_or(Read::Hole);
+                *v = v.as_ref().and_then(|v| v.merge(r));
             }
         }
         (Ty::Con(n, ts), Read::Con(m, rs)) if n == m && ts.len() == rs.len() => {
@@ -151,7 +150,6 @@ fn bind_gens(t: &Ty, r: &Read, vars: &mut [Read]) {
 
 /// `t`, a constructor's result argument, with its scheme variables read as `vars`. Anything
 /// else (a row) is a hole.
-#[cfg_attr(not(test), allow(dead_code))]
 fn instantiate(t: &Ty, vars: &[Read]) -> Read {
     match t {
         Ty::Gen(i) => vars.get(*i as usize).cloned().unwrap_or(Read::Hole),
@@ -161,7 +159,6 @@ fn instantiate(t: &Ty, vars: &[Read]) -> Read {
 }
 
 /// What the locals' values say about a frame's `n` type variables.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Solved {
     /// Each variable's reading, merged over every local that mentions it.
@@ -172,7 +169,6 @@ pub(crate) struct Solved {
 
 /// Solves the frame's `n` type variables from `locals`: each local's static type (zonked), and
 /// its shape. `var` says which types are the variables (by index).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn solve(
     env: &Env,
     locals: &[(Ty, &Shape<String>)],
@@ -189,7 +185,6 @@ pub(crate) fn solve(
     s
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Solved {
     /// Merges what `r`, a local's reading, says about the variables in `t`, its static type.
     fn take(&mut self, t: &Ty, r: &Read, var: &dyn Fn(&Ty) -> Option<usize>) {
@@ -203,6 +198,8 @@ impl Solved {
             }
             return;
         }
+        // A constructor the reading doesn't match says nothing (a shape is exactly its value's
+        // type, so this can't happen in a well-typed run); it is ignored on purpose.
         if let (Ty::Con(n, ts), Read::Con(m, rs)) = (t, r)
             && n == m
             && ts.len() == rs.len()
@@ -218,7 +215,8 @@ mod tests {
     use alang_syntax::parse_program;
 
     const DATA: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
-                        (data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))))";
+                        (data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))))\n\
+                        (data (T a) (T a a a))";
 
     fn env() -> Env {
         crate::check_program(&Env::new(), &parse_program(DATA).unwrap())
@@ -276,6 +274,31 @@ mod tests {
         );
         assert_eq!(read(&e, &Shape::Holds("Array", vec![])).ground(), None);
         assert_eq!(read(&e, &Shape::Opaque(Opacity::Function)), Read::Hole);
+    }
+
+    #[test]
+    fn a_shape_that_says_nothing_or_contradicts_itself_reads_as_a_hole() {
+        let e = env();
+        // A data type the checker doesn't know, a constructor it doesn't have, a wrong field
+        // count.
+        assert_eq!(read(&e, &ctor("Nope", 0, vec![])), Read::Hole);
+        assert_eq!(read(&e, &ctor("List", 2, vec![])), Read::Hole);
+        assert_eq!(read(&e, &ctor("List", 1, vec![int()])), Read::Hole);
+        // Elements that clash leave the array's element a hole.
+        let clash = Shape::Holds("Array", vec![int(), Shape::Scalar("String")]);
+        assert_eq!(
+            read(&e, &clash),
+            Read::Con("Array".into(), vec![Read::Hole])
+        );
+        assert_eq!(read(&e, &clash).ground(), None);
+        // A clash inside one value is sticky: the third field doesn't undo it.
+        let t = ctor("T", 0, vec![int(), Shape::Scalar("String"), int()]);
+        assert_eq!(read(&e, &t), Read::Con("T".into(), vec![Read::Hole]));
+        // A list of two Ints.
+        assert_eq!(
+            read(&e, &cons(int(), cons(int(), nil()))).ground(),
+            Some(con("List", vec![Ty::int()]))
+        );
     }
 
     #[test]

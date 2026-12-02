@@ -14,8 +14,9 @@ use crate::errors::{
     ctor_arity, duplicate_binding, duplicate_labels, effect_error, handle_label_conflict,
     unify_error, unknown_name,
 };
+use crate::instance::Shape;
 use crate::print::{Namer, type_text};
-use crate::ty::{Scheme, TvId, Tvs, Ty, subst_scheme};
+use crate::ty::{LocalMark, Scheme, TvId, Tvs, Ty, subst_scheme};
 use crate::unify::UnifyError;
 
 /// The binding a quantified type variable belongs to.
@@ -135,10 +136,14 @@ pub(crate) struct Checker<'e> {
 }
 
 /// The lambda at path `at`, and once it is checked: the definition it is in, its type and its
-/// body's row.
+/// body's row. `held` are the paused frame's visible locals (D1.5); `instance` and `clashes`
+/// what `assume_instance` made of them.
 pub(crate) struct Watch {
     pub at: AstPath,
     pub found: Option<(String, Ty, Ty)>,
+    pub held: Vec<(String, Shape<String>)>,
+    pub instance: Vec<(String, String)>,
+    pub clashes: Vec<String>,
 }
 
 pub(crate) struct HandleRow {
@@ -813,6 +818,69 @@ impl<'e> Checker<'e> {
         }
     }
 
+    /// At the watched lambda: assumes each of the enclosing definition's type variables that
+    /// the paused frame's locals (`Watch::held`) agree on, as a local equation, and records
+    /// them (D1.5). A variable no value shows, or two values disagree on, stays rigid. The
+    /// mark to restore once the body is checked, when anything was assumed (None otherwise).
+    fn assume_instance(&mut self) -> Option<LocalMark> {
+        let held = self
+            .watch
+            .as_ref()
+            .map(|w| w.held.clone())
+            .unwrap_or_default();
+        // Only the definition's own type variables (rigid skolems) are assumed; row variables
+        // and every other type are left as they are.
+        let vars: Vec<(String, u32)> = self
+            .scoped_tyvars
+            .iter()
+            .filter_map(|(n, t, k)| match (k, t) {
+                (VarKind::Type, Ty::Skolem(id, _)) => Some((n.clone(), *id)),
+                _ => None,
+            })
+            .collect();
+        if held.is_empty() || vars.is_empty() {
+            return None;
+        }
+        // The innermost local of each name is the frame's visible binder of it (N2); a local
+        // with a polymorphic scheme is skipped.
+        let locals: Vec<(Ty, &Shape<String>)> = held
+            .iter()
+            .filter_map(|(name, shape)| {
+                let l = self.locals.iter().rev().find(|l| &l.name == name)?;
+                let s = &self.local_schemes[l.id as usize];
+                s.vars.is_empty().then(|| (self.tvs.zonk(&s.ty), shape))
+            })
+            .collect();
+        let var = |t: &Ty| match t {
+            Ty::Skolem(id, _) => vars.iter().position(|(_, v)| v == id),
+            _ => None,
+        };
+        let solved = crate::instance::solve(self.env, &locals, vars.len(), &var);
+        let mark = self.tvs.local_mark();
+        let (mut instance, mut clashes) = (Vec::new(), Vec::new());
+        for (i, (name, id)) in vars.iter().enumerate() {
+            if solved.clashed[i] {
+                clashes.push(name.clone());
+                continue;
+            }
+            let Some(t) = solved.reads[i].ground() else {
+                continue;
+            };
+            // A refused equation (a sendable or first-order skolem the type can't be) binds
+            // nothing: the variable stays rigid.
+            if self.tvs.assume(self.env, *id, &t).is_ok() {
+                let text = type_text(&self.tvs.to_surface(&t, &mut Namer::new()));
+                instance.push((name.clone(), text));
+            }
+        }
+        let assumed = !instance.is_empty();
+        if let Some(w) = &mut self.watch {
+            w.instance = instance;
+            w.clashes = clashes;
+        }
+        assumed.then_some(mark)
+    }
+
     fn lambda(
         &mut self,
         params: &[String],
@@ -862,14 +930,30 @@ impl<'e> Checker<'e> {
             .collect();
         // The body runs when the innermost arrow is applied: its effects are that arrow's row.
         let body_eff = rows.last().expect("one row per param").clone();
+        let watched = self.watch.as_ref().is_some_and(|w| &w.at == path);
         if let Some(w) = &mut self.watch
-            && &w.at == path
+            && watched
         {
             w.found = Some((self.current_def.clone(), fty.clone(), body_eff.clone()));
+        }
+        // The paused instance holds while the watched body is checked, as an arm's equations
+        // hold in its arm (D1.5, N1).
+        let stages = self.refined_stages.len();
+        let assumed = if watched {
+            self.assume_instance()
+        } else {
+            None
+        };
+        if assumed.is_some() {
+            self.refined_stages.push(self.stage);
         }
         let saved = std::mem::replace(&mut self.eff, body_eff);
         let r = self.synth(body, Some(&ret), &path.fn_body());
         self.eff = saved;
+        if let Some(m) = assumed {
+            self.tvs.restore_local(m);
+            self.refined_stages.truncate(stages);
+        }
         self.locals.truncate(mark);
         let body_core = r?.0;
         let core = ids

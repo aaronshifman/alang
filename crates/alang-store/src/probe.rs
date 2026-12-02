@@ -615,7 +615,7 @@ fn check_unhinted(
                 ..d.clone()
             })];
             let (mut c, watched) = match at {
-                Some(at) => check_program_watching(env, &forms, at)?,
+                Some(at) => check_program_watching(env, &forms, at, &[])?,
                 None => (check_program(env, &forms)?, None),
             };
             let def = c
@@ -625,7 +625,7 @@ fn check_unhinted(
             Ok((def, watched))
         }
         Checkable::Expr { expr, root, .. } => match at {
-            Some(at) => check_expr_watching(env, expr, root, at),
+            Some(at) => check_expr_watching(env, expr, root, at, &[]),
             None => Ok((check_expr_at(env, expr, root)?, None)),
         },
     }

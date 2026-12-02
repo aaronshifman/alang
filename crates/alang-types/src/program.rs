@@ -16,6 +16,7 @@ use crate::effects::{Labels, RowLabels};
 use crate::env::{Env, TypeInfo};
 use crate::finalize::Finalizer;
 use crate::infer::{Checker, Owner, TvRef, Watch, is_value};
+use crate::instance::Shape;
 use crate::ty::{Scheme, SchemeVar, TaskFlag, Ty, argument_rows, subst_scheme};
 
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
@@ -27,7 +28,7 @@ pub fn check_expr(env: &Env, e: &Expr) -> Result<CheckedDef, Vec<Diagnostic>> {
 /// `check_expr`, with diagnostic paths rooted at `root` (a spec's property is rooted at
 /// `target/prop/body`).
 pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<Diagnostic>> {
-    check_expr_watch(env, e, root, None).map(|(c, _)| c)
+    check_expr_watch(env, e, root, None, &[]).map(|(c, _)| c)
 }
 
 /// What checking found out about a watched lambda (`check_expr_watching`,
@@ -46,24 +47,35 @@ pub struct Watched {
     /// variables are `Unit`. Inside a GADT arm, a type the arm knows to be concrete may show
     /// as the skolem it refines (this only affects display).
     pub ty: Ty,
+    /// The enclosing definition's type variables the paused frame's values showed, with the
+    /// type assumed for each while the lambda's body was checked (D1.5), in scheme order.
+    pub instance: Vec<(String, String)>,
+    /// Its type variables two of the frame's values disagreed on (impossible in a well-typed
+    /// run); they stayed rigid.
+    pub clashes: Vec<String>,
 }
 
 /// `check_expr_at`, also returning what was found about the lambda at `at`. None when no
-/// lambda is at `at`.
+/// lambda is at `at`. `held`: the paused frame's visible locals, whose values the lambda's
+/// body is typed at (D1.5); empty for none.
 pub fn check_expr_watching(
     env: &Env,
     e: &Expr,
     root: &str,
     at: &AstPath,
+    held: &[(String, Shape<String>)],
 ) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
-    check_expr_watch(env, e, root, Some(at))
+    check_expr_watch(env, e, root, Some(at), held)
 }
 
-/// Starts watching the lambda at `at`, if any.
-fn watch(ck: &mut Checker, at: Option<&AstPath>) {
+/// Starts watching the lambda at `at`, if any, with `held` the paused frame's visible locals.
+fn watch(ck: &mut Checker, at: Option<&AstPath>, held: &[(String, Shape<String>)]) {
     ck.watch = at.map(|p| Watch {
         at: p.clone(),
         found: None,
+        held: held.to_vec(),
+        instance: Vec::new(),
+        clashes: Vec::new(),
     });
 }
 
@@ -75,11 +87,11 @@ fn finish_watched(
     core: Core,
     def: &str,
 ) -> (Core, Vec<SchemeVar>, Option<Watched>) {
-    let found = ck
-        .watch
-        .as_ref()
-        .and_then(|w| w.found.as_ref())
-        .filter(|(d, _, _)| d == def);
+    let Some(w) = ck.watch.as_ref() else {
+        let (body, tyvars) = fin.finish(core);
+        return (body, tyvars, None);
+    };
+    let found = w.found.as_ref().filter(|(d, _, _)| d == def);
     let Some((_, lam, row)) = found else {
         let (body, tyvars) = fin.finish(core);
         return (body, tyvars, None);
@@ -98,6 +110,8 @@ fn finish_watched(
         labels,
         user: names,
         ty,
+        instance: w.instance.clone(),
+        clashes: w.clashes.clone(),
     };
     (body, tyvars, Some(watched))
 }
@@ -107,9 +121,10 @@ fn check_expr_watch(
     e: &Expr,
     root: &str,
     at: Option<&AstPath>,
+    held: &[(String, Shape<String>)],
 ) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
     let mut ck = Checker::new(env);
-    watch(&mut ck, at);
+    watch(&mut ck, at, held);
     ck.current_def = root.to_string();
     ck.level = 1;
     ck.eff = ck.tvs.fresh_row(1);
@@ -219,7 +234,7 @@ struct Pending {
 /// Checks a batch of top-level forms against `env`. All or nothing: on any error, every
 /// diagnostic is returned and nothing is added.
 pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagnostic>> {
-    check_batch(env, forms, None, ViaChecks::Declared(&[])).map(|(c, _)| c)
+    check_batch(env, forms, None, &[], ViaChecks::Declared(&[])).map(|(c, _)| c)
 }
 
 /// How a batch's check treats the data options' functions (A1).
@@ -240,23 +255,26 @@ pub fn check_program_with(
     forms: &[TopLevel],
     via: ViaChecks,
 ) -> Result<Checked, Vec<Diagnostic>> {
-    check_batch(env, forms, None, via).map(|(c, _)| c)
+    check_batch(env, forms, None, &[], via).map(|(c, _)| c)
 }
 
 /// `check_program`, also returning what was found about the lambda at `at`, as
-/// `check_expr_watching` does.
+/// `check_expr_watching` does. `held`: the paused frame's visible locals, whose values the
+/// lambda's body is typed at (D1.5); empty for none.
 pub fn check_program_watching(
     env: &Env,
     forms: &[TopLevel],
     at: &AstPath,
+    held: &[(String, Shape<String>)],
 ) -> Result<(Checked, Option<Watched>), Vec<Diagnostic>> {
-    check_batch(env, forms, Some(at), ViaChecks::Declared(&[]))
+    check_batch(env, forms, Some(at), held, ViaChecks::Declared(&[]))
 }
 
 fn check_batch(
     env: &Env,
     forms: &[TopLevel],
     at: Option<&AstPath>,
+    held: &[(String, Shape<String>)],
     via: ViaChecks,
 ) -> Result<(Checked, Option<Watched>), Vec<Diagnostic>> {
     let mut env = env.clone();
@@ -306,7 +324,7 @@ fn check_batch(
 
     let env = env;
     let mut ck = Checker::new(&env);
-    watch(&mut ck, at);
+    watch(&mut ck, at, held);
     let mut failed: HashSet<String> = HashSet::new();
     let mut pending: Vec<Pending> = Vec::new();
 

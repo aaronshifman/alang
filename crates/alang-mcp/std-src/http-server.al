@@ -680,10 +680,10 @@
   ; a printed j reads back as j.
   (prop round-trips (fn (j) (match (json-print j)
     ((Ok t) (eq (json-body (internal.post-of (string->bytes t))) (Ok j)))
-    ((Err _) true))))
+    ((Err _) (internal.json-500 (json 200 j))))))
   (prop examples (fn () (all (fn (x) (match x ((Pair b r) (eq (json-body (internal.post-of b)) r))))
     (Cons (Pair #x"ff" (Err (JsonError 0 "body is not UTF-8")))
-    (Cons (Pair (string->bytes "x") (json-parse "x"))
+    (Cons (Pair (string->bytes "x") (Err (JsonError 0 "unexpected character")))
     (Cons (Pair (string->bytes " [1, \"é\"] ") (Ok (JArr (Cons (JInt 1) (Cons (JStr "é") (Nil))))))
     (Cons (Pair #x"" (json-parse ""))
     (Cons (Pair (string->bytes "{\"a\":") (json-parse "{\"a\":"))
@@ -1991,7 +1991,7 @@
       (ref-get out)))))
 
 (spec http-test-raw : (forall (e) (-> Bytes (-> ServerRequest (! [div exn | e] (ServerResponse e))) (! [st div exn async | e] Bytes)))
-  ; Expect: 100-continue with the body already sent: no 100 Continue, the request is answered.
+  ; Expect: 100-continue with body bytes in the same read as the head: no 100 Continue.
   (prop continue-with-body (fn (w) (let ((b (internal.word w)))
     (eq (http-test-raw (string->bytes (string-append "POST /a HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: "
                          (string-append (from-int (string-length b)) (string-append "\r\n\r\n" b)))) internal.body-length)

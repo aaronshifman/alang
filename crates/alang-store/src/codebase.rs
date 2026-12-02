@@ -1921,10 +1921,10 @@ impl Codebase {
         crate::keywords::refuse_late_keywords(&self.conn)
     }
 
-    /// Every current name outside a library's mount that clashes with anything built in since images may
-    /// have been written (B1's, N4's, N6's and N7a's built-ins, and N4's and N6's prelude
-    /// names), described (``term `geo.round` (ends in `round`)``): what `refuse_late_builtins`
-    /// refuses.
+    /// Every current name outside a library's mount that clashes with anything built in since
+    /// images may have been written (B1's, N4's, N6's and N7a's built-ins, and N4's and N6's
+    /// prelude names), described (``term `geo.round` (ends in `round`)``): what
+    /// `refuse_late_builtins` refuses.
     pub fn late_builtin_clashes(&self) -> Result<Vec<String>, Diagnostic> {
         crate::prelude::late_builtin_clashes(&self.conn)
     }

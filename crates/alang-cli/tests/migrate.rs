@@ -1909,6 +1909,14 @@ fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("resolve.reserved_name"), "{err}");
+    // Upgraded, std has no name a built-in shadows, so unmounting it (keeping its names) works.
+    let out = alang(&["lib", "unmount", "--codebase", nb, "lib.std", "--keep"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(Codebase::open(&new).unwrap().libs().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
 

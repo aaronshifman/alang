@@ -1243,7 +1243,8 @@ fn isolated_forms(
                 // Such a bundle most likely comes from an image `alang migrate` kept the library
                 // in (`install_trusted`), exported or packed there.
                 d.hint(format!(
-                    "a built-in took this name after the library was written: upgrade the \
+                    "most likely a built-in took this name after the library was written: \
+                     upgrade the \
                      library in the image it comes from, with the alang that kept it (`alang lib \
                      upgrade --codebase <file> {mount} builtin` for std, or a newer bundle), then \
                      export or pack it again"

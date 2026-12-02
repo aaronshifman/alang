@@ -11,13 +11,14 @@ const PROGRAM: &str = "(law add-commutes (fn (a b) (eq (+ a b) (+ b a))))
 (law rare (fn (x) (not (eq x 123456789))))";
 
 /// A fresh codebase with [`PROGRAM`] defined in it, and its path.
-fn codebase(tag: &str) -> (PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!("alang-cli-prove-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("prog.alang");
+fn codebase(tag: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("alang-cli-prove-{tag}-"))
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("prog.alang");
     std::fs::write(&src, PROGRAM).unwrap();
-    let db = dir.join("c.db").to_string_lossy().into_owned();
+    let db = dir.path().join("c.db").to_string_lossy().into_owned();
     let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()], None);
     assert!(o.status.success(), "{}", stderr(&o));
     (dir, db)
@@ -49,7 +50,7 @@ fn prove_prints_proved_and_keeps_the_exit_status() {
     let Some(_) = alang_smt::test_solver() else {
         return;
     };
-    let (dir, db) = codebase("proved");
+    let (_dir, db) = codebase("proved");
     let o = alang(
         &["check", "--codebase", &db, "--prove", "add-commutes"],
         None,
@@ -79,7 +80,6 @@ fn prove_prints_proved_and_keeps_the_exit_status() {
             && line.contains("; proof: not_attempted (uses String in strings)"),
         "{line}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A counterexample sampling misses but the solver finds fails the check, and the line says
@@ -89,21 +89,20 @@ fn prove_reports_a_refutation_found_by_the_solver() {
     let Some(_) = alang_smt::test_solver() else {
         return;
     };
-    let (dir, db) = codebase("refuted");
+    let (_dir, db) = codebase("refuted");
     let o = alang(&["check", "--codebase", &db, "--prove", "rare"], None);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert_eq!(
         stdout(&o),
         "rare: failed with 123456789 (found by the solver); proof: refuted\n"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// With no solver, a property keeps its evidence and says `no_solver`; the exit status is
 /// unchanged.
 #[test]
 fn prove_without_a_solver_says_so() {
-    let (dir, db) = codebase("no-solver");
+    let (_dir, db) = codebase("no-solver");
     let o = alang(
         &["check", "--codebase", &db, "--prove", "add-commutes"],
         Some("none"),
@@ -116,12 +115,11 @@ fn prove_without_a_solver_says_so() {
             && line.contains("ALANG_SMT=none"),
         "{line}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn prove_usage_errors_are_status_2() {
-    let (dir, db) = codebase("usage");
+    let (_dir, db) = codebase("usage");
     for (args, says) in [
         (
             vec![
@@ -143,7 +141,6 @@ fn prove_usage_errors_are_status_2() {
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
         assert!(stderr(&o).contains(says), "{args:?}: {}", stderr(&o));
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// V6 A20: a caller whose call-site checks could not run gets a `note` line.
@@ -152,7 +149,8 @@ fn prove_notes_callers_whose_preconditions_are_unchecked() {
     let Some(_) = alang_smt::test_solver() else {
         return;
     };
-    let (dir, db) = codebase("preconditions");
+    let (tmp, db) = codebase("preconditions");
+    let dir = tmp.path();
     let src = dir.join("shout.alang");
     std::fs::write(
         &src,
@@ -172,7 +170,6 @@ fn prove_notes_callers_whose_preconditions_are_unchecked() {
             .any(|l| l == "note check.preconditions_unchecked: `shout` (uses String in shout)"),
         "{out}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Sequences (not `List`, which std has too) with `append` and `rev`, each with a spec: `rev/len` follows from `append/len-sum`.
@@ -189,13 +186,14 @@ const MODULAR: &str = "(data (Seq a) (Empty) (Push a (Seq a)))
 (spec back : (-> Int Int) (prop any (fn (n) (eq (back n) (back n)))))";
 
 /// A codebase with [`MODULAR`] defined by the CLI, and its path.
-fn modular_codebase(tag: &str) -> (PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!("alang-cli-prove-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("prog.alang");
+fn modular_codebase(tag: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("alang-cli-prove-{tag}-"))
+        .tempdir()
+        .unwrap();
+    let src = dir.path().join("prog.alang");
     std::fs::write(&src, MODULAR).unwrap();
-    let db = dir.join("c.db").to_string_lossy().into_owned();
+    let db = dir.path().join("c.db").to_string_lossy().into_owned();
     let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()], None);
     assert!(o.status.success(), "{}", stderr(&o));
     (dir, db)
@@ -206,7 +204,7 @@ fn prove_prints_a_modular_proof_and_precondition_warnings() {
     let Some(_) = alang_smt::test_solver() else {
         return;
     };
-    let (dir, db) = modular_codebase("modular");
+    let (_dir, db) = modular_codebase("modular");
     // Prove append, then rev through it, and check back's call site, in process with generous
     // budgets, so the test never depends on the solver's speed: the CLI's `--prove` then reuses
     // the cached modular proof and the cached precondition row.
@@ -243,12 +241,11 @@ fn prove_prints_a_modular_proof_and_precondition_warnings() {
             && line.contains("; warning spec.precondition: `back` calls `pred` at back/body"),
         "{line}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn checking_a_requires_row_says_it_is_a_precondition() {
-    let (dir, db) = modular_codebase("requires-row");
+    let (_dir, db) = modular_codebase("requires-row");
     for args in [
         &["check", "--codebase", &db, "pred/pos"][..],
         &["check", "--codebase", &db, "--adequacy", "pred/pos"][..],
@@ -260,5 +257,4 @@ fn checking_a_requires_row_says_it_is_a_precondition() {
         assert!(err.contains("check.not_a_property"), "{args:?}: {err}");
         assert!(err.contains("check pred"), "{args:?}: {err}");
     }
-    let _ = std::fs::remove_dir_all(dir);
 }

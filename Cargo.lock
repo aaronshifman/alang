@@ -43,6 +43,7 @@ dependencies = [
  "alang-syntax",
  "rusqlite",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

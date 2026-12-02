@@ -12,12 +12,12 @@ fn corpus(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// A fresh temp dir for one test.
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("alang-cli-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A fresh temp dir for one test, removed when dropped.
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-cli-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn alang(args: &[&str]) -> Output {
@@ -38,9 +38,9 @@ fn stderr(o: &Output) -> String {
 }
 
 /// A codebase with acceptance A (`gadt.alang`) defined in it.
-fn gadt_codebase(tag: &str) -> (PathBuf, String) {
+fn gadt_codebase(tag: &str) -> (tempfile::TempDir, String) {
     let dir = temp_dir(tag);
-    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let db = dir.path().join("code.db").to_string_lossy().into_owned();
     let src = corpus("gadt.alang");
     let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
@@ -49,7 +49,8 @@ fn gadt_codebase(tag: &str) -> (PathBuf, String) {
 
 #[test]
 fn defining_an_existing_name_hints_at_alang_update() {
-    let (dir, db) = gadt_codebase("exists");
+    let (tmp, db) = gadt_codebase("exists");
+    let dir = tmp.path();
     std::fs::write(dir.join("again.al"), "(def eval (fn (e) e))").unwrap();
     let o = alang(&[
         "define",
@@ -68,7 +69,8 @@ fn defining_an_existing_name_hints_at_alang_update() {
 
 #[test]
 fn defining_a_second_spec_for_a_target_hints_at_alang_update() {
-    let dir = temp_dir("spec-exists");
+    let tmp = temp_dir("spec-exists");
+    let dir = tmp.path();
     let db = dir.join("code.db").to_string_lossy().into_owned();
     std::fs::write(
         dir.join("a.al"),
@@ -100,12 +102,12 @@ fn defining_a_second_spec_for_a_target_hints_at_alang_update() {
         d["hint"],
         "use update to replace it (on the command line: alang update NAME FILE)"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn define_prints_each_item() {
-    let dir = temp_dir("define");
+    let tmp = temp_dir("define");
+    let dir = tmp.path();
     let db = dir.join("code.db").to_string_lossy().into_owned();
     let src = corpus("gadt.alang");
     let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
@@ -124,13 +126,13 @@ fn define_prints_each_item() {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
         assert!(v["code"].as_str().unwrap().starts_with("store."), "{line}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An annotated arrow written without `!` whose stored type has a row is marked (Q1).
 #[test]
 fn define_marks_an_inferred_effect_row() {
-    let dir = temp_dir("define-inferred");
+    let tmp = temp_dir("define-inferred");
+    let dir = tmp.path();
     let db = dir.join("code.db").to_string_lossy().into_owned();
     let src = dir.join("fizz.alang");
     std::fs::write(
@@ -147,14 +149,14 @@ fn define_marks_an_inferred_effect_row() {
              constrains nothing"
         )
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `main` that leaves a declared effect unhandled is defined, with a warning line after
 /// the item lines (Q1).
 #[test]
 fn define_warns_when_main_leaves_an_effect_unhandled() {
-    let dir = temp_dir("define-main-unhandled");
+    let tmp = temp_dir("define-main-unhandled");
+    let dir = tmp.path();
     let db = dir.join("code.db").to_string_lossy().into_owned();
     let src = dir.join("walk.alang");
     std::fs::write(
@@ -172,12 +174,11 @@ fn define_warns_when_main_leaves_an_effect_unhandled() {
         lines[2].starts_with("warning effect.main_unhandled: `main` performs Walk"),
         "{out}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn eval_prints_value_and_type() {
-    let (dir, db) = gadt_codebase("eval");
+    let (_dir, db) = gadt_codebase("eval");
     let o = alang(&["eval", "--codebase", &db, "(eval (Add (Lit 40) (Lit 2)))"]);
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
     assert_eq!(stdout(&o), "42 : Int\n");
@@ -186,23 +187,21 @@ fn eval_prints_value_and_type() {
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
     let want = std::fs::read_to_string(corpus("gadt.out")).unwrap();
     assert_eq!(stdout(&o), format!("{want}unit : Unit\n"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn eval_exit_sets_the_status() {
-    let (dir, db) = gadt_codebase("exit");
+    let (_dir, db) = gadt_codebase("exit");
     let o = alang(&["eval", "--codebase", &db, "(exit 7)"]);
     assert_eq!(o.status.code(), Some(7), "stderr: {}", stderr(&o));
     assert_eq!(stdout(&o), "");
     let o = alang(&["eval", "--codebase", &db, "(exit 300)"]);
     assert_eq!(o.status.code(), Some(255));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_type_error_is_status_1_with_json() {
-    let (dir, db) = gadt_codebase("type-error");
+    let (_dir, db) = gadt_codebase("type-error");
     let o = alang(&["eval", "--codebase", &db, "(+ 1 true)"]);
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(stdout(&o), "");
@@ -210,17 +209,15 @@ fn a_type_error_is_status_1_with_json() {
     let first = err.lines().next().expect("a diagnostic line");
     let v: serde_json::Value = serde_json::from_str(first).unwrap();
     assert_eq!(v["code"], "type.mismatch");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_fault_is_status_101() {
-    let (dir, db) = gadt_codebase("fault");
+    let (_dir, db) = gadt_codebase("fault");
     let o = alang(&["eval", "--codebase", &db, "(/ 1 0)"]);
     assert_eq!(o.status.code(), Some(101));
     let v: serde_json::Value = serde_json::from_str(stderr(&o).lines().next().unwrap()).unwrap();
     assert_eq!(v["code"], "eval.div_by_zero");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -229,7 +226,8 @@ fn build_makes_a_binary_that_runs() {
         eprintln!("warning: clang not found; skipping build_makes_a_binary_that_runs");
         return;
     }
-    let (dir, db) = gadt_codebase("build");
+    let (tmp, db) = gadt_codebase("build");
+    let dir = tmp.path();
     let out = dir.join("gadt");
     let o = alang(&[
         "build",
@@ -247,7 +245,6 @@ fn build_makes_a_binary_that_runs() {
     assert_eq!(run.status.code(), Some(0));
     let want = std::fs::read_to_string(corpus("gadt.out")).unwrap();
     assert_eq!(stdout(&run), want);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -303,7 +300,8 @@ fn guide_prints_the_agent_instructions() {
 
 #[test]
 fn eval_and_build_need_an_existing_codebase() {
-    let dir = temp_dir("no-codebase");
+    let tmp = temp_dir("no-codebase");
+    let dir = tmp.path();
     let db = dir.join("missing.db");
     let db_s = db.to_string_lossy().into_owned();
     let flag = format!("--codebase={db_s}");
@@ -327,12 +325,12 @@ fn eval_and_build_need_an_existing_codebase() {
     assert!(db.exists());
     let o = alang(&["eval", &flag, "(+ one 1)"]);
     assert_eq!(stdout(&o), "2 : Int\n");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_printing_splice_is_refused_with_splice_io() {
-    let dir = temp_dir("splice-io");
+    let tmp = temp_dir("splice-io");
+    let dir = tmp.path();
     let db = dir.join("code.db").to_string_lossy().into_owned();
     let src = dir.join("k.alang");
     std::fs::write(
@@ -346,12 +344,12 @@ fn a_printing_splice_is_refused_with_splice_io() {
     assert_eq!(o.status.code(), Some(101), "stderr: {}", stderr(&o));
     assert!(stderr(&o).contains("splice.io"), "{}", stderr(&o));
     assert_eq!(stdout(&o), "");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn build_refuses_to_overwrite_the_codebase() {
-    let (dir, db) = gadt_codebase("build-clobber");
+    let (tmp, db) = gadt_codebase("build-clobber");
+    let dir = tmp.path();
     for out in [
         db.clone(),
         format!("{db}-wal"),
@@ -365,7 +363,6 @@ fn build_refuses_to_overwrite_the_codebase() {
     }
     let o = alang(&["eval", "--codebase", &db, "(eval (Lit 1))"]);
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every name with its hash and type, for comparing two codebases.
@@ -382,7 +379,8 @@ fn snapshot(db: &str) -> Vec<(String, String, String)> {
 /// re-exporting gives byte-identical files.
 #[test]
 fn export_import_round_trips_the_corpus() {
-    let dir = temp_dir("roundtrip");
+    let tmp = temp_dir("roundtrip");
+    let dir = tmp.path();
     let corpus_dir = corpus("");
     let mut programs: Vec<_> = std::fs::read_dir(&corpus_dir)
         .unwrap()
@@ -448,12 +446,12 @@ fn export_import_round_trips_the_corpus() {
         };
         assert_eq!(files(&tree), files(&tree2), "{stem}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn import_refuses_an_existing_codebase_and_leaves_none_on_error() {
-    let (dir, db) = gadt_codebase("import-refuse");
+    let (tmp, db) = gadt_codebase("import-refuse");
+    let dir = tmp.path();
     let tree = dir.join("src").to_string_lossy().into_owned();
     assert_eq!(
         alang(&["export", "--codebase", &db, &tree]).status.code(),
@@ -478,25 +476,24 @@ fn import_refuses_an_existing_codebase_and_leaves_none_on_error() {
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("type."), "{}", stderr(&o));
     assert!(!db2.exists());
-    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+    let leftovers: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn export_needs_an_existing_codebase() {
-    let dir = temp_dir("export-missing");
+    let tmp = temp_dir("export-missing");
+    let dir = tmp.path();
     let db = dir.join("none.db").to_string_lossy().into_owned();
     let tree = dir.join("src").to_string_lossy().into_owned();
     let o = alang(&["export", "--codebase", &db, &tree]);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("cli.no_codebase"), "{}", stderr(&o));
     assert!(!Path::new(&db).exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const SPEC_PROGRAM: &str = "(data (List a) (Nil) (Cons a (List a)))
@@ -508,7 +505,8 @@ const SPEC_PROGRAM: &str = "(data (List a) (Nil) (Cons a (List a)))
 
 #[test]
 fn check_reports_and_sets_the_status() {
-    let dir = temp_dir("check");
+    let tmp = temp_dir("check");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, SPEC_PROGRAM).unwrap();
     let db = dir.join("c.db");
@@ -559,12 +557,12 @@ fn check_reports_and_sets_the_status() {
     let o = alang(&["check", "--codebase", db, "no-such-name"]);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     assert!(stderr(&o).contains("store.not_found"), "{}", stderr(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn check_usage_errors_are_status_2() {
-    let dir = temp_dir("check-usage");
+    let tmp = temp_dir("check-usage");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, SPEC_PROGRAM).unwrap();
     let db = dir.join("c.db");
@@ -593,14 +591,14 @@ fn check_usage_errors_are_status_2() {
         let o = alang(&args);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Notes survive export then import with their ids, dates and staleness, and re-exporting gives
 /// the same sidecars.
 #[test]
 fn export_import_keeps_notes() {
-    let (dir, db) = gadt_codebase("notes-roundtrip");
+    let (tmp, db) = gadt_codebase("notes-roundtrip");
+    let dir = tmp.path();
     {
         let mut cb = alang_store::Codebase::open(&db).unwrap();
         cb.note_add("eval", "evaluates a typed expression").unwrap();
@@ -655,12 +653,12 @@ fn export_import_keeps_notes() {
     let (d1, d2) = (files(dir.join("src/docs")), files(dir.join("src2/docs")));
     assert!(d1.len() >= 3, "{d1:?}");
     assert_eq!(d1, d2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn specs_and_laws_survive_export_and_import() {
-    let dir = temp_dir("spec-export");
+    let tmp = temp_dir("spec-export");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, SPEC_PROGRAM).unwrap();
     let db = dir.join("c.db");
@@ -686,7 +684,6 @@ fn specs_and_laws_survive_export_and_import() {
     let o = alang(&["check", "--codebase", db2, "append-nil"]);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     assert!(stdout(&o).contains("append-nil: passed"), "{}", stdout(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const REFINES_PROGRAM: &str = "(data (List a) (Nil) (Cons a (List a)))
@@ -704,7 +701,8 @@ const REFINES_PROGRAM: &str = "(data (List a) (Nil) (Cons a (List a)))
 
 #[test]
 fn refines_survive_export_and_import_with_their_hashes() {
-    let dir = temp_dir("refines-export");
+    let tmp = temp_dir("refines-export");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, REFINES_PROGRAM).unwrap();
     let db = dir.join("c.db");
@@ -734,7 +732,6 @@ fn refines_survive_export_and_import_with_their_hashes() {
     let o = alang(&["check", "--codebase", db2, "agree"]);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     assert!(stdout(&o).contains("agree: passed"), "{}", stdout(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const NS_SPEC_PROGRAM: &str = "(namespace geo)
@@ -745,7 +742,8 @@ const NS_SPEC_PROGRAM: &str = "(namespace geo)
 /// A namespaced spec and law are exported under `(namespace …)` headers and import back.
 #[test]
 fn namespaced_specs_and_laws_survive_export_and_import() {
-    let dir = temp_dir("ns-spec-export");
+    let tmp = temp_dir("ns-spec-export");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, NS_SPEC_PROGRAM).unwrap();
     let db = dir.join("c.db");
@@ -779,7 +777,6 @@ fn namespaced_specs_and_laws_survive_export_and_import() {
         "{}",
         stdout(&o)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A namespaced name whose last segment is a keyword (`geo.do`, Y1; `geo.handle`, V7), a user of
@@ -787,7 +784,8 @@ fn namespaced_specs_and_laws_survive_export_and_import() {
 /// short name would be the keyword, so the tree imports back with every hash unchanged.
 #[test]
 fn names_ending_in_a_keyword_survive_export_and_import() {
-    let dir = temp_dir("keyword-tail-export");
+    let tmp = temp_dir("keyword-tail-export");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(
         &src,
@@ -825,14 +823,14 @@ fn names_ending_in_a_keyword_survive_export_and_import() {
     assert_eq!(snapshot(db), snapshot(db2));
     let o = alang(&["eval", "--codebase", db2, "(+ (geo.user 1) (fx.run))"]);
     assert_eq!(stdout(&o).trim(), "5 : Int", "{}", stderr(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `geo.do` is printed in full at the root, where `geo.internal.helper` can't be used: export
 /// refuses it up front (`export.unprintable`) rather than write a tree that doesn't import.
 #[test]
 fn export_refuses_a_name_that_would_not_read_back() {
-    let dir = temp_dir("keyword-tail-internal");
+    let tmp = temp_dir("keyword-tail-internal");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(
         &src,
@@ -871,14 +869,14 @@ fn export_refuses_a_name_that_would_not_read_back() {
     assert!(err.contains("export.unprintable"), "{err}");
     assert!(err.contains("`geo.do` (resolve.private"), "{err}");
     assert!(!tree.exists(), "nothing is written");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A spec is checked too: `geo.do`'s is printed under its target at the root, where its
 /// property can't use `geo.internal.helper`.
 #[test]
 fn export_refuses_a_spec_that_would_not_read_back() {
-    let dir = temp_dir("keyword-tail-spec");
+    let tmp = temp_dir("keyword-tail-spec");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(
         &src,
@@ -923,14 +921,14 @@ fn export_refuses_a_spec_that_would_not_read_back() {
         "only the spec is listed; the term reads back: {err}"
     );
     assert!(!tree.exists(), "nothing is written");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Without any keyword: `app.g` uses `app.internal.h` and the root `zed`, and a later `app.zed`
 /// hides that `zed`, so `app.g` is printed at the root, where `app.internal.h` can't be used.
 #[test]
 fn export_refuses_a_name_whose_root_reference_is_hidden() {
-    let dir = temp_dir("hidden-root-internal");
+    let tmp = temp_dir("hidden-root-internal");
+    let dir = tmp.path();
     let db = dir.join("c.db");
     for (file, text) in [
         ("r.al", "(def zed (fn (x) x))\n"),
@@ -978,13 +976,13 @@ fn export_refuses_a_name_whose_root_reference_is_hidden() {
         "{hint}"
     );
     assert!(!tree.exists(), "nothing is written");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A file whose `(namespace …)` header doesn't match its path is rejected.
 #[test]
 fn import_rejects_a_header_that_does_not_match_the_path() {
-    let dir = temp_dir("ns-mismatch");
+    let tmp = temp_dir("ns-mismatch");
+    let dir = tmp.path();
     let tree = dir.join("tree");
     std::fs::create_dir_all(tree.join("terms/geo")).unwrap();
     std::fs::write(tree.join(".alang-export"), "alang-export 2\n").unwrap();
@@ -1007,7 +1005,6 @@ fn import_rejects_a_header_that_does_not_match_the_path() {
         stderr(&o)
     );
     assert!(!db.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Writes an export tree under `dir/tree` holding `files` (path, text), and imports it into
@@ -1033,9 +1030,10 @@ fn import_files(dir: &Path, files: &[(&str, &str)]) -> (Output, PathBuf) {
 /// A bad directive's error names the file it is in.
 #[test]
 fn import_names_the_file_of_a_bad_directive() {
-    let dir = temp_dir("ns-bad-use");
+    let tmp = temp_dir("ns-bad-use");
+    let dir = tmp.path();
     let (o, db) = import_files(
-        &dir,
+        dir,
         &[
             ("terms/a/f.al", "(namespace a)\n(use nope)\n(def f 1)\n"),
             ("terms/g.al", "(def g 2)\n"),
@@ -1053,23 +1051,23 @@ fn import_names_the_file_of_a_bad_directive() {
         stderr(&o)
     );
     assert!(!db.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A file printed at the root (full names, no header) imports, as export's fallback writes it.
 #[test]
 fn import_accepts_a_root_fallback_file() {
-    let dir = temp_dir("ns-root-fallback");
-    let (o, db) = import_files(&dir, &[("terms/app/f.al", "(def app.f (fn (x) x))\n")]);
+    let tmp = temp_dir("ns-root-fallback");
+    let dir = tmp.path();
+    let (o, db) = import_files(dir, &[("terms/app/f.al", "(def app.f (fn (x) x))\n")]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(snapshot(db.to_str().unwrap())[0].0, "app.f");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Notes on a namespaced name survive export and import.
 #[test]
 fn notes_on_a_namespaced_name_survive_export_and_import() {
-    let dir = temp_dir("ns-notes");
+    let tmp = temp_dir("ns-notes");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, "(namespace geo)\n(def area (fn (r) (* r r)))\n").unwrap();
     let db = dir.join("c.db").to_string_lossy().into_owned();
@@ -1099,12 +1097,12 @@ fn notes_on_a_namespaced_name_survive_export_and_import() {
         "{}",
         stdout(&o)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn import_rejects_an_orphan_note_and_leaves_nothing() {
-    let (dir, db) = gadt_codebase("import-orphan");
+    let (tmp, db) = gadt_codebase("import-orphan");
+    let dir = tmp.path();
     let tree = dir.join("src").to_string_lossy().into_owned();
     assert_eq!(
         alang(&["export", "--codebase", &db, &tree]).status.code(),
@@ -1122,18 +1120,18 @@ fn import_rejects_an_orphan_note_and_leaves_nothing() {
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert!(stderr(&o).contains("import.orphan_note"), "{}", stderr(&o));
     assert!(!db2.exists());
-    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+    let leftovers: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn note_commands_and_find() {
-    let (dir, db) = gadt_codebase("note-cmds");
+    let (tmp, db) = gadt_codebase("note-cmds");
+    let dir = tmp.path();
     let text = dir.join("n.md");
     std::fs::write(&text, "evaluates a typed expression\n").unwrap();
     let o = alang(&[
@@ -1203,7 +1201,6 @@ fn note_commands_and_find() {
     let o = alang(&["notes", "--codebase", &missing, "x"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("cli.no_codebase"), "{}", stderr(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const WEAK_SORT: &str = "(data (List a) (Nil) (Cons a (List a)))
@@ -1215,7 +1212,8 @@ const WEAK_SORT: &str = "(data (List a) (Nil) (Cons a (List a)))
 
 #[test]
 fn lock_unlock_and_adequacy() {
-    let dir = temp_dir("lock");
+    let tmp = temp_dir("lock");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, WEAK_SORT).unwrap();
     let db = dir.join("c.db");
@@ -1330,12 +1328,12 @@ fn lock_unlock_and_adequacy() {
     ]);
     assert_eq!(a.status.code(), Some(1));
     assert_eq!(stdout(&a), stdout(&b));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn adequacy_out_of_time_fails_the_gate() {
-    let dir = temp_dir("adq-time");
+    let tmp = temp_dir("adq-time");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, WEAK_SORT).unwrap();
     let db = dir.join("c.db");
@@ -1359,12 +1357,12 @@ fn adequacy_out_of_time_fails_the_gate() {
         "{out}"
     );
     assert!(out.contains("not run"), "{out}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn adequacy_refuses_a_spec_that_already_fails() {
-    let dir = temp_dir("adq-fails");
+    let tmp = temp_dir("adq-fails");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(
         &src,
@@ -1383,12 +1381,12 @@ fn adequacy_refuses_a_spec_that_already_fails() {
     assert!(stderr(&o).contains("check.needs_work"), "{}", stderr(&o));
     assert!(stderr(&o).contains("inc/one"), "{}", stderr(&o));
     assert!(!stdout(&o).contains("mutants killed"), "{}", stdout(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn adequacy_with_nothing_to_mutate_passes() {
-    let dir = temp_dir("adq-id");
+    let tmp = temp_dir("adq-id");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(
         &src,
@@ -1405,12 +1403,12 @@ fn adequacy_with_nothing_to_mutate_passes() {
     let o = alang(&["check", "--codebase", db, "--adequacy", "id"]);
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
     assert_eq!(stdout(&o), "id: no mutants to run (nothing to mutate)\n");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn check_shows_drift_after_a_helper_change() {
-    let dir = temp_dir("drift");
+    let tmp = temp_dir("drift");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, WEAK_SORT).unwrap();
     let db = dir.join("c.db");
@@ -1435,12 +1433,12 @@ fn check_shows_drift_after_a_helper_change() {
         "{}",
         stdout(&o)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn locks_round_trip_through_export() {
-    let dir = temp_dir("lock-export");
+    let tmp = temp_dir("lock-export");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(&src, WEAK_SORT).unwrap();
     let db = dir.join("c.db");
@@ -1521,12 +1519,12 @@ fn locks_round_trip_through_export() {
         assert!(stderr(&o).contains("import.bad_locks"), "{}", stderr(&o));
         assert!(!p.exists());
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_locked_assumption_survives_export_and_import() {
-    let dir = temp_dir("assume-export");
+    let tmp = temp_dir("assume-export");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(
         &src,
@@ -1559,12 +1557,12 @@ fn a_locked_assumption_survives_export_and_import() {
     // Same hashes: the lock is restored as locked, and the claim applies.
     let shown = stdout(&alang(&["locks", "--codebase", db2]));
     assert!(shown.starts_with("assumption geo.down locked "), "{shown}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn check_exhaustive_shows_the_evidence() {
-    let dir = temp_dir("check-exhaustive");
+    let tmp = temp_dir("check-exhaustive");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(
         &src,
@@ -1603,14 +1601,14 @@ fn check_exhaustive_shows_the_evidence() {
         "--exhaustive",
     ]);
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn check_exhaustive_says_when_a_layer_is_too_big() {
     // Five constructors, three of them recursive: enumerating size 3 would pass the
     // enumerator's node limit, so deepening stops long before its time budget, and says so.
-    let dir = temp_dir("check-exhaustive-stopped");
+    let tmp = temp_dir("check-exhaustive-stopped");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(
         &src,
@@ -1631,7 +1629,6 @@ fn check_exhaustive_says_when_a_layer_is_too_big() {
         stdout(&o)
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `alang args…` run from `dir`, so relative paths resolve against it.
@@ -1658,7 +1655,8 @@ fn status(o: &Output, code: i32) {
 #[test]
 fn lib_pack_install_upgrade_remove() {
     // Canonical, so paths resolved from it (through a symlinked temp dir) match.
-    let dir = temp_dir("lib").canonicalize().unwrap();
+    let tmp = temp_dir("lib");
+    let dir = tmp.path().canonicalize().unwrap();
     let write = |name: &str, text: &str| {
         let p = dir.join(name);
         std::fs::write(&p, text).unwrap();
@@ -1859,12 +1857,12 @@ fn lib_pack_install_upgrade_remove() {
     let o = alang(&["lib", "unmount", "--codebase", &user, "vendor.m", "--keep"]);
     status(&o, 1);
     assert!(stderr(&o).contains("lib.not_found"), "{}", stderr(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn lib_install_builtin() {
-    let dir = temp_dir("lib-builtin").canonicalize().unwrap();
+    let tmp = temp_dir("lib-builtin");
+    let dir = tmp.path().canonicalize().unwrap();
     let db = dir.join("code.db").to_string_lossy().into_owned();
     let src = dir.join("one.al");
     std::fs::write(&src, "(def one 1)").unwrap();
@@ -1903,14 +1901,14 @@ fn lib_install_builtin() {
     status(&o, 0);
     let report: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!(report["changed"], serde_json::json!([]), "{report}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `alang lib upgrade lib.std builtin` takes an image with std 0.1.0 to the embedded std, and
 /// its dependents move with it (N3 spec; plan Task 10).
 #[test]
 fn lib_upgrade_builtin_from_std_0_1_0() {
-    let dir = temp_dir("lib-upgrade-std").canonicalize().unwrap();
+    let tmp = temp_dir("lib-upgrade-std");
+    let dir = tmp.path().canonicalize().unwrap();
     let db = dir.join("code.db").to_string_lossy().into_owned();
     let old = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../alang-mcp/tests/fixtures/std-0.1.0")
@@ -1951,7 +1949,6 @@ fn lib_upgrade_builtin_from_std_0_1_0() {
         "(lib.std.list.length (Cons 1 (Cons 2 (Nil))))",
     ]);
     assert_eq!(stdout(&o), "2 : Int\n");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2021,7 +2018,8 @@ fn lib_rows(db: &str) -> Vec<String> {
 
 #[test]
 fn export_and_import_keep_mounted_libraries() {
-    let dir = temp_dir("export-libs").canonicalize().unwrap();
+    let tmp = temp_dir("export-libs");
+    let dir = tmp.path().canonicalize().unwrap();
     let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
     let (db, db2) = (p("code.db"), p("code2.db"));
     std::fs::write(
@@ -2078,12 +2076,12 @@ fn export_and_import_keep_mounted_libraries() {
         0,
     );
     assert_eq!(tree_files(&tree), tree_files(&tree2));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn export_and_import_keep_a_library_at_another_mount() {
-    let dir = temp_dir("export-libs-mount").canonicalize().unwrap();
+    let tmp = temp_dir("export-libs-mount");
+    let dir = tmp.path().canonicalize().unwrap();
     let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
     let (db, db2) = (p("code.db"), p("code2.db"));
     std::fs::write(dir.join("one.al"), "(def one 1)").unwrap();
@@ -2125,12 +2123,12 @@ fn export_and_import_keep_a_library_at_another_mount() {
         0,
     );
     assert_eq!(tree_files(&tree), tree_files(&tree2));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn import_refuses_a_tampered_library_and_leaves_nothing() {
-    let dir = temp_dir("export-libs-tamper").canonicalize().unwrap();
+    let tmp = temp_dir("export-libs-tamper");
+    let dir = tmp.path().canonicalize().unwrap();
     let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
     let (db, db2) = (p("code.db"), p("code2.db"));
     std::fs::write(dir.join("one.al"), "(def one 1)").unwrap();
@@ -2155,12 +2153,12 @@ fn import_refuses_a_tampered_library_and_leaves_nothing() {
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn assumptions_lists_each_claim_with_its_state() {
-    let dir = temp_dir("assumptions");
+    let tmp = temp_dir("assumptions");
+    let dir = tmp.path();
     let src = dir.join("down.al");
     std::fs::write(
         &src,
@@ -2200,7 +2198,6 @@ fn assumptions_lists_each_claim_with_its_state() {
     );
     let o = alang(&["assumptions"]);
     assert_eq!(o.status.code(), Some(2));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const ASSUMED: &str = "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assume-total down)\n\
@@ -2208,7 +2205,8 @@ const ASSUMED: &str = "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n(assu
 
 #[test]
 fn an_assumption_and_its_pure_user_survive_export_and_import() {
-    let dir = temp_dir("assume-roundtrip");
+    let tmp = temp_dir("assume-roundtrip");
+    let dir = tmp.path();
     let src = dir.join("a.al");
     std::fs::write(&src, ASSUMED).unwrap();
     let db = dir.join("a.db").to_str().unwrap().to_string();
@@ -2231,15 +2229,14 @@ fn an_assumption_and_its_pure_user_survive_export_and_import() {
         .filter(|n| !n.starts_with("lib."))
         .collect();
     assert_eq!(own, ["down"]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A codebase in a fresh temp dir with `defs` defined in it.
-fn debug_codebase(tag: &str, defs: &str) -> (PathBuf, String) {
+fn debug_codebase(tag: &str, defs: &str) -> (tempfile::TempDir, String) {
     let dir = temp_dir(tag);
-    let src = dir.join("defs.al");
+    let src = dir.path().join("defs.al");
     std::fs::write(&src, defs).unwrap();
-    let db = dir.join("code.db").to_string_lossy().into_owned();
+    let db = dir.path().join("code.db").to_string_lossy().into_owned();
     let o = alang(&["define", "--codebase", &db, src.to_str().unwrap()]);
     assert!(o.status.success(), "{}", stderr(&o));
     (dir, db)
@@ -2287,7 +2284,7 @@ const DEBUG_DEFS: &str = "(def g (fn (n) (* n 2)))
 
 #[test]
 fn debug_repl_steps_breaks_prints_and_quits() {
-    let (dir, db) = debug_codebase("debug-repl", DEBUG_DEFS);
+    let (_dir, db) = debug_codebase("debug-repl", DEBUG_DEFS);
     let o = alang_with_stdin(
         &["debug", "--codebase", &db, "(+ 0 (f 5))"],
         "b g\nc\nbt\np (+ n 1)\nc\n",
@@ -2305,12 +2302,11 @@ fn debug_repl_steps_breaks_prints_and_quits() {
     );
     assert_eq!(stderr(&o), "");
     status(&o, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn debug_repl_steps_finishes_and_evaluates_in_other_frames() {
-    let (dir, db) = debug_codebase("debug-frames", DEBUG_DEFS);
+    let (_dir, db) = debug_codebase("debug-frames", DEBUG_DEFS);
     // `b -g` removes the breakpoint; `p@1` evaluates in the caller's frame; `f` reports what
     // the frame returned and where it returned to.
     let o = alang_with_stdin(
@@ -2333,12 +2329,11 @@ fn debug_repl_steps_finishes_and_evaluates_in_other_frames() {
     );
     assert_eq!(stderr(&o), "");
     status(&o, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn debug_repl_reports_a_fault_with_its_backtrace() {
-    let (dir, db) = debug_codebase("debug-fault", DEBUG_DEFS);
+    let (_dir, db) = debug_codebase("debug-fault", DEBUG_DEFS);
     // The fault ends the run; its frames stay to inspect until `q`. The run faulted: status 1.
     let o = alang_with_stdin(
         &["debug", "--codebase", &db, "(+ 1 (loud 0))"],
@@ -2366,12 +2361,11 @@ fn debug_repl_reports_a_fault_with_its_backtrace() {
         stdout(&o)
     );
     status(&o, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn debug_repl_replays_a_failing_check() {
-    let (dir, db) = debug_codebase("debug-replay", DEBUG_DEFS);
+    let (_dir, db) = debug_codebase("debug-replay", DEBUG_DEFS);
     // Record the failing check explicitly (define's own check could run out of time).
     let o = alang(&["check", "--codebase", &db, "all_small"]);
     status(&o, 1);
@@ -2390,12 +2384,11 @@ fn debug_repl_replays_a_failing_check() {
     let o = alang_with_stdin(&["debug", "--codebase", &db, "--replay", "nope"], "");
     assert_eq!(codes(&o), vec!["store.not_found"]);
     status(&o, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn debug_repl_errors_let_it_continue_and_eof_ends_it() {
-    let (dir, db) = debug_codebase("debug-errors", DEBUG_DEFS);
+    let (_dir, db) = debug_codebase("debug-errors", DEBUG_DEFS);
     // A type error, an unknown command, an unknown name and a missing expression each print a
     // diagnostic; the REPL goes on. EOF (no `q`) ends the session.
     let o = alang_with_stdin(
@@ -2428,12 +2421,11 @@ fn debug_repl_errors_let_it_continue_and_eof_ends_it() {
     let o = alang_with_stdin(&["debug", "--codebase", &db, "(+ 1 true)"], "");
     assert!(codes(&o)[0].starts_with("type."), "{}", stderr(&o));
     status(&o, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn debug_usage_errors_are_status_2() {
-    let (dir, db) = debug_codebase("debug-usage", DEBUG_DEFS);
+    let (_dir, db) = debug_codebase("debug-usage", DEBUG_DEFS);
     for args in [
         vec!["debug", "--codebase", &db],
         vec!["debug", "--codebase", &db, "1", "--replay", "all_small"],
@@ -2448,12 +2440,11 @@ fn debug_usage_errors_are_status_2() {
         let o = alang_with_stdin(&args, "");
         status(&o, 2);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn debug_repl_shows_tasks_elisions_exits_and_timeouts() {
-    let (dir, db) = debug_codebase("debug-more", DEBUG_DEFS);
+    let (_dir, db) = debug_codebase("debug-more", DEBUG_DEFS);
     // A fault in a spawned task stops there; `bt` heads each task's frames.
     let o = alang_with_stdin(&["debug", "--codebase", &db, "(bad unit)"], "c\nbt\nc\n");
     assert_eq!(
@@ -2501,22 +2492,21 @@ fn debug_repl_shows_tasks_elisions_exits_and_timeouts() {
     );
     assert!(stdout(&o).contains("error[eval.timeout]"), "{}", stdout(&o));
     status(&o, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn debug_repl_skips_a_line_that_is_not_utf8() {
-    let (dir, db) = debug_codebase("debug-utf8", DEBUG_DEFS);
+    let (_dir, db) = debug_codebase("debug-utf8", DEBUG_DEFS);
     let o = alang_with_stdin(&["debug", "--codebase", &db, "(f 1)"], b"s\xff\nc\n");
     assert_eq!(stdout(&o), "in expr: (f 1)\n=> 4\n");
     assert_eq!(codes(&o), vec!["cli.read"]);
     status(&o, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn eval_takes_a_seed_and_a_real_clock() {
-    let dir = temp_dir("eval-flags");
+    let tmp = temp_dir("eval-flags");
+    let dir = tmp.path();
     let db = dir.join("code.db").to_string_lossy().into_owned();
     let src = dir.join("z.alang");
     std::fs::write(
@@ -2574,14 +2564,13 @@ fn eval_takes_a_seed_and_a_real_clock() {
         let o = alang(bad);
         assert_eq!(o.status.code(), Some(2), "{bad:?}: {}", stderr(&o));
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The CLI's runs are unrestricted (N4 plan A3): only MCP `eval` and debug sessions are held
 /// to loopback. Listening on 0.0.0.0 connects nowhere.
 #[test]
 fn cli_eval_and_debug_reach_beyond_loopback() {
-    let (dir, db) = debug_codebase("net-open", "(def one 1)");
+    let (_dir, db) = debug_codebase("net-open", "(def one 1)");
     let o = alang(&["eval", "--codebase", &db, "(tcp-listen \"0.0.0.0\" 0)"]);
     status(&o, 0);
     let out = stdout(&o);
@@ -2595,16 +2584,15 @@ fn cli_eval_and_debug_reach_beyond_loopback() {
     let out = stdout(&o);
     assert!(out.contains("(Ok <listener 0.0.0.0:"), "{out}");
     assert!(!stderr(&o).contains("net.not_allowed"), "{}", stderr(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The CLI's runs use any path (F1 spec §7): only MCP `eval` and debug sessions are confined
 /// to the image's directory.
 #[test]
 fn cli_eval_and_debug_read_outside_the_image_directory() {
-    let (dir, db) = debug_codebase("fs-open", "(def one 1)");
-    let outside =
-        std::env::temp_dir().join(format!("alang-cli-outside-{}.txt", std::process::id()));
+    let (_dir, db) = debug_codebase("fs-open", "(def one 1)");
+    let out = temp_dir("outside");
+    let outside = out.path().join("outside.txt");
     std::fs::write(&outside, "out").unwrap();
     let expr = format!("(read-file {:?})", outside.display().to_string());
     let o = alang(&["eval", "--codebase", &db, &expr]);
@@ -2618,14 +2606,13 @@ fn cli_eval_and_debug_read_outside_the_image_directory() {
     status(&o, 0);
     assert!(stdout(&o).contains("(Ok \"out\")"), "{}", stdout(&o));
     assert!(!stderr(&o).contains("fs.not_allowed"), "{}", stderr(&o));
-    let _ = std::fs::remove_file(&outside);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `serve --allow-fs` parses, as `--allow-net` does; other commands refuse it.
 #[test]
 fn only_serve_takes_allow_fs() {
-    let dir = temp_dir("allow-fs");
+    let tmp = temp_dir("allow-fs");
+    let dir = tmp.path();
     let db = dir
         .join("missing/dir/code.db")
         .to_string_lossy()
@@ -2643,14 +2630,14 @@ fn only_serve_takes_allow_fs() {
     let help = String::from_utf8_lossy(&alang(&["--help"]).stdout).into_owned();
     assert!(help.contains("[--allow-net] [--allow-fs]"), "{help}");
     assert!(help.contains("fs.not_allowed"), "{help}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `serve --allow-net` parses: opening a codebase that can't exist fails with diagnostics
 /// (status 1) before any server starts, not with a usage error. Other commands refuse it.
 #[test]
 fn serve_takes_allow_net() {
-    let dir = temp_dir("allow-net");
+    let tmp = temp_dir("allow-net");
+    let dir = tmp.path();
     let db = dir
         .join("missing/dir/code.db")
         .to_string_lossy()
@@ -2671,7 +2658,6 @@ fn serve_takes_allow_net() {
             .windows(11)
             .any(|w| w == b"--allow-net")
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Defines `src` into a fresh image (which installs std), then runs `main` natively and through
@@ -2682,7 +2668,8 @@ fn native_agrees_with_eval(tag: &str, src: &str) -> Option<String> {
         eprintln!("warning: clang not found; skipping {tag}");
         return None;
     }
-    let dir = temp_dir(tag);
+    let tmp = temp_dir(tag);
+    let dir = tmp.path();
     let db = dir.join("code.db").to_string_lossy().into_owned();
     let file = dir.join("prog.alang");
     std::fs::write(&file, src).unwrap();
@@ -2713,7 +2700,6 @@ fn native_agrees_with_eval(tag: &str, src: &str) -> Option<String> {
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
     let native = stdout(&run);
     assert_eq!(stdout(&o), format!("{native}unit : Unit\n"));
-    let _ = std::fs::remove_dir_all(&dir);
     Some(native)
 }
 
@@ -2726,7 +2712,8 @@ fn an_old_version_of_a_type_keeps_its_canonical_function_natively() {
         eprintln!("warning: clang not found; skipping stale-canonical");
         return;
     }
-    let dir = temp_dir("stale-canonical");
+    let tmp = temp_dir("stale-canonical");
+    let dir = tmp.path();
     let db = dir.join("code.db");
     {
         let mut cb = alang_store::Codebase::open(&db).unwrap();
@@ -2771,7 +2758,6 @@ fn an_old_version_of_a_type_keeps_its_canonical_function_natively() {
         "{}",
         stderr(&o)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A canonical map (a search tree seen through its in-order bindings, L1 A6) built in two
@@ -2887,7 +2873,8 @@ fn std_maps_agree_natively() {
 /// `update` replaces a definition and prints one `moved` line per dependent that moved.
 #[test]
 fn update_replaces_a_definition_and_reports_moves() {
-    let dir = temp_dir("update");
+    let tmp = temp_dir("update");
+    let dir = tmp.path();
     let db = dir.join("c.db").to_string_lossy().into_owned();
     std::fs::write(dir.join("a.al"), "(def k 1)\n(def use-k (fn () k))").unwrap();
     let o = alang(&[
@@ -2914,13 +2901,13 @@ fn update_replaces_a_definition_and_reports_moves() {
     );
     let o = alang(&["eval", "--codebase", &db, "(use-k)"]);
     assert_eq!(stdout(&o), "2 : Int\n");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `update NAME -` reads the new form from stdin; a spec's new property is checked.
 #[test]
 fn update_reads_stdin_and_updates_a_spec() {
-    let dir = temp_dir("update-stdin");
+    let tmp = temp_dir("update-stdin");
+    let dir = tmp.path();
     let db = dir.join("c.db").to_string_lossy().into_owned();
     std::fs::write(
         dir.join("f.al"),
@@ -2941,13 +2928,13 @@ fn update_reads_stdin_and_updates_a_spec() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.lines().any(|l| l == "f/q: passed (example)"), "{out}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `update --json` prints the MCP tool's reply as one line.
 #[test]
 fn update_json_has_the_mcp_fields() {
-    let dir = temp_dir("update-json");
+    let tmp = temp_dir("update-json");
+    let dir = tmp.path();
     let db = dir.join("c.db").to_string_lossy().into_owned();
     std::fs::write(dir.join("a.al"), "(def k 1)\n(def use-k (fn () k))").unwrap();
     let o = alang(&[
@@ -2981,13 +2968,13 @@ fn update_json_has_the_mcp_fields() {
             .any(|m| m["name"] == "use-k"),
         "{out}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `update` of a name that does not exist is a diagnostic (status 1), with nothing on stdout.
 #[test]
 fn update_of_a_missing_name_exits_1_with_a_diagnostic() {
-    let dir = temp_dir("update-missing");
+    let tmp = temp_dir("update-missing");
+    let dir = tmp.path();
     let db = dir.join("c.db").to_string_lossy().into_owned();
     std::fs::write(dir.join("a.al"), "(def k 1)").unwrap();
     let o = alang(&[
@@ -3008,13 +2995,13 @@ fn update_of_a_missing_name_exits_1_with_a_diagnostic() {
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert_eq!(stdout(&o), "");
     assert_eq!(codes(&o), ["store.not_found"], "{}", stderr(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `define -` reads stdin; `--json` prints the MCP tool's reply.
 #[test]
 fn define_takes_stdin_and_json() {
-    let dir = temp_dir("define-stdin");
+    let tmp = temp_dir("define-stdin");
+    let dir = tmp.path();
     let db = dir.join("c.db").to_string_lossy().into_owned();
     let o = alang_with_stdin(&["define", "--codebase", &db, "-"], "(def k 1)");
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
@@ -3026,7 +3013,6 @@ fn define_takes_stdin_and_json() {
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(v["items"][0]["name"], "j", "{out}");
     assert!(v["checks"].is_array(), "{out}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `--json`, `--namespace` and `--include-libs` are refused by commands that don't take them.
@@ -3081,7 +3067,8 @@ fn json_namespace_and_include_libs_are_refused_elsewhere() {
 /// `update NAME -` on a missing codebase fails with `cli.no_codebase` before reading stdin.
 #[test]
 fn update_on_a_missing_codebase_does_not_wait_on_stdin() {
-    let dir = temp_dir("update-no-codebase");
+    let tmp = temp_dir("update-no-codebase");
+    let dir = tmp.path();
     let db = dir.join("missing.db").to_string_lossy().into_owned();
     // stdin stays open (held in `_stdin`) until the child exits, so a read would hang.
     let mut child = Command::new(ALANG)
@@ -3105,25 +3092,29 @@ fn update_on_a_missing_codebase_does_not_wait_on_stdin() {
     assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
     assert_eq!(stdout(&o), "");
     assert!(!Path::new(&db).exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A codebase with `f`, its spec `f/p`, and `geo.area` defined in it.
-fn spec_codebase(tag: &str) -> (PathBuf, String) {
+fn spec_codebase(tag: &str) -> (tempfile::TempDir, String) {
     let dir = temp_dir(tag);
-    let db = dir.join("c.db").to_string_lossy().into_owned();
+    let db = dir.path().join("c.db").to_string_lossy().into_owned();
     std::fs::write(
-        dir.join("f.al"),
+        dir.path().join("f.al"),
         "(spec f : (-> Int Int) (prop p (fn (x) (eq (f x) x))))\n(def f (fn (x) x))",
     )
     .unwrap();
     std::fs::write(
-        dir.join("geo.al"),
+        dir.path().join("geo.al"),
         "(namespace geo)\n(def area (fn (w h) (* w h)))",
     )
     .unwrap();
     for f in ["f.al", "geo.al"] {
-        let o = alang(&["define", "--codebase", &db, dir.join(f).to_str().unwrap()]);
+        let o = alang(&[
+            "define",
+            "--codebase",
+            &db,
+            dir.path().join(f).to_str().unwrap(),
+        ]);
         assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     }
     (dir, db)
@@ -3132,7 +3123,8 @@ fn spec_codebase(tag: &str) -> (PathBuf, String) {
 /// `view` shows the header, the source, the spec and its cached checks, and the notes marker.
 #[test]
 fn view_shows_source_spec_and_checks() {
-    let (dir, db) = spec_codebase("view");
+    let (tmp, db) = spec_codebase("view");
+    let dir = tmp.path();
     let o = alang(&["view", "--codebase", &db, "f"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
@@ -3187,7 +3179,7 @@ fn view_shows_source_spec_and_checks() {
     );
     assert!(stdout(&o).contains("\n(namespace geo)\n"), "{}", stdout(&o));
     // A data type shows its head.
-    let (gdir, gdb) = gadt_codebase("view-data");
+    let (_gdir, gdb) = gadt_codebase("view-data");
     let o = alang(&["view", "--codebase", &gdb, "Expr"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(
@@ -3198,13 +3190,11 @@ fn view_shows_source_spec_and_checks() {
     let o = alang(&["view", "--codebase", &gdb, "nope"]);
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(stdout(&o), "");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&gdir);
 }
 
 #[test]
 fn ls_browses_std_by_prefix() {
-    let (dir, db) = gadt_codebase("ls");
+    let (_dir, db) = gadt_codebase("ls");
     let o = alang(&["ls", "--codebase", &db, "lib.std.map."]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
@@ -3237,12 +3227,12 @@ fn ls_browses_std_by_prefix() {
     );
     let o = alang(&["ls", "--codebase", &db, "a", "b"]);
     status(&o, 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn ls_marks_checks_and_notes() {
-    let (dir, db) = spec_codebase("ls-marks");
+    let (tmp, db) = spec_codebase("ls-marks");
+    let dir = tmp.path();
     let o = alang(&["ls", "--codebase", &db]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
@@ -3272,13 +3262,12 @@ fn ls_marks_checks_and_notes() {
         "f : (forall (a) (-> a a))  (notes: 1)\n\
          f/p : (-> Int Bool)  [passed (sampled, 100 trials)]\n"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `--namespace` narrows `ls` and `find` to one namespace.
 #[test]
 fn ls_and_find_take_a_namespace() {
-    let (dir, db) = spec_codebase("ls-namespace");
+    let (_dir, db) = spec_codebase("ls-namespace");
     let o = alang(&["ls", "--codebase", &db, "--namespace", "geo"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(stdout(&o), "geo.area : (-> Int Int Int)\n");
@@ -3297,12 +3286,11 @@ fn ls_and_find_take_a_namespace() {
     let o = alang(&["find", "--codebase", &db, "--namespace", "nowhere", "f"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(stdout(&o), "");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn typeof_prints_the_type() {
-    let (dir, db) = gadt_codebase("typeof");
+    let (_dir, db) = gadt_codebase("typeof");
     let o = alang(&["typeof", "--codebase", &db, "(fn (x) x)"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(stdout(&o), "(forall (a) (-> a a))\n");
@@ -3310,12 +3298,11 @@ fn typeof_prints_the_type() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(stdout(&o), "");
     assert!(stderr(&o).contains("type.mismatch"), "{}", stderr(&o));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn find_by_name_from_the_cli() {
-    let (dir, db) = gadt_codebase("findname");
+    let (_dir, db) = gadt_codebase("findname");
     let o = alang(&["find", "--codebase", &db, "ev"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(
@@ -3331,14 +3318,14 @@ fn find_by_name_from_the_cli() {
         "{}",
         stdout(&o)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `--json` prints exactly what the MCP tool replies for the same image.
 #[test]
 fn json_output_equals_the_mcp_result() {
     use serde_json::{Value, json};
-    let (dir, db) = spec_codebase("json-mcp");
+    let (tmp, db) = spec_codebase("json-mcp");
+    let dir = tmp.path();
     // A law, and a lock on `f`'s spec, so `view` shows checks and locks.
     std::fs::write(dir.join("law.al"), "(law f-id (fn (x) (eq (f x) x)))").unwrap();
     let o = alang(&[
@@ -3398,12 +3385,12 @@ fn json_output_equals_the_mcp_result() {
         assert_eq!(reply.unwrap(), from_cli, "{args:?}");
     }
     drop(w);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn adequacy_notes_mutants_stuck_in_todo() {
-    let dir = temp_dir("adq-stuck");
+    let tmp = temp_dir("adq-stuck");
+    let dir = tmp.path();
     let src = dir.join("prog.alang");
     std::fs::write(
         &src,
@@ -3433,5 +3420,4 @@ fn adequacy_notes_mutants_stuck_in_todo() {
         )),
         "{out}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

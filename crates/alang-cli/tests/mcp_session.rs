@@ -44,6 +44,15 @@ struct Session {
     calls: Vec<String>,
 }
 
+/// The server is killed and reaped before the test's scratch dir (declared earlier) goes, also
+/// when an assert fails.
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 impl Session {
     fn start(codebase: &Path) -> Session {
         let mut child = Command::new(ALANG)
@@ -145,9 +154,11 @@ fn names(items: &Value) -> Vec<&str> {
 
 #[test]
 fn an_agent_session_over_stdio() {
-    let dir = std::env::temp_dir().join(format!("alang-mcp-session-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-mcp-session-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let mut s = Session::start(&dir.join("app.alang"));
 
     // 1. initialize, then the initialized notification.
@@ -299,14 +310,15 @@ fn an_agent_session_over_stdio() {
         })
         .collect();
     assert_eq!(logged, s.calls);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_spec_first_session() {
-    let dir = std::env::temp_dir().join(format!("alang-mcp-spec-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-mcp-spec-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let mut s = Session::start(&dir.join("app.alang"));
     s.request(
         "initialize",
@@ -406,7 +418,6 @@ fn a_spec_first_session() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(status.code(), Some(0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const LOCKED_SORT: &str = "(data (List a) (Nil) (Cons a (List a)))
@@ -422,9 +433,11 @@ fn cli(args: &[&str]) -> std::process::Output {
 
 #[test]
 fn a_human_locks_and_the_agent_works_within_it() {
-    let dir = std::env::temp_dir().join(format!("alang-mcp-lock-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-mcp-lock-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let db = dir.join("app.alang");
     let dbs = db.to_str().unwrap();
     let src = dir.join("prog.alang");
@@ -523,14 +536,15 @@ fn a_human_locks_and_the_agent_works_within_it() {
     assert!(cli(&["lock", "--codebase", dbs, "sort"]).status.success());
     let o = cli(&["check", "--codebase", dbs, "sort"]);
     assert!(!String::from_utf8_lossy(&o.stdout).contains("drifted"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_library_is_installed_and_upgraded_in_a_session() {
-    let dir = std::env::temp_dir().join(format!("alang-mcp-lib-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-mcp-lib-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let db = dir.join("app.alang");
 
     // Build the two bundles with the CLI: v2 changes `area`'s type incompatibly.
@@ -615,14 +629,15 @@ fn a_library_is_installed_and_upgraded_in_a_session() {
 
     drop(s.stdin.take());
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn an_effects_session() {
-    let dir = std::env::temp_dir().join(format!("alang-mcp-effects-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-mcp-effects-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let mut s = Session::start(&dir.join("app.alang"));
     s.request(
         "initialize",
@@ -706,7 +721,6 @@ fn an_effects_session() {
 
     drop(s.stdin.take());
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two spawned tasks print `a` and `b`; the seed picks their order (Task 6's `RACE`).
@@ -782,9 +796,11 @@ fn body(msg: &Value) -> Value {
 
 #[test]
 fn pipelined_evals_snapshots_and_a_cancellation() {
-    let dir = std::env::temp_dir().join(format!("alang-mcp-pool-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-mcp-pool-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let mut s = Session::start(&dir.join("app.alang"));
     s.request(
         "initialize",
@@ -913,7 +929,6 @@ fn pipelined_evals_snapshots_and_a_cancellation() {
     tools[pipelined..pipelined + 3].sort();
     calls[pipelined..pipelined + 3].sort();
     assert_eq!(tools, calls, "{log}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const STATE: &str = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))";
@@ -930,9 +945,11 @@ const RUN: &str = "(def run (fn (s0 thunk)
 /// user effect is left, and changes the effect to see the handler go to `todo` (spec §5).
 #[test]
 fn a_handlers_session() {
-    let dir = std::env::temp_dir().join(format!("alang-mcp-handlers-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-mcp-handlers-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let mut s = Session::start(&dir.join("app.alang"));
     s.request(
         "initialize",
@@ -1021,5 +1038,4 @@ fn a_handlers_session() {
 
     drop(s.stdin.take());
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
-    let _ = std::fs::remove_dir_all(&dir);
 }

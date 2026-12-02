@@ -275,6 +275,11 @@ impl Reader<'_> {
 
     /// The most pieces an interpolated string read at the current depth may have: the
     /// expansion nests one `string-append` per piece after the first, from this level down.
+    ///
+    /// The bound is per literal: `self.depth` counts the reader's nesting, not the
+    /// `string-append`s of the literals around it. So a `#f` in the last hole of a many-piece
+    /// `#f` (and so on) can build a Sexpr far deeper than `MAX_DEPTH`. That is left to convert:
+    /// `expr_at` bounds the total desugared depth and refuses it with `parse.too_deep`.
     fn max_pieces(&self) -> usize {
         MAX_DEPTH + 2 - self.depth
     }

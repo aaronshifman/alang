@@ -120,7 +120,8 @@ pub(crate) struct Checker<'e> {
     pub effects_done: HashMap<String, Labels>,
     /// Paths (as text) of references that may not terminate: each adds `div` (`total.rs`).
     pub div_sites: HashSet<String>,
-    /// The locals bound by a `letrec` (LR1): a refused call to one that diverges says why.
+    /// The locals bound by a `letrec` group with a non-structural reference (LR1): a refused call
+    /// to one says why it has `div`. `LocalId`s are never reused, so this is never cleared.
     pub letrec_locals: HashSet<LocalId>,
     /// The parameter count of each batch definition whose body is a syntactic lambda (at least
     /// one). A use refreshes the rows of its partial applications, which are pure.
@@ -518,7 +519,7 @@ impl<'e> Checker<'e> {
             let scheme = self.local_schemes[id as usize].clone();
             let (ty, inst, rows) = self.tvs.instantiate_with_rows(&scheme, self.level, name);
             self.record_use(Owner::Local(id), &inst, rows, path);
-            if !self.div_sites.is_empty() && self.div_sites.contains(&path.to_string()) {
+            if self.div_sites.contains(&path.to_string()) {
                 self.add_labels(Labels::DIV, path).map_err(|d| {
                     d.hint("this reference to a letrec function may recurse forever (it is not a call on a strict subterm of a parameter), so it has `div`; recurse structurally, or move the function to a top-level definition to claim (assume-total NAME)")
                 })?;
@@ -805,18 +806,32 @@ impl<'e> Checker<'e> {
         Ok((core, fty))
     }
 
-    /// `d` (refusing a call's effects) with why a call to the `letrec` member `name` has `div`
-    /// when its row does: the generic hint's `assume-total` cannot apply to a local function.
+    /// `d` (refusing a call's effects) with why a call to the `letrec` member `name` has `div`,
+    /// when `div` is among the refused labels: the generic hint's `assume-total` cannot apply to a
+    /// local function. Replaces the hint when only `div` is refused, else adds to it.
     fn explain_letrec_div(&self, name: Option<&str>, row: &Ty, d: Diagnostic) -> Diagnostic {
         let Some(name) = name else { return d };
-        if d.code != "type.effect_mismatch" || !self.tvs.row_parts(row).0.contains(Labels::DIV) {
+        if d.code != "type.effect_mismatch" {
             return d;
         }
-        d.hint(format!(
+        // What the call has that the context refuses, as `effect_error` computes it.
+        let (l1, u1, _) = self.tvs.row_parts(row);
+        let (l2, u2, _) = self.tvs.row_parts(&self.eff);
+        let refused = RowLabels::new(l1, u1).minus(&RowLabels::new(l2, u2));
+        if !refused.builtin.contains(Labels::DIV) {
+            return d;
+        }
+        let why = format!(
             "`{name}` is a letrec function that may recurse forever, so calling it has `div`; \
              recurse structurally on a parameter, add div to the enclosing annotation's row, or \
              move `{name}` to a top-level definition and claim (assume-total {name})"
-        ))
+        );
+        let only_div = refused.user.is_empty() && refused.builtin.minus(Labels::DIV).is_empty();
+        let hint = match (&d.hint, only_div) {
+            (Some(h), false) => format!("{h}; {why}"),
+            _ => why,
+        };
+        d.hint(hint)
     }
 
     /// `d` (from an argument to `f`) with the reason a closed row there is fixed, when `f` names
@@ -1103,11 +1118,12 @@ impl<'e> Checker<'e> {
         path: &AstPath,
     ) -> Result<(Core, Ty), Diagnostic> {
         // The group's own totality (as a top-level group's): its non-structural references.
-        self.div_sites
-            .extend(crate::total::letrec_div_sites(lr, path));
+        let sites = crate::total::letrec_div_sites(lr, path);
+        let diverges = !sites.is_empty();
+        self.div_sites.extend(sites);
         let handles = self.handle_rows.len();
         self.level += 1;
-        let r = self.letrec_values(lr, path);
+        let r = self.letrec_values(lr, diverges, path);
         self.level -= 1;
         let (ids, tys, values) = r?;
         if let Some((_, d)) = self.check_handle_rows(handles, false).into_iter().next() {
@@ -1171,6 +1187,7 @@ impl<'e> Checker<'e> {
     fn letrec_values(
         &mut self,
         lr: &LetRec,
+        diverges: bool,
         path: &AstPath,
     ) -> Result<(Vec<LocalId>, Vec<Ty>, Vec<Core>), Diagnostic> {
         let mut ids = Vec::with_capacity(lr.binds.len());
@@ -1181,7 +1198,9 @@ impl<'e> Checker<'e> {
                 None => self.tvs.fresh(self.level),
             };
             let id = self.new_local(&b.name, Scheme::mono(t.clone()));
-            self.letrec_locals.insert(id);
+            if diverges {
+                self.letrec_locals.insert(id);
+            }
             ids.push(id);
             tys.push(t);
         }

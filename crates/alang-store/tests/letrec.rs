@@ -61,7 +61,7 @@ fn a_letrec_is_defined_viewed_and_hashed_stably() {
 }
 
 #[test]
-fn swapping_or_changing_a_member_changes_the_hash() {
+fn the_called_member_and_a_narrowing_annotation_change_the_hash() {
     let h = defined(SRC).view("ev?").unwrap().item.hash;
     // The body calls the other member.
     let other = SRC.replace("(ev n))))", "(od n))))");

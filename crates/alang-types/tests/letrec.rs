@@ -340,3 +340,60 @@ fn an_inner_member_shadowing_an_outer_one_is_analysed_on_its_own() {
         ])
     );
 }
+
+fn hint_of(src: &str) -> (String, String, String) {
+    let d = check_program(&Env::new(), &parse_program(src).unwrap()).unwrap_err();
+    (
+        d[0].code.clone(),
+        d[0].path.clone().unwrap_or_default(),
+        d[0].hint.clone().unwrap_or_default(),
+    )
+}
+
+#[test]
+fn the_letrec_hint_is_absent_when_div_is_allowed() {
+    // Only `io` is refused; the member's `div` is fine here.
+    let (code, _, hint) = hint_of(
+        "(def bye : (-> Int (! [io] Int)) (fn (x) x))\n\
+         (def f : (-> Int (! [div] Int)) \
+           (fn (n) (letrec ((go (fn (k) (if (eq k 0) (bye 0) (go (- k 1)))))) (go n))))",
+    );
+    assert_eq!(code, "type.effect_mismatch");
+    assert!(!hint.contains("letrec function"), "{hint}");
+}
+
+#[test]
+fn the_letrec_hint_is_absent_when_the_member_does_not_recurse() {
+    // `h`'s `div` comes from the top-level `down`: the generic hint (assume-total) applies.
+    let (code, _, hint) = hint_of(
+        "(def down (fn (n) (if (eq n 0) 0 (down (- n 1)))))\n\
+         (def g : (-> Int (! [] Int)) (fn (n) (letrec ((h (fn (k) (down k)))) (h n))))",
+    );
+    assert_eq!(code, "type.effect_mismatch");
+    assert!(!hint.contains("letrec function"), "{hint}");
+    assert!(hint.contains("(assume-total NAME)"), "{hint}");
+}
+
+#[test]
+fn the_letrec_hint_adds_to_the_generic_one_when_more_is_refused() {
+    // `[io div]` refused: the advice about io stays, and the letrec sentence follows.
+    let (code, path, hint) = hint_of(
+        "(def bye : (-> Int (! [io] Int)) (fn (x) x))\n\
+         (def f : (-> Int (! [] Int)) \
+           (fn (n) (letrec ((go (fn (k) (if (eq k 0) (bye 0) (go (- k 1)))))) (go n))))",
+    );
+    assert_eq!(code, "type.effect_mismatch");
+    assert_eq!(path, "f/body/fn-body/let-body");
+    assert!(
+        hint.starts_with("add the effects to the enclosing annotation's row"),
+        "{hint}"
+    );
+    assert!(
+        hint.ends_with(
+            "; `go` is a letrec function that may recurse forever, so calling it has `div`; \
+             recurse structurally on a parameter, add div to the enclosing annotation's row, or \
+             move `go` to a top-level definition and claim (assume-total go)"
+        ),
+        "{hint}"
+    );
+}

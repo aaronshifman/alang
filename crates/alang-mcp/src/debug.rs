@@ -750,8 +750,8 @@ pub fn eval(st: &mut State, p: DebugEvalParams, halt: &Halt) -> Answer {
     }))
 }
 
-/// `debug_eval`'s reply. `done`: the session's program has ended; `ended`: this call ended
-/// the session (`debug_end` or eviction came while it ran). A sub-run that finished anyway
+/// `debug_eval`'s reply. `done`: the session's program has ended; `ended`: this call's
+/// session was ended while it ran (e.g. `debug_end` or eviction). A sub-run that finished anyway
 /// still says `ended`, as a step's reply does; a halted one says why it was halted.
 fn eval_reply(
     id: u64,

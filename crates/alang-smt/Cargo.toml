@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 alang-store = { path = "../alang-store" }
 alang-syntax = { path = "../alang-syntax" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -107,6 +107,7 @@ version = "0.1.0"
 dependencies = [
  "alang-store",
  "alang-syntax",
+ "tempfile",
 ]
 
 [[package]]

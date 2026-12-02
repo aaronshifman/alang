@@ -696,29 +696,25 @@ mod tests {
         assert!(flavour_of("foo").is_err());
     }
 
-    /// An executable shell script `name` in a fresh scratch directory, for `probe`; `done`
-    /// removes the directory.
+    /// An executable shell script `name` in a fresh scratch directory, for `probe`; the
+    /// directory goes when the returned guard drops.
     #[cfg(unix)]
-    fn script(name: &str, body: &str) -> PathBuf {
+    fn script(name: &str, body: &str) -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
-        let dir =
-            std::env::temp_dir().join(format!("alang-smt-probe-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("alang-smt-probe-{name}-"))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    #[cfg(unix)]
-    fn done(script: &Path) {
-        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+        (dir, path)
     }
 
     #[cfg(unix)]
     #[test]
     fn a_failing_version_probe_reports_its_stderr() {
-        let p = script(
+        let (_dir, p) = script(
             "broken",
             "echo 'mise ERROR no version is set for z3' >&2\nexit 1",
         );
@@ -726,13 +722,12 @@ mod tests {
         assert!(e.contains("no version is set for z3"), "{e}");
         assert!(e.contains("from ALANG_SMT"), "{e}");
         assert!(!e.contains("not a supported solver"), "{e}");
-        done(&p);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_hanging_version_probe_times_out() {
-        let p = script("hangs", "sleep 30");
+        let (_dir, p) = script("hangs", "sleep 30");
         let started = Instant::now();
         let e = probe(&p, "ALANG_SMT", Duration::from_millis(300)).unwrap_err();
         assert!(e.contains("did not answer"), "{e}");
@@ -741,14 +736,13 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        done(&p);
     }
 
     /// A shim that exits but leaves a process holding its output open does not hang the probe.
     #[cfg(unix)]
     #[test]
     fn a_lingering_grandchild_does_not_hang_the_probe() {
-        let p = script("lingers", "sleep 30 &\necho 'Z3 version 5.4.1'");
+        let (_dir, p) = script("lingers", "sleep 30 &\necho 'Z3 version 5.4.1'");
         let started = Instant::now();
         let _ = probe(&p, "ALANG_SMT", Duration::from_millis(500));
         assert!(
@@ -756,25 +750,22 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        done(&p);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_working_version_probe_gives_the_flavour() {
-        let p = script("fake-z3", "echo 'Z3 version 5.4.1 - 64 bit'");
+        let (_dir, p) = script("fake-z3", "echo 'Z3 version 5.4.1 - 64 bit'");
         assert_eq!(
             probe(&p, "ALANG_SMT", Duration::from_secs(10)),
             Ok(Flavour::Z3)
         );
-        done(&p);
-        let p = script("chatty", "echo hello\necho 'some warning' >&2");
+        let (_dir, p) = script("chatty", "echo hello\necho 'some warning' >&2");
         let e = probe(&p, "ALANG_SMT", Duration::from_secs(10)).unwrap_err();
         assert!(
             e.contains("not a supported solver") && e.contains("some warning"),
             "{e}"
         );
-        done(&p);
     }
 
     #[test]

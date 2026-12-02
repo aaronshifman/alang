@@ -58,7 +58,7 @@ new file in the current format, leaving the old file untouched; an image without
 builtin std. Every source is resolved and inferred again (a heap read at a type variable now has
 `div`, so some hashes change; fresh locks and notes follow their definitions to the new ones).
 The copy keeps its std (0.4.0 from format 5) until `alang lib upgrade --codebase NEW lib.std builtin` (try
-`--dry-run` first) brings the current std, 0.8.0. Its Map and Set are opaque (since 0.5.0): code that takes one apart or
+`--dry-run` first) brings the current std, 0.9.0. Its Map and Set are opaque (since 0.5.0): code that takes one apart or
 builds one outside `std.map` or `std.set` goes to `todo` with `resolve.opaque_ctor`; rewrite it
 with their functions. Since 0.7.0, `std.net`'s readers and `write-string` take a Stream (wrap a
 Conn as `(NetPlain c)`), `write-string` takes the text first, `client-with` takes `extra-ca` first

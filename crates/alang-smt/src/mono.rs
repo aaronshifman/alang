@@ -403,7 +403,7 @@ enum Entry {
     /// ever called or passed on, never a value binder.
     Fn(FnVal),
     /// V5.1 P-1: a synthetic scope filler below a lifted lambda's captures; never looked up.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // built when lambda arguments are lifted (V5.1 P-1)
     Hole,
     /// Member `j` of the `letrec` group `group` (an index into `Mono::groups`), only ever called
     /// (LR1): a call is a call of its lifted instance. `at` is the substitution of a body inside
@@ -469,6 +469,19 @@ struct FnVal {
     captures: Vec<usize>,
     /// The specialisation depth it carries (D1): 0 for named functions and builtins.
     depth: u32,
+}
+
+/// The first `n` parameter types of function type `h` and the rest (its result), or None when
+/// it has fewer than `n` (V5.1 P-1).
+fn peel(h: &HTy, n: usize) -> Option<(Vec<&HTy>, &HTy)> {
+    let mut ps = Vec::with_capacity(n);
+    let mut t = h;
+    while ps.len() < n {
+        let HTy::Fun(p, _, r) = t else { return None };
+        ps.push(&**p);
+        t = r;
+    }
+    Some((ps, t))
 }
 
 /// The number of leading `Fun`s of a function type: the arity a known function passed for it
@@ -1093,24 +1106,35 @@ impl<'a, 'p> Mono<'a, 'p> {
         // V5.1 P-1: a specialised instance takes its arguments' captured values first, and
         // binds each function parameter to its known function.
         let fns = self.spec_fns.get(&f).cloned().unwrap_or_default();
+        // A copy's parameters are not its member's, so its rows (A19) cannot be applied to
+        // them. `call` refuses such a copy first; this keeps one from ever being posed.
+        if !fns.is_empty() {
+            self.unchecked_rows(m, |c| {
+                format!(
+                    "passes a function argument to {c}, which has requires rows, in a copy of {c}"
+                )
+            })?;
+        }
         let ncaps: usize = fns.iter().map(|(_, fv)| fv.captures.len()).sum();
         for t in &self.funs[f].params[..ncaps] {
             scope.push(Entry::Val(t.clone()));
         }
-        let (mut k, mut j) = (0, ncaps);
+        // `pos` counts the definition's parameters, `next` the copy's own (after the
+        // captures): a function parameter has no copy parameter.
+        let (mut pos, mut next) = (0, ncaps);
         let mut e = &def.body;
         while let HCore::Lam { param_ty, body } = e {
-            if let Some((_, fv)) = fns.iter().find(|(p, _)| *p == k) {
+            if let Some((_, fv)) = fns.iter().find(|(p, _)| *p == pos) {
                 scope.push(Entry::Fn(fv.clone()));
             } else {
                 let t = self.ty(param_ty, &b.subst, None, &who)?;
-                if self.funs[f].params.get(j) != Some(&t) {
+                if self.funs[f].params.get(next) != Some(&t) {
                     return Err(cannot_follow(&who));
                 }
                 scope.push(Entry::Val(t));
-                j += 1;
+                next += 1;
             }
-            k += 1;
+            pos += 1;
             e = body;
         }
         let (body, t) = self.expr(&mut b, e, &mut scope)?;
@@ -1121,11 +1145,6 @@ impl<'a, 'p> Mono<'a, 'p> {
         self.reached.entry(m).or_default().extend(b.callees);
         // V6 A19: in a definition's program, a callee's divisions are posed under its requires.
         if self.inline_only {
-            // V5.1 P-1: a specialised copy's parameters are not its member's, so its rows
-            // cannot be applied to them: as before specialisation, not attempted.
-            if !fns.is_empty() && !self.rows_of(m).is_empty() {
-                return Err(fn_value(&who));
-            }
             let params = self.funs[f].params.clone();
             self.assume_requires(m, Some(f), &params, &who)?;
         }
@@ -1697,16 +1716,7 @@ impl<'a, 'p> Mono<'a, 'p> {
     ) -> R<(MExpr, MTy)> {
         match head {
             HCore::Builtin { name, inst } => {
-                // L1 A4: the encoding of these is structural, a canonical type's meaning is not.
-                if let ("eq" | "compare" | "hash" | "show", [t]) = (name.as_str(), inst.as_slice())
-                    && let Ok(t) = self.ty(t, &b.subst, None, &b.who)
-                    && let Some(d) = self.reaches(&t, true)
-                {
-                    return Err(no(format!(
-                        "uses {name} on {}, which has canonical-via, in {}",
-                        self.datas[d].display, b.who
-                    )));
-                }
+                self.structural(b, name, inst)?;
                 let Some(op) = builtin(name) else {
                     return Err(no(format!("uses `{name}` in {}", b.who)));
                 };
@@ -1714,10 +1724,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                     return Err(fn_value(&b.who));
                 }
                 let (es, ts) = self.args(b, args, scope)?;
-                let mut minst = Vec::with_capacity(inst.len());
-                for t in inst {
-                    minst.push(self.ty(t, &b.subst, None, &b.who)?);
-                }
+                let minst = self.tys(inst, &b.subst, &b.who)?;
                 self.builtin_call(b, node, op, &minst, es, ts)
             }
             HCore::Ref { target, inst } => {
@@ -1823,18 +1830,51 @@ impl<'a, 'p> Mono<'a, 'p> {
         }
     }
 
+    /// V5.1 P-1: in a definition's program (V6 A12), refuses a use of `m` that would leave its
+    /// requires rows unchecked, when it has any; `why` words the reason from `m`'s name.
+    fn unchecked_rows(&mut self, m: MemberRef, why: impl FnOnce(&str) -> String) -> R<()> {
+        if !self.inline_only || self.rows_of(m).is_empty() {
+            return Ok(());
+        }
+        Err(no(why(&self.term_name(m)?)))
+    }
+
+    /// L1 A4: `eq`, `compare`, `hash` and `show` at a type that reaches canonical-via are
+    /// refused: their encoding is structural, a canonical type's meaning is not. An instance
+    /// outside the fragment is left to whoever converts it.
+    fn structural(&mut self, b: &Body, name: &str, inst: &[HTy]) -> R<()> {
+        if let ("eq" | "compare" | "hash" | "show", [t]) = (name, inst)
+            && let Ok(t) = self.ty(t, &b.subst, None, &b.who)
+            && let Some(d) = self.reaches(&t, true)
+        {
+            return Err(no(format!(
+                "uses {name} on {}, which has canonical-via, in {}",
+                self.datas[d].display, b.who
+            )));
+        }
+        Ok(())
+    }
+
+    /// Each of `hs` in fragment types under `subst`.
+    fn tys(&mut self, hs: &[HTy], subst: &[MTy], who: &str) -> R<Vec<MTy>> {
+        let mut out = Vec::with_capacity(hs.len());
+        for h in hs {
+            out.push(self.ty(h, subst, None, who)?);
+        }
+        Ok(out)
+    }
+
     /// V5.1 P-1: definition `m` at `inst` as a known function argument passed from body `b`.
     /// In a definition's program (V6 A12) one with requires rows is not attempted: the copy's
     /// call of it is no call site, so nothing would check its rows, yet its own divisions are
     /// posed under them (A19).
     fn named_fn(&mut self, b: &mut Body, m: MemberRef, def: &HDef, inst: Vec<MTy>) -> R<FnVal> {
-        if self.inline_only && !self.rows_of(m).is_empty() {
-            return Err(no(format!(
-                "passes {}, which has requires rows, as a function argument in {}",
-                self.term_name(m)?,
+        self.unchecked_rows(m, |c| {
+            format!(
+                "passes {c}, which has requires rows, as a function argument in {}",
                 b.who
-            )));
-        }
+            )
+        })?;
         let (params, ret) = self.signature(m, def, &inst)?;
         // The copy calls it: it is reached from here.
         if Some(m.hash) != b.group() {
@@ -1889,37 +1929,24 @@ impl<'a, 'p> Mono<'a, 'p> {
                 let def = &g[i];
                 // A reference of another arity is a constant that computes a function.
                 // A same-group reference without its instance (the arguments fix it at a
-                // call) is not followed.
+                // call) is not followed. Both give the call's "not a known function" reason.
                 if arity(&def.body) != n || inst.len() != def.scheme.first_order.len() {
                     return Ok(None);
                 }
-                let mut minst = Vec::with_capacity(inst.len());
-                for t in inst {
-                    minst.push(self.ty(t, &b.subst, None, &b.who)?);
-                }
+                let minst = self.tys(inst, &b.subst, &b.who)?;
                 self.named_fn(b, m, def, minst).map(Some)
             }
             HCore::Builtin { name, inst } => {
-                // Outside the whitelist (A3) the builtin is the offender, as at a direct call.
+                // As at a direct call: canonical-via first, then outside the whitelist (A3)
+                // the builtin is the offender.
+                self.structural(b, name, inst)?;
                 let Some(op) = builtin(name) else {
                     return Err(no(format!("uses `{name}` in {}", b.who)));
                 };
                 if op.arity() != n {
                     return Ok(None);
                 }
-                let mut minst = Vec::with_capacity(inst.len());
-                for t in inst {
-                    minst.push(self.ty(t, &b.subst, None, &b.who)?);
-                }
-                // L1 A4, as at a direct call.
-                if let ("eq" | "compare", [t]) = (name.as_str(), minst.as_slice())
-                    && let Some(d) = self.reaches(t, true)
-                {
-                    return Err(no(format!(
-                        "uses {name} on {}, which has canonical-via, in {}",
-                        self.datas[d].display, b.who
-                    )));
-                }
+                let minst = self.tys(inst, &b.subst, &b.who)?;
                 let (params, ret) = op.signature(&minst).ok_or_else(|| cannot_follow(&b.who))?;
                 Ok(Some(FnVal {
                     key: FnKey::Builtin(name.clone(), minst),
@@ -1952,9 +1979,10 @@ impl<'a, 'p> Mono<'a, 'p> {
         Ok((es, ts))
     }
 
-    /// A call of member `m` (A3: exactly its arity) at the instance `inst` gives. The arguments
-    /// are walked (left to right) before the arity check, so an offending argument (a lambda
-    /// passed to `map`) is the first offender, not the call.
+    /// A call of member `m` (A3: exactly its arity) at the instance `inst` gives. `m` is
+    /// resolved first, then the arguments are walked left to right, all of them before an
+    /// arity mismatch is reported, so an offending argument is the first offender, not the
+    /// call.
     ///
     /// V5.1 P-1: an argument for a function-typed parameter must be a known function
     /// ([`Self::known_fn`]); the call is then to `m`'s copy specialised for those arguments,
@@ -2010,13 +2038,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         let vars = def.scheme.first_order.len();
         let inst = match inst {
             Inst::Mono(v) => v,
-            Inst::Stored(hs) if hs.len() == vars => {
-                let mut v = Vec::with_capacity(vars);
-                for h in hs {
-                    v.push(self.ty(h, &b.subst, None, &b.who)?);
-                }
-                v
-            }
+            Inst::Stored(hs) if hs.len() == vars => self.tys(hs, &b.subst, &b.who)?,
             // A monomorphic use inside its own recursive group: the arguments fix the instance,
             // a known function's signature included (V5.1 P-1).
             Inst::Stored([]) => {
@@ -2047,25 +2069,20 @@ impl<'a, 'p> Mono<'a, 'p> {
         } else {
             // V5.1 P-1: each known function must have the type its parameter has here.
             for (k, fv) in &fns {
-                let mut t = ptys[*k];
-                for want in &fv.params {
-                    let HTy::Fun(p, _, r) = t else {
-                        return Err(cannot_follow(&b.who));
-                    };
-                    if self.ty(p, &inst, None, &b.who)? != *want {
-                        return Err(cannot_follow(&b.who));
-                    }
-                    t = r;
-                }
-                if self.ty(t, &inst, None, &b.who)? != fv.ret {
+                if self.fn_sig(ptys[*k], fv.params.len(), &inst, &b.who)?
+                    != (fv.params.clone(), fv.ret.clone())
+                {
                     return Err(cannot_follow(&b.who));
                 }
             }
-            // A definition's own call sites (V6 A12) pose the callee's rows over its
-            // parameters, which a copy does not have: as before specialisation, not attempted.
-            if b.calls && !self.rows_of(m).is_empty() {
-                return Err(fn_value(&b.who));
-            }
+            // A copy's parameters are not `m`'s, so neither a call site (A12) nor A19 can pose
+            // `m`'s rows over them, and nothing checks the copy's calls of the argument.
+            self.unchecked_rows(m, |c| {
+                format!(
+                    "passes a function argument to {c}, which has requires rows, in {}",
+                    b.who
+                )
+            })?;
             let mut caps = Vec::new();
             let mut cap_tys = Vec::new();
             for &p in fns.iter().flat_map(|(_, fv)| &fv.captures) {
@@ -2102,19 +2119,28 @@ impl<'a, 'p> Mono<'a, 'p> {
     }
 
     /// V5.1 P-1: matches function type `h` (in `m`'s variables, bound in `binds`) against the
-    /// known function `fv`'s signature: one `Fun` per parameter, the rest its result.
+    /// known function `fv`'s signature ([`peel`]).
     fn unify_fn(&self, h: &HTy, fv: &FnVal, binds: &mut [Option<MTy>], who: &str) -> R<bool> {
-        let mut t = h;
-        for want in &fv.params {
-            let HTy::Fun(p, _, r) = t else {
-                return Ok(false);
-            };
+        let Some((ps, r)) = peel(h, fv.params.len()) else {
+            return Ok(false);
+        };
+        for (p, want) in ps.into_iter().zip(&fv.params) {
             if !self.unify(p, want, binds, None, who)? {
                 return Ok(false);
             }
-            t = r;
         }
-        self.unify(t, &fv.ret, binds, None, who)
+        self.unify(r, &fv.ret, binds, None, who)
+    }
+
+    /// V5.1 P-1: function type `h` as the signature of a function of `n` parameters, under
+    /// `inst` ([`peel`]).
+    fn fn_sig(&mut self, h: &HTy, n: usize, inst: &[MTy], who: &str) -> R<(Vec<MTy>, MTy)> {
+        let (ps, r) = peel(h, n).ok_or_else(|| cannot_follow(who))?;
+        let mut params = Vec::with_capacity(n);
+        for p in ps {
+            params.push(self.ty(p, inst, None, who)?);
+        }
+        Ok((params, self.ty(r, inst, None, who)?))
     }
 
     /// Whether a call of `m` (whose group has `group_len` members) at `inst`, from body `b`,
@@ -2158,26 +2184,42 @@ impl<'a, 'p> Mono<'a, 'p> {
             }
             return Ok(*f);
         }
+        let name = self.term_name(m)?;
+        let (params, ret) = self.signature(m, def, &inst)?;
+        let display = self.with_args(&name, &inst);
+        self.register((m, inst, Vec::new()), display, params, ret, opaque, 0)
+    }
+
+    /// Registers function instance `key` with its display and signature (body to fill unless
+    /// `opaque`), within [`MAX_FUNS`].
+    fn register(
+        &mut self,
+        key: InstKey,
+        display: String,
+        params: Vec<MTy>,
+        ret: MTy,
+        opaque: bool,
+        depth: u32,
+    ) -> R<FunId> {
         if self.funs.len() >= MAX_FUNS {
             return Err(no("needs too many instances"));
         }
-        let name = self.term_name(m)?;
-        let (params, ret) = self.signature(m, def, &inst)?;
         let f = self.funs.len();
+        let (member, inst, fns) = key.clone();
         self.funs.push(MFun {
-            member: m,
-            display: self.with_args(&name, &inst),
-            inst: inst.clone(),
+            member,
+            inst,
+            display,
             params,
             ret,
             body: MExpr::Unit,
             opaque,
-            fns: Vec::new(),
+            fns,
             lambda: false,
-            depth: 0,
+            depth,
             lifted: None,
         });
-        self.fun_ix.insert((m, inst, Vec::new()), f);
+        self.fun_ix.insert(key, f);
         if !opaque {
             self.fresh.push(f);
         }
@@ -2404,9 +2446,9 @@ impl<'a, 'p> Mono<'a, 'p> {
         Ok(f)
     }
 
-    /// Member `m`'s parameter and result types at `inst`, each a value sort (A4), skipping
+    /// Member `m`'s parameter and result types at `inst`, each a value sort (A4), without
     /// the parameters at `skip` (V5.1 P-1: a specialised copy's function parameters).
-    fn params_at(
+    fn signature_without(
         &mut self,
         m: MemberRef,
         def: &HDef,
@@ -2434,7 +2476,7 @@ impl<'a, 'p> Mono<'a, 'p> {
 
     /// Member `m`'s signature at `inst`: its parameter and result types.
     fn signature(&mut self, m: MemberRef, def: &HDef, inst: &[MTy]) -> R<(Vec<MTy>, MTy)> {
-        self.params_at(m, def, inst, &[])
+        self.signature_without(m, def, inst, &[])
     }
 
     /// V5.1 P-1: member `m`'s copy at `inst` specialised for the known function arguments
@@ -2462,12 +2504,9 @@ impl<'a, 'p> Mono<'a, 'p> {
                 "specialises function arguments too deeply in {who}"
             )));
         }
-        if self.funs.len() >= MAX_FUNS {
-            return Err(no("needs too many instances"));
-        }
         let name = self.term_name(m)?;
         let skip: Vec<usize> = fns.iter().map(|(k, _)| *k).collect();
-        let (rest, ret) = self.params_at(m, def, &inst, &skip)?;
+        let (rest, ret) = self.signature_without(m, def, &inst, &skip)?;
         let mut shown = Vec::with_capacity(keys.len());
         for (_, k) in &keys {
             shown.push(match k {
@@ -2488,23 +2527,9 @@ impl<'a, 'p> Mono<'a, 'p> {
                 (k, fv)
             })
             .collect();
-        let f = self.funs.len();
-        self.funs.push(MFun {
-            member: m,
-            display,
-            inst: inst.clone(),
-            params: caps.into_iter().chain(rest).collect(),
-            ret,
-            body: MExpr::Unit,
-            opaque: false,
-            fns: keys.clone(),
-            lambda: false,
-            depth,
-            lifted: None,
-        });
-        self.fun_ix.insert((m, inst, keys), f);
+        let params = caps.into_iter().chain(rest).collect();
+        let f = self.register((m, inst, keys), display, params, ret, false, depth)?;
         self.spec_fns.insert(f, rebased);
-        self.fresh.push(f);
         Ok(f)
     }
 

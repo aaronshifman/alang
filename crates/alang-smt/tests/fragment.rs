@@ -879,13 +879,45 @@ fn a_definition_passing_a_function_with_requires_is_not_attempted() {
 
 #[test]
 fn a_function_argument_outside_the_fragment_names_itself() {
-    // V5.1 P-1: a builtin outside the whitelist, or a function whose type is outside the
-    // fragment, is the offender rather than the call it is passed to.
+    // V5.1 P-1: a builtin outside the whitelist passed as an argument is the offender, rather
+    // than the call it is passed to.
     let c = cb(
-        "(law sl (fn (xs) (eq (map string-length xs) (map string-length xs))))
-(law nl (fn (xs) (eq (map name-len xs) (map name-len xs))))",
+        "(law ic (fn (xs) (eq (map int->char xs) (map int->char xs))))
+(law sl (fn (xs) (eq (map string-length xs) (map string-length xs))))",
     );
     let why = |l| attempt(&c, l).unwrap_err().0;
+    assert_eq!(why("ic"), "uses `int->char` in ic");
+    // A String list input is refused at the input, before the argument is reached.
     assert_eq!(why("sl"), "uses String in sl");
-    assert_eq!(why("nl"), "uses String in nl");
+}
+
+#[test]
+fn a_definition_passing_a_function_to_a_callee_with_requires_is_not_attempted() {
+    // V5.1 P-1: `twice`'s copy has none of `twice`'s parameters, so its rows can be posed
+    // neither at the call site (A12) nor under its divisions (A19), and its calls of the
+    // argument would go unchecked. Directly or through `mid`, not attempted.
+    let c = cb("(def twice (fn (f n) (f (f n))))
+(spec twice : (-> (-> Int Int) Int Int) (requires pos (fn (f n) (> n 0))))
+(def dec (fn (n) (- n 2)))
+(def direct (fn (n) (twice dec n)))
+(def mid (fn (n) (twice dec (+ n 1))))
+(def through (fn (n) (+ (mid n) 1)))");
+    let member = |n| {
+        c.current_member(alang_store::Kind::Term, n)
+            .unwrap()
+            .unwrap()
+    };
+    let why = |n| {
+        mono::definition(&c, member(n), n, &mut Rows(&c))
+            .unwrap_err()
+            .0
+    };
+    assert_eq!(
+        why("direct"),
+        "passes a function argument to twice, which has requires rows, in direct"
+    );
+    assert_eq!(
+        why("through"),
+        "passes a function argument to twice, which has requires rows, in mid"
+    );
 }

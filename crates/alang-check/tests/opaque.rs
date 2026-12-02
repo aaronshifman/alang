@@ -87,6 +87,33 @@ fn opaque_inputs_and_canonical_eq_are_not_attempted() {
     assert_eq!(declined(&mut c, "wr-only"), None);
 }
 
+/// V5.1 P-1: a structural builtin passed as a function argument at such a type is refused with
+/// the reason a direct call gives.
+#[test]
+fn canonical_builtins_as_function_arguments_are_not_attempted() {
+    let mut c = codebase();
+    c.define(
+        "(def ap1 (fn (f x) (f x)))
+(def ap2 (fn (f x y) (f x y)))
+(law eq-arg (fn (n) (ap2 eq (Wr n) (Wr n))))
+(law cmp-arg (fn (n) (eq (ap2 compare (Wr n) (Wr n)) 0)))
+(law hash-arg (fn (n) (eq (ap1 hash (Wr n)) (ap1 hash (Wr n)))))
+(law show-arg (fn (n) (eq (ap1 show (Wr n)) (ap1 show (Wr n)))))",
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    for (law, op) in [
+        ("eq-arg", "eq"),
+        ("cmp-arg", "compare"),
+        ("hash-arg", "hash"),
+        ("show-arg", "show"),
+    ] {
+        assert_eq!(
+            declined(&mut c, law).as_deref(),
+            Some(format!("uses {op} on Wr, which has canonical-via, in {law}").as_str())
+        );
+    }
+}
+
 /// The same through `check`: canonical uses are not attempted, and mentioning the types is
 /// proved. (Opaque inputs are sampled through the via harness.)
 #[test]

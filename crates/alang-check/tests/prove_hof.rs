@@ -37,16 +37,15 @@ fn a_builtin_argument_specialises_the_callee_once() {
         "{HOF}\n(law sums (fn (xs ys) (eq (+ (fold + 0 xs) (fold + 0 ys)) (+ (sum xs) (sum ys)))))"
     ));
     let p = program(&mut c, "sums").unwrap_or_else(|n| panic!("{n:?}"));
-    let folds: Vec<&str> = displays(&p)
-        .into_iter()
-        .filter(|d| d.starts_with("fold"))
-        .collect();
-    assert_eq!(folds, ["fold<Int,Int>{+}"], "one copy for every use with +");
-    let fold = p
+    let folds: Vec<&mono::MFun> = p
         .funs
         .iter()
-        .find(|f| f.display.starts_with("fold"))
-        .unwrap();
+        .filter(|f| f.display.starts_with("fold"))
+        .collect();
+    let [fold] = folds[..] else {
+        panic!("one copy for every use with +: {:?}", displays(&p))
+    };
+    assert_eq!(fold.display, "fold<Int,Int>{+}");
     assert_eq!(
         fold.params.len(),
         2,

@@ -64,7 +64,8 @@ fn reasons_name_the_first_offender() {
 (law l4 (fn (s) (eq (name-len s) (name-len s))))
 (law l5 (fn (n) (eq (show n) (show n))))");
     let why = |l| attempt(&c, l).unwrap_err().0;
-    assert_eq!(why("l1"), "uses a function value in l1");
+    // V5.1 P-1: a lambda argument is lifted.
+    assert!(attempt(&c, "l1").is_ok());
     assert_eq!(why("l2"), "may not terminate: spin");
     assert_eq!(why("l3"), "uses `panic` in panic-ish");
     assert_eq!(why("l4"), "uses String in l4");
@@ -84,7 +85,7 @@ fn other_syntax_reasons() {
 (law p7 (fn (n) (let ((b #x\"00\")) (eq n n))))
 (law p8 (fn (b) (eq b #x\"00\")))");
     let why = |l| attempt(&c, l).unwrap_err().0;
-    assert_eq!(why("p1"), "uses a function value in p1");
+    assert!(attempt(&c, "p1").is_ok());
     assert_eq!(why("p2"), "uses a function value in p2");
     assert_eq!(why("p3"), "uses a polymorphic let in p3");
     assert_eq!(why("p4"), "uses `int->char` in p4");
@@ -494,9 +495,12 @@ fn function_values_and_quotes_are_refused() {
 (law lq (fn (n) (eq (fcaf n) n)))
 (law lam (fn (n) (eq ((fn (x) x) n) n)))
 (law fv (fn (n) (let ((g halve)) (eq (g n) (g n)))))
-(law qlaw (fn (n) (qq n)))");
+(law qlaw (fn (n) (qq n)))
+(law boxed (fn (n) (match (Some (fn (x) x)) ((Some f) (eq (f n) n)) (_ true))))");
     let why = |l| attempt(&c, l).unwrap_err().0;
     assert_eq!(why("lq"), "uses a function value in lq");
+    // A lambda stored in data is not a known function (V5.1 P-1, D2).
+    assert_eq!(why("boxed"), "uses a function value in boxed");
     assert_eq!(why("lam"), "uses a function value in lam");
     // A function value used as a value (not called, not passed) stays refused (V5.1 P-1, D2);
     // `halve`, not `fid`, which would make a polymorphic let.
@@ -920,4 +924,28 @@ fn a_definition_passing_a_function_to_a_callee_with_requires_is_not_attempted() 
         why("through"),
         "passes a function argument to twice, which has requires rows, in mid"
     );
+}
+
+#[test]
+fn a_definition_whose_lambda_argument_calls_a_callee_with_requires_is_not_attempted() {
+    // V5.1 P-1: a lambda lifted from a definition's own body is not that body, so its call of
+    // `pred` would be no call site (A12) and `pred`'s rows would go unchecked.
+    let c = cb("(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))
+(def dec (fn (n) (- n 2)))
+(def all-pred (fn (xs) (map (fn (x) (pred x)) xs)))
+(def all-dec (fn (k xs) (map (fn (x) (dec (+ x k))) xs)))");
+    let member = |n| {
+        c.current_member(alang_store::Kind::Term, n)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        mono::definition(&c, member("all-pred"), "all-pred", &mut Rows(&c))
+            .unwrap_err()
+            .0,
+        "calls pred, which has requires rows, inside a function argument in all-pred"
+    );
+    let p = mono::definition(&c, member("all-dec"), "all-dec", &mut Rows(&c)).unwrap();
+    assert!(p.funs.iter().any(|f| f.lambda), "{:?}", p.funs);
 }

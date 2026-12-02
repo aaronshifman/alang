@@ -40,7 +40,10 @@ const DEFS: &str = "(data (List a) (Nil) (Cons a (List a)))
 (def top (* mid 2))
 (def fst (fn (p) (match p ((Pair a _) a))))
 (data geo.Shape (geo.Circle Int) (geo.Square Int))
-(def geo.mk (fn (n) (if (< n 0) (geo.Circle n) (geo.Square n))))";
+(def geo.mk (fn (n) (if (< n 0) (geo.Circle n) (geo.Square n))))
+(def fold (fn (f acc xs) (match xs ((Nil) acc) ((Cons x r) (fold f (f acc x) r)))))
+(def hmap (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (Cons (f x) (hmap f r))))))
+(def hkeyed (fn (key xs) (hmap (fn (x) (key x)) xs)))";
 
 /// Rows: closed expressions. Int edges use INT_MIN = -4611686018427387904,
 /// INT_MAX = 4611686018427387903. Chars are written as themselves (the reader has no
@@ -214,6 +217,21 @@ const ROWS: &[&str] = &[
     "(compare (geo.mk -1) (geo.mk 1))",
     "(eq (geo.mk 3) (geo.mk 3))",
     "(match (geo.mk -5) ((geo.Circle r) r) ((geo.Square s) (* s 10)))",
+    // V5.1 P-1: known function arguments (builtins, named functions, lambdas with captures)
+    "(fold + 0 (Cons 1 (Cons 2 (Cons 3 (Nil)))))",
+    "(fold (fn (a x) (- a x)) 10 (Cons 1 (Cons 2 (Nil))))",
+    "(let ((k 7)) (hmap (fn (x) (* x k)) (Cons 1 (Cons -2 (Nil)))))",
+    "(fold (fn (a x) (if (< a x) x a)) -4611686018427387904 (Cons 3 (Cons 9 (Cons -1 (Nil)))))",
+    "(hmap abs (Cons -4611686018427387904 (Nil)))",
+    "(fold (fn (a x) (+ a (safe-div 100 x))) 0 (Cons 0 (Cons 7 (Nil))))",
+    // two captures, in a non-commutative order
+    "(let ((k 7)) (let ((j 2)) (hmap (fn (x) (- (* x k) j)) (Cons 1 (Cons 20 (Nil))))))",
+    "(let ((j 2)) (match (Cons 5 (Nil)) ((Cons k _) (fold (fn (a x) (- (- a k) (* x j))) 100 (Cons 1 (Cons 3 (Nil))))) (_ 0)))",
+    // a lambda inside a copy captures the copy's lambda, which captured `k`
+    "(let ((k 5)) (hkeyed (fn (x) (- x k)) (Cons 1 (Cons 9 (Nil)))))",
+    "(hkeyed abs (Cons -3 (Nil)))",
+    // two literals that lift to the same code share it, each call passing its own capture
+    "(let ((k 1)) (let ((j 10)) (+ (fold (fn (a x) (+ a k)) 0 (Cons 5 (Nil))) (* 100 (fold (fn (a x) (+ a j)) 0 (Cons 5 (Nil)))))))",
 ];
 
 /// Generous: these queries are easy, the limit only guards against a hang under load.

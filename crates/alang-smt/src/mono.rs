@@ -94,7 +94,7 @@ pub struct Site {
 }
 
 /// A first-order expression.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MExpr {
     Int(i64),
     Bool(bool),
@@ -121,7 +121,7 @@ pub enum MExpr {
 
 /// A pattern. `Ctor` names a constructor by its position in `MData::ctors`; binders are numbered
 /// left to right, as `pattern_binders` counts them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MPat {
     /// `_`: matches anything, binds nothing.
     Wild,
@@ -403,7 +403,6 @@ enum Entry {
     /// ever called or passed on, never a value binder.
     Fn(FnVal),
     /// V5.1 P-1: a synthetic scope filler below a lifted lambda's captures; never looked up.
-    #[allow(dead_code)] // built when lambda arguments are lifted (V5.1 P-1)
     Hole,
     /// Member `j` of the `letrec` group `group` (an index into `Mono::groups`), only ever called
     /// (LR1): a call is a call of its lifted instance. `at` is the substitution of a body inside
@@ -517,6 +516,9 @@ struct Body<'d> {
     /// with requires rows is not a site the precondition query reaches, so it declines the
     /// program rather than go unchecked.
     local_calls: bool,
+    /// V5.1 P-1: a lambda lifted from a definition's own body (or from such a lambda): its calls
+    /// of callees with requires rows would be no sites, so they are not attempted.
+    in_lambda: bool,
 }
 
 impl<'d> Body<'d> {
@@ -538,6 +540,7 @@ impl<'d> Body<'d> {
             axiom: false,
             calls: false,
             local_calls: false,
+            in_lambda: false,
         }
     }
 
@@ -702,6 +705,13 @@ struct Mono<'a, 'p> {
     /// Lifted instances by (group walk, member, substitution), and each one's group walk.
     lifted_ix: HashMap<(usize, usize, Vec<MTy>), FunId>,
     lifted_group: HashMap<FunId, usize>,
+    /// V5.1 P-1: each lifted lambda by its enclosing instance (None: a property, axiom or
+    /// closed body), whether that body is an axiom's, and its `Lam` node. The nodes live in
+    /// `term_groups` (or the closed expression) for the whole walk, so the pointers are stable.
+    lambda_ix: HashMap<(Option<FunId>, bool, *const HCore), FunId>,
+    /// V5.1 P-1: the lambdas lifted from each enclosing body (as `lambda_ix` keys it), in
+    /// order: where a lambda whose lifted code repeats an earlier one's finds it.
+    lifted: HashMap<(Option<FunId>, bool), Vec<FunId>>,
     /// Instances registered while walking the current body, to fill after it (depth first).
     fresh: Vec<FunId>,
     /// Active (non-stale) assumptions: member → assumption name.
@@ -755,6 +765,8 @@ impl<'a, 'p> Mono<'a, 'p> {
             lifted_ix: HashMap::new(),
             lifted_group: HashMap::new(),
             spec_fns: HashMap::new(),
+            lambda_ix: HashMap::new(),
+            lifted: HashMap::new(),
             fresh: Vec::new(),
             active,
             assumed: Vec::new(),
@@ -1108,12 +1120,12 @@ impl<'a, 'p> Mono<'a, 'p> {
         let fns = self.spec_fns.get(&f).cloned().unwrap_or_default();
         // A copy's parameters are not its member's, so its rows (A19) cannot be applied to
         // them. `call` refuses such a copy first; this keeps one from ever being posed.
-        if !fns.is_empty() {
-            self.unchecked_rows(m, |c| {
-                format!(
-                    "passes a function argument to {c}, which has requires rows, in a copy of {c}"
-                )
-            })?;
+        if !fns.is_empty() && self.inline_only && !self.rows_of(m).is_empty() {
+            debug_assert!(
+                false,
+                "a copy of {who}, which has requires rows, was registered"
+            );
+            return Err(no(format!("internal: a copy of {who} has requires rows")));
         }
         let ncaps: usize = fns.iter().map(|(_, fv)| fv.captures.len()).sum();
         for t in &self.funs[f].params[..ncaps] {
@@ -1891,8 +1903,9 @@ impl<'a, 'p> Mono<'a, 'p> {
 
     /// V5.1 P-1 (D2): the known function argument `a`, passed where the callee expects a
     /// function of type `want` (an `HTy::Fun` chain), or None when it is not one: a definition
-    /// or a whitelisted builtin of `want`'s arity, or a variable bound to a known function or
-    /// to a spec's subject. Lambdas are not lifted yet: the lambda itself is the offender.
+    /// or a whitelisted builtin of `want`'s arity, a lambda literal of that arity (lifted with
+    /// its captures, [`Self::lift`]), or a variable bound to a known function or to a spec's
+    /// subject.
     fn known_fn(
         &mut self,
         b: &mut Body,
@@ -1956,10 +1969,158 @@ impl<'a, 'p> Mono<'a, 'p> {
                     depth: 0,
                 }))
             }
-            // Lifted in P-1's second part; until then the lambda is the offender, as before.
-            HCore::Lam { .. } => Err(fn_value(&b.who)),
+            HCore::Lam { .. } if arity(a) == n => self.lift(b, a, scope).map(Some),
             _ => Ok(None),
         }
+    }
+
+    /// V5.1 P-1: lambda `lam`, met in body `b` under `scope`, lifted to a function instance
+    /// (registered and filled at once) and returned as a known function. Its parameters are
+    /// the values it captures, in ascending scope position, then its own. A captured known
+    /// function brings its own captures along; a captured subject alias is carried as is.
+    ///
+    /// The body is walked under a synthetic scope as long as `scope`: each captured position
+    /// holds its entry, every other one [`Entry::Hole`], so its de Bruijn indices need no
+    /// rewriting and its value indices count exactly the instance's parameters. Its division
+    /// sites are the lambda's (`fun` is the lifted instance), placed by the enclosing member's
+    /// source map. Its result type is the one its body synthesises; `call` checks it against
+    /// the callee's parameter. Its depth (D1) is the enclosing instance's.
+    fn lift(&mut self, b: &mut Body, lam: &HCore, scope: &[Entry]) -> R<FnVal> {
+        let mut free = BTreeSet::new();
+        free_vars(lam, 0, &mut free);
+        let mut keep = vec![false; scope.len()];
+        let mut todo = Vec::with_capacity(free.len());
+        for i in free {
+            let pos = scope
+                .len()
+                .checked_sub(1 + i as usize)
+                .ok_or_else(|| cannot_follow(&b.who))?;
+            todo.push(pos);
+        }
+        while let Some(p) = todo.pop() {
+            if std::mem::replace(&mut keep[p], true) {
+                continue;
+            }
+            match &scope[p] {
+                Entry::Fn(fv) => todo.extend(&fv.captures),
+                // A call of a `letrec` member (LR1) passes its group's captures.
+                Entry::Rec { group, .. } => todo.extend(&self.groups[*group].caps),
+                Entry::Hole | Entry::Hidden => return Err(cannot_follow(&b.who)),
+                Entry::Val(_) | Entry::Alias(..) => {}
+            }
+        }
+        let captures: Vec<usize> = (0..scope.len())
+            .filter(|&p| keep[p] && is_value(&scope[p]))
+            .collect();
+        let depth = b.fun.map_or(0, |f| self.funs[f].depth);
+        let key = (b.fun, b.axiom, lam as *const HCore);
+        if let Some(&f) = self.lambda_ix.get(&key) {
+            return Ok(FnVal {
+                key: FnKey::Lambda(f),
+                params: self.funs[f].params[captures.len()..].to_vec(),
+                ret: self.funs[f].ret.clone(),
+                captures,
+                depth,
+            });
+        }
+        let mut params = Vec::new();
+        let mut syn = Vec::with_capacity(scope.len() + arity(lam));
+        for (p, e) in scope.iter().enumerate() {
+            if !keep[p] {
+                syn.push(Entry::Hole);
+                continue;
+            }
+            if let Entry::Val(t) = e {
+                params.push(t.clone());
+            }
+            syn.push(e.clone());
+        }
+        let ncaps = params.len();
+        let mut e = lam;
+        while let HCore::Lam { param_ty, body } = e {
+            let t = self.ty(param_ty, &b.subst, None, &b.who)?;
+            self.sort(&t, &b.who)?;
+            syn.push(Entry::Val(t.clone()));
+            params.push(t);
+            e = body;
+        }
+        if self.funs.len() >= MAX_FUNS {
+            return Err(no("needs too many instances"));
+        }
+        // Its preorder index in the enclosing member's body, or (a closed expression's) its
+        // ordinal among the lambdas lifted so far.
+        let at = match self.locate(b, lam) {
+            Some((n, _)) => n as usize,
+            None => self.funs.iter().filter(|f| f.lambda).count(),
+        };
+        let outer = match b.fun {
+            Some(f) => self.funs[f].display.clone(),
+            None => b.who.clone(),
+        };
+        let f = self.funs.len();
+        self.funs.push(MFun {
+            // A closed expression has no member; only a definition's instances use theirs.
+            member: b.member.unwrap_or(MemberRef {
+                hash: Hash([0; 32]),
+                idx: 0,
+            }),
+            inst: b.subst.clone(),
+            display: format!("{outer}/fn@{at}"),
+            params: params.clone(),
+            ret: MTy::Unit,
+            body: MExpr::Unit,
+            opaque: false,
+            fns: Vec::new(),
+            lambda: true,
+            depth,
+            lifted: None,
+        });
+        self.lambda_ix.insert(key, f);
+        let mut lb = Body::new(b.member, Some(f), &b.who, b.subst.clone(), b.root);
+        lb.axiom = b.axiom;
+        lb.in_lambda = b.calls || b.in_lambda || b.local_calls;
+        lb.located = b.located.take();
+        let r = self.expr(&mut lb, e, &mut syn);
+        b.located = lb.located.take();
+        b.callees.append(&mut lb.callees);
+        let (body, ret) = r?;
+        self.sort(&ret, &b.who)?;
+        // The same literal written twice in one body (as std's specs do: `fold/cons` passes
+        // `(fn (acc y) (- acc y))` on both sides) lifts to the same code: then it is the same
+        // function, and sharing it shares the callee's copy, so the two sides unfold alike
+        // rather than needing induction to agree. Only identical code is shared, so never a
+        // body with a division site (each has its own `SiteId`), nor one whose walk added an
+        // instance (it is then not the last one).
+        let mine = (key.0, key.1);
+        let same = self.lifted.get(&mine).and_then(|gs| {
+            gs.iter().copied().find(|&g| {
+                let h = &self.funs[g];
+                h.member == self.funs[f].member
+                    && h.params == params
+                    && h.ret == ret
+                    && h.body == body
+            })
+        });
+        let f = match same {
+            Some(g) if self.funs.len() == f + 1 => {
+                self.funs.pop();
+                self.lambda_ix.insert(key, g);
+                g
+            }
+            _ => {
+                self.funs[f].body = body;
+                self.funs[f].ret = ret.clone();
+                self.lifted.entry(mine).or_default().push(f);
+                f
+            }
+        };
+        Ok(FnVal {
+            key: FnKey::Lambda(f),
+            params: params.split_off(ncaps),
+            ret,
+            captures,
+            depth,
+        })
     }
 
     /// Converts each argument, left to right: the expressions and their types.
@@ -2068,10 +2229,10 @@ impl<'a, 'p> Mono<'a, 'p> {
             (self.instance(m, def, inst, opaque)?, Vec::new())
         } else {
             // V5.1 P-1: each known function must have the type its parameter has here.
+            // A lifted lambda's result is the type its body synthesised: checked here.
             for (k, fv) in &fns {
-                if self.fn_sig(ptys[*k], fv.params.len(), &inst, &b.who)?
-                    != (fv.params.clone(), fv.ret.clone())
-                {
+                let (ps, r) = self.fn_sig(ptys[*k], fv.params.len(), &inst, &b.who)?;
+                if ps != fv.params || r != fv.ret {
                     return Err(cannot_follow(&b.who));
                 }
             }
@@ -2107,6 +2268,15 @@ impl<'a, 'p> Mono<'a, 'p> {
                 "calls {callee}, which has requires rows, in a local function of {}",
                 b.who
             )));
+        }
+        // V5.1 P-1: a lambda's calls are no call sites (A12), so nothing would check the rows.
+        if b.in_lambda {
+            self.unchecked_rows(m, |c| {
+                format!(
+                    "calls {c}, which has requires rows, inside a function argument in {}",
+                    b.who
+                )
+            })?;
         }
         let ret = self.funs[f].ret.clone();
         let call = MExpr::Call(f, caps.into_iter().chain(es).collect());
@@ -2312,7 +2482,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             who: b.who.clone(),
             display,
             axiom: b.axiom,
-            checked: b.calls || b.local_calls,
+            checked: b.calls || b.local_calls || b.in_lambda,
             depth: b.fun.map_or(0, |f| self.funs[f].depth),
         }));
         let mark = scope.len();

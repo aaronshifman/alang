@@ -267,7 +267,9 @@ fn a_halted_eval_answers_eval_cancelled_with_its_output_so_far() {
 #[test]
 fn a_queued_eval_cancelled_before_its_turn_never_runs() {
     let f = fx(1);
-    let first = f.spawn("eval", slow("1", 3000));
+    // Holds the only slot far longer than the test needs; halted once the queued eval is.
+    let busy = Halt::new();
+    let first = f.spawn_with("eval", slow("1", 30000), busy.clone());
     f.running(1);
     let h = Halt::new();
     let (w, hh) = (f.w.clone(), h.clone());
@@ -281,7 +283,9 @@ fn a_queued_eval_cancelled_before_its_turn_never_runs() {
     let ds = t.join().unwrap().unwrap_err();
     assert_eq!(ds[0].code, "eval.cancelled");
     assert!(ds[0].message.contains("before it started"), "{ds:#?}");
-    first.join().unwrap().0.unwrap();
+    busy.request();
+    let ds = first.join().unwrap().0.unwrap_err();
+    assert_eq!(ds[0].code, "eval.cancelled", "{ds:#?}");
 }
 
 /// Past `max_queued` runs waiting for a slot, a new eval, check or debug run (a start, or a step
@@ -296,7 +300,9 @@ fn a_full_queue_refuses_new_runs_with_busy() {
         .call("debug_start", json!({"expr": "(+ 1 (+ 2 3))"}))
         .unwrap();
     let id = r["session"].as_u64().unwrap_or_else(|| panic!("{r}"));
-    let first = f.spawn("eval", slow("1", 3000));
+    // Holds the only slot until the test releases it, so nothing drains before the halt.
+    let busy = Halt::new();
+    let first = f.spawn_with("eval", slow("1", 30000), busy.clone());
     f.running(1);
     let h = Halt::new();
     let queued: Vec<_> = (0..n)
@@ -322,11 +328,14 @@ fn a_full_queue_refuses_new_runs_with_busy() {
     }
     // Cheap calls are not queued, so they still answer.
     f.call("ls", json!({})).unwrap();
+    // The queued runs are cancelled while still waiting; then the slot is freed.
     h.request();
     for t in queued {
         assert_eq!(t.join().unwrap().0.unwrap_err()[0].code, "eval.cancelled");
     }
-    first.join().unwrap().0.unwrap();
+    busy.request();
+    let ds = first.join().unwrap().0.unwrap_err();
+    assert_eq!(ds[0].code, "eval.cancelled", "{ds:#?}");
     // Once the queue drains, runs are admitted again. A run counts until its thread ends,
     // just after its reply, so allow a moment for the last ones.
     let deadline = Instant::now() + Duration::from_secs(30);

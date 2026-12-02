@@ -503,8 +503,9 @@ pub struct Upgrade {
     pub moved: Vec<Moved>,
     /// Dependents outside every mount that need work: `lib.upgraded: …` or `lib.removed: …`.
     pub todo: Vec<TodoItem>,
-    /// Dependents outside every mount whose `lib.removed` todo entry for this mount the upgrade
-    /// cleared (it brought the name back and they check again), sorted.
+    /// Dependents outside every mount whose `lib.removed` todo entry for this mount is gone
+    /// after the upgrade (typically because it brought the name back and they check again),
+    /// sorted.
     pub cleared: Vec<(Kind, String)>,
 }
 

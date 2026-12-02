@@ -1092,8 +1092,8 @@ impl<'e> Checker<'e> {
         self.tvs
             .collapse_links(env, self.level, &tys)
             .map_err(|(e, task, call, at)| unify_error(&self.tvs, &task, &call, e, &at))?;
-        // Every member's quantifiable set is taken before any pinned row is lowered: members
-        // constrain each other.
+        // Every member's quantifiable set is taken before any pinned row is lowered, mirroring
+        // `binding`'s order (pinned rows are never quantified, so this is an ordering choice).
         let quantified: Vec<_> = tys
             .iter()
             .map(|t| {

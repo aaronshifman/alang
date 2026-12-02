@@ -80,15 +80,17 @@ impl<'a> Finalizer<'a> {
     }
 
     /// Registers a generalized local's own type parameters as definition type parameters, in
-    /// order, and returns them as `Gen`s.
-    fn own_tparams(&mut self, id: u32, tparams: &[Ty]) -> Vec<Ty> {
+    /// order, and returns them as `Gen`s. `shared` is true for a `letrec` member only.
+    fn own_tparams(&mut self, id: u32, tparams: &[Ty], shared: bool) -> Vec<Ty> {
         let schemes = self.local_schemes;
         let scheme = &schemes[id as usize];
         let mut params = Vec::new();
         for (i, t) in tparams.iter().enumerate() {
             // `letrec` members are monomorphic in each other's values, so they generalize shared
-            // variables: one index each, which every member's type and value then agree on.
+            // variables: one index each, which every member's type and value then agree on. A
+            // plain `let` never gets here: its variables are fresh to its value.
             if let Some(&idx) = self.map.get(&tv_ref(t)) {
+                debug_assert!(shared, "a let's type parameter is already mapped");
                 params.push(Ty::Gen(idx));
                 continue;
             }
@@ -157,7 +159,7 @@ impl<'a> Finalizer<'a> {
                 value,
                 body,
             } => {
-                let params = self.own_tparams(id, &tparams);
+                let params = self.own_tparams(id, &tparams, false);
                 Core::Let {
                     id,
                     tparams: params,
@@ -169,7 +171,7 @@ impl<'a> Finalizer<'a> {
                 // Every member's tparams first: a member's value may mention another's.
                 let params: Vec<Vec<Ty>> = binds
                     .iter()
-                    .map(|b| self.own_tparams(b.id, &b.tparams))
+                    .map(|b| self.own_tparams(b.id, &b.tparams, true))
                     .collect();
                 let binds = binds
                     .into_iter()

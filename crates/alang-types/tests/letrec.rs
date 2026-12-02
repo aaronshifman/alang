@@ -156,3 +156,44 @@ fn mutual_members_share_their_common_type_parameters() {
     // `m`'s own `a`, then the group's two.
     assert_eq!(d.tyvars.len(), 3);
 }
+
+#[test]
+fn a_member_is_effect_polymorphic_in_the_body() {
+    // `ap`'s row is generalized: the `io` of the unused `g` doesn't reach the pure call.
+    assert_eq!(
+        types(
+            "(def e (fn () (letrec ((ap (fn (f x) (f x)))) \
+                             (let ((g (fn () (ap (fn (s) (print s)) \"a\")))) \
+                               (ap (fn (n) (+ n 1)) 1)))))"
+        )[0]
+        .1,
+        "(-> Unit Int)"
+    );
+}
+
+#[test]
+fn a_letrec_value_inside_a_let_is_generalized() {
+    // AM5 (Q3) for a local `let`.
+    assert_eq!(
+        types(
+            "(def h2 (fn () (let ((h (letrec ((go (fn (x) x))) (fn (y) (go y))))) \
+                              (let ((u (h 1))) (h true)))))"
+        )[0]
+        .1,
+        "(-> Unit Bool)"
+    );
+}
+
+#[test]
+fn a_shared_first_order_variable_holds_for_a_body_use() {
+    // As golden/scc_first_order.al, locally: `g` compares with `eq`, so the variable it shares
+    // with `f` is first-order, and `f` used at a function type is refused.
+    assert_eq!(
+        errors(
+            "(def bad (fn (u) (letrec ((f (fn (x) (g x))) \
+                                       (g (fn (y) (if (eq y y) y (f y))))) \
+                                (f (fn (z) (+ z 1))))))"
+        ),
+        pairs(&[("type.not_first_order", "bad/body/fn-body/let-body/arg[0]")])
+    );
+}

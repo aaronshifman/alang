@@ -314,6 +314,32 @@ pub const OLDER_ALANG_HINT: &str = "it was stored by an older alang, before this
      reserved: rename or update it with that alang so it no longer uses the word, then migrate \
      again";
 
+/// Why a name gives `export.unprintable`: the start of both hints below.
+macro_rules! unprintable_why {
+    () => {
+        "a name is printed in full at the root when its last segment, or one of its \
+         operations', is a keyword, or when a name in its namespace hides a root name it uses; \
+         there it can't use its namespace's `internal` names, and the names it uses may read \
+         back as other names (the message shows what it would read back as)"
+    };
+}
+
+/// What to do about `export.unprintable` from `export`.
+pub const UNPRINTABLE_HINT: &str = concat!(
+    unprintable_why!(),
+    ". Rename it (or the operation, or the hiding name), or make the names it uses public, \
+     then try again"
+);
+
+/// What to do about `export.unprintable` from `alang migrate`, whose image this alang can't
+/// change.
+pub const UNPRINTABLE_MIGRATE_HINT: &str = concat!(
+    unprintable_why!(),
+    ". Only the alang that made this image can change it: with that alang, rename the name \
+     (or the operation, or the hiding name), or make the names it uses public, then migrate \
+     again"
+);
+
 /// `alang migrate` refuses an image made by a newer alang, whose format it can't read.
 pub(crate) fn refuse_newer(conn: &Connection) -> DbResult<()> {
     let found = user_version(conn)?;

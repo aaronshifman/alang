@@ -2538,3 +2538,59 @@ fn a_spec_or_an_effect_printed_at_the_root_that_uses_internals_is_refused() {
     assert_eq!(hint, alang_store::OLDER_ALANG_HINT);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn migrate_points_an_unprintable_name_at_the_alang_that_made_it() {
+    // Without any keyword: `app.g` uses `app.internal.h` and the root `zed`, which `app.zed`
+    // hides, so the copy's export prints `app.g` at the root, where `app.internal.h` can't be
+    // used. Export's hint says to rename and try again; only the alang that made OLD can.
+    let d = temp("y1-unprintable");
+    let old = old_image_with(&d, IMAGE_VERSION, "(def zed (fn (x) x))", "");
+    // `app.zed` is defined after `app.g`, so `app.g`'s `zed` is the root one.
+    for text in [
+        "(namespace app)\n(def internal.h (fn (x) x))\n(def g (fn (x) (internal.h (zed x))))\n",
+        "(namespace app)\n(def zed (fn (x) x))\n",
+    ] {
+        let src = d.join("app.al");
+        std::fs::write(&src, text).unwrap();
+        let out = alang(&[
+            "define",
+            "--codebase",
+            old.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::remove_file(&src).unwrap();
+    }
+    edit(
+        &old,
+        &format!("PRAGMA user_version = {};", alang_store::KEYWORDS_SINCE - 1),
+    );
+    let before = std::fs::read(&old).unwrap();
+    let new = d.join("new.alang");
+    let out = alang(&["migrate", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let ds: Vec<serde_json::Value> = err
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {err}")))
+        .collect();
+    assert_eq!(ds.len(), 1, "{err}");
+    assert_eq!(ds[0]["code"], "export.unprintable", "{err}");
+    assert!(
+        ds[0]["message"].as_str().unwrap().contains("`app.g` ("),
+        "{err}"
+    );
+    assert_eq!(
+        ds[0]["hint"].as_str().unwrap(),
+        alang_store::UNPRINTABLE_MIGRATE_HINT
+    );
+    assert!(!new.exists(), "a refused migrate writes nothing");
+    assert_eq!(files(&d), ["old.alang"], "no temporaries are left");
+    assert_eq!(std::fs::read(&old).unwrap(), before, "OLD is untouched");
+    let _ = std::fs::remove_dir_all(&d);
+}

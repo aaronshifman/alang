@@ -970,8 +970,9 @@ fn export_refuses_a_name_whose_root_reference_is_hidden() {
         "{err}"
     );
     let hint = d["hint"].as_str().unwrap();
+    assert_eq!(hint, alang_store::UNPRINTABLE_HINT);
     assert!(
-        hint.contains("a root name that a name in its namespace hides")
+        hint.contains("a name in its namespace hides a root name it uses")
             && hint.contains("the hiding name")
             && hint.ends_with("then try again"),
         "{hint}"

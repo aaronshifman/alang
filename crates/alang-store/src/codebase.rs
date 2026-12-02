@@ -3402,13 +3402,6 @@ impl Codebase {
         Ok(out)
     }
 
-    /// What to do about `export.unprintable` (export, and migrate's copy).
-    const UNPRINTABLE_HINT: &str = "a name is printed in full at the root when its last segment, \
-         or one of its operations', is a keyword, or when it uses a root name that a name in its \
-         namespace hides; there its namespace's `internal` names can't be used, and a name that \
-         reads back as something else is shown as it would read: rename it (or the operation, or \
-         the hiding name), or make the names it uses public, then try again";
-
     /// Every current name with its source as `view` shows it (a `(namespace …)` header and short
     /// names): data types, terms, laws, assumptions, then specs (one form per specified
     /// definition), each sorted by name. Names under a mounted library (for a spec, its target)
@@ -3486,7 +3479,7 @@ impl Codebase {
                     unprintable.join(", ")
                 ),
             )
-            .hint(Self::UNPRINTABLE_HINT));
+            .hint(UNPRINTABLE_HINT));
         }
         Ok(out)
     }

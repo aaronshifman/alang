@@ -1006,7 +1006,13 @@ fn migrate(old: PathBuf, new: PathBuf) -> Result<ExitCode, ExitCode> {
     // Before anything is written: the import would refuse these names, and nothing renames them.
     cb.refuse_late_builtins().map_err(|d| fail(&[d]))?;
     cb.refuse_late_keywords().map_err(|d| fail(&[d]))?;
-    let snap = snapshot(&cb)?;
+    // Export's hint says to rename and try again, but only the alang that made OLD can.
+    let snap = tree::Snapshot::of(&cb).map_err(|mut ds| {
+        for d in ds.iter_mut().filter(|d| d.code == "export.unprintable") {
+            d.hint = Some(alang_store::UNPRINTABLE_MIGRATE_HINT.into());
+        }
+        fail(&ds)
+    })?;
     drop(cb);
     let mut m = tree::Migration::default();
     for (mount, b) in &snap.bundles {

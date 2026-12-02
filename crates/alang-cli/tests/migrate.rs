@@ -1865,9 +1865,46 @@ fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
         err.contains("alang lib upgrade --codebase <file> lib.std builtin"),
         "{err}"
     );
-    // An export of this image doesn't import into a fresh one (installing std's bundle reserves
-    // the name), and the refusal says to upgrade the library first.
+    // Export refuses up front (importing the tree would refuse the name: installing std's bundle
+    // reserves it), says to upgrade the library first, and writes nothing. So does packing it.
     let exported = d.join("exported");
+    let out = alang(&["export", "--codebase", nb, exported.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("resolve.reserved_name"), "{err}");
+    assert!(err.contains("lib.std.queue.internal.within"), "{err}");
+    assert!(
+        err.contains("alang lib upgrade --codebase <file> lib.std builtin")
+            && err.contains("then export the image"),
+        "{err}"
+    );
+    assert!(!exported.exists());
+    let packed = d.join("packed");
+    let out = alang(&[
+        "lib",
+        "pack",
+        "--codebase",
+        nb,
+        "lib.std",
+        packed.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("resolve.reserved_name"), "{err}");
+    assert!(!packed.exists());
+    let out = alang(&["lib", "upgrade", "--codebase", nb, "lib.std", "builtin"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(queue_names(&new), ["lib.std.queue.internal.balanced"]);
+    let n = Codebase::open(&new).unwrap();
+    assert_eq!(n.libs().unwrap()[0].version, EMBEDDED_STD_VERSION);
+    drop(n);
+    assert!(todo_of(&new).is_empty(), "{:?}", todo_of(&new));
+    eval_size();
+    // Upgraded, the image exports, and the tree imports into a fresh image.
     let out = alang(&["export", "--codebase", nb, exported.to_str().unwrap()]);
     assert!(
         out.status.success(),
@@ -1881,26 +1918,12 @@ fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
         fresh.to_str().unwrap(),
         exported.to_str().unwrap(),
     ]);
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("resolve.reserved_name"), "{err}");
-    assert!(
-        err.contains("upgrade the library in the image it comes from")
-            && err.contains("then export or pack it again"),
-        "{err}"
-    );
-    let out = alang(&["lib", "upgrade", "--codebase", nb, "lib.std", "builtin"]);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(queue_names(&new), ["lib.std.queue.internal.balanced"]);
-    let n = Codebase::open(&new).unwrap();
-    assert_eq!(n.libs().unwrap()[0].version, EMBEDDED_STD_VERSION);
-    drop(n);
-    assert!(todo_of(&new).is_empty(), "{:?}", todo_of(&new));
-    eval_size();
+    assert_eq!(queue_names(&fresh), ["lib.std.queue.internal.balanced"]);
     // User code still may not end a name in a built-in's: define refuses `geo.within` (and
     // migrate refuses it, `migrate_refuses_names_that_are_now_catch_builtins`).
     let src = d.join("geo.al");

@@ -165,6 +165,8 @@ first.
 `--as <mount>`). `upgrade` swaps in a new version and moves the code that uses it, printing a
 JSON report (`--dry-run` only reports). `remove` refuses while code uses the library, unless
 `--force`, which puts that code in `todo`. `unmount --keep` keeps the names as editable code.
+Unmount, export and pack refuse a library migrate kept with a name a later built-in shadows
+(`resolve.reserved_name`): upgrade it first.
 `pack` needs `--version` unless the namespace is itself a mounted library.";
 
 /// The exit status for diagnostics that are not faults.
@@ -853,6 +855,9 @@ fn export(codebase: PathBuf, dir: PathBuf) -> Result<ExitCode, ExitCode> {
         return Err(no_codebase(&codebase));
     }
     let cb = alang_store::Codebase::open(&codebase).map_err(|d| fail(&[d]))?;
+    // Before anything is written: import would refuse a name a later built-in shadows.
+    cb.refuse_shadowed_library_names(None, "export the image")
+        .map_err(|d| fail(&[d]))?;
     let snap = snapshot(&cb)?;
     drop(cb);
     snap.write(&dir).map_err(|ds| fail(&ds))?;
@@ -1187,6 +1192,9 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
                 .collect(),
             ("pack", _) => {
                 let out = out.expect("`pack` has an output directory");
+                st.cb
+                    .refuse_shadowed_library_names(Some(&args[0]), "pack again")
+                    .map_err(one)?;
                 let b = st.cb.pack(&args[0], name.as_deref(), version.as_deref())?;
                 tree::write_bundle(&b, &out)?;
                 vec![format!(

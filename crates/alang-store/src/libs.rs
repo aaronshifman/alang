@@ -345,27 +345,72 @@ pub(crate) fn top_level(conn: &Connection, mount: &str) -> DbResult<Lib> {
     Ok(row)
 }
 
+/// `resolve.reserved_name` when the library at `mount` (a top-level mount) holds, at or under
+/// `scope`, a name that `resolve::reserved` refuses (one migrate kept, `install_trusted`):
+/// `refused` says what goes wrong, and the hint says to upgrade the library, then `then`.
+fn refuse_reserved_in(
+    conn: &Connection,
+    mount: &str,
+    scope: &str,
+    refused: &str,
+    then: &str,
+) -> DbResult<()> {
+    let reserved = crate::prelude::reserved_under(conn, scope)?;
+    if reserved.is_empty() {
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        "resolve.reserved_name",
+        format!("`{mount}` defines {}, {refused}", reserved.join(", ")),
+    )
+    .hint(format!(
+        "upgrade it first (`alang lib upgrade --codebase <file> {mount} builtin`, or a bundle of \
+         a newer version), then {then}"
+    )))
+}
+
 impl Codebase {
+    /// `resolve.reserved_name` when a mounted library holds a name that ends in a built-in's
+    /// (one migrate kept, `install_trusted`), so that what export or pack writes would not read
+    /// back: installing a bundle reserves those names. With `ns`, only names at or under `ns`
+    /// count (`lib pack`); without, every library's (`export`). Migrate's own export doesn't
+    /// call it: its import re-installs trusted. Reads only.
+    pub fn refuse_shadowed_library_names(
+        &self,
+        ns: Option<&str>,
+        then: &str,
+    ) -> Result<(), Diagnostic> {
+        let libs = all_libs(&self.conn)?;
+        let refused = "which a built-in now shadows: importing or installing what this writes \
+                       would refuse it";
+        for l in &libs {
+            if libs.iter().any(|o| under(&o.mount, &l.mount)) {
+                continue;
+            }
+            let scope = match ns {
+                None => l.mount.as_str(),
+                Some(ns) if ns == l.mount || under(&l.mount, ns) => ns,
+                Some(ns) if under(ns, &l.mount) => l.mount.as_str(),
+                Some(_) => continue,
+            };
+            refuse_reserved_in(&self.conn, &l.mount, scope, refused, then)?;
+        }
+        Ok(())
+    }
+
     /// Stops treating the top-level mount `mount`, and the mounts nested in it, as libraries:
     /// their names stay, as ordinary editable names (namespaces spec §5.4).
     pub fn unmount(&mut self, mount: &str) -> Result<(), Diagnostic> {
         top_level(&self.conn, mount)?;
         // A library migrate kept may end names in a later built-in's (`install_trusted`): as the
         // user's they would hide it, which `define` refuses (`resolve::reserved`).
-        let reserved = crate::prelude::reserved_under(&self.conn, mount)?;
-        if !reserved.is_empty() {
-            return Err(Diagnostic::new(
-                "resolve.reserved_name",
-                format!(
-                    "`{mount}` defines {}, which would hide a built-in as your code",
-                    reserved.join(", ")
-                ),
-            )
-            .hint(format!(
-                "upgrade it first (`alang lib upgrade --codebase <file> {mount} builtin`, or a \
-                 bundle of a newer version), then unmount it"
-            )));
-        }
+        refuse_reserved_in(
+            &self.conn,
+            mount,
+            mount,
+            "which would hide a built-in as your code",
+            "unmount it",
+        )?;
         // Its names now rank as a user's, which can move a type's canonical name (A1.5).
         self.atomically(|cb| {
             cb.watching_libs(|cb| delete_libs(&cb.conn, mount).map_err(|d| vec![d]))
@@ -1240,12 +1285,13 @@ fn isolated_forms(
                 if d.code != "resolve.reserved_name" {
                     return d;
                 }
-                // Such a bundle most likely comes from an image `alang migrate` kept the library
-                // in (`install_trusted`), exported or packed there.
+                // Export and pack refuse a library that holds such a name
+                // (`refuse_shadowed_library_names`), so this bundle was written by hand or by an
+                // alang from before that check.
                 d.hint(format!(
-                    "most likely a built-in took this name after the library was written: \
-                     upgrade the \
-                     library in the image it comes from, with the alang that kept it (`alang lib \
+                    "most likely a built-in took this name after the library was written (export \
+                     and pack refuse such a library, so this bundle was written by hand or by an \
+                     older alang): upgrade the library in the image it comes from (`alang lib \
                      upgrade --codebase <file> {mount} builtin` for std, or a newer bundle), then \
                      export or pack it again"
                 ))

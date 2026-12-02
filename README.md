@@ -66,8 +66,9 @@ and `Url` has an `HttpsUrl` case (see TLS). It still refuses an image with `stor
 is now a builtin or prelude name (from format 6: `TlsError`, `TlsConn`, `tls-connect` and the like;
 from format 8: `catch-fault`, `within`, `real-path`). A library's names are exempt: migrate keeps them (std 0.8.0, from before N7a, has
 `queue.internal.within`), and `lib upgrade` replaces them (the builtin std calls it `balanced`).
-Upgrade such a library before you `lib unmount --keep` it or export the image: unmounting, and
-importing the export, refuse a name that would now hide a built-in (`resolve.reserved_name`).
+Upgrade such a library before you `lib unmount --keep` it, export the image or `lib pack` it:
+the three refuse a name that would now hide a built-in, before writing anything
+(`resolve.reserved_name`), as importing what they wrote would.
 Migrating an image older than format 8 is refused with `parse.reserved_word`, with every use listed, when a source (a library's included) uses `do`, `cond`, `else` or `->>` where a keyword can't stand: as a local binder, a type variable, an un-namespaced name or operation, a library's name at its root, or as the last segment of a name that also uses internal names. Other namespaced names such as `geo.do` print in full and migrate. Export refuses anything it can't write back with `export.unprintable`.
 
 ## Using it from Claude Code

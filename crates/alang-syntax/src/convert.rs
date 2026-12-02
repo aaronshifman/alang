@@ -1041,6 +1041,8 @@ fn bad_name(name: &str, what: &str, hint: &str, path: &AstPath) -> Diagnostic {
 
 const VAR_HINT: &str = "these names may not start with an uppercase letter or be keywords";
 
+const EFFECT_HINT: &str = "the effect is an effect name, as in (effect NAME ...)";
+
 fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     let shape = "(spec NAME : TYPE (prop PNAME EXPR) | (requires RNAME EXPR) ...)";
     let form_path = AstPath::root(format!("form[{index}]"));
@@ -1359,7 +1361,7 @@ fn effect_from(head: &Sexpr, ops: &[Sexpr], form_path: &AstPath) -> Result<TopLe
     let path = AstPath::root(name.clone());
     if ops.len() > MAX_WIDTH {
         return Err(too_large(
-            format!("`{name}` has {} operations", ops.len()),
+            format!("`{name}` has {} operations and laws", ops.len()),
             &path,
         ));
     }
@@ -1370,15 +1372,19 @@ fn effect_from(head: &Sexpr, ops: &[Sexpr], form_path: &AstPath) -> Result<TopLe
         // A law row: `(law NAME BODY)`. An operation may still be called `law`: its second
         // element is `:`.
         if let Sexpr::List(parts) = o
-            && let [Sexpr::Symbol(k), second, ..] = parts.as_slice()
+            && let [Sexpr::Symbol(k), rest @ ..] = parts.as_slice()
             && k == "law"
-            && !matches!(second, Sexpr::Symbol(c) if c == ":")
+            && !matches!(rest.first(), Some(Sexpr::Symbol(c)) if c == ":")
         {
             let lpath = path.law(laws.len());
             laws.push(effect_law_row(&name, parts, &laws, &lpath)?);
             continue;
         }
         let opath = path.op(out.len());
+        if !laws.is_empty() {
+            return Err(bad_form("effect", "(effect NAME OP ... LAW ...)", &opath)
+                .hint("an effect's laws come after its operations"));
+        }
         let bad = || {
             bad_form("effect", op_shape, &opath)
                 .hint("operations are monomorphic beyond the effect's parameters")
@@ -1489,12 +1495,10 @@ fn effect_law_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     }))
 }
 
-const EFFECT_HINT: &str = "the effect is an effect name, as in (effect NAME …)";
-
 /// `(conforms HANDLER EFFECT [LAW])`.
 fn conforms_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     let form_path = AstPath::root(format!("form[{index}]"));
-    let bad = || bad_form("conforms", "(conforms HANDLER EFFECT)", &form_path);
+    let bad = || bad_form("conforms", "(conforms HANDLER EFFECT [LAW])", &form_path);
     let (handler, effect, law) = match rest {
         [Sexpr::Symbol(h), Sexpr::Symbol(e)] => (h, e, None),
         [Sexpr::Symbol(h), Sexpr::Symbol(e), Sexpr::Symbol(l)] => (h, e, Some(l)),

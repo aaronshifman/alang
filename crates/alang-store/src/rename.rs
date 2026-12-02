@@ -195,14 +195,8 @@ pub(crate) fn rename_type(form: &TopLevel, old: &str, new: &str) -> TopLevel {
                     sig: ty(&o.sig, old, new),
                 })
                 .collect(),
-            laws: e
-                .laws
-                .iter()
-                .map(|l| LawDecl {
-                    name: l.name.clone(),
-                    body: type_expr(&l.body, old, new),
-                })
-                .collect(),
+            // Stored effects carry no laws (`split_effect_laws`).
+            laws: e.laws.clone(),
         }),
     }
 }
@@ -364,27 +358,17 @@ pub(crate) fn rename_in_prop(form: &Form, kind: Kind, old: &str, new: &str) -> O
         })),
         // A refines names only terms: a type rename leaves it alone, and nothing can capture.
         (Form::Refines(_) | Form::AssumeTotal(_), Kind::Data) => Some(form.clone()),
+        // Effects rename through `effect_renamer`: a type rename touches only the law's body.
         (Form::EffectLaw(l), Kind::Data) => Some(Form::EffectLaw(EffectLawDecl {
-            effect: if l.effect == old {
-                new.to_string()
-            } else {
-                l.effect.clone()
-            },
+            effect: l.effect.clone(),
             law: LawDecl {
                 name: l.law.name.clone(),
                 body: type_expr(&l.law.body, old, new),
             },
         })),
-        // A conforms names its handler (a term) and its effect (a type); nothing can capture.
-        (Form::Conforms(c), Kind::Data) => Some(Form::Conforms(ConformsDecl {
-            handler: c.handler.clone(),
-            effect: if c.effect == old {
-                new.to_string()
-            } else {
-                c.effect.clone()
-            },
-            law: c.law.clone(),
-        })),
+        // A conforms's effect renames through `effect_renamer`, so a type rename leaves it alone.
+        (Form::Conforms(_), Kind::Data) => Some(form.clone()),
+        // A conforms names its handler, a term, which nothing can capture.
         (Form::Conforms(c), _) => Some(Form::Conforms(ConformsDecl {
             handler: if c.handler == old {
                 new.to_string()

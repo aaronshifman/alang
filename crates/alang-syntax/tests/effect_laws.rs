@@ -1,11 +1,15 @@
 //! V8 syntax: `(law …)` rows in `effect`, the stored `(effect-law …)` row, and `(conforms …)`.
 
-use alang_syntax::{Form, TopLevel, parse_forms, split_effect_laws};
+use alang_syntax::{Diagnostic, Form, TopLevel, parse_forms, split_effect_laws};
 
 fn one(src: &str) -> Form {
     let mut fs = parse_forms(src).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(fs.len(), 1);
     fs.remove(0)
+}
+
+fn first_error(src: &str) -> Diagnostic {
+    parse_forms(src).unwrap_err().remove(0)
 }
 
 fn round_trip(src: &str) {
@@ -109,4 +113,66 @@ fn split_moves_laws_out_of_their_effect() {
             "(def f 1)",
         ]
     );
+}
+
+#[test]
+fn an_operation_after_a_law_is_refused() {
+    let d = first_error("(effect A (a : (-> Int)) (law x (fn () true)) (b : (-> Int)))");
+    assert_eq!(d.code, "parse.bad_form");
+    assert_eq!(d.path.as_deref(), Some("A/op[1]"));
+    assert_eq!(d.expected.as_deref(), Some("(effect NAME OP ... LAW ...)"));
+    assert_eq!(
+        d.hint.as_deref(),
+        Some("an effect's laws come after its operations")
+    );
+}
+
+#[test]
+fn a_bare_law_row_reports_the_law_shape() {
+    let d = first_error("(effect A (a : (-> Int)) (law))");
+    assert_eq!(d.code, "parse.bad_form");
+    assert_eq!(d.path.as_deref(), Some("A/law[0]"));
+    assert_eq!(d.expected.as_deref(), Some("(law NAME (fn (x ...) BOOL))"));
+}
+
+#[test]
+fn operation_and_law_indices_count_their_own_rows() {
+    // The second operation is op[1]; the second law is law[1], whatever came before it.
+    let d = first_error("(effect A (a : (-> Int)) (b : Int))");
+    assert_eq!(d.path.as_deref(), Some("A/op[1]"));
+    let d = first_error("(effect A (a : (-> Int)) (b : (-> Int)) (law x (fn () true)) (law))");
+    assert_eq!(d.path.as_deref(), Some("A/law[1]"));
+}
+
+#[test]
+fn effect_law_is_checked() {
+    let code = |src: &str| first_error(src).code;
+    assert_eq!(code("(effect-law E x)"), "parse.bad_form");
+    assert_eq!(
+        code("(effect-law E x (fn () true) extra)"),
+        "parse.bad_form"
+    );
+    assert_eq!(code("(effect-law e x (fn () true))"), "parse.bad_name");
+    assert_eq!(code("(effect-law E x/y (fn () true))"), "parse.bad_name");
+    assert_eq!(
+        code("(effect-law E do (fn () true))"),
+        "parse.reserved_word"
+    );
+}
+
+#[test]
+fn conforms_names_are_checked() {
+    let code = |src: &str| first_error(src).code;
+    assert_eq!(code("(conforms do E)"), "parse.reserved_word");
+    assert_eq!(code("(conforms h E X)"), "parse.bad_name");
+    assert_eq!(code("(conforms h E x/y)"), "parse.bad_name");
+    assert_eq!(
+        first_error("(conforms h)").expected.as_deref(),
+        Some("(conforms HANDLER EFFECT [LAW])")
+    );
+}
+
+#[test]
+fn a_parameterised_effect_with_laws_round_trips() {
+    round_trip("(effect (S a) (get : (-> a)) (law l (fn () true)))");
 }

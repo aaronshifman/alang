@@ -158,14 +158,15 @@ capitalised type name does both. A prefix or pattern starting with `lib.` includ
 `export` writes one source file per name under <dir> (for git; a namespaced name under a `(namespace …)` header with short names), and notes as
 Markdown under <dir>/docs, and locks in <dir>/locks.txt; each installed library goes to
 <dir>/libs/<mount segments>/ as a bundle instead of per-name files. It refuses while `todo` has
-entries. `import` builds a new codebase file from such a directory, installing its libraries
-first.
+entries, and while a library migrate kept has a name a later built-in now hides
+(`resolve.reserved_name`; upgrade it first). `import` builds a new codebase file from such a
+directory, installing its libraries first.
 
 `lib` manages libraries: bundles made by `lib pack`, installed read-only under `lib.NAME` (or
 `--as <mount>`). `upgrade` swaps in a new version and moves the code that uses it, printing a
 JSON report (`--dry-run` only reports). `remove` refuses while code uses the library, unless
 `--force`, which puts that code in `todo`. `unmount --keep` keeps the names as editable code.
-Unmount, export and pack refuse a library migrate kept with a name a later built-in shadows
+Unmount, export and pack refuse a library migrate kept with a name a later built-in now hides
 (`resolve.reserved_name`): upgrade it first.
 `pack` needs `--version` unless the namespace is itself a mounted library.";
 

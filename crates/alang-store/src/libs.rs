@@ -381,8 +381,8 @@ impl Codebase {
         then: &str,
     ) -> Result<(), Diagnostic> {
         let libs = all_libs(&self.conn)?;
-        let refused = "which a built-in now shadows: importing or installing what this writes \
-                       would refuse it";
+        let refused = "which would hide a built-in: importing or installing what this writes \
+                       refuses it";
         for l in &libs {
             if libs.iter().any(|o| under(&o.mount, &l.mount)) {
                 continue;
@@ -1291,9 +1291,10 @@ fn isolated_forms(
                 d.hint(format!(
                     "most likely a built-in took this name after the library was written (export \
                      and pack refuse such a library, so this bundle was written by hand or by an \
-                     older alang): upgrade the library in the image it comes from (`alang lib \
-                     upgrade --codebase <file> {mount} builtin` for std, or a newer bundle), then \
-                     export or pack it again"
+                     older alang): upgrade the library in the image it comes from (migrate it \
+                     first with this alang if an older one wrote it): `alang lib upgrade \
+                     --codebase <file> {mount} builtin` for std, or a newer bundle; then export \
+                     or pack it again"
                 ))
             })
             .collect()
@@ -1973,5 +1974,78 @@ mod tests {
             .map(|d| d.key)
             .collect();
         assert_eq!(keys, ["a", "z"]);
+    }
+
+    /// A bundle holding `q.within`, which ends in a built-in's name: what migrate keeps in an
+    /// image (`install_trusted`) when the library predates the built-in.
+    fn shadowing_bundle() -> Bundle {
+        let mut dev = Codebase::open_in_memory().unwrap();
+        dev.define("(namespace k)\n(def one 1)").unwrap();
+        let mut b = dev.pack("k", None, Some("1")).unwrap();
+        b.sources.push(Source {
+            kind: Kind::Term,
+            name: "q.within".into(),
+            source: "(def q.within 1)".into(),
+        });
+        b
+    }
+
+    #[test]
+    fn packing_inside_a_kept_library_refuses_its_shadowed_names() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.install_trusted(&shadowing_bundle(), Some("lib.k"), "t")
+            .unwrap();
+        // The sub-namespace arm: `lib.k.q` lies in the mount and holds the name.
+        let d = c
+            .refuse_shadowed_library_names(Some("lib.k.q"), "pack again")
+            .unwrap_err();
+        assert_eq!(d.code, "resolve.reserved_name");
+        assert!(
+            d.message.contains("`lib.k` defines term `lib.k.q.within`")
+                && d.message.contains("which would hide a built-in"),
+            "{}",
+            d.message
+        );
+        let hint = d.hint.unwrap();
+        assert!(
+            hint.contains("`alang lib upgrade --codebase <file> lib.k builtin`")
+                && hint.ends_with("then pack again"),
+            "{hint}"
+        );
+        // The mount itself, and every library (export), refuse too.
+        assert!(
+            c.refuse_shadowed_library_names(Some("lib.k"), "pack again")
+                .is_err()
+        );
+        assert!(c.refuse_shadowed_library_names(None, "export").is_err());
+        // A namespace in the mount without such a name, or outside it, packs.
+        c.refuse_shadowed_library_names(Some("lib.k.other"), "pack again")
+            .unwrap();
+        c.define("(namespace geo)\n(def two 2)").unwrap();
+        c.refuse_shadowed_library_names(Some("geo"), "pack again")
+            .unwrap();
+    }
+
+    #[test]
+    fn packing_a_namespace_refuses_a_dependency_with_shadowed_names() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace app)\n(def two 2)").unwrap();
+        // The dependency arm: a mount under the packed namespace.
+        c.install_trusted(&shadowing_bundle(), Some("app.lib.dep"), "t")
+            .unwrap();
+        let d = c
+            .refuse_shadowed_library_names(Some("app"), "pack again")
+            .unwrap_err();
+        assert_eq!(d.code, "resolve.reserved_name");
+        assert!(
+            d.message
+                .contains("`app.lib.dep` defines term `app.lib.dep.q.within`"),
+            "{}",
+            d.message
+        );
+        assert!(d.hint.unwrap().ends_with("then pack again"));
+        c.define("(namespace other)\n(def three 3)").unwrap();
+        c.refuse_shadowed_library_names(Some("other"), "pack again")
+            .unwrap();
     }
 }

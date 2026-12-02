@@ -347,7 +347,9 @@ pub(crate) fn top_level(conn: &Connection, mount: &str) -> DbResult<Lib> {
 
 /// `resolve.reserved_name` when the library at `mount` (a top-level mount) holds, at or under
 /// `scope`, a name that `resolve::reserved` refuses (one migrate kept, `install_trusted`):
-/// `refused` says what goes wrong, and the hint says to upgrade the library, then `then`.
+/// `refused` says what goes wrong, and the hint says to upgrade the library, then `then`: to the
+/// builtin bundle for std, else to a newer bundle of it. Names in a dependency mounted inside it
+/// (`mount.lib.dep`) are named as such: upgrading the top-level library replaces them too.
 fn refuse_reserved_in(
     conn: &Connection,
     mount: &str,
@@ -359,14 +361,43 @@ fn refuse_reserved_in(
     if reserved.is_empty() {
         return Ok(());
     }
+    let libs = all_libs(conn)?;
+    let is_std = libs.iter().any(|l| l.mount == mount && l.name == "std");
+    let how = if is_std {
+        format!("`alang lib upgrade --codebase <file> {mount} builtin`")
+    } else {
+        format!(
+            "a newer bundle of that library: `alang lib upgrade --codebase <file> {mount} <bundle-dir>`"
+        )
+    };
+    let mut deps = Vec::new();
+    for d in libs.iter().filter(|d| under(mount, &d.mount)) {
+        let narrowed = if d.mount == scope || under(scope, &d.mount) {
+            d.mount.as_str()
+        } else if under(&d.mount, scope) {
+            scope
+        } else {
+            continue;
+        };
+        if !crate::prelude::reserved_under(conn, narrowed)?.is_empty() {
+            deps.push(format!("`{}`", d.mount));
+        }
+    }
+    let upgrade = if deps.is_empty() {
+        format!("upgrade it first ({how})")
+    } else {
+        format!(
+            "{} {} a dependency of `{mount}`, which only comes with it: upgrade the top-level \
+             library `{mount}` first ({how})",
+            deps.join(", "),
+            if deps.len() == 1 { "is" } else { "are" }
+        )
+    };
     Err(Diagnostic::new(
         "resolve.reserved_name",
         format!("`{mount}` defines {}, {refused}", reserved.join(", ")),
     )
-    .hint(format!(
-        "upgrade it first (`alang lib upgrade --codebase <file> {mount} builtin`, or a bundle of \
-         a newer version), then {then}"
-    )))
+    .hint(format!("{upgrade}, then {then}")))
 }
 
 impl Codebase {
@@ -2006,9 +2037,12 @@ mod tests {
             "{}",
             d.message
         );
+        // `k` is not std, so the builtin bundle is no upgrade for it.
         let hint = d.hint.unwrap();
         assert!(
-            hint.contains("`alang lib upgrade --codebase <file> lib.k builtin`")
+            hint.contains("a newer bundle of that library")
+                && hint.contains("`alang lib upgrade --codebase <file> lib.k <bundle-dir>`")
+                && !hint.contains("builtin")
                 && hint.ends_with("then pack again"),
             "{hint}"
         );
@@ -2024,6 +2058,45 @@ mod tests {
         c.define("(namespace geo)\n(def two 2)").unwrap();
         c.refuse_shadowed_library_names(Some("geo"), "pack again")
             .unwrap();
+    }
+
+    #[test]
+    fn a_kept_std_is_upgraded_from_the_builtin_bundle() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        let mut b = shadowing_bundle();
+        b.manifest.name = "std".into();
+        c.install_trusted(&b, Some("lib.std"), "builtin").unwrap();
+        let hint = c.unmount("lib.std").unwrap_err().hint.unwrap();
+        assert!(
+            hint.contains("`alang lib upgrade --codebase <file> lib.std builtin`")
+                && !hint.contains("<bundle-dir>")
+                && hint.ends_with("then unmount it"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn a_shadowed_name_in_a_nested_dependency_says_to_upgrade_the_top_level_library() {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.define("(namespace app)\n(def two 2)").unwrap();
+        c.install_trusted(&shadowing_bundle(), Some("app.lib.dep"), "t")
+            .unwrap();
+        mount(&c, "app", "app", "1");
+        let d = c.refuse_shadowed_library_names(None, "export").unwrap_err();
+        assert!(
+            d.message
+                .contains("`app` defines term `app.lib.dep.q.within`"),
+            "{}",
+            d.message
+        );
+        let hint = d.hint.unwrap();
+        assert!(
+            hint.starts_with("`app.lib.dep` is a dependency of `app`")
+                && hint.contains("upgrade the top-level library `app` first")
+                && hint.contains("`alang lib upgrade --codebase <file> app <bundle-dir>`")
+                && hint.ends_with("then export"),
+            "{hint}"
+        );
     }
 
     #[test]

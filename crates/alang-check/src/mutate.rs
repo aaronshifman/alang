@@ -147,6 +147,19 @@ fn children<'a>(
             }
             out
         }
+        // Each value, then the body; every member is in scope in all of them.
+        Expr::LetRec(lr) => {
+            let mut s = same();
+            s.extend(lr.binds.iter().map(|b| b.name.clone()));
+            let mut out: Vec<_> = lr
+                .binds
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (&b.value, path.bind(i), s.clone()))
+                .collect();
+            out.push((&lr.body, path.let_body(), s));
+            out
+        }
     }
 }
 
@@ -193,6 +206,13 @@ fn child_mut(e: &mut Expr, i: usize) -> &mut Expr {
                     .as_mut()
                     .expect("`children` gives a return body last")
                     .body
+            }
+        }
+        Expr::LetRec(lr) => {
+            if i < lr.binds.len() {
+                &mut lr.binds[i].value
+            } else {
+                &mut lr.body
             }
         }
         Expr::Lit(_) | Expr::Var(_) | Expr::Quote(_) | Expr::Splice(_) => {

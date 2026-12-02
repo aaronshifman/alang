@@ -138,6 +138,24 @@ impl Expr {
             Expr::Quote(e) => Sexpr::List(vec![sym("quote"), e.to_sexpr()]),
             Expr::Splice(e) => Sexpr::List(vec![sym("splice"), e.to_sexpr()]),
             Expr::Handle(h) => h.to_sexpr(),
+            Expr::LetRec(lr) => Sexpr::List(vec![
+                sym("letrec"),
+                Sexpr::List(
+                    lr.binds
+                        .iter()
+                        .map(|b| {
+                            let mut v = vec![sym(&b.name)];
+                            if let Some(t) = &b.ann {
+                                v.push(sym(":"));
+                                v.push(t.to_sexpr());
+                            }
+                            v.push(b.value.to_sexpr());
+                            Sexpr::List(v)
+                        })
+                        .collect(),
+                ),
+                lr.body.to_sexpr(),
+            ]),
         }
     }
 }

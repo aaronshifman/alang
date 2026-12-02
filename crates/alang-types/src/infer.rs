@@ -682,6 +682,9 @@ impl<'e> Checker<'e> {
                 )
             }
             Expr::Handle(h) => self.handle(h, expected, path),
+            Expr::LetRec(_) => {
+                Err(Diagnostic::new("internal", "letrec is not checked yet").at_path(path))
+            }
             Expr::Splice(inner) => {
                 let t = self.tvs.fresh(self.level);
                 let code = Ty::app("Code", vec![t.clone()]);

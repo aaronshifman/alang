@@ -148,6 +148,24 @@ pub enum Expr {
     Splice(Box<Expr>),
     /// `(handle BODY CLAUSE… [(return (x) EXPR)])` (boxed: keeps `Expr` small).
     Handle(Box<Handle>),
+    /// `(letrec ((NAME [: TYPE] (fn …)) …) BODY)` (LR1): mutually recursive local functions,
+    /// each in scope in every binding and in the body (boxed: keeps `Expr` small).
+    LetRec(Box<LetRec>),
+}
+
+/// `(letrec ((NAME [: TYPE] (fn …)) …) BODY)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LetRec {
+    pub binds: Vec<RecBind>,
+    pub body: Expr,
+}
+
+/// One `letrec` binding. `value` is always an `Expr::Fn` (the parser checks).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecBind {
+    pub name: Name,
+    pub ann: Option<Type>,
+    pub value: Expr,
 }
 
 /// `(handle BODY CLAUSE… [(return (x) EXPR)])`.

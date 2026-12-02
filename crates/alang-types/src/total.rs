@@ -187,6 +187,18 @@ impl Walk<'_> {
                     self.scope.truncate(mark);
                 }
             }
+            // The group's names shadow outer members; each value is a `fn`, so its body is
+            // nested.
+            Expr::LetRec(lr) => {
+                let mark = self.scope.len();
+                self.scope
+                    .extend(lr.binds.iter().map(|b| (b.name.clone(), Local::Other)));
+                for (i, b) in lr.binds.iter().enumerate() {
+                    self.expr(&b.value, &path.bind(i));
+                }
+                self.expr(&lr.body, &path.let_body());
+                self.scope.truncate(mark);
+            }
         }
     }
 

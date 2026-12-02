@@ -195,6 +195,7 @@ fn surface_kind(item: &Item) -> &'static str {
             Expr::Quote(_) => "a quote",
             Expr::Splice(_) => "a splice",
             Expr::Handle(_) => "a handle",
+            Expr::LetRec(_) => "a letrec",
         },
         Item::Spine { .. } => "an application",
         Item::Unit => "the unit argument of an application",
@@ -256,6 +257,8 @@ fn step(e: &Expr, seg: Seg) -> Option<&Expr> {
         (Expr::Handle(h), Seg::Handled) => &h.body,
         (Expr::Handle(h), Seg::Clause(i)) => &h.clauses.get(i as usize)?.body,
         (Expr::Handle(h), Seg::Ret) => &h.ret.as_ref()?.body,
+        (Expr::LetRec(lr), Seg::Bind(i)) => &lr.binds.get(i as usize)?.value,
+        (Expr::LetRec(lr), Seg::LetBody) => &lr.body,
         _ => return None,
     })
 }
@@ -279,6 +282,8 @@ fn step_mut(e: &mut Expr, seg: Seg) -> Option<&mut Expr> {
         (Expr::Handle(h), Seg::Handled) => &mut h.body,
         (Expr::Handle(h), Seg::Clause(i)) => &mut h.clauses.get_mut(i as usize)?.body,
         (Expr::Handle(h), Seg::Ret) => &mut h.ret.as_mut()?.body,
+        (Expr::LetRec(lr), Seg::Bind(i)) => &mut lr.binds.get_mut(i as usize)?.value,
+        (Expr::LetRec(lr), Seg::LetBody) => &mut lr.body,
         _ => return None,
     })
 }

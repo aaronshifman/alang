@@ -3,8 +3,8 @@
 
 use alang_syntax::{
     Arm, AssumeDecl, Clause, CtorDecl, DataDecl, DataOptions, DefDecl, Diagnostic, EffLabel,
-    EffRow, EffectDecl, Expr, Form, Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl,
-    RequiresDecl, RetClause, SpecDecl, TopLevel, Type,
+    EffRow, EffectDecl, Expr, Form, Handle, LawDecl, LetRec, OpDecl, Pattern, PropDecl, RecBind,
+    RefinesDecl, RequiresDecl, RetClause, SpecDecl, TopLevel, Type,
 };
 
 /// Where a name occurs.
@@ -190,7 +190,24 @@ impl Walk<'_, '_> {
             Expr::Quote(x) => Expr::Quote(Box::new(self.expr(x))),
             Expr::Splice(x) => Expr::Splice(Box::new(self.expr(x))),
             Expr::Handle(h) => Expr::Handle(Box::new(self.handle(h))),
+            Expr::LetRec(lr) => Expr::LetRec(Box::new(self.letrec(lr))),
         }
+    }
+
+    /// Every member is a local before any value is visited: each is in scope in every value and
+    /// in the body.
+    fn letrec(&mut self, lr: &LetRec) -> LetRec {
+        let mark = self.locals.len();
+        let names: Vec<String> = lr.binds.iter().map(|b| self.local(&b.name)).collect();
+        let mut binds = Vec::new();
+        for (b, name) in lr.binds.iter().zip(names) {
+            let ann = b.ann.as_ref().map(|t| self.ty(t));
+            let value = self.expr(&b.value);
+            binds.push(RecBind { name, ann, value });
+        }
+        let body = self.expr(&lr.body);
+        self.locals.truncate(mark);
+        LetRec { binds, body }
     }
 
     /// A clause's operation is a `Term` site that no local shadows or captures (it names an
@@ -530,6 +547,29 @@ mod tests {
                 "Local a 1",
                 "Local b 2",
                 "Term h 3"
+            ]
+        );
+    }
+
+    #[test]
+    fn letrec_members_are_local_in_every_value_and_the_body() {
+        // `g` is local inside `f`'s value even though it is bound after it; `h` stays a term;
+        // the annotation's types are visited; nothing leaks past the letrec.
+        assert_eq!(
+            sites(
+                "(def k (fn (z) (k (letrec ((f : (-> Int Int) (fn (x) (g x))) (g (fn (y) (h (f y))))) (g 1)))))"
+            ),
+            vec![
+                "DefBinder k 0",
+                "Local z 0",
+                "Term k 1",
+                "Local f 1",
+                "Local g 2",
+                "Type Int 3",
+                "Type Int 3",
+                "Local x 3",
+                "Local y 3",
+                "Term h 4",
             ]
         );
     }

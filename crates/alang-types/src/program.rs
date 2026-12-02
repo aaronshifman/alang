@@ -1448,6 +1448,16 @@ pub(crate) fn free_globals(e: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet
                 bound.truncate(mark);
             }
         }
+        // Every member is in scope in every value and the body; annotations hold no term names.
+        Expr::LetRec(lr) => {
+            let mark = bound.len();
+            bound.extend(lr.binds.iter().map(|b| b.name.clone()));
+            for b in &lr.binds {
+                free_globals(&b.value, bound, out);
+            }
+            free_globals(&lr.body, bound, out);
+            bound.truncate(mark);
+        }
     }
 }
 

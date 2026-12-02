@@ -2,8 +2,8 @@
 
 use alang_syntax::{
     Arm, AssumeDecl, Clause, CtorDecl, DataDecl, DefDecl, EffLabel, EffRow, EffectDecl, Expr, Form,
-    Handle, LawDecl, OpDecl, Pattern, PropDecl, RefinesDecl, RequiresDecl, RetClause, SpecDecl,
-    TopLevel, Type,
+    Handle, LawDecl, LetRec, OpDecl, Pattern, PropDecl, RecBind, RefinesDecl, RequiresDecl,
+    RetClause, SpecDecl, TopLevel, Type,
 };
 
 use alang_syntax::{AstPath, Diagnostic};
@@ -119,6 +119,22 @@ fn var_expr(e: &Expr, old: &str, new: &str, bound: &mut Vec<String>, captured: &
                 }
             });
             Expr::Handle(Box::new(Handle { body, clauses, ret }))
+        }
+        // Every member is bound in every value and in the body.
+        Expr::LetRec(lr) => {
+            let mark = bound.len();
+            bound.extend(lr.binds.iter().map(|b| b.name.clone()));
+            let binds = lr
+                .binds
+                .iter()
+                .map(|b| RecBind {
+                    value: go(&b.value, bound),
+                    ..b.clone()
+                })
+                .collect();
+            let body = go(&lr.body, bound);
+            bound.truncate(mark);
+            Expr::LetRec(Box::new(LetRec { binds, body }))
         }
     }
 }
@@ -255,6 +271,18 @@ fn type_expr(e: &Expr, old: &str, new: &str) -> Expr {
                 param: r.param.clone(),
                 body: go(&r.body),
             }),
+        })),
+        Expr::LetRec(lr) => Expr::LetRec(Box::new(LetRec {
+            binds: lr
+                .binds
+                .iter()
+                .map(|b| RecBind {
+                    name: b.name.clone(),
+                    ann: b.ann.as_ref().map(|t| ty(t, old, new)),
+                    value: go(&b.value),
+                })
+                .collect(),
+            body: go(&lr.body),
         })),
     }
 }
@@ -411,6 +439,35 @@ mod tests {
         assert_eq!(
             out.to_sexpr().to_string(),
             "(def f (handle (fetch) (get (k) (k fetch)) (put (get k) (k get)) (return (get) get)))"
+        );
+    }
+
+    #[test]
+    fn letrec_members_shadow_in_every_value_and_the_body() {
+        let form = parse_program("(def d (letrec ((a (fn (x) (b x))) (b (fn (y) (a y)))) (b g)))")
+            .unwrap()
+            .remove(0);
+        // `b` is bound in `a`'s value and in the body: a global `b` is not renamed there.
+        let out = rename_term(&form, "b", "c").unwrap();
+        assert_eq!(out.to_sexpr().to_string(), form.to_sexpr().to_string());
+        // A free name is renamed; renaming one to a member's name is a capture.
+        let out = rename_term(&form, "g", "h").unwrap();
+        assert_eq!(
+            out.to_sexpr().to_string(),
+            "(def d (letrec ((a (fn (x) (b x))) (b (fn (y) (a y)))) (b h)))"
+        );
+        assert!(rename_term(&form, "g", "a").is_none());
+    }
+
+    #[test]
+    fn a_type_rename_reaches_letrec_annotations() {
+        let form = parse_program("(def d (letrec ((a : (-> T T) (fn (x) x))) a))")
+            .unwrap()
+            .remove(0);
+        let out = rename_type(&form, "T", "U");
+        assert_eq!(
+            out.to_sexpr().to_string(),
+            "(def d (letrec ((a : (-> U U) (fn (x) x))) a))"
         );
     }
 }

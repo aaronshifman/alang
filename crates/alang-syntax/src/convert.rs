@@ -7,10 +7,11 @@ use crate::reader::{MAX_DEPTH, read_all, read_one};
 use crate::sexpr::Sexpr;
 
 /// Reserved words: never usable as variable names. `do`, `cond`, `else` and `->>` since Y1
-/// (`alang_store::KEYWORDS_SINCE`): an older image that uses one is refused by `migrate`.
+/// (`alang_store::KEYWORDS_SINCE`); `letrec` since LR1 (`alang_store::LETREC_SINCE`). An older
+/// image that uses one is refused by `migrate`.
 pub const KEYWORDS: &[&str] = &[
     "fn", "let", "if", "match", "the", "quote", "splice", "data", "def", "forall", "->", ":", "_",
-    "true", "false", "unit", "effect", "handle", "do", "cond", "else", "->>",
+    "true", "false", "unit", "effect", "handle", "do", "cond", "else", "->>", "letrec",
 ];
 
 /// A keyword other than `_`, which some binders allow. Where a name is expected, a keyword is
@@ -337,6 +338,7 @@ fn list_expr(items: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnost
         [] => Err(empty_list(path)),
         [Sexpr::Symbol(h), rest @ ..] if h == "fn" => fn_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "let" => let_from(rest, path, d),
+        [Sexpr::Symbol(h), rest @ ..] if h == "letrec" => letrec_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "do" => do_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "cond" => cond_from(rest, path, d),
         [Sexpr::Symbol(h), rest @ ..] if h == "->>" => thread_from(rest, path, d),
@@ -710,6 +712,91 @@ fn let_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic
         out,
         bx(expr_at(body, &path.let_body(), d + binds.len())?),
     ))
+}
+
+/// `parse.bad_letrec`: a letrec binding that is not a named function (LR1).
+#[inline(never)]
+fn bad_letrec(what: &str, hint: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.bad_letrec",
+        format!("a letrec binding must be a function: {what}"),
+    )
+    .at_path(path)
+    .expected("(NAME (fn (PARAM ...) BODY)) or (NAME : TYPE (fn ...))")
+    .hint(hint)
+}
+
+/// `(letrec ((f (fn …)) (g : T (fn …)) …) body)` (LR1). Each value is at `bind[i]` and one
+/// level down, its annotation at `bind[i]/type`, the body at `let-body` one level down.
+fn letrec_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    let shape = "(letrec ((NAME (fn (PARAM ...) BODY)) ...) BODY)";
+    let [Sexpr::List(binds), body] = rest else {
+        return Err(bad_form("letrec", shape, path));
+    };
+    if binds.is_empty() {
+        return Err(bad_form("letrec", shape, path));
+    }
+    if binds.len() > MAX_WIDTH {
+        return Err(too_large(
+            format!("this `letrec` has {} bindings", binds.len()),
+            path,
+        ));
+    }
+    let mut out: Vec<RecBind> = Vec::with_capacity(binds.len());
+    for (i, b) in binds.iter().enumerate() {
+        let bpath = path.bind(i);
+        let Sexpr::List(parts) = b else {
+            return Err(bad_form("letrec", shape, &bpath));
+        };
+        let (n, ann, e) = match parts.as_slice() {
+            [Sexpr::Symbol(n), e] => (n, None, e),
+            [Sexpr::Symbol(n), Sexpr::Symbol(c), t, e] if c == ":" => (n, Some(t), e),
+            _ => return Err(bad_form("letrec", shape, &bpath)),
+        };
+        if is_keyword(n) {
+            return Err(reserved(n, "be bound", &bpath));
+        }
+        if n == "_" || !is_var_name(n) {
+            return Err(bad_letrec(
+                "it needs a name",
+                "name each letrec function: (NAME (fn …))",
+                &bpath,
+            ));
+        }
+        if out.iter().any(|r| &r.name == n) {
+            return Err(Diagnostic::new(
+                "resolve.duplicate_binding",
+                format!("`{n}` is bound twice"),
+            )
+            .at_path(&bpath));
+        }
+        let ann = ann.map(|t| type_from(t, &bpath.ty())).transpose()?;
+        let value = expr_at(e, &bpath, d + 1)?;
+        match &value {
+            Expr::Fn(..) => {}
+            Expr::The(..) => {
+                return Err(bad_letrec(
+                    "this one is annotated with `the`",
+                    "annotate a letrec binding as (NAME : TYPE (fn …))",
+                    &bpath,
+                ));
+            }
+            _ => {
+                return Err(bad_letrec(
+                    "this one is a value",
+                    "letrec binds functions; use let for values",
+                    &bpath,
+                ));
+            }
+        }
+        out.push(RecBind {
+            name: n.clone(),
+            ann,
+            value,
+        });
+    }
+    let body = expr_at(body, &path.let_body(), d + 1)?;
+    Ok(Expr::LetRec(Box::new(LetRec { binds: out, body })))
 }
 
 fn match_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {

@@ -12,6 +12,8 @@ use alang_store::{
 };
 use alang_syntax::{Diagnostic, Lit};
 
+use crate::decode::SVal;
+
 /// An index into [`Program::datas`].
 pub type DataId = usize;
 /// An index into [`Program::funs`].
@@ -391,6 +393,37 @@ pub fn closed(cb: &Codebase, def: &HDef) -> Result<Program, NotAttempted> {
     let (body, ret) = m.expr(&mut b, &def.body, &mut Vec::new())?;
     m.sort(&ret, "expr")?;
     m.finish(Vec::new(), ret, body)
+}
+
+/// V5.1 R9: the value `v` (decoded from another program's model) as a literal of `p`'s type
+/// `t`, or `None` when it does not fit: a scalar of another type, or a constructor whose data
+/// member, or whose declaration index, `t`'s instance does not have. Recurses over `v`, so it
+/// runs on a [`crate::STACK`]-sized stack as mono does.
+pub fn literal(p: &Program, t: &MTy, v: &SVal) -> Option<MExpr> {
+    Some(match (t, v) {
+        (MTy::Int, SVal::Int(n)) => MExpr::Int(*n),
+        (MTy::Bool, SVal::Bool(b)) => MExpr::Bool(*b),
+        (MTy::Char, SVal::Char(c)) => MExpr::Char(*c),
+        (MTy::Unit, SVal::Unit) => MExpr::Unit,
+        (MTy::Data(d), SVal::Ctor { ty, index, args }) => {
+            let data = p.datas.get(*d)?;
+            if data.member != *ty {
+                return None;
+            }
+            let pos = data.ctors.iter().position(|c| c.index == *index)?;
+            let fields = &data.ctors[pos].fields;
+            if fields.len() != args.len() {
+                return None;
+            }
+            let args = fields
+                .iter()
+                .zip(args)
+                .map(|(t, a)| literal(p, t, a))
+                .collect::<Option<Vec<_>>>()?;
+            MExpr::Ctor(*d, pos, args)
+        }
+        _ => return None,
+    })
 }
 
 fn ints(n: usize) -> Vec<MTy> {

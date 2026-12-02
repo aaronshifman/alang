@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alang_interp::Halt;
+use alang_smt::decode::SVal;
 use alang_smt::{
     Answer, Flavour, Query, Reply, Sexp, Solver, SolverSpec, Stop, decode, encode, mono, query,
 };
@@ -140,6 +141,8 @@ pub(crate) struct Prover {
     /// The call's halt (`CheckConfig::trial.halt`): an attempt stops at once when it is
     /// requested, its solver query included.
     halt: Option<Halt>,
+    /// V5.1 R9: the last attempt's modular mismatch, which the inlined encoding confirmed.
+    mismatch: Option<String>,
 }
 
 /// The reason of an attempt cut short by the call's halt: a `timeout` proof, never cached.
@@ -166,6 +169,13 @@ pub(crate) enum Attempt {
         trial: Trial,
     },
     Mismatch(String),
+    /// V5.1 R9: a modular model (decoded, and as alang source) that passes when run: the
+    /// callees' proved props are too weak, or the encoding is wrong. [`Prover::attempt`] tells
+    /// the two apart and falls back; it never returns this.
+    TooWeak {
+        svals: Vec<SVal>,
+        inputs: Vec<String>,
+    },
     Unknown(String),
     Timeout(String),
     NotAttempted(String),
@@ -216,6 +226,7 @@ impl Prover {
             cfg,
             solver: None,
             halt: None,
+            mismatch: None,
         }
     }
 
@@ -271,6 +282,14 @@ impl Prover {
         )?;
         let limit = limit_for(solver.flavour(), budget);
         Ok(solver.query(q, limit))
+    }
+
+    /// V5.1 R9: the last [`Prover::attempt`]'s modular mismatch, if it found one: a model of
+    /// the modular query that passes when run, at which the inlined encoding also calls the
+    /// property false. The attempt's own outcome is the fallback's; a proof from it must not be
+    /// kept, since the pinned `sat` contradicts it.
+    pub(crate) fn take_mismatch(&mut self) -> Option<String> {
+        self.mismatch.take()
     }
 
     /// [`dump_suffix`] under this prover's settings.
@@ -345,6 +364,7 @@ impl Prover {
         deadline: Instant,
         inline_only: bool,
     ) -> Attempt {
+        self.mismatch = None;
         if self.halted() {
             return Attempt::Cancelled;
         }
@@ -353,6 +373,8 @@ impl Prover {
             .checked_add(self.cfg.time)
             .map_or(deadline, |t| t.min(deadline));
         let mut spent = None;
+        // The inlined program, when the modular attempt built it first (R9).
+        let mut inline = None;
         if let Some(prog) = (!inline_only)
             .then(|| modular(cb, cache, p, implementation))
             .flatten()
@@ -387,14 +409,26 @@ impl Prover {
                 a @ (Attempt::Refuted { .. } | Attempt::Cancelled | Attempt::NoSolver(_)) => {
                     return a;
                 }
-                // Too weak (a model that passes when run), or undecided: inline instead.
+                // V5.1 R9: a model that passes when run. Too weak, unless the inlined encoding,
+                // pinned to the model's inputs, also calls the property false there: then the
+                // shared encoding is wrong, which is reported. Either way, inline instead.
+                Attempt::TooWeak { svals, inputs } => {
+                    spent = Some(now.elapsed());
+                    let built = mono::property(cb, p.member, &p.name, implementation);
+                    if let Ok(inl) = &built {
+                        self.confirm(cb, p, inl, &svals, &inputs, until);
+                    }
+                    inline = Some(built);
+                }
+                // Undecided: inline instead.
                 Attempt::Mismatch(_)
                 | Attempt::NotAttempted(_)
                 | Attempt::Unknown(_)
                 | Attempt::Timeout(_) => spent = Some(now.elapsed()),
             }
         }
-        let prog = match mono::property(cb, p.member, &p.name, implementation) {
+        let built = inline.unwrap_or_else(|| mono::property(cb, p.member, &p.name, implementation));
+        let prog = match built {
             Ok(prog) => prog,
             Err(mono::NotAttempted(why)) => return Attempt::NotAttempted(why),
         };
@@ -417,6 +451,62 @@ impl Prover {
         }
     }
 
+    /// V5.1 R9 (D8): whether the inlined program `inline`'s encoding, pinned to a modular
+    /// model's inputs `svals` (`inputs` as alang source), also calls `p` false there. That
+    /// model passes when run, so a `sat` is a bug in the shared encoding: it is kept as the
+    /// attempt's mismatch. Anything else (`unsat`, undecided, a value that does not fit) says
+    /// the interface was too weak, as is normal, and nothing is reported. Gets a quarter of
+    /// what remains by `until`, up to [`PINNED_CAP`].
+    fn confirm(
+        &mut self,
+        cb: &Codebase,
+        p: &PropInfo,
+        inline: &mono::Program,
+        svals: &[SVal],
+        inputs: &[String],
+        until: Instant,
+    ) {
+        if inline.params.len() != svals.len() {
+            return;
+        }
+        let enc = encode::encode(inline, self.options());
+        let mut printer = enc.printer(None);
+        let Some(args) = inline
+            .params
+            .iter()
+            .zip(svals)
+            .map(|(t, v)| mono::literal(inline, t, v).map(|m| printer.expr(&m)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let budget = (until.saturating_duration_since(Instant::now()) / 4).min(PINNED_CAP);
+        if budget.is_zero() {
+            return;
+        }
+        let q = query::pinned(&enc, &args);
+        if !matches!(
+            self.ask(&q, budget),
+            Ok(Reply {
+                answer: Answer::Sat,
+                ..
+            })
+        ) {
+            return;
+        }
+        self.mismatch = Some(format!(
+            "the solver's counterexample from the modular attempt ({}) passes when run, and the inlined encoding also says it fails there, so the SMT encoding is wrong (an alang bug){}",
+            inputs_text(cb, p, inputs),
+            dump_suffix(
+                &self.cfg,
+                &p.name,
+                "the inlined encoding fails where the interpreter passes",
+                &q,
+                &[]
+            )
+        ));
+    }
+
     /// One monomorphised program's attempt (V5): the definedness obligations, the plain query,
     /// then induction on each candidate input, all by `until`.
     fn attempt_program(&mut self, job: &ToProve<'_>, until: Instant) -> Attempt {
@@ -430,7 +520,9 @@ impl Prover {
         if self.halted() {
             return Attempt::Cancelled;
         }
-        let Prover { cfg, solver, halt } = self;
+        let Prover {
+            cfg, solver, halt, ..
+        } = self;
         let solver = match solver_in(solver, cfg.solver.as_deref(), halt.as_ref()) {
             Ok(s) => s,
             Err(why) => return Attempt::NoSolver(why),
@@ -546,6 +638,10 @@ pub(crate) fn culprit(callees: &[String]) -> String {
 /// too-weak interface (which z3 rarely answers `sat` for) leaves the inlined attempt its time.
 pub const MODULAR_CAP: Duration = Duration::from_secs(4);
 
+/// The most R9's pinned query gets (V5.1): it asks about one concrete input, so it is quick
+/// unless something is badly wrong.
+const PINNED_CAP: Duration = Duration::from_millis(500);
+
 /// The most the plain query gets when there is an induction candidate.
 const PLAIN_CAP: Duration = Duration::from_millis(500);
 
@@ -640,15 +736,20 @@ impl Job<'_> {
                 params.len()
             ));
         }
-        let args = match params
+        let decoded = params
             .iter()
             .zip(values)
-            .map(|(t, v)| {
-                decode::decode(self.prog, self.enc, t, v).and_then(|s| self.names.to_val(&s))
-            })
-            .collect::<Result<Vec<Val>, String>>()
-        {
-            Ok(args) => args,
+            .map(|(t, v)| decode::decode(self.prog, self.enc, t, v))
+            .collect::<Result<Vec<SVal>, String>>()
+            .and_then(|svals| {
+                let args = svals
+                    .iter()
+                    .map(|s| self.names.to_val(s))
+                    .collect::<Result<Vec<Val>, String>>()?;
+                Ok((svals, args))
+            });
+        let (svals, args) = match decoded {
+            Ok(d) => d,
             Err(m) => {
                 let m = m.strip_prefix("internal: ").unwrap_or(&m);
                 return Attempt::Unknown(format!(
@@ -669,11 +770,12 @@ impl Job<'_> {
             Trial::Fail(_) => Attempt::Refuted { args, trial },
             // The call's halt cut the replay short: it says nothing about the property.
             Trial::Budget(f) if f.split(':').next() == Some("eval.cancelled") => Attempt::Cancelled,
-            // V6 A7: the abstracted callees' interfaces are too weak, not the encoding wrong;
-            // the attempt falls back to inlining them, so nothing is reported or saved.
-            Trial::Pass if !self.prog.abstracted.is_empty() => Attempt::Mismatch(
-                "a model of the callees' proved props passes when run: they are too weak".into(),
-            ),
+            // V6 A7: the abstracted callees' interfaces are too weak, or (V5.1 R9) the encoding
+            // is wrong; `Prover::attempt` tells which, and falls back to inlining them.
+            Trial::Pass if !self.prog.abstracted.is_empty() => Attempt::TooWeak {
+                svals,
+                inputs: args.iter().map(Val::source).collect(),
+            },
             Trial::Pass => Attempt::Mismatch(format!(
                 "the solver's counterexample ({}) passes when run, so the SMT encoding is wrong (an alang bug); proof abandoned{}",
                 inputs_text(
@@ -749,6 +851,11 @@ pub(crate) fn proof_of(a: &Attempt, label: Option<&str>) -> Proof {
         Attempt::Mismatch(m) | Attempt::Unknown(m) => {
             proof(ProofStatus::Unknown, label, Some(m.clone()))
         }
+        Attempt::TooWeak { .. } => proof(
+            ProofStatus::Unknown,
+            label,
+            Some("a model of the callees' proved props passes when run: they are too weak".into()),
+        ),
         Attempt::Timeout(m) => proof(ProofStatus::Timeout, label, Some(m.clone())),
         Attempt::Cancelled => proof(ProofStatus::Timeout, label, Some(CANCELLED.into())),
         Attempt::NotAttempted(m) => proof(ProofStatus::NotAttempted, None, Some(m.clone())),

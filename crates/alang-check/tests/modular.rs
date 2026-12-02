@@ -296,6 +296,43 @@ fn a_model_of_a_too_weak_interface_that_passes_when_run_falls_back() {
 }
 
 #[test]
+fn a_modular_model_the_inlined_encoding_also_fails_is_a_mismatch() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // V5.1 R9: sabotage (`+` encoded as `-`) is shared by both encodings. f/at0 is proved
+    // first without it, so its axiom (f 0) = 0 is valid. Under sabotage the modular query's
+    // model has (f 1) /= 1, which passes when run (f is really x), and the pinned inlined query
+    // computes (f 1) as (1 - 1) - 1 = -1, so it also calls the law false there: a
+    // shared-encoding bug.
+    let mut c = cb("(def f (fn (x) (- (+ x 1) 1)))
+(spec f : (-> Int Int) (prop at0 (eq (f 0) 0)))
+(law at1 (eq (f 1) 1))");
+    assert_eq!(
+        prove_one(&mut c, "f/at0", cfg()).status,
+        ProofStatus::Proved
+    );
+    let sab = ProveConfig {
+        sabotage: true,
+        ..cfg()
+    };
+    let check_cfg = CheckConfig {
+        time: Duration::from_secs(80),
+        prove: Some(sab),
+        ..CheckConfig::default()
+    };
+    let rs = check(&mut c, &Scope::Named("at1".into()), &check_cfg).unwrap();
+    let r = rs.iter().find(|r| r.property == "at1").unwrap();
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.code == "check.smt_mismatch" && w.message.contains("modular attempt")),
+        "{r:?}"
+    );
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+}
+
+#[test]
 fn a_modular_proof_that_a_concrete_input_contradicts_names_its_callees() {
     if alang_smt::test_solver().is_none() {
         return;

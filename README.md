@@ -770,6 +770,11 @@ by putting each clause's value in place of its operation in BODY, which leaves a
 handler that threads state through its clauses (they return functions, like
 `with-memory-store`'s) is not attempted.
 
+**Trust.** A proof is the solver's `unsat`, taken at its word: alang doesn't check a certificate.
+`ALANG_SMT` decides which solver that is, so point it only at a z3 or cvc5 you trust. Every
+`sat` model is replayed in the interpreter, so a wrong `sat` can't produce a counterexample, but a
+wrong `unsat` would produce a wrong `proved`.
+
 **Assumptions.** A proof that reaches an `(assume-total NAME)` function takes the claim at its
 word and says so: `passed (proved, assuming total: gcd)`. `unassume`, or changing the function
 so the claim goes stale, drops the proof.
@@ -821,7 +826,9 @@ covered the callee's body, a possible division by zero included); its other prov
 along as axioms. Requires rows are always inlined. The modular attempt gets half the property's
 time, at most 4 s; when it can't decide, isn't attempted, or the solver's counterexample passes
 in the interpreter (the interface is too weak), the property falls back to the inlined attempt
-with the rest of its time. A modular proof is
+with the rest of its time. If the inlined encoding, asked about that same input, also says the
+property fails there, the encoding is wrong: the result gets a `check.smt_mismatch` warning and
+no proof from the fallback is kept. A modular proof is
 cached by its exact query (the callees' signatures and axioms, not their bodies), so it survives
 any change to a callee's implementation once the callee's props are proved again: until then the
 caller shows its sampled evidence, and re-proving the callee brings the caller's proof back

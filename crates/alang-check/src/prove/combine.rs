@@ -185,6 +185,16 @@ impl Attempting<'_> {
             self.relabel == Some(Row::Plain),
         );
         let mut proof = proof_of(&a, pv.prover.running_label());
+        // V5.1 R9: the modular attempt's model passes when run, and the inlined encoding calls
+        // the property false there too: the encoding is wrong. Reported, and a proof from the
+        // fallback is neither shown nor stored, since that pinned `sat` contradicts it.
+        if let Some(m) = pv.prover.take_mismatch() {
+            mismatch(&mut r, m);
+            if matches!(a, Attempt::Proved { .. }) {
+                let why = "the modular attempt found an encoding mismatch";
+                return self.finish(cb, cache, r, unproved(ProofStatus::Unknown, why));
+            }
+        }
         match a {
             Attempt::Proved {
                 method,

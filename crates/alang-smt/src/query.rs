@@ -33,6 +33,23 @@ pub fn plain(e: &Encoded) -> Query {
     Query { script, values: xs }
 }
 
+/// V5.1 R9: the negated property at the concrete inputs `args` (printed [`MExpr`]s of `e`'s
+/// program, one per input): `e.decls` and `(assert (not (|prop| a0 a1 …)))`, no values. `sat`
+/// says the encoding calls the property false at exactly those inputs.
+pub fn pinned(e: &Encoded, args: &[String]) -> Query {
+    let mut script = e.decls.clone();
+    let call = if args.is_empty() {
+        e.entry.clone()
+    } else {
+        format!("({} {})", e.entry, args.join(" "))
+    };
+    let _ = writeln!(script, "(assert (not {call}))");
+    Query {
+        script,
+        values: Vec::new(),
+    }
+}
+
 /// One per division site (A1): `unsat` means the site can't divide by zero.
 #[derive(Debug, Clone)]
 pub struct Obligation {

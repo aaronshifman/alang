@@ -63,8 +63,8 @@ builds one outside `std.map` or `std.set` goes to `todo` with `resolve.opaque_ct
 with their functions. Since 0.7.0, `std.net`'s readers and `write-string` take a Stream (wrap a
 Conn as `(NetPlain c)`), `write-string` takes the text first, `client-with` takes `extra-ca` first
 and `Url` has an `HttpsUrl` case (see TLS). It still refuses an image with `store.prelude_conflict` when a current name
-is now a builtin or prelude name (from format 6: `TlsError`, `TlsConn`, `tls-connect` and the like;
-from format 8: `catch-fault`, `within`, `real-path`). A library's names are exempt: migrate keeps them (std 0.8.0, from before N7a, has
+is now a builtin or prelude name (images of format 6 or older: `TlsError`, `TlsConn`, `tls-connect`
+and the like; images of format 8 or older: `catch-fault`, `within`, `real-path`). A library's names are exempt: migrate keeps them (std 0.8.0, from before N7a, has
 `queue.internal.within`), and `lib upgrade` replaces them (the builtin std calls it `balanced`).
 Upgrade such a library before you `lib unmount --keep` it, export the image or `lib pack` it:
 the three refuse a name that would now hide a built-in, before writing anything
@@ -419,7 +419,8 @@ A small API, defined with `define`:
 (def api : (Router [st]) (routes (Cons (route-get "/users/:id" show-user)
                                  (Cons (route-post "/users" create-user) (Nil)))))
 (def site (routes (Cons (route-get "/" (fn (req) (ok "home")))
-                  (Cons (route-get "/countdown" countdown) (Nil)))))
+                  (Cons (route-get "/countdown" countdown)
+                  (Cons (route-get "/boom" (fn (req) (panic "boom"))) (Nil))))))
 (def handler (router-handler (mount "/api" api site)))
 (def app (wrap log-requests (wrap recover (timeout-each 2000)) handler))
 ```
@@ -433,7 +434,7 @@ wider row, as `api` has here, or make it a function, `(def api (fn () (routes â€
 
 `app` logs each request to stderr (`GET /api/users/42 200 0ms`), turns a fault in the handler into
 a 500, and answers 504 when the handler takes more than 2 s. `recover` sits inside `log-requests`,
-so a handler that panics with `boom` (here on `GET /boom`) prints two lines, `recover`'s and then
+so a handler that panics with `boom` (`site`'s `GET /boom`) prints two lines, `recover`'s and then
 `log-requests`':
 
 ```

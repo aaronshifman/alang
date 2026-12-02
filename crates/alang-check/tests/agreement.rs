@@ -230,6 +230,11 @@ const ROWS: &[&str] = &[
     // a lambda inside a copy captures the copy's lambda, which captured `k`
     "(let ((k 5)) (hkeyed (fn (x) (- x k)) (Cons 1 (Cons 9 (Nil)))))",
     "(hkeyed abs (Cons -3 (Nil)))",
+    // a let and a match inside a lambda, over its capture
+    "(let ((k 3)) (hmap (fn (x) (let ((y (+ x k))) (* y k))) (Cons 1 (Nil))))",
+    "(let ((k 3)) (hmap (fn (x) (match (Cons x (Nil)) ((Cons h _) (- h k)) (_ 0))) (Cons 4 (Nil))))",
+    // a lambda nested in a lambda argument, capturing the outer one's parameter
+    "(hmap (fn (x) (fold (fn (a y) (+ a (* x y))) 0 (Cons 1 (Cons 2 (Nil))))) (Cons 3 (Cons 4 (Nil))))",
     // two literals that lift to the same code share it, each call passing its own capture
     "(let ((k 1)) (let ((j 10)) (+ (fold (fn (a x) (+ a k)) 0 (Cons 5 (Nil))) (* 100 (fold (fn (a x) (+ a j)) 0 (Cons 5 (Nil)))))))",
 ];

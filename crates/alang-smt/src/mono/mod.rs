@@ -251,7 +251,7 @@ type R<T> = Result<T, NotAttempted>;
 
 mod fnval;
 
-use fnval::{FnVal, var_at};
+use fnval::FnVal;
 
 fn internal(d: Diagnostic) -> NotAttempted {
     NotAttempted(format!("internal: {}", d.message))
@@ -456,6 +456,12 @@ fn is_value(e: &Entry) -> bool {
     matches!(e, Entry::Val(_))
 }
 
+/// The de Bruijn value index of the value binder at absolute scope position `pos`.
+fn var_at(scope: &[Entry], pos: usize) -> MExpr {
+    let k = scope[pos + 1..].iter().filter(|e| is_value(e)).count();
+    MExpr::Var(k as u32)
+}
+
 /// The body being walked: the member it belongs to (None for a closed expression), the function
 /// instance (None for the property body), the name reasons use, and the instance's substitution
 /// for the definition-wide `Gen`s.
@@ -465,7 +471,8 @@ struct Body<'d> {
     who: String,
     subst: Vec<MTy>,
     root: &'d HCore,
-    /// The node index of each node, and the source map, built on the first division site.
+    /// The node index of each node, and the source map, built on first use (a division site
+    /// or a lifted lambda).
     located: Option<(HashMap<*const HCore, NodeId>, Option<SourceMap>)>,
     /// Members of other groups this body calls.
     callees: Vec<MemberRef>,
@@ -671,7 +678,7 @@ struct Mono<'a, 'p> {
     /// `term_groups` (or the closed expression) for the whole walk, so the pointers are stable.
     lambda_ix: HashMap<(Option<FunId>, bool, *const HCore), FunId>,
     /// V5.1 P-1: the lambdas lifted from each enclosing body (as `lambda_ix` keys it), in
-    /// order: where a lambda whose lifted code repeats an earlier one's finds it.
+    /// order: a later lambda whose lifted code is identical reuses one of them (see `lift`).
     lifted: HashMap<(Option<FunId>, bool), Vec<FunId>>,
     /// Instances registered while walking the current body, to fill after it (depth first).
     fresh: Vec<FunId>,

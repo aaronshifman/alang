@@ -169,12 +169,39 @@ fn the_same_lambda_written_twice_shares_one_copy() {
         "{:?}",
         displays(&p)
     );
-    let folds = p
+    // Each fold copy's lambda, by its lifted body.
+    let lam_of = |f: &mono::MFun| match f.fns[..] {
+        [(0, mono::FnKey::Lambda(l))] => l,
+        _ => panic!("not a lambda copy: {f:?}"),
+    };
+    let folds: Vec<usize> = p
         .funs
         .iter()
         .filter(|f| f.display.starts_with("fold"))
-        .count();
-    assert_eq!(folds, 4, "{:?}", displays(&p));
+        .map(lam_of)
+        .collect();
+    assert_eq!(folds.len(), 4, "{:?}", displays(&p));
+    let by_body = |want: &str| {
+        let ls: Vec<usize> = (0..p.funs.len())
+            .filter(|&l| p.funs[l].lambda && format!("{:?}", p.funs[l].body) == want)
+            .collect();
+        let [l] = ls[..] else {
+            panic!("one lambda lifts to {want}: {:?}", p.funs)
+        };
+        assert!(folds.contains(&l), "{want} has a fold copy");
+        l
+    };
+    // a, x are Var(1), Var(0); a capture below them is Var(2).
+    let a_minus_x = by_body("Prim(Sub, [Var(1), Var(0)])");
+    let x_minus_a = by_body("Prim(Sub, [Var(0), Var(1)])");
+    assert_ne!(a_minus_x, x_minus_a);
+    // `(+ a k)` and `(+ a j)`: one lambda, taking k or j as its capture.
+    let plus_cap = by_body("Prim(Add, [Var(1), Var(2)])");
+    assert_eq!(p.funs[plus_cap].params.len(), 3);
+    let mut distinct = folds.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 4, "each fold copy has its own lambda");
     let mut c = cb(&format!(
         "{HOF}\n(law fc (fn (z x xs) (eq (fold (fn (a y) (- a y)) z (Cons x xs)) (fold (fn (a y) (- a y)) (- z x) xs))))"
     ));

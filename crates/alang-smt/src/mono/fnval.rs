@@ -6,12 +6,6 @@ use std::collections::BTreeSet;
 
 use super::*;
 
-/// The de Bruijn value index of the value binder at absolute scope position `pos`.
-pub(super) fn var_at(scope: &[Entry], pos: usize) -> MExpr {
-    let k = scope[pos + 1..].iter().filter(|e| is_value(e)).count();
-    MExpr::Var(k as u32)
-}
-
 /// A known function value in scope (V5.1 P-1): its key, its signature, and for a lambda the
 /// scope positions (absolute, bottom = 0) of the values it captured, passed first.
 #[derive(Debug, Clone)]
@@ -49,7 +43,65 @@ fn fun_arity(t: &HTy) -> usize {
     n
 }
 
+/// V5.1 P-1: the scope a lifted lambda's body starts in, as long as `scope`: each position in
+/// `keep` holds its entry (a value, known function or subject alias), every other one
+/// [`Entry::Hole`]. Also the captured values' types, in position order: the lifted
+/// instance's leading parameters.
+fn synthetic_scope(scope: &[Entry], keep: &[bool]) -> (Vec<Entry>, Vec<MTy>) {
+    let mut syn = Vec::with_capacity(scope.len());
+    let mut caps = Vec::new();
+    for (e, &k) in scope.iter().zip(keep) {
+        if !k {
+            syn.push(Entry::Hole);
+            continue;
+        }
+        if let Entry::Val(t) = e {
+            caps.push(t.clone());
+        }
+        syn.push(e.clone());
+    }
+    (syn, caps)
+}
+
 impl<'a, 'p> Mono<'a, 'p> {
+    /// V5.1 P-1: which positions of `scope` lambda `lam` (met there) captures: its free
+    /// variables, closed over the captures of each known function among them; `who` names the
+    /// body in reasons.
+    fn captured(&self, lam: &HCore, scope: &[Entry], who: &str) -> R<Vec<bool>> {
+        let mut free = BTreeSet::new();
+        free_vars(lam, 0, &mut free);
+        let mut keep = vec![false; scope.len()];
+        let mut todo = Vec::with_capacity(free.len());
+        for i in free {
+            let pos = scope
+                .len()
+                .checked_sub(1 + i as usize)
+                .ok_or_else(|| cannot_follow(who))?;
+            todo.push(pos);
+        }
+        while let Some(p) = todo.pop() {
+            if std::mem::replace(&mut keep[p], true) {
+                continue;
+            }
+            match &scope[p] {
+                Entry::Fn(fv) => todo.extend(&fv.captures),
+                // A hole is a position the enclosing lifted lambda did not capture, so nothing
+                // free in its body refers to it, and a known function's captures are values it
+                // kept. A lambda nested in it sees only those positions and its own binders.
+                Entry::Hole => {
+                    debug_assert!(false, "a lambda in {who} refers to a hole");
+                    return Err(no(format!("internal: a lambda in {who} refers to a hole")));
+                }
+                // A call of a `letrec` member (LR1) passes its group's captures.
+                Entry::Rec { group, .. } => todo.extend(&self.groups[*group].caps),
+                // A value no member of an enclosing `letrec` uses (LR1) is free in none of them.
+                Entry::Hidden => return Err(cannot_follow(who)),
+                Entry::Val(_) | Entry::Alias(..) => {}
+            }
+        }
+        Ok(keep)
+    }
+
     /// V5.1 P-1: the known function `fv` applied to `args` (exactly its arity); `node` is the
     /// call.
     pub(super) fn call_fn(
@@ -204,63 +256,27 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// the values it captures, in ascending scope position, then its own. A captured known
     /// function brings its own captures along; a captured subject alias is carried as is.
     ///
-    /// The body is walked under a synthetic scope as long as `scope`: each captured position
-    /// holds its entry, every other one [`Entry::Hole`], so its de Bruijn indices need no
-    /// rewriting and its value indices count exactly the instance's parameters. Its division
-    /// sites are the lambda's (`fun` is the lifted instance), placed by the enclosing member's
-    /// source map. Its result type is the one its body synthesises; `call` checks it against
-    /// the callee's parameter. Its depth (D1) is the enclosing instance's.
+    /// The body is walked under a synthetic scope as long as `scope` ([`synthetic_scope`]), so
+    /// its de Bruijn indices need no rewriting and its value indices count exactly the
+    /// instance's parameters. Its division sites are the lambda's (`fun` is the lifted
+    /// instance), placed by the enclosing member's source map. Its result type is the one its
+    /// body synthesises; `call` checks it against the callee's parameter. Its depth (D1) is
+    /// the enclosing instance's.
     pub(super) fn lift(&mut self, b: &mut Body, lam: &HCore, scope: &[Entry]) -> R<FnVal> {
-        let mut free = BTreeSet::new();
-        free_vars(lam, 0, &mut free);
-        let mut keep = vec![false; scope.len()];
-        let mut todo = Vec::with_capacity(free.len());
-        for i in free {
-            let pos = scope
-                .len()
-                .checked_sub(1 + i as usize)
-                .ok_or_else(|| cannot_follow(&b.who))?;
-            todo.push(pos);
-        }
-        while let Some(p) = todo.pop() {
-            if std::mem::replace(&mut keep[p], true) {
-                continue;
-            }
-            match &scope[p] {
-                Entry::Fn(fv) => todo.extend(&fv.captures),
-                // A call of a `letrec` member (LR1) passes its group's captures.
-                Entry::Rec { group, .. } => todo.extend(&self.groups[*group].caps),
-                Entry::Hole | Entry::Hidden => return Err(cannot_follow(&b.who)),
-                Entry::Val(_) | Entry::Alias(..) => {}
-            }
-        }
+        let keep = self.captured(lam, scope, &b.who)?;
         let captures: Vec<usize> = (0..scope.len())
             .filter(|&p| keep[p] && is_value(&scope[p]))
             .collect();
         let depth = b.fun.map_or(0, |f| self.funs[f].depth);
         let key = (b.fun, b.axiom, lam as *const HCore);
+        // Each body is walked once per instance, and a lambda literal is classified once per
+        // walk, so this fires only if a walk ever revisits a node: it then gets the instance
+        // lifted the first time rather than a second copy.
         if let Some(&f) = self.lambda_ix.get(&key) {
-            return Ok(FnVal {
-                key: FnKey::Lambda(f),
-                params: self.funs[f].params[captures.len()..].to_vec(),
-                ret: self.funs[f].ret.clone(),
-                captures,
-                depth,
-            });
+            debug_assert!(self.funs[f].params.len() >= captures.len());
+            return Ok(self.lambda_val(f, captures, depth));
         }
-        let mut params = Vec::new();
-        let mut syn = Vec::with_capacity(scope.len() + arity(lam));
-        for (p, e) in scope.iter().enumerate() {
-            if !keep[p] {
-                syn.push(Entry::Hole);
-                continue;
-            }
-            if let Entry::Val(t) = e {
-                params.push(t.clone());
-            }
-            syn.push(e.clone());
-        }
-        let ncaps = params.len();
+        let (mut syn, mut params) = synthetic_scope(scope, &keep);
         let mut e = lam;
         while let HCore::Lam { param_ty, body } = e {
             let t = self.ty(param_ty, &b.subst, None, &b.who)?;
@@ -291,7 +307,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             }),
             inst: b.subst.clone(),
             display: format!("{outer}/fn@{at}"),
-            params: params.clone(),
+            params,
             ret: MTy::Unit,
             body: MExpr::Unit,
             opaque: false,
@@ -310,42 +326,64 @@ impl<'a, 'p> Mono<'a, 'p> {
         b.callees.append(&mut lb.callees);
         let (body, ret) = r?;
         self.sort(&ret, &b.who)?;
-        // The same literal written twice in one body (as std's specs do: `fold/cons` passes
-        // `(fn (acc y) (- acc y))` on both sides) lifts to the same code: then it is the same
-        // function, and sharing it shares the callee's copy, so the two sides unfold alike
-        // rather than needing induction to agree. Only identical code is shared, so never a
-        // body with a division site (each has its own `SiteId`), nor one whose walk added an
-        // instance (it is then not the last one).
+        self.funs[f].body = body;
+        self.funs[f].ret = ret;
+        let f = self.share_lifted(f, key);
+        Ok(self.lambda_val(f, captures, depth))
+    }
+
+    /// Lifted lambda `f`, just filled from the body and `Lam` node `key` names, or an earlier
+    /// lambda from the same body whose lifted code is identical, which `f` is then dropped
+    /// for.
+    ///
+    /// The same literal written twice in one body (as std's specs do: `fold/cons` passes
+    /// `(fn (acc y) (- acc y))` on both sides) lifts to the same code: then it is the same
+    /// function, and sharing it shares the callee's copy, so the two sides unfold alike rather
+    /// than needing induction to agree. Captures are passed per call, so two literals that
+    /// capture different values may share code too.
+    ///
+    /// Dropping `f` (popping it) is safe when it is the last instance: then nothing refers to
+    /// it. A division site in its body would refer to it, but a site also makes the bodies
+    /// differ (each has its own `SiteId`), so such a body is never shared. Instances its walk
+    /// registered (nested lambdas, keyed on `Some(f)`; callee copies) would follow it, so it
+    /// would not be the last. The pointer cache entry for `key` is redirected to the shared
+    /// instance. Members are compared because every axiom body shares one `lifted` key
+    /// (`(None, true)`) while each is a different prop's.
+    fn share_lifted(&mut self, f: FunId, key: (Option<FunId>, bool, *const HCore)) -> FunId {
         let mine = (key.0, key.1);
         let same = self.lifted.get(&mine).and_then(|gs| {
+            let new = &self.funs[f];
             gs.iter().copied().find(|&g| {
-                let h = &self.funs[g];
-                h.member == self.funs[f].member
-                    && h.params == params
-                    && h.ret == ret
-                    && h.body == body
+                let old = &self.funs[g];
+                old.member == new.member
+                    && old.params == new.params
+                    && old.ret == new.ret
+                    && old.body == new.body
             })
         });
-        let f = match same {
+        match same {
             Some(g) if self.funs.len() == f + 1 => {
                 self.funs.pop();
                 self.lambda_ix.insert(key, g);
                 g
             }
             _ => {
-                self.funs[f].body = body;
-                self.funs[f].ret = ret.clone();
                 self.lifted.entry(mine).or_default().push(f);
                 f
             }
-        };
-        Ok(FnVal {
+        }
+    }
+
+    /// Lifted lambda `f` as a known function whose values captured at `captures` are passed
+    /// first; `depth` is the enclosing instance's (D1).
+    fn lambda_val(&self, f: FunId, captures: Vec<usize>, depth: u32) -> FnVal {
+        FnVal {
             key: FnKey::Lambda(f),
-            params: params.split_off(ncaps),
-            ret,
+            params: self.funs[f].params[captures.len()..].to_vec(),
+            ret: self.funs[f].ret.clone(),
             captures,
             depth,
-        })
+        }
     }
 
     /// V5.1 P-1: matches function type `h` (in `m`'s variables, bound in `binds`) against the

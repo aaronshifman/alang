@@ -949,3 +949,95 @@ fn a_definition_whose_lambda_argument_calls_a_callee_with_requires_is_not_attemp
     let p = mono::definition(&c, member("all-dec"), "all-dec", &mut Rows(&c)).unwrap();
     assert!(p.funs.iter().any(|f| f.lambda), "{:?}", p.funs);
 }
+
+#[test]
+fn a_lambda_reaching_a_diverging_callee_is_refused_until_assumed() {
+    // V5.1 P-1: a lifted lambda's callees are its enclosing body's (A2).
+    let law = "(law ls (fn (xs) (eq (map (fn (x) (spin x)) xs) xs)))";
+    let c = cb(law);
+    assert_eq!(attempt(&c, "ls").unwrap_err().0, "may not terminate: spin");
+    let c = cb(&format!("(assume-total spin)\n{law}"));
+    let p = attempt(&c, "ls").unwrap_or_else(|n| panic!("{n:?}"));
+    assert!(
+        p.assumed
+            .iter()
+            .any(|(_, m)| p.funs.iter().any(|f| f.member == *m && f.display == "spin")),
+        "{:?}",
+        p.assumed
+    );
+}
+
+#[test]
+fn a_definition_whose_nested_lambda_calls_a_callee_with_requires_is_not_attempted() {
+    // V5.1 P-1: the inner lambda is lifted from the outer one's body, not the definition's,
+    // and is refused all the same.
+    let c = cb("(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))
+(def nest (fn (xs) (map (fn (x) (length (map (fn (y) (pred y)) (Cons x (Nil))))) xs)))");
+    let m = c
+        .current_member(alang_store::Kind::Term, "nest")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mono::definition(&c, m, "nest", &mut Rows(&c))
+            .unwrap_err()
+            .0,
+        "calls pred, which has requires rows, inside a function argument in nest"
+    );
+}
+
+/// Every callee's spec props are its interface (V6 A6), for the axiom test below.
+struct Props<'a>(&'a Codebase);
+
+impl mono::Specs for Props<'_> {
+    fn interface(&mut self, callee: alang_store::MemberRef) -> Option<Vec<alang_store::PropInfo>> {
+        let name = self.0.term_name(&callee.hash, callee.idx).unwrap();
+        let ps: Vec<_> = self
+            .0
+            .props()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.target.as_deref() == Some(name.as_str()))
+            .collect();
+        (!ps.is_empty()).then_some(ps)
+    }
+
+    fn requires(&mut self, _: alang_store::MemberRef) -> Vec<(String, alang_store::MemberRef)> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_lambda_in_an_axiom_is_lifted_in_the_axiom() {
+    // V5.1 P-1: `add2`'s prop passes a lambda calling `self`; as an axiom of the abstracted
+    // `add2`, its lambda calls the opaque instance.
+    let c = cb("(def add2 (fn (n) (+ n 2)))
+(spec add2 : (-> Int Int)
+  (prop via-map (fn (n) (eq (map (fn (x) (add2 x)) (Cons n (Nil))) (Cons (+ n 2) (Nil))))))
+(law uses (fn (n) (eq (add2 n) (+ n 2))))");
+    let p = c
+        .props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "uses")
+        .unwrap();
+    let prog = mono::property_with(&c, p.member, &p.name, None, &mut Props(&c))
+        .unwrap_or_else(|n| panic!("{n:?}"));
+    assert_eq!(prog.axioms.len(), 1, "{:?}", prog.axioms);
+    let lam = prog
+        .funs
+        .iter()
+        .find(|f| f.lambda)
+        .expect("the axiom's lambda");
+    assert!(lam.display.starts_with("add2/via-map/fn@"), "{lam:?}");
+    let add2 = prog
+        .funs
+        .iter()
+        .position(|f| f.opaque)
+        .expect("add2 abstracted");
+    assert!(
+        matches!(&lam.body, MExpr::Call(f, _) if *f == add2),
+        "{:?}",
+        lam.body
+    );
+}

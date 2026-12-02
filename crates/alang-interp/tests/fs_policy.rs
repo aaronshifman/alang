@@ -1,7 +1,7 @@
 //! The file policy at the interpreter level (F1 spec §4, §7).
 #![allow(clippy::result_large_err)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use alang_interp::sandbox::Sandbox;
@@ -9,28 +9,11 @@ use alang_interp::{Config, EvalOutcome, Evaluated, FsPolicy, eval};
 use alang_store::Codebase;
 
 /// A fresh temp dir, removed when dropped (at the end of the test).
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> TempDir {
-        let d = std::env::temp_dir().join(format!("alang-fsp-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        TempDir(d)
-    }
-}
-
-impl std::ops::Deref for TempDir {
-    type Target = PathBuf;
-    fn deref(&self) -> &PathBuf {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-fsp-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn confined(root: &Path) -> Config {
@@ -62,11 +45,11 @@ fn outside_note(prim: &str, path: &str, root: &Path) -> String {
 
 #[test]
 fn outside_reads_are_refused_with_one_note() {
-    let dir = TempDir::new("read");
-    std::fs::write(dir.join("in.txt"), "hi").unwrap();
+    let dir = temp("read");
+    std::fs::write(dir.path().join("in.txt"), "hi").unwrap();
     let e = run(
         "(Pair (read-file \"in.txt\") (read-file \"/etc/hosts\"))",
-        &confined(&dir),
+        &confined(dir.path()),
     );
     assert_eq!(
         e_value(&e),
@@ -76,7 +59,7 @@ fn outside_reads_are_refused_with_one_note() {
     assert_eq!(e.notes[0].code, "fs.not_allowed");
     assert_eq!(
         e.notes[0].message,
-        outside_note("read-file", "/etc/hosts", &dir)
+        outside_note("read-file", "/etc/hosts", dir.path())
     );
     assert_eq!(
         e.notes[0].hint.as_deref(),
@@ -86,20 +69,23 @@ fn outside_reads_are_refused_with_one_note() {
 
 #[test]
 fn a_faulting_run_keeps_the_note() {
-    let dir = TempDir::new("fault");
+    let dir = temp("fault");
     let cb = Codebase::open_in_memory().unwrap();
     let src = "(let ((r (read-file \"/etc/hosts\"))) (panic \"x\"))";
-    let ds = eval(&cb, src, &confined(&dir)).unwrap_err();
+    let ds = eval(&cb, src, &confined(dir.path())).unwrap_err();
     let codes: Vec<&str> = ds.iter().map(|d| d.code.as_str()).collect();
     assert_eq!(codes, ["eval.panic", "fs.not_allowed"], "{ds:#?}");
-    assert_eq!(ds[1].message, outside_note("read-file", "/etc/hosts", &dir));
+    assert_eq!(
+        ds[1].message,
+        outside_note("read-file", "/etc/hosts", dir.path())
+    );
 }
 
 #[test]
 fn cwd_is_the_virtual_cwd_and_writes_land_there() {
-    let dir = TempDir::new("cwd");
-    let canon = dir.canonicalize().unwrap();
-    let cfg = confined(&dir);
+    let dir = temp("cwd");
+    let canon = dir.path().canonicalize().unwrap();
+    let cfg = confined(dir.path());
     let e = run("(cwd)", &cfg);
     assert_eq!(e_value(&e), format!("{:?}", canon.to_str().unwrap()));
     let e = run(
@@ -108,13 +94,16 @@ fn cwd_is_the_virtual_cwd_and_writes_land_there() {
     );
     assert_eq!(e_value(&e), "(Pair (Ok unit) (Ok \"xy\"))");
     assert!(e.notes.is_empty());
-    assert_eq!(std::fs::read_to_string(dir.join("out.txt")).unwrap(), "xy");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+        "xy"
+    );
 }
 
 #[test]
 fn every_fs_builtin_is_policed() {
-    let dir = TempDir::new("all");
-    let parent = dir.parent().unwrap().to_path_buf();
+    let dir = temp("all");
+    let parent = dir.path().parent().unwrap().to_path_buf();
     let marker = format!("alang-fsp-all-escape-{}", std::process::id());
     let escape = format!("../{marker}");
     let calls = [
@@ -128,7 +117,7 @@ fn every_fs_builtin_is_policed() {
         format!("(write-file-bytes #x\"00\" {escape:?})"),
     ];
     for c in &calls {
-        let e = run(c, &confined(&dir));
+        let e = run(c, &confined(dir.path()));
         assert_eq!(e_value(&e), "(Err (Other \"not allowed\"))", "{c}");
         assert_eq!(e.notes.len(), 1, "{c}");
         assert_eq!(e.notes[0].code, "fs.not_allowed", "{c}");
@@ -138,9 +127,12 @@ fn every_fs_builtin_is_policed() {
         .iter()
         .rev()
         .fold("unit".to_string(), |acc, c| format!("(Pair {c} {acc})"));
-    let e = run(&all, &confined(&dir));
+    let e = run(&all, &confined(dir.path()));
     assert_eq!(e.notes.len(), 1);
-    assert_eq!(e.notes[0].message, outside_note("read-file", &escape, &dir));
+    assert_eq!(
+        e.notes[0].message,
+        outside_note("read-file", &escape, dir.path())
+    );
     assert!(
         !parent.join(&marker).exists(),
         "a refused write reached the disk"
@@ -162,16 +154,16 @@ fn the_open_policy_is_unchanged() {
 #[test]
 fn real_path_is_policed_on_its_input_and_its_result() {
     use std::os::unix::fs::symlink;
-    let dir = TempDir::new("realpath");
-    let root = dir.join("proj");
+    let dir = temp("realpath");
+    let root = dir.path().join("proj");
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("in.txt"), "in").unwrap();
-    std::fs::write(dir.join("secret.txt"), "s").unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "s").unwrap();
     symlink("in.txt", root.join("in-link")).unwrap();
     // Inside the root, resolving outside it: to a file, a missing file, and a directory.
-    symlink(dir.join("secret.txt"), root.join("out")).unwrap();
-    symlink(dir.join("missing.txt"), root.join("out-missing")).unwrap();
-    symlink(&*dir, root.join("up")).unwrap();
+    symlink(dir.path().join("secret.txt"), root.join("out")).unwrap();
+    symlink(dir.path().join("missing.txt"), root.join("out-missing")).unwrap();
+    symlink(dir.path(), root.join("up")).unwrap();
     let canon = root.canonicalize().unwrap();
     let cfg = confined(&root);
     let inside = format!("{:?}", canon.join("in.txt").to_str().unwrap());
@@ -188,7 +180,7 @@ fn real_path_is_policed_on_its_input_and_its_result() {
     let e = run("(real-path \"nope.txt\")", &cfg);
     assert_eq!(e_value(&e), "(Err (NotFound))");
     assert!(e.notes.is_empty());
-    let secret = dir.join("secret.txt");
+    let secret = dir.path().join("secret.txt");
     let secret = secret.to_str().unwrap();
     for p in [
         "/etc/hosts",
@@ -216,7 +208,8 @@ fn real_path_is_policed_on_its_input_and_its_result() {
     };
     let want = format!(
         "(Ok {:?})",
-        dir.canonicalize()
+        dir.path()
+            .canonicalize()
             .unwrap()
             .join("secret.txt")
             .to_str()

@@ -304,30 +304,17 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    /// Removes the temp tree when dropped (at the end of the test).
-    struct Guard(PathBuf);
-
-    impl std::ops::Deref for Guard {
-        type Target = PathBuf;
-        fn deref(&self) -> &PathBuf {
-            &self.0
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn tree(tag: &str) -> (Guard, PathBuf) {
-        let base = std::env::temp_dir().join(format!("alang-sbx-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let root = base.join("proj");
+    /// A temp tree, removed when the returned guard drops (at the end of the test).
+    fn tree(tag: &str) -> (tempfile::TempDir, PathBuf) {
+        let base = tempfile::Builder::new()
+            .prefix(&format!("alang-sbx-{tag}-"))
+            .tempdir()
+            .unwrap();
+        let root = base.path().join("proj");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("a.txt"), "a").unwrap();
-        std::fs::write(base.join("secret.txt"), "s").unwrap();
-        (Guard(base), root)
+        std::fs::write(base.path().join("secret.txt"), "s").unwrap();
+        (base, root)
     }
 
     fn sbx(root: &Path) -> Sandbox {
@@ -365,8 +352,8 @@ mod tests {
     #[test]
     fn climbing_out_through_dotdot_does_not_tell_what_exists() {
         let (b, root) = tree("dotdot");
-        std::fs::create_dir_all(b.join("there")).unwrap();
-        std::fs::write(b.join("file"), "f").unwrap();
+        std::fs::create_dir_all(b.path().join("there")).unwrap();
+        std::fs::write(b.path().join("file"), "f").unwrap();
         let s = sbx(&root);
         for p in [
             "../missing/../y",
@@ -385,8 +372,8 @@ mod tests {
     fn symlinks_are_followed_to_their_target() {
         let (b, root) = tree("sym");
         symlink(root.join("a.txt"), root.join("in")).unwrap();
-        symlink(b.join("secret.txt"), root.join("out")).unwrap();
-        symlink(b.join("missing.txt"), root.join("dangling-out")).unwrap();
+        symlink(b.path().join("secret.txt"), root.join("out")).unwrap();
+        symlink(b.path().join("missing.txt"), root.join("dangling-out")).unwrap();
         symlink(root.join("new.txt"), root.join("dangling-in")).unwrap();
         let s = sbx(&root);
         let canon = root.canonicalize().unwrap();
@@ -406,7 +393,7 @@ mod tests {
     fn dangling_and_linked_escapes_are_refused() {
         let (b, root) = tree("esc");
         symlink("../missing.txt", root.join("climb")).unwrap();
-        symlink(&*b, root.join("dirlink")).unwrap();
+        symlink(b.path(), root.join("dirlink")).unwrap();
         symlink("new2.txt", root.join("newrel")).unwrap();
         let s = sbx(&root);
         let canon = root.canonicalize().unwrap();
@@ -424,7 +411,7 @@ mod tests {
     #[test]
     fn a_root_reached_through_a_symlink_is_canonical() {
         let (b, root) = tree("rootlink");
-        let link = b.join("rootlink");
+        let link = b.path().join("rootlink");
         symlink(&root, &link).unwrap();
         let s = Sandbox::new(&link, &link, &[]).unwrap();
         let canon = root.canonicalize().unwrap();
@@ -460,7 +447,7 @@ mod tests {
         let canon = root.canonicalize().unwrap();
         assert!(s.contains(&canon));
         assert!(s.contains(&canon.join("sub/a.txt")));
-        assert!(!s.contains(&b.canonicalize().unwrap().join("secret.txt")));
+        assert!(!s.contains(&b.path().canonicalize().unwrap().join("secret.txt")));
         assert!(!s.contains(Path::new(&format!("{}x", canon.display()))));
         assert!(Sandbox::protect_only(&root, &[]).contains(Path::new("/etc/hosts")));
         assert!(!Sandbox::refuse_all(&root).contains(&canon));
@@ -530,7 +517,7 @@ mod tests {
         let canon = root.canonicalize().unwrap();
         let s = Sandbox::new(&root, &root.join("sub"), &[]).unwrap();
         assert_eq!(s.cwd(), Some(canon.join("sub").as_path()));
-        let s = Sandbox::new(&root, &b, &[]).unwrap();
+        let s = Sandbox::new(&root, b.path(), &[]).unwrap();
         assert_eq!(s.cwd(), Some(canon.as_path()));
     }
 
@@ -620,8 +607,8 @@ mod tests {
     fn protect_only_lifts_the_confinement_but_not_the_protection() {
         let (b, root) = tree("ponly");
         let prot = image(&root);
-        std::fs::create_dir_all(b.join("exp")).unwrap();
-        std::fs::write(b.join("exp").join(EXPORT_MARKER), "alang-export 2\n").unwrap();
+        std::fs::create_dir_all(b.path().join("exp")).unwrap();
+        std::fs::write(b.path().join("exp").join(EXPORT_MARKER), "alang-export 2\n").unwrap();
         let s = Sandbox::protect_only(&root, &prot);
         assert_eq!(s.cwd(), None);
         assert_eq!(s.root(), root.canonicalize().unwrap().as_path());
@@ -630,7 +617,7 @@ mod tests {
         for p in ["/etc/hosts", "../secret.txt", "x", "nodir/x", "new/"] {
             assert_eq!(s.resolve(p, Access::Read), Ok(PathBuf::from(p)), "{p}");
         }
-        let out = b.join("out.txt");
+        let out = b.path().join("out.txt");
         let out = out.to_str().unwrap();
         for p in [out, "nodir/x", "new/"] {
             assert_eq!(s.resolve(p, Access::Write), Ok(PathBuf::from(p)), "{p}");
@@ -646,7 +633,7 @@ mod tests {
             Err(Verdict::Protected)
         );
         // An export outside the image's directory is protected too.
-        let exp = b.join("exp/x.al");
+        let exp = b.path().join("exp/x.al");
         assert_eq!(
             s.resolve(exp.to_str().unwrap(), Access::Write),
             Err(Verdict::Protected)

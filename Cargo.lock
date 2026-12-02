@@ -59,6 +59,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

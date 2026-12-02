@@ -338,8 +338,11 @@ fn memory_is_reclaimed() {
 
 #[test]
 fn read_file_returns_a_result() {
-    let dir = std::env::temp_dir().join(format!("alang-rf-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-rf-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let ok = dir.join("ok.txt");
     std::fs::write(&ok, "héllo").unwrap();
     let bad = dir.join("bad.txt");
@@ -359,33 +362,36 @@ fn read_file_returns_a_result() {
         ),
         "(Err (Other \"file name contained an unexpected NUL byte\"))"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
 #[test]
 fn read_file_permission_denied() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("alang-rfp-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-rfp-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let f = dir.join("secret.txt");
     std::fs::write(&f, "x").unwrap();
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&f).is_ok() {
-        let _ = std::fs::remove_dir_all(&dir);
         return; // running as root
     }
     assert_eq!(
         val("", &format!("(read-file {:?})", f.to_str().unwrap())),
         "(Err (PermissionDenied))"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn write_and_append_files() {
-    let dir = std::env::temp_dir().join(format!("alang-wf-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-wf-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let f = dir.join("out.txt");
     let p = f.to_str().unwrap();
     assert_eq!(val("", &format!("(write-file \"ab\" {p:?})")), "(Ok unit)");
@@ -402,15 +408,17 @@ fn write_and_append_files() {
         val("", &format!("(write-file \"\" {d:?})")),
         "(Err (IsDirectory))"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `read-file-bytes` and `write-file-bytes` are `read-file` and `write-file` without UTF-8: the
 /// same IoError mapping and NUL-in-path rule, and writing creates or truncates.
 #[test]
 fn bytes_file_io() {
-    let dir = std::env::temp_dir().join(format!("alang-rfb-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-rfb-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let f = dir.join("out.bin");
     let p = f.to_str().unwrap();
     assert_eq!(
@@ -463,20 +471,21 @@ fn bytes_file_io() {
         val("", r#"(write-file-bytes #x"" "/nonexistent/dir/x")"#),
         "(Err (NotFound))"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
 #[test]
 fn bytes_file_io_permission_denied() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("alang-rfbp-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-rfbp-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     let f = dir.join("ro.bin");
     std::fs::write(&f, [0u8]).unwrap();
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&f).is_ok() {
-        let _ = std::fs::remove_dir_all(&dir);
         return; // running as root
     }
     let p = f.to_str().unwrap();
@@ -488,13 +497,15 @@ fn bytes_file_io_permission_denied() {
         val("", &format!(r#"(write-file-bytes #x"01" {p:?})"#)),
         "(Err (PermissionDenied))"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn list_dir_and_file_info() {
-    let dir = std::env::temp_dir().join(format!("alang-ld-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-ld-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     std::fs::write(dir.join("b.txt"), "12345").unwrap();
     std::fs::write(dir.join("a.txt"), "").unwrap();
@@ -516,7 +527,6 @@ fn list_dir_and_file_info() {
         val("", "(list-dir \"/nonexistent/alang\")"),
         "(Err (NotFound))"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn real() -> Config {

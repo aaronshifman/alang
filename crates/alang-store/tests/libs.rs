@@ -832,7 +832,7 @@ fn an_incompatible_change_and_a_removal_go_to_todo() {
     assert!(reason("quad").starts_with("lib.upgraded: "), "{:?}", u.todo);
     assert_eq!(
         reason("boxed"),
-        "lib.removed: `lib.mylib.unbox` was removed from `lib.mylib`"
+        "lib.removed: term `lib.mylib.unbox` was removed from `lib.mylib`"
     );
     let removed: Vec<(Kind, &str)> = u.removed.iter().map(|(k, n)| (*k, n.as_str())).collect();
     assert_eq!(
@@ -1201,7 +1201,7 @@ fn stored_todo(c: &Codebase) -> Vec<(String, String)> {
 fn a_reverted_removal_leaves_another_mounts_users_alone() {
     let other = (
         "ub".to_string(),
-        "lib.removed: `lib.other.unbox` was removed from `lib.other`".to_string(),
+        "lib.removed: term `lib.other.unbox` was removed from `lib.other`".to_string(),
     );
     // `ub` shares no group with `ua`, and when it does (the same code under another mount).
     for ub in [
@@ -1444,7 +1444,7 @@ fn only_code_naming_a_removed_name_is_flagged() {
         todo,
         [(
             "theirs",
-            "lib.removed: `lib.a.lib.b.inc` was removed from `lib.a`"
+            "lib.removed: term `lib.a.lib.b.inc` was removed from `lib.a`"
         )]
     );
 }
@@ -1471,6 +1471,17 @@ fn users_of_a_removed_data_type_and_its_constructors_are_flagged() {
     assert!(
         u.todo.iter().all(|t| t.reason.starts_with("lib.removed: ")),
         "{u:?}"
+    );
+}
+
+#[test]
+fn a_removal_reason_names_the_kind() {
+    let mut c = user();
+    let r = c.remove_lib("lib.mylib", true).unwrap();
+    let t = r.todo.iter().find(|t| t.name == "quad").unwrap();
+    assert_eq!(
+        t.reason,
+        "lib.removed: term `lib.mylib.twice` was removed from `lib.mylib`"
     );
 }
 

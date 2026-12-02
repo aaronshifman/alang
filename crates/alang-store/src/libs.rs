@@ -646,8 +646,18 @@ pub(crate) fn users_of(
     Ok(out)
 }
 
-/// The todo reason of a user of `name`, which was removed from the library at `mount` (plan D9).
-fn removed_reason(name: &str, mount: &str) -> String {
+/// The todo reason of a user of the `kind` name `name`, removed from the library at `mount`
+/// (plan D9; the kind since F2).
+fn removed_reason(kind: Kind, name: &str, mount: &str) -> String {
+    format!(
+        "lib.removed: {} `{name}` was removed from `{mount}`",
+        kind.as_str()
+    )
+}
+
+/// `removed_reason` as images written before F2 recorded it: without the kind. A later
+/// upgrade or install still revives such entries.
+fn legacy_removed_reason(name: &str, mount: &str) -> String {
     format!("lib.removed: `{name}` was removed from `{mount}`")
 }
 
@@ -778,7 +788,8 @@ impl Codebase {
             if kind.is_lockable() {
                 continue;
             }
-            reasons.insert(removed_reason(n, mount));
+            reasons.insert(removed_reason(*kind, n, mount));
+            reasons.insert(legacy_removed_reason(n, mount));
             let now = new[&(*kind, n.clone())].0;
             for was in unbound_members(&self.conn, *kind, n)? {
                 if was != now {
@@ -904,7 +915,7 @@ impl Codebase {
                 continue;
             }
             let g = &gone[&(*kind, n.clone())];
-            let reason = removed_reason(n, mount);
+            let reason = removed_reason(*kind, n, mount);
             for (uk, un) in users_of(&self.conn, g, &mounts).map_err(one)? {
                 add_todo(&self.conn, &mut todo, uk, &[(un, g.member)], &reason).map_err(one)?;
             }
@@ -1595,7 +1606,7 @@ impl Codebase {
             .map(|l| l.mount)
             .collect();
         let mut count = 0;
-        let mut users: Vec<(Kind, String, String, MemberRef)> = Vec::new();
+        let mut users: Vec<(Kind, String, Kind, String, MemberRef)> = Vec::new();
         for kind in Kind::ALL {
             for (n, m) in names(&self.conn, kind).map_err(one)? {
                 if !under(mount, &n) {
@@ -1609,7 +1620,7 @@ impl Codebase {
                 // Built while the name is still bound.
                 let gone = mention(&self.conn, kind, &n, m).map_err(one)?;
                 for (uk, un) in users_of(&self.conn, &gone, &mounts).map_err(one)? {
-                    users.push((uk, un, n.clone(), m));
+                    users.push((uk, un, kind, n.clone(), m));
                 }
             }
         }
@@ -1627,8 +1638,8 @@ impl Codebase {
             cb.watching_libs(|cb| {
                 unbind_mount(&cb.conn, mount, "lib remove").map_err(one)?;
                 let mut todo = Vec::new();
-                for (uk, un, n, m) in users {
-                    let reason = removed_reason(&n, mount);
+                for (uk, un, kind, n, m) in users {
+                    let reason = removed_reason(kind, &n, mount);
                     add_todo(&cb.conn, &mut todo, uk, &[(un, m)], &reason).map_err(one)?;
                 }
                 Ok(Removed { names: count, todo })

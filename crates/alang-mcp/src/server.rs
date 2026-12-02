@@ -167,7 +167,11 @@ impl AlangServer {
     ) -> Result<CallToolResult, McpError> {
         let halt = Halt::new();
         let (h, ct) = (halt.clone(), cx.ct.clone());
-        // Aborted when this future ends, or is dropped.
+        // Aborted when this future ends, or is dropped. The order is load-bearing: rmcp cancels
+        // a request's `ct` whenever it sends that request's response (a successful one too), so
+        // the watcher must be gone (dropping `_watch`) before the reply is returned. Otherwise
+        // the halt would be requested after a normal reply, and `debug_start`'s session would
+        // be retired as cancelled at the next debug call (`Open.start_halt` in debug.rs).
         let _watch = AbortOnDrop(tokio::spawn(async move {
             ct.cancelled().await;
             h.request();

@@ -6,7 +6,8 @@
 //! Sessions are pooled runs (C5 plan, A7): `debug_start`, `debug_step` and `debug_eval` are
 //! validated on the worker and run off it, and a session holds an eval slot only while it runs.
 //! While one of those is in flight the session is busy: other calls on it get `debug.busy`,
-//! and `debug_end` (or eviction) interrupts it and leaves the in-flight call to end it.
+//! and ending it (e.g. `debug_end` or eviction) interrupts it and leaves the in-flight call to
+//! end it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -60,7 +61,8 @@ pub struct Cell {
     /// worker sets it, so a cell the worker sees idle has no one else holding `session` (an
     /// ending cell has already left the registry).
     busy: AtomicBool,
-    /// `debug_end` (or eviction) came while busy: the in-flight call ends the session.
+    /// The session was ended (e.g. `debug_end` or eviction) while busy: the in-flight call ends
+    /// it.
     ending: AtomicBool,
     /// Pauses a running step at its next stop: `debug_end`, eviction, or a cancelled request.
     interrupt: Halt,
@@ -130,7 +132,7 @@ impl Running {
 
     /// The in-flight call: `f` on the cell's session while `links` hold, then unlinks and
     /// finishes. Gives `f`'s value, whether the session's program has ended, and whether this
-    /// call ended the session (`debug_end` or eviction came meanwhile).
+    /// call ended the session (it was ended meanwhile, e.g. by `debug_end` or eviction).
     fn run<T>(
         mut self,
         links: Vec<Link>,
@@ -147,8 +149,8 @@ impl Running {
         (r, done, ended)
     }
 
-    /// Clears `busy`; ends the session if `debug_end` or eviction came meanwhile, returning
-    /// whether it did.
+    /// Clears `busy`; ends the session if it was ended meanwhile (e.g. by `debug_end` or
+    /// eviction), returning whether it did.
     fn finish(&mut self) -> bool {
         if std::mem::replace(&mut self.done, true) {
             return false;
@@ -768,8 +770,7 @@ fn eval_reply(
         }
         Err(e) => Err(match session_error(id, done, e) {
             mut ds if ended && ds.first().is_some_and(|d| d.code == "eval.cancelled") => {
-                ds[0].message =
-                    "the session was ended while this ran (debug_end or eviction)".into();
+                ds[0].message = "the session was ended while this ran".into();
                 ds[0].hint = Some("start a new session with `debug_start`".into());
                 ds
             }
@@ -1073,11 +1074,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(ds[0].code, "eval.cancelled");
-        assert!(
-            ds[0].message.contains("debug_end or eviction"),
-            "{}",
-            ds[0].message
-        );
+        assert_eq!(ds[0].message, "the session was ended while this ran");
     }
 
     /// Registers a session as `start` does: its cell busy with the start's run, so `add`'s

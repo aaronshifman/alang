@@ -1,8 +1,5 @@
 //! The MCP server in-process, driven by rmcp's own client over an in-memory duplex pipe.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use alang_mcp::server::INSTRUCTIONS;
 use alang_mcp::{AlangServer, Worker, tools};
 use rmcp::{
@@ -12,35 +9,24 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
-static N: AtomicUsize = AtomicUsize::new(0);
-
 struct Fx {
-    dir: PathBuf,
     client: RunningService<RoleClient, ()>,
-}
-
-impl Drop for Fx {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    dir: tempfile::TempDir,
 }
 
 async fn fx() -> Fx {
-    let dir = std::env::temp_dir().join(format!(
-        "alang-mcp-server-it-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let worker = Worker::open(dir.join("code.db")).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-server-it-")
+        .tempdir()
+        .unwrap();
+    let worker = Worker::open(dir.path().join("code.db")).unwrap();
     let (server_io, client_io) = tokio::io::duplex(1 << 16);
     tokio::spawn(async move {
         let s = AlangServer::new(worker).serve(server_io).await.unwrap();
         let _ = s.waiting().await;
     });
     let client = ().serve(client_io).await.unwrap();
-    Fx { dir, client }
+    Fx { client, dir }
 }
 
 impl Fx {
@@ -294,7 +280,7 @@ async fn bad_parameters_are_a_normal_error_and_logged() {
     let (body, is_error) = f.call("define", json!({"source": 7})).await;
     assert!(is_error);
     assert_eq!(body["errors"][0]["code"], "mcp.bad_params", "{body}");
-    let lines = log_lines(&f.dir);
+    let lines = log_lines(f.dir.path());
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["tool"], "eval");
     assert_eq!(lines[0]["input"], json!({"exprx": "1"}));
@@ -309,7 +295,7 @@ async fn unknown_tools_are_a_normal_error_and_logged() {
     let (body, is_error) = f.call("frobnicate", json!({})).await;
     assert!(is_error);
     assert_eq!(body["errors"][0]["code"], "mcp.unknown_tool", "{body}");
-    let lines = log_lines(&f.dir);
+    let lines = log_lines(f.dir.path());
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["tool"], "frobnicate");
 }
@@ -557,10 +543,11 @@ fn builtin_types_shown_are_their_real_types() {
             "write-file-bytes",
         ]
     );
-    let dir = std::env::temp_dir().join(format!("alang-mcp-builtin-types-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let w = Worker::open(dir.join("code.db")).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-builtin-types-")
+        .tempdir()
+        .unwrap();
+    let w = Worker::open(dir.path().join("code.db")).unwrap();
     for (name, ty) in shown_types {
         let name_s = name.to_string();
         let r = w
@@ -573,7 +560,6 @@ fn builtin_types_shown_are_their_real_types() {
             "{name}: the instructions show {ty}, but it is {real}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -631,7 +617,7 @@ async fn a_cancelled_eval_stops_and_the_session_carries_on() {
     // The run stops: its log line appears long before the 60 s sleep would end.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let lines = log_lines(&f.dir);
+        let lines = log_lines(f.dir.path());
         if let Some(l) = lines.iter().find(|l| l["tool"] == "eval") {
             assert_eq!(l["errors"], json!(["eval.cancelled"]), "{l}");
             break;

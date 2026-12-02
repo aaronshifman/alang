@@ -2152,9 +2152,11 @@ mod tests {
 
     #[test]
     fn a_panicking_tool_is_logged() {
-        let dir = std::env::temp_dir().join(format!("alang-mcp-panic-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("alang-mcp-panic-")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path();
         let w = Worker::open(dir.join("code.db")).unwrap();
         let r = w.call_blocking(|st| dispatch(st, "__panic", json!({})));
         let ds = r.unwrap_err();
@@ -2168,15 +2170,15 @@ mod tests {
         // The worker carries on.
         let r = w.call_blocking(|st| dispatch(st, "todo", json!({})));
         assert_eq!(r.unwrap(), json!({"items": []}));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_panic_in_pooled_work_is_logged() {
-        let dir =
-            std::env::temp_dir().join(format!("alang-mcp-panic-later-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("alang-mcp-panic-later-")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path();
         let w = Worker::open(dir.join("code.db")).unwrap();
         let r = w.request_blocking(|st| route(st, "__panic_later", json!({}), Halt::new()));
         let ds = r.unwrap_err();
@@ -2192,7 +2194,6 @@ mod tests {
         assert_eq!(line["errors"], json!(["internal"]));
         let r = w.call_blocking(|st| dispatch(st, "todo", json!({})));
         assert_eq!(r.unwrap(), json!({"items": []}));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2222,17 +2223,19 @@ mod fs_policy_tests {
     #[test]
     fn allow_fs_keeps_only_the_protection() {
         use alang_interp::sandbox::{Access, Verdict};
-        let dir = std::env::temp_dir().join(format!("alang-fs-policy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("alang-fs-policy-")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path();
         let db = dir.join("code.db");
         std::fs::write(&db, "").unwrap();
-        let FsPolicy::Confined(s) = fs_policy(true, &db, &dir) else {
+        let FsPolicy::Confined(s) = fs_policy(true, &db, dir) else {
             panic!("no sandbox");
         };
         assert_eq!(s.cwd(), None);
         assert!(s.resolve("/etc/hosts", Access::Read).is_ok());
         let r = s.resolve(db.to_str().unwrap(), Access::Write);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(r, Err(Verdict::Protected));
     }
 }

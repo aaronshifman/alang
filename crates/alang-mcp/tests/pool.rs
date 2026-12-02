@@ -3,8 +3,6 @@
 //! Timings are generous: other processes load the machine, so the tests assert orderings and
 //! lower bounds, and an upper bound only with a wide margin.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alang_interp::{Config, Halt, eval_with};
@@ -12,36 +10,25 @@ use alang_mcp::{Answer, Options, Reply, Worker, tools};
 use alang_syntax::Diagnostic;
 use serde_json::{Value, json};
 
-static N: AtomicUsize = AtomicUsize::new(0);
-
 struct Fx {
-    dir: PathBuf,
     w: Worker,
-}
-
-impl Drop for Fx {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    dir: tempfile::TempDir,
 }
 
 fn fx(slots: usize) -> Fx {
-    let dir = std::env::temp_dir().join(format!(
-        "alang-mcp-pool-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-pool-")
+        .tempdir()
+        .unwrap();
     let w = Worker::open_with(
-        dir.join("code.db"),
+        dir.path().join("code.db"),
         Options {
             eval_slots: Some(slots),
             ..Default::default()
         },
     )
     .unwrap();
-    Fx { dir, w }
+    Fx { w, dir }
 }
 
 impl Fx {
@@ -101,7 +88,7 @@ impl Fx {
     }
 
     fn log(&self) -> Vec<Value> {
-        std::fs::read_to_string(alang_mcp::log::path(&self.dir.join("code.db")))
+        std::fs::read_to_string(alang_mcp::log::path(&self.dir.path().join("code.db")))
             .unwrap_or_default()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())

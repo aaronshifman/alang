@@ -5,14 +5,11 @@
 //! are).
 
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_store::Codebase;
-
-static N: AtomicUsize = AtomicUsize::new(0);
 
 /// A fresh image with the embedded std installed, plus `defs`.
 fn image(defs: &str) -> Codebase {
@@ -37,27 +34,6 @@ fn list(items: &[String]) -> String {
         .iter()
         .rev()
         .fold("(Nil)".to_string(), |acc, x| format!("(Cons {x} {acc})"))
-}
-
-/// A temporary directory, removed when dropped (also when an assert fails).
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new() -> TempDir {
-        let d = std::env::temp_dir().join(format!(
-            "alang-std-native-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&d).unwrap();
-        TempDir(d)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 /// About `WINDOW` bytes of `out` on each side of byte `at`, lossily decoded.
@@ -119,8 +95,11 @@ fn same_output(name: &str, src: &str) -> Option<String> {
     let interp_time = started.elapsed();
 
     let started = Instant::now();
-    let dir = TempDir::new();
-    let out = dir.0.join("prog");
+    let dir = tempfile::Builder::new()
+        .prefix("alang-std-native-")
+        .tempdir()
+        .unwrap();
+    let out = dir.path().join("prog");
     alang_llvm::build(&image(src), "t.main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
     let build_time = started.elapsed();
     let started = Instant::now();

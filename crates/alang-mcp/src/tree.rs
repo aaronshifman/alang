@@ -1174,11 +1174,11 @@ mod tests {
         }
     }
 
-    fn temp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("alang-tree-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn temp(tag: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("alang-tree-{tag}-"))
+            .tempdir()
+            .unwrap()
     }
 
     fn src(kind: Kind, name: &str, source: &str) -> Source {
@@ -1191,7 +1191,8 @@ mod tests {
 
     #[test]
     fn write_tree_lays_out_files_and_replaces_old_exports() {
-        let root = temp("write");
+        let tmp = temp("write");
+        let root = tmp.path();
         let dir = root.join("src");
         let first = vec![
             src(Kind::Data, "Box", "(data (Box a) (MkBox a))"),
@@ -1212,12 +1213,12 @@ mod tests {
                 .join(format!("src.tmp-{}", std::process::id()))
                 .exists()
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn write_tree_refuses_foreign_dirs_and_collisions() {
-        let root = temp("refuse");
+        let tmp = temp("refuse");
+        let root = tmp.path();
         // A non-empty directory without the marker.
         let dir = root.join("repo");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1244,12 +1245,12 @@ mod tests {
         assert_eq!(d[0].code, "export.path_collision");
         assert!(d[0].message.contains("fooBar") && d[0].message.contains("foobar"));
         assert!(!root.join("case").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn read_tree_round_trips_write_tree() {
-        let root = temp("read");
+        let tmp = temp("read");
+        let root = tmp.path();
         let dir = root.join("src");
         let sources = vec![
             src(Kind::Data, "Box", "(data (Box a) (MkBox a))"),
@@ -1269,17 +1270,19 @@ mod tests {
             ]
         );
         assert_eq!(back[2].source, "(def list.length 0)\n");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_tree_exported_before_s1_needs_a_rewrite() {
-        let d = std::env::temp_dir().join(format!("alang-export-v1-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let tmp = tempfile::Builder::new()
+            .prefix("alang-export-v1-")
+            .tempdir()
+            .unwrap();
+        let d = tmp.path();
         std::fs::create_dir_all(d.join("terms")).unwrap();
         std::fs::write(d.join(MARKER), "alang-export 1\n").unwrap();
         std::fs::write(d.join("terms/f.al"), "(def f (fn (xs) (take xs 1)))\n").unwrap();
-        let e = read_tree(&d).unwrap_err();
+        let e = read_tree(d).unwrap_err();
         assert_eq!(e[0].code, "import.needs_rewrite", "{e:?}");
         assert!(e[0].message.contains("argument order"), "{}", e[0].message);
         let h = e[0].hint.as_deref().unwrap();
@@ -1309,16 +1312,16 @@ mod tests {
         // After the edit and the marker change, it reads.
         std::fs::write(d.join(MARKER), "alang-export 2\n").unwrap();
         std::fs::write(d.join("terms/f.al"), "(def f (fn (xs) (take 1 xs)))\n").unwrap();
-        assert_eq!(read_tree(&d).unwrap().len(), 1);
-        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(read_tree(d).unwrap().len(), 1);
     }
 
     #[test]
     fn read_tree_reports_every_bad_file() {
-        let root = temp("bad");
+        let tmp = temp("bad");
+        let root = tmp.path();
         // No marker.
         assert_eq!(
-            read_tree(&root).unwrap_err()[0].code,
+            read_tree(root).unwrap_err()[0].code,
             "import.not_export_dir"
         );
         let dir = root.join("src");
@@ -1355,7 +1358,6 @@ mod tests {
             "{codes:?}"
         );
         assert!(codes.iter().any(|c| c.starts_with("parse.")), "{codes:?}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     // `Hash`, `MemberRef`, `Note` and `NoteSet` come in through `use super::*`.
@@ -1416,7 +1418,8 @@ mod tests {
 
     #[test]
     fn note_sidecars_round_trip_through_the_tree() {
-        let root = temp("notes");
+        let tmp = temp("notes");
+        let root = tmp.path();
         let dir = root.join("src");
         let sources = vec![
             src(Kind::Data, "Box", "(data (Box a) (MkBox a))"),
@@ -1461,7 +1464,6 @@ mod tests {
             "{}",
             ds[0].message
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1525,7 +1527,8 @@ mod tests {
 
     #[test]
     fn bundles_round_trip_through_disk() {
-        let root = temp("bundle");
+        let tmp = temp("bundle");
+        let root = tmp.path();
         let mut a = alang_store::Codebase::open_in_memory().unwrap();
         let mut dev = alang_store::Codebase::open_in_memory().unwrap();
         dev.define("(namespace b)\n(def base 41)").unwrap();
@@ -1582,12 +1585,12 @@ mod tests {
             write_bundle(&b, &foreign).unwrap_err()[0].code,
             "export.not_export_dir"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn mounts_are_written_and_read_by_their_path() {
-        let root = temp("mounts");
+        let tmp = temp("mounts");
+        let root = tmp.path();
         let mut dev = alang_store::Codebase::open_in_memory().unwrap();
         dev.define("(namespace b)\n(def base 41)").unwrap();
         let b = dev.pack("b", None, Some("1")).unwrap();
@@ -1630,10 +1633,9 @@ mod tests {
         .unwrap();
         assert_eq!(read_mounts(&bare).unwrap_err()[0].code, "import.bad_path");
         // An export with no `libs/` has no mounts, and a re-export over one is allowed.
-        assert!(read_mounts(&root).unwrap().is_empty());
+        assert!(read_mounts(root).unwrap().is_empty());
         write_tree(&[], &[], &[], &out, &|_| Ok(())).unwrap();
         assert!(read_mounts(&out).unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1663,7 +1665,8 @@ mod tests {
 
     #[test]
     fn crlf_sidecars_import() {
-        let root = temp("crlf");
+        let tmp = temp("crlf");
+        let root = tmp.path();
         let dir = root.join("src");
         let sources = vec![src(Kind::Term, "f", "(def f 1)")];
         let notes = vec![NoteSet {
@@ -1676,6 +1679,5 @@ mod tests {
         std::fs::create_dir_all(dir.join("docs/terms")).unwrap();
         std::fs::write(dir.join("docs/terms/f.md"), lf.replace('\n', "\r\n")).unwrap();
         assert_eq!(read_notes(&dir, &sources), Ok(notes));
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

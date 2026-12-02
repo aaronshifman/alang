@@ -20,3 +20,4 @@ alang-smt = { path = "../alang-smt" }
 alang-tls-testkit = { path = "../alang-tls-testkit" }
 rmcp = { version = "3.11", features = ["client"] }
 tokio = { version = "1", features = ["io-util", "rt-multi-thread", "macros", "time"] }
+tempfile = { workspace = true }

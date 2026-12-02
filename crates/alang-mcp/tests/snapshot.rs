@@ -42,12 +42,11 @@ fn a_std_image_snapshots_within_its_limit() {
 /// The server's image is a file: the backup reads it through the page cache.
 #[test]
 fn a_std_file_image_snapshots_within_its_limit() {
-    let dir = std::env::temp_dir().join(format!("alang-mcp-snapshot-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut cb = Codebase::open(dir.join("code.db")).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-snapshot-")
+        .tempdir()
+        .unwrap();
+    let mut cb = Codebase::open(dir.path().join("code.db")).unwrap();
     cb.install(&std_bundle(), None, BUILTIN).unwrap();
     snapshots_within_the_limit(&cb, "file");
-    drop(cb);
-    let _ = std::fs::remove_dir_all(&dir);
 }

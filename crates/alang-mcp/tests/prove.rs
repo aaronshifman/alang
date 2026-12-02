@@ -5,8 +5,6 @@
 //! Tests that need a slow attempt prove with `alang_smt::test_slow_solver` instead, which never
 //! answers: they need no real solver, and never depend on its speed.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alang_check::ProveConfig;
@@ -15,36 +13,25 @@ use alang_mcp::{Options, Reply, Worker, tools};
 use alang_store::ProofRecord;
 use serde_json::{Value, json};
 
-static N: AtomicUsize = AtomicUsize::new(0);
-
 struct Fx {
-    dir: PathBuf,
     w: Worker,
-}
-
-impl Drop for Fx {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    _dir: tempfile::TempDir,
 }
 
 fn fx(slots: usize) -> Fx {
-    let dir = std::env::temp_dir().join(format!(
-        "alang-mcp-prove-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-prove-")
+        .tempdir()
+        .unwrap();
     let w = Worker::open_with(
-        dir.join("code.db"),
+        dir.path().join("code.db"),
         Options {
             eval_slots: Some(slots),
             ..Default::default()
         },
     )
     .unwrap();
-    Fx { dir, w }
+    Fx { w, _dir: dir }
 }
 
 impl Fx {

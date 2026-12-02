@@ -367,11 +367,11 @@ mod tests {
         static ALIVE: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
     }
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("alang-mcp-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("alang-mcp-{name}-"))
+            .tempdir()
+            .unwrap()
     }
 
     /// A receiver that disconnects when `w`'s thread ends.
@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn the_worker_thread_ends_with_its_last_handle() {
         let dir = temp("stop");
-        let w = Worker::open(dir.join("code.db")).unwrap();
+        let w = Worker::open(dir.path().join("code.db")).unwrap();
         let alive = watch(&w);
         let other = w.clone();
         drop(w);
@@ -406,13 +406,12 @@ mod tests {
             alive.recv_timeout(Duration::from_secs(30)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn later_work_replies_from_the_pool_or_from_the_worker() {
         let dir = temp("later");
-        let w = Worker::open(dir.join("code.db")).unwrap();
+        let w = Worker::open(dir.path().join("code.db")).unwrap();
         let r = w.request_blocking(|_| Answer::Later(Box::new(|| Done::Reply(Ok(Value::from(1))))));
         assert_eq!(r.unwrap(), 1);
         let r = w.request_blocking(|st| {
@@ -431,7 +430,6 @@ mod tests {
             alive.recv_timeout(Duration::from_secs(30)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A failed std install leaves no image behind, so the next open is of a new image again
@@ -439,7 +437,7 @@ mod tests {
     #[test]
     fn a_failed_std_install_is_retried_on_the_next_open() {
         let dir = temp("std-retry");
-        let path = dir.join("code.db");
+        let path = dir.path().join("code.db");
         let broken = || {
             let mut b = crate::stdlib::std_bundle();
             b.sources[0].source = "(def".into();
@@ -462,6 +460,5 @@ mod tests {
         let cb = open_image(&path, broken).unwrap();
         assert!(cb.libs().unwrap().iter().any(|l| l.name == "std"));
         drop(cb);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

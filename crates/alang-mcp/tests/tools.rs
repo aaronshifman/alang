@@ -1,37 +1,25 @@
 #![allow(clippy::result_large_err)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alang_mcp::{Reply, Worker, tools};
 use serde_json::{Value, json};
-
-static N: AtomicUsize = AtomicUsize::new(0);
 
 const LIST: &str = "(data (List a) (Nil) (Cons a (List a)))";
 const LENGTH: &str = "(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (length r))))))";
 
 /// A fresh codebase in a temporary directory, removed when dropped.
 struct Fx {
-    dir: PathBuf,
     w: Worker,
-}
-
-impl Drop for Fx {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    dir: tempfile::TempDir,
 }
 
 fn fx() -> Fx {
-    let dir = std::env::temp_dir().join(format!(
-        "alang-mcp-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let w = Worker::open(dir.join("code.db")).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-")
+        .tempdir()
+        .unwrap();
+    let w = Worker::open(dir.path().join("code.db")).unwrap();
     // A generous check budget (as `ALANG_CHECK_TIME_MS` would set), so a slow machine never
     // turns a verdict into `unchecked`.
     w.call_blocking(|st| {
@@ -39,7 +27,7 @@ fn fx() -> Fx {
         Ok(Value::Null)
     })
     .unwrap();
-    Fx { dir, w }
+    Fx { w, dir }
 }
 
 impl Fx {
@@ -62,8 +50,8 @@ impl Fx {
     }
 
     fn log_lines(&self) -> Vec<Value> {
-        let text =
-            std::fs::read_to_string(alang_mcp::log::path(&self.dir.join("code.db"))).unwrap();
+        let text = std::fs::read_to_string(alang_mcp::log::path(&self.dir.path().join("code.db")))
+            .unwrap();
         text.lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
@@ -490,7 +478,10 @@ fn build_runs_natively() {
     let r = f.ok("build", json!({"main": "main", "output": "prog"}));
     let binary = PathBuf::from(r["binary"].as_str().unwrap());
     assert!(binary.is_absolute(), "{}", binary.display());
-    assert_eq!(binary, std::path::absolute(f.dir.join("prog")).unwrap());
+    assert_eq!(
+        binary,
+        std::path::absolute(f.dir.path().join("prog")).unwrap()
+    );
     let o = std::process::Command::new(&binary).output().unwrap();
     assert!(o.status.success());
     assert_eq!(String::from_utf8_lossy(&o.stdout), "hello from alang\n");
@@ -607,7 +598,8 @@ fn large_results_are_truncated_in_the_log() {
         out.len(),
         (1 << 20) + "\n…[output truncated: 1048576 more bytes]".len()
     );
-    let text = std::fs::read_to_string(alang_mcp::log::path(&f.dir.join("code.db"))).unwrap();
+    let text =
+        std::fs::read_to_string(alang_mcp::log::path(&f.dir.path().join("code.db"))).unwrap();
     let line = text.lines().last().unwrap();
     assert!(line.len() < 1000, "{} bytes", line.len());
     let v: Value = serde_json::from_str(line).unwrap();
@@ -625,8 +617,8 @@ fn build_refuses_outputs_that_would_clobber_the_codebase() {
         "define",
         json!({"source": "(def main (fn () (println \"hi\")))"}),
     );
-    std::fs::create_dir_all(f.dir.join("sub")).unwrap();
-    let abs_db = f.dir.join("code.db").to_string_lossy().into_owned();
+    std::fs::create_dir_all(f.dir.path().join("sub")).unwrap();
+    let abs_db = f.dir.path().join("code.db").to_string_lossy().into_owned();
     for out in [
         "",
         "code.db",
@@ -675,7 +667,8 @@ fn large_inputs_are_truncated_in_the_log() {
     let f = fx();
     let big = format!("(def big \"{}\")", "x".repeat(2 << 20));
     assert_eq!(f.err("define", json!({ "source": big })), "mcp.too_large");
-    let line = std::fs::read_to_string(alang_mcp::log::path(&f.dir.join("code.db"))).unwrap();
+    let line =
+        std::fs::read_to_string(alang_mcp::log::path(&f.dir.path().join("code.db"))).unwrap();
     assert!(line.len() < 1000, "{} bytes", line.len());
     let v: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
     assert!(v["input"]["truncated"].as_u64().unwrap() > 2 << 20, "{v}");
@@ -1273,7 +1266,11 @@ fn geo_bundle(src: &str, version: &str, dir: &std::path::Path) {
 #[test]
 fn library_tools() {
     let f = fx();
-    geo_bundle("(def area (fn (r) (*. r r)))", "1", &f.dir.join("geo1"));
+    geo_bundle(
+        "(def area (fn (r) (*. r r)))",
+        "1",
+        &f.dir.path().join("geo1"),
+    );
     // A relative bundle path is read from the codebase's directory and recorded in full.
     let r = f.ok("lib_install", json!({"bundle": "geo1"}));
     assert_eq!(r["installed"][0]["mount"], "lib.geo", "{r}");
@@ -1284,7 +1281,7 @@ fn library_tools() {
     assert!(source.ends_with("geo1"), "{source}");
     assert_eq!(
         std::path::Path::new(source).canonicalize().unwrap(),
-        f.dir.join("geo1").canonicalize().unwrap()
+        f.dir.path().join("geo1").canonicalize().unwrap()
     );
     f.ok("define", json!({"source": "(def big (area 3.0))"}));
     // ls hides libraries unless asked.
@@ -1320,7 +1317,7 @@ fn library_tools() {
     geo_bundle(
         "(def area (fn (r) (*. 2.0 (*. r r))))",
         "2",
-        &f.dir.join("geo2"),
+        &f.dir.path().join("geo2"),
     );
     let u = f.ok(
         "lib_upgrade",
@@ -1390,7 +1387,7 @@ fn a_new_image_has_the_std_library() {
     assert_eq!(u["changed"], json!([]), "{u}");
     assert_eq!(u["todo"], json!([]), "{u}");
     // Reopening an existing image does not install it again.
-    let path = f.dir.join("code.db");
+    let path = f.dir.path().join("code.db");
     f.ok("lib_remove", json!({"mount": "lib.std"}));
     let w = Worker::open(path).unwrap();
     let libs = w
@@ -1602,7 +1599,7 @@ fn view_then_eval(source: &str, name: &str, expanded: &str, expr: &str, want: &s
     assert_eq!(v["expanded"], expanded, "{v}");
     let cached = f.ok("eval", json!({ "expr": expr }));
     assert_eq!(cached["value"], want, "{cached}");
-    let fresh = Worker::open(f.dir.join("code.db")).unwrap();
+    let fresh = Worker::open(f.dir.path().join("code.db")).unwrap();
     let expr = expr.to_string();
     let anew = fresh
         .call_blocking(move |st| tools::dispatch(st, "eval", json!({ "expr": expr })))

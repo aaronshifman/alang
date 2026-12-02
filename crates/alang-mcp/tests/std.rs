@@ -2806,24 +2806,20 @@ fn adequacy_has_no_unlisted_survivors() {
     });
 }
 
-/// Removes a temporary directory when dropped, even when the test panics.
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// A temporary directory, removed when dropped, even when the test panics.
+fn scratch(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-std-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 /// The std.fs shells against a real directory, through the MCP worker as an agent calls them
 /// (they have no specs: properties may not do io).
 #[test]
 fn fs_shells_work() {
-    let tmp = TempDir(
-        std::env::temp_dir().join(format!("alang-std-fs_shells_work-{}", std::process::id())),
-    );
-    let dir = &tmp.0;
-    let _ = std::fs::remove_dir_all(dir);
+    let tmp = scratch("fs_shells_work");
+    let dir = tmp.path();
     std::fs::create_dir_all(dir.join("tree/b/c")).unwrap();
     std::fs::create_dir_all(dir.join("tree/empty")).unwrap();
     for f in ["tree/z.txt", "tree/a.txt", "tree/b/y", "tree/b/c/x"] {
@@ -2893,13 +2889,8 @@ fn fs_shells_work() {
 /// every MCP tool that checks code (plan Task 9); written as the hint says, it works.
 #[test]
 fn unknown_std_names_are_hinted() {
-    let tmp = TempDir(std::env::temp_dir().join(format!(
-        "alang-std-unknown_std_names_are_hinted-{}",
-        std::process::id()
-    )));
-    let _ = std::fs::remove_dir_all(&tmp.0);
-    std::fs::create_dir_all(&tmp.0).unwrap();
-    let w = Worker::open(tmp.0.join("code.db")).unwrap();
+    let tmp = scratch("unknown_std_names_are_hinted");
+    let w = Worker::open(tmp.path().join("code.db")).unwrap();
     let call = |tool: &'static str, input: Value| {
         w.call_blocking(move |st| tools::dispatch(st, tool, input))
     };
@@ -3191,13 +3182,8 @@ fn std_argument_order_matches_s1() {
 /// `resolve.opaque_ctor`, and code that only calls std.map moves.
 #[test]
 fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
-    let tmp = TempDir(std::env::temp_dir().join(format!(
-        "alang-std-an_image_with_std_0_4_0_upgrades-{}",
-        std::process::id()
-    )));
-    let _ = std::fs::remove_dir_all(&tmp.0);
-    std::fs::create_dir_all(&tmp.0).unwrap();
-    let path = tmp.0.join("code.db");
+    let tmp = scratch("an_image_with_std_0_4_0_upgrades");
+    let path = tmp.path().join("code.db");
     let p = path.clone();
     big_stack(move || {
         let old = alang_mcp::tree::read_bundle(&dir("tests/fixtures/std-0.4.0")).unwrap();
@@ -3260,13 +3246,8 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
 /// 0.7.0, goes to todo.
 #[test]
 fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
-    let tmp = TempDir(std::env::temp_dir().join(format!(
-        "alang-std-an_image_with_std_0_6_0_upgrades-{}",
-        std::process::id()
-    )));
-    let _ = std::fs::remove_dir_all(&tmp.0);
-    std::fs::create_dir_all(&tmp.0).unwrap();
-    let path = tmp.0.join("code.db");
+    let tmp = scratch("an_image_with_std_0_6_0_upgrades");
+    let path = tmp.path().join("code.db");
     big_stack(move || {
         let old = alang_mcp::tree::read_bundle(&dir("tests/fixtures/std-0.6.0")).unwrap();
         assert_eq!(old.manifest.version, "0.6.0");
@@ -3321,13 +3302,8 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
 /// dependents move to the new members, and the new modules are usable afterwards.
 #[test]
 fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
-    let tmp = TempDir(std::env::temp_dir().join(format!(
-        "alang-std-an_image_with_std_0_1_0_upgrades-{}",
-        std::process::id()
-    )));
-    let _ = std::fs::remove_dir_all(&tmp.0);
-    std::fs::create_dir_all(&tmp.0).unwrap();
-    let path = tmp.0.join("code.db");
+    let tmp = scratch("an_image_with_std_0_1_0_upgrades");
+    let path = tmp.path().join("code.db");
     let p = path.clone();
     big_stack(move || {
         let old = alang_mcp::tree::read_bundle(&dir("tests/fixtures/std-0.1.0")).unwrap();

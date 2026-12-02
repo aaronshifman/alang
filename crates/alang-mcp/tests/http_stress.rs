@@ -12,7 +12,7 @@
 //! 200s, chunked bodies, 500s and errors, the stop's result and the run's.
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -30,22 +30,11 @@ fn program() -> (Codebase, String) {
 }
 
 /// A directory under the system temp dir, removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> TempDir {
-        let p =
-            std::env::temp_dir().join(format!("alang-http-stress-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        TempDir(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn scratch(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-http-stress-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 struct Run {
@@ -106,8 +95,8 @@ fn http_stress_runs_natively() {
         return;
     }
     let (c, want) = program();
-    let dir = TempDir::new("native");
-    let prog = dir.0.join("prog");
+    let dir = scratch("native");
+    let prog = dir.path().join("prog");
     alang_llvm::build(&c, "main", &prog).unwrap_or_else(|ds| panic!("{ds:#?}"));
     for threads in [1, 2, 8] {
         for _ in 0..if threads == 1 { 2 } else { 5 } {
@@ -147,8 +136,8 @@ fn runs_clean_under(kind: &str) {
         return;
     }
     let (c, want) = program();
-    let dir = TempDir::new(kind);
-    let prog = dir.0.join("prog");
+    let dir = scratch(kind);
+    let prog = dir.path().join("prog");
     alang_llvm::build_sanitized(&c, "main", &prog, kind).unwrap_or_else(|ds| panic!("{ds:#?}"));
     // False races inside the uninstrumented TLS archive (scripts/tsan.supp says which and why).
     let supp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tsan.supp");
@@ -174,9 +163,9 @@ fn sanitizer_runs(kind: &str) -> bool {
     let Some(clang) = alang_llvm::find_clang() else {
         return false;
     };
-    let dir = TempDir::new(&format!("probe-{kind}"));
-    let src = dir.0.join("probe.c");
-    let exe = dir.0.join("probe");
+    let dir = scratch(&format!("probe-{kind}"));
+    let src = dir.path().join("probe.c");
+    let exe = dir.path().join("probe");
     std::fs::write(&src, "int main(void) { return 0; }\n").is_ok()
         && succeeds_within(
             Command::new(clang)

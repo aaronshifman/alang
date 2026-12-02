@@ -3,42 +3,30 @@
 #![allow(clippy::result_large_err)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alang_mcp::{Options, Reply, Worker, tools};
 use serde_json::{Value, json};
 
-static N: AtomicUsize = AtomicUsize::new(0);
-
 /// A fresh codebase in a temporary directory, removed when dropped.
 struct Fx {
-    dir: PathBuf,
     w: Worker,
-}
-
-impl Drop for Fx {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    dir: tempfile::TempDir,
 }
 
 fn fx(allow_fs: bool) -> Fx {
-    let dir = std::env::temp_dir().join(format!(
-        "alang-mcp-fs-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-fs-")
+        .tempdir()
+        .unwrap();
     let w = Worker::open_with(
-        dir.join("code.db"),
+        dir.path().join("code.db"),
         Options {
             allow_fs,
             ..Default::default()
         },
     )
     .unwrap();
-    Fx { dir, w }
+    Fx { w, dir }
 }
 
 impl Fx {
@@ -61,7 +49,7 @@ impl Fx {
 #[test]
 fn eval_is_confined_to_the_image_directory() {
     let f = fx(false);
-    std::fs::write(f.dir.join("data.txt"), "hi").unwrap();
+    std::fs::write(f.dir.path().join("data.txt"), "hi").unwrap();
     let r = f.eval("(read-file \"data.txt\")");
     assert_eq!(r["value"], "(Ok \"hi\")", "{r}");
     assert!(r.get("notes").is_none(), "{r}");
@@ -71,7 +59,10 @@ fn eval_is_confined_to_the_image_directory() {
     let r = f.eval("(cwd)");
     assert_eq!(
         r["value"],
-        format!("{:?}", f.dir.canonicalize().unwrap().display().to_string()),
+        format!(
+            "{:?}",
+            f.dir.path().canonicalize().unwrap().display().to_string()
+        ),
         "{r}"
     );
 }
@@ -79,9 +70,9 @@ fn eval_is_confined_to_the_image_directory() {
 #[test]
 fn walk_dir_stops_at_an_escaping_symlink() {
     let f = fx(false);
-    std::fs::create_dir_all(f.dir.join("t/d")).unwrap();
-    std::fs::write(f.dir.join("t/d/x"), "").unwrap();
-    std::os::unix::fs::symlink("/etc", f.dir.join("t/zz")).unwrap();
+    std::fs::create_dir_all(f.dir.path().join("t/d")).unwrap();
+    std::fs::write(f.dir.path().join("t/d/x"), "").unwrap();
+    std::os::unix::fs::symlink("/etc", f.dir.path().join("t/zz")).unwrap();
     let r = f.eval("(use std.fs)\n(walk-dir \"t\")");
     assert_eq!(
         r["value"], "(Err (Pair \"t/zz\" (Other \"not allowed\")))",
@@ -164,8 +155,8 @@ fn assert_protected(r: &Value, p: &str) {
 #[test]
 fn eval_cannot_overwrite_the_codebase_its_log_or_an_export() {
     let f = fx(false);
-    std::fs::create_dir_all(f.dir.join("exp")).unwrap();
-    std::fs::write(f.dir.join("exp/.alang-export"), "alang-export 2\n").unwrap();
+    std::fs::create_dir_all(f.dir.path().join("exp")).unwrap();
+    std::fs::write(f.dir.path().join("exp/.alang-export"), "alang-export 2\n").unwrap();
     for p in [
         "code.db",
         "code.db-wal",
@@ -178,7 +169,7 @@ fn eval_cannot_overwrite_the_codebase_its_log_or_an_export() {
         assert_protected(&r, p);
     }
     let r = f.eval("(write-file \"x\" \"code.db\")");
-    let dir = f.dir.canonicalize().unwrap();
+    let dir = f.dir.path().canonicalize().unwrap();
     assert_eq!(
         r["notes"][0]["hint"],
         format!(
@@ -196,7 +187,7 @@ fn eval_cannot_overwrite_the_codebase_its_log_or_an_export() {
 fn allow_fs_still_protects_the_codebase() {
     let f = fx(true);
     // Relative paths are the process cwd's under `--allow-fs`; name the image absolutely.
-    let db = f.dir.join("code.db");
+    let db = f.dir.path().join("code.db");
     let r = f.eval(&format!(
         "(write-file \"x\" {:?})",
         db.display().to_string()
@@ -206,7 +197,7 @@ fn allow_fs_still_protects_the_codebase() {
         r["notes"][0]["hint"], "write elsewhere; `alang export` updates an export",
         "{r}"
     );
-    let journal = f.dir.join("code.db-journal");
+    let journal = f.dir.path().join("code.db-journal");
     let r = f.eval(&format!(
         "(write-file \"x\" {:?})",
         journal.display().to_string()
@@ -214,7 +205,7 @@ fn allow_fs_still_protects_the_codebase() {
     assert_protected(&r, "code.db-journal");
     assert!(!journal.exists());
     // An export outside the image's directory is protected too.
-    let exp = f.dir.with_extension("exp");
+    let exp = f.dir.path().with_extension("exp");
     let _ = std::fs::remove_dir_all(&exp);
     std::fs::create_dir_all(&exp).unwrap();
     std::fs::write(exp.join(".alang-export"), "alang-export 2\n").unwrap();
@@ -258,9 +249,11 @@ fn debug_eval_cannot_reach_files() {
 
 #[test]
 fn two_images_in_one_directory_have_two_logs() {
-    let dir = std::env::temp_dir().join(format!("alang-two-logs-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-two-logs-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     std::fs::write(dir.join("interactions.jsonl"), "stale\n").unwrap();
     for name in ["a.alang", "b.alang"] {
         let w = Worker::open(dir.join(name)).unwrap();
@@ -273,14 +266,15 @@ fn two_images_in_one_directory_have_two_logs() {
         std::fs::read_to_string(dir.join("interactions.jsonl")).unwrap(),
         "stale\n"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn the_log_of_an_image_opened_through_a_symlink_is_protected() {
-    let dir = std::env::temp_dir().join(format!("alang-link-log-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-link-log-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
     drop(Worker::open(dir.join("code.db")).unwrap());
     std::os::unix::fs::symlink(dir.join("code.db"), dir.join("link.db")).unwrap();
     let w = Worker::open(dir.join("link.db")).unwrap();
@@ -292,12 +286,11 @@ fn the_log_of_an_image_opened_through_a_symlink_is_protected() {
         )
     });
     assert_protected(&r.unwrap(), "link.db.interactions.jsonl");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The interaction log's lines, parsed.
 fn log_lines(f: &Fx) -> (String, Vec<Value>) {
-    let log = std::fs::read_to_string(alang_mcp::log::path(&f.dir.join("code.db"))).unwrap();
+    let log = std::fs::read_to_string(alang_mcp::log::path(&f.dir.path().join("code.db"))).unwrap();
     let lines = log
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -438,8 +431,12 @@ fn a_debug_session_stays_redacted_once_it_read_an_env_var() {
     assert_eq!(lines_of(&lines, "eval")[0]["result"]["value"], "3", "{log}");
 }
 
-fn outside_path() -> PathBuf {
-    std::env::temp_dir().join(format!("alang-f1-out-{}", std::process::id()))
+/// A scratch dir apart from the image's: paths under it are outside the codebase's directory.
+fn outside_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("alang-f1-out-")
+        .tempdir()
+        .unwrap()
 }
 
 #[test]
@@ -449,7 +446,8 @@ fn build_output_must_be_under_the_image_directory() {
         "define",
         json!({ "source": "(def main (fn () (println \"hi\")))" }),
     );
-    let outside = outside_path();
+    let out = outside_dir();
+    let outside = out.path().join("out");
     let ds = f
         .call(
             "build",
@@ -489,21 +487,13 @@ fn allow_fs_builds_outside_but_never_onto_the_image() {
         eprintln!("warning: clang not found; skipping the build half");
         return;
     }
-    let outside = outside_path().with_extension("allowed");
-    let _guard = RemoveOnDrop(outside.clone());
+    let out = outside_dir();
+    let outside = out.path().join("out.allowed");
     let r = f.ok(
         "build",
         json!({ "main": "main", "output": outside.display().to_string() }),
     );
     assert!(r["binary"].as_str().unwrap().ends_with("allowed"));
-}
-
-struct RemoveOnDrop(PathBuf);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 /// A directory under `base` that holds the export marker.
@@ -530,7 +520,7 @@ fn refused_with(f: &Fx, output: String, text: &str) {
 fn build_into_an_export_directory_is_refused() {
     for allow in [false, true] {
         let f = fx(allow);
-        let d = export_dir(&f.dir);
+        let d = export_dir(f.dir.path());
         refused_with(
             &f,
             d.join("bin").display().to_string(),

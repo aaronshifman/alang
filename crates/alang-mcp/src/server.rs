@@ -512,10 +512,11 @@ mod tests {
 
     #[test]
     fn the_router_lists_every_tool() {
-        let dir = std::env::temp_dir().join(format!("alang-mcp-server-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let s = AlangServer::new(Worker::open(dir.join("code.db")).unwrap());
+        let dir = tempfile::Builder::new()
+            .prefix("alang-mcp-server-")
+            .tempdir()
+            .unwrap();
+        let s = AlangServer::new(Worker::open(dir.path().join("code.db")).unwrap());
         let mut names: Vec<String> = s
             .tool_router
             .list_all()
@@ -526,7 +527,6 @@ mod tests {
         let mut want: Vec<String> = tools::TOOLS.iter().map(|s| s.to_string()).collect();
         want.sort();
         assert_eq!(names, want);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -672,11 +672,11 @@ mod tests {
 
     #[test]
     fn check_and_define_describe_requires_and_modular_proofs() {
-        let dir =
-            std::env::temp_dir().join(format!("alang-mcp-server-desc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let s = AlangServer::new(Worker::open(dir.join("code.db")).unwrap());
+        let dir = tempfile::Builder::new()
+            .prefix("alang-mcp-server-desc-")
+            .tempdir()
+            .unwrap();
+        let s = AlangServer::new(Worker::open(dir.path().join("code.db")).unwrap());
         let tools = s.tool_router.list_all();
         let description = |name: &str| {
             tools
@@ -697,7 +697,6 @@ mod tests {
             assert!(check.contains(want), "check: {want} missing");
         }
         assert!(description("define").contains("(requires NAME"), "define");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

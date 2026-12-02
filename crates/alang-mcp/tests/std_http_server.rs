@@ -8,7 +8,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -37,30 +37,18 @@ fn value(c: &Codebase, src: &str) -> String {
 }
 
 /// A directory under the system temp dir, removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> TempDir {
-        let p = std::env::temp_dir().join(format!(
-            "alang-std-http-server-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        TempDir(p)
-    }
-
-    fn write(&self, rel: &str, bytes: &[u8]) {
-        let p = self.0.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, bytes).unwrap();
-    }
+fn scratch(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("alang-std-http-server-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// Writes `bytes` to `rel` under `dir`, making its parent directories.
+fn write(dir: &tempfile::TempDir, rel: &str, bytes: &[u8]) {
+    let p = dir.path().join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, bytes).unwrap();
 }
 
 /// An expression giving (Pair status (Pair headers body)) for `GET path`, served by a router
@@ -88,12 +76,12 @@ const NOT_FOUND: &str = "(Pair 404 (Pair (Cons (Pair \"Content-Type\" \"text/pla
 #[test]
 fn files_serves_a_file_with_its_type() {
     let c = image();
-    let t = TempDir::new("serves");
-    let root = t.0.join("public");
-    t.write("public/app.css", b"body{}");
-    t.write("public/img/Logo.PNG", &[0x89, 0x50, 0x00]);
-    t.write("public/data.bin", b"\x01\x02");
-    t.write("public/a b.txt", b"hi");
+    let t = scratch("serves");
+    let root = t.path().join("public");
+    write(&t, "public/app.css", b"body{}");
+    write(&t, "public/img/Logo.PNG", &[0x89, 0x50, 0x00]);
+    write(&t, "public/data.bin", b"\x01\x02");
+    write(&t, "public/a b.txt", b"hi");
     let cases = [
         (
             "/static/app.css",
@@ -136,11 +124,11 @@ fn files_serves_a_file_with_its_type() {
 #[test]
 fn files_refuses_dot_dot_and_directories() {
     let c = image();
-    let t = TempDir::new("refuses");
-    let root = t.0.join("public");
-    t.write("secret.txt", b"secret");
-    t.write("public/img/a.png", b"a");
-    t.write("public/ok.txt", b"ok");
+    let t = scratch("refuses");
+    let root = t.path().join("public");
+    write(&t, "secret.txt", b"secret");
+    write(&t, "public/img/a.png", b"a");
+    write(&t, "public/ok.txt", b"ok");
     for path in [
         "/static/../secret.txt",
         "/static/%2E%2E/secret.txt",
@@ -184,9 +172,9 @@ fn files_refuses_dot_dot_and_directories() {
 fn files_answers_403_for_an_unreadable_file() {
     use std::os::unix::fs::PermissionsExt;
     let c = image();
-    let t = TempDir::new("forbidden");
-    let root = t.0.join("public");
-    t.write("public/locked.txt", b"x");
+    let t = scratch("forbidden");
+    let root = t.path().join("public");
+    write(&t, "public/locked.txt", b"x");
     let locked = root.join("locked.txt");
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&locked).is_ok() {
@@ -225,13 +213,13 @@ fn files_with_an_empty_root_serves_the_working_directory() {
 #[test]
 fn files_refuses_dotfiles() {
     let c = image();
-    let t = TempDir::new("dotfiles");
-    let root = t.0.join("public");
-    t.write("public/.env", b"SECRET=1");
-    t.write("public/.git/config", b"[core]");
-    t.write("public/a/.hidden/b", b"b");
-    t.write("public/.well-known/x", b"x");
-    t.write("public/a/b.txt", b"ok");
+    let t = scratch("dotfiles");
+    let root = t.path().join("public");
+    write(&t, "public/.env", b"SECRET=1");
+    write(&t, "public/.git/config", b"[core]");
+    write(&t, "public/a/.hidden/b", b"b");
+    write(&t, "public/.well-known/x", b"x");
+    write(&t, "public/a/b.txt", b"ok");
     for path in [
         "/static/.env",
         "/static/.git/config",
@@ -258,19 +246,19 @@ fn files_refuses_dotfiles() {
 fn files_stays_inside_its_root() {
     use std::os::unix::fs::symlink;
     let c = image();
-    let t = TempDir::new("symlinks");
-    let root = t.0.join("public");
-    t.write("secret.txt", b"secret");
-    t.write("outside/f", b"f");
-    t.write("public-old/x.txt", b"x");
-    t.write("public/ok.txt", b"ok");
-    t.write("public/img/a.png", b"a");
-    symlink(t.0.join("secret.txt"), root.join("leak")).unwrap();
+    let t = scratch("symlinks");
+    let root = t.path().join("public");
+    write(&t, "secret.txt", b"secret");
+    write(&t, "outside/f", b"f");
+    write(&t, "public-old/x.txt", b"x");
+    write(&t, "public/ok.txt", b"ok");
+    write(&t, "public/img/a.png", b"a");
+    symlink(t.path().join("secret.txt"), root.join("leak")).unwrap();
     symlink("../secret.txt", root.join("leak-rel")).unwrap();
-    symlink(t.0.join("outside"), root.join("d")).unwrap();
+    symlink(t.path().join("outside"), root.join("d")).unwrap();
     // A sibling whose name has root's as a prefix: under "/…/public" by string, not by path.
-    symlink(t.0.join("public-old"), root.join("old")).unwrap();
-    symlink(t.0.join("missing.txt"), root.join("dangling")).unwrap();
+    symlink(t.path().join("public-old"), root.join("old")).unwrap();
+    symlink(t.path().join("missing.txt"), root.join("dangling")).unwrap();
     symlink("ok.txt", root.join("alias")).unwrap();
     symlink(root.join("img"), root.join("pics")).unwrap();
     for path in [
@@ -291,7 +279,7 @@ fn files_stays_inside_its_root() {
         found("image/png", "61")
     );
     // A root that is itself a symlink: canonicalised too, so what is under it is served.
-    let link = t.0.join("site");
+    let link = t.path().join("site");
     symlink(&root, &link).unwrap();
     assert_eq!(
         value(&c, &get(STATIC, &link, "/static/ok.txt")),
@@ -300,12 +288,12 @@ fn files_stays_inside_its_root() {
     assert_eq!(value(&c, &get(STATIC, &link, "/static/leak")), NOT_FOUND);
     // A symlink inside root to a dotfile, or into a dot-directory, under root: still a dotfile
     // (the canonical target's path below root is checked too).
-    t.write("public/.env", b"SECRET=1");
-    t.write("public/.hidden/x", b"x");
+    write(&t, "public/.env", b"SECRET=1");
+    write(&t, "public/.hidden/x", b"x");
     symlink(".env", root.join("env-alias")).unwrap();
     symlink(".hidden/x", root.join("hidden-link")).unwrap();
     symlink(".hidden", root.join("hidden-dir")).unwrap();
-    t.write("public/.git/config", b"[core]");
+    write(&t, "public/.git/config", b"[core]");
     symlink(".git", root.join("assets")).unwrap();
     for path in [
         "/static/env-alias",
@@ -316,15 +304,15 @@ fn files_stays_inside_its_root() {
         assert_eq!(value(&c, &get(STATIC, &root, path)), NOT_FOUND, "{path}");
     }
     // A root under a dot-directory serves its ordinary files: only the part below root counts.
-    t.write(".local/share/site/a.txt", b"ok");
-    let dotted = t.0.join(".local/share/site");
+    write(&t, ".local/share/site/a.txt", b"ok");
+    let dotted = t.path().join(".local/share/site");
     assert_eq!(
         value(&c, &get(STATIC, &dotted, "/static/a.txt")),
         found("text/plain; charset=utf-8", "6f6b")
     );
     // A missing root: nothing to serve.
     assert_eq!(
-        value(&c, &get(STATIC, &t.0.join("nope"), "/static/ok.txt")),
+        value(&c, &get(STATIC, &t.path().join("nope"), "/static/ok.txt")),
         NOT_FOUND
     );
 }
@@ -1484,8 +1472,8 @@ fn native_and_interpreter_agree_on_a_server_session() {
          HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\nConnection: close\r\n\r\nz"
     );
     assert_eq!(interp.stdout, want, "the interpreter's transcript");
-    let dir = TempDir::new("native");
-    let prog = dir.0.join("prog");
+    let dir = scratch("native");
+    let prog = dir.path().join("prog");
     alang_llvm::build(&c, "t.main", &prog).unwrap_or_else(|ds| panic!("{ds:#?}"));
     for threads in [1, 8] {
         let o = run_native(&prog, threads);

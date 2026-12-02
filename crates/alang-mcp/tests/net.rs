@@ -3,43 +3,29 @@
 //! a literal the policy refuses before any syscall, and nothing connects anywhere external.
 #![allow(clippy::result_large_err)]
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use alang_mcp::{Options, Reply, Worker, tools};
 use serde_json::{Value, json};
 
-static N: AtomicUsize = AtomicUsize::new(0);
-
 /// A fresh codebase in a temporary directory, removed when dropped.
 struct Fx {
-    dir: PathBuf,
     w: Worker,
-}
-
-impl Drop for Fx {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    _dir: tempfile::TempDir,
 }
 
 fn fx(allow_net: bool) -> Fx {
-    let dir = std::env::temp_dir().join(format!(
-        "alang-mcp-net-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-net-")
+        .tempdir()
+        .unwrap();
     let w = Worker::open_with(
-        dir.join("code.db"),
+        dir.path().join("code.db"),
         Options {
             allow_net,
             ..Default::default()
         },
     )
     .unwrap();
-    Fx { dir, w }
+    Fx { w, _dir: dir }
 }
 
 impl Fx {

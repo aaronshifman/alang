@@ -2,42 +2,28 @@
 //! the worker as the server does.
 #![allow(clippy::result_large_err)]
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use alang_mcp::{Reply, Worker, tools};
 use serde_json::{Value, json};
 
-static N: AtomicUsize = AtomicUsize::new(0);
-
 /// A fresh codebase in a temporary directory, removed when dropped.
 struct Fx {
-    dir: PathBuf,
     w: Worker,
-}
-
-impl Drop for Fx {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    _dir: tempfile::TempDir,
 }
 
 fn fx(defs: &str) -> Fx {
-    let dir = std::env::temp_dir().join(format!(
-        "alang-mcp-debug-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let w = Worker::open(dir.join("code.db")).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-debug-")
+        .tempdir()
+        .unwrap();
+    let w = Worker::open(dir.path().join("code.db")).unwrap();
     // A generous check budget, so a slow machine never turns a verdict into `unchecked`.
     w.call_blocking(|st| {
         st.check_time = Some(std::time::Duration::from_secs(60));
         Ok(Value::Null)
     })
     .unwrap();
-    let f = Fx { dir, w };
+    let f = Fx { w, _dir: dir };
     if !defs.is_empty() {
         f.ok("define", json!({ "source": defs }));
     }
@@ -535,33 +521,24 @@ use alang_mcp::Options;
 
 /// A worker with `slots` eval slots; calls are routed (pooled work runs off the worker).
 struct PoolFx {
-    dir: PathBuf,
     w: Worker,
-}
-
-impl Drop for PoolFx {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    _dir: tempfile::TempDir,
 }
 
 fn pool_fx(slots: usize) -> PoolFx {
-    let dir = std::env::temp_dir().join(format!(
-        "alang-mcp-debug-pool-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-debug-pool-")
+        .tempdir()
+        .unwrap();
     let w = Worker::open_with(
-        dir.join("code.db"),
+        dir.path().join("code.db"),
         Options {
             eval_slots: Some(slots),
             ..Default::default()
         },
     )
     .unwrap();
-    PoolFx { dir, w }
+    PoolFx { w, _dir: dir }
 }
 
 impl PoolFx {

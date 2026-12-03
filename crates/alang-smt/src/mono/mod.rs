@@ -269,9 +269,13 @@ pub struct Program {
     pub assumes: Vec<(Option<FunId>, FunId)>,
     /// V5.1 item 3: the call sites of the instances a property's obligations assume rows of,
     /// and of abstracted callees with rows (outside axioms), each with one call obligation per
-    /// row ([`crate::query::call_obligations`]). Empty for
-    /// a definition and a closed expression.
+    /// row ([`crate::query::call_obligations`]). Empty for a definition and a closed
+    /// expression.
     pub obligation_calls: Vec<CallSiteId>,
+    /// V5.1 item 3: the requires rows a property's obligations assume, `(CALLEE/ROW, row
+    /// member)`, sorted, deduplicated: a proof of it holds only while each is still a current
+    /// row of its callee. Empty for a definition and a closed expression.
+    pub assumed_rows: Vec<(String, MemberRef)>,
     /// A guarded property's requires guard (V6 A3) over its inputs (V5.1 item 5, R8): the
     /// condition `C` of its body `(if C BODY true)`. A proof of it means nothing when `C` can
     /// never hold. `None` for an unguarded property, a definition and a closed expression.
@@ -791,6 +795,8 @@ struct Mono<'a, 'p> {
     /// that assume them, and abstracted callees), and those rows' instances at the instance's
     /// parameters.
     own_rows: HashMap<FunId, Vec<(String, FunId)>>,
+    /// V5.1 item 3: the rows assumed so far, as [`Program::assumed_rows`].
+    assumed_rows: Vec<(String, MemberRef)>,
     /// V5.1 item 3: the instances `assume_own_rows` has decided.
     rows_done: HashSet<FunId>,
     /// V5.1 item 3: whether each requires row member is in the fragment on its own.
@@ -844,6 +850,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             assumes: Vec::new(),
             own_requires: false,
             own_rows: HashMap::new(),
+            assumed_rows: Vec::new(),
             rows_done: HashSet::new(),
             rows_ok: HashMap::new(),
             guard: None,
@@ -1157,6 +1164,9 @@ impl<'a, 'p> Mono<'a, 'p> {
             }
         }
         let obligation_calls = self.obligation_calls()?;
+        let mut assumed_rows = std::mem::take(&mut self.assumed_rows);
+        assumed_rows.sort();
+        assumed_rows.dedup();
         // The first pending member with no divergent reached callee is where `div` comes
         // from; there is one while groups are SCCs, but name the first pending one regardless.
         let pending = std::mem::take(&mut self.div_pending);
@@ -1203,18 +1213,19 @@ impl<'a, 'p> Mono<'a, 'p> {
             calls: self.calls,
             assumes: self.assumes,
             obligation_calls,
+            assumed_rows,
             guard: self.guard,
         })
     }
 
     /// V5.1 item 3 (D3): in a property program, decides each instance not yet decided that
-    /// has obligation sites outside axioms and is neither opaque, a lifted lambda or `letrec`
-    /// member (LR1) nor a specialised copy (whose parameters are not its member's): when it
-    /// has requires rows, each in the fragment ([`Self::row_in_fragment`]), they are assumed in
-    /// its body and its calls checked against them. A row outside the fragment leaves its
-    /// obligations posed unassumed, as before item 3. Each abstracted callee with rows has its
-    /// calls checked too (its proved props may rest on them), with nothing to assume. Returns
-    /// whether it registered any rows.
+    /// has obligation sites outside axioms and is neither opaque, a lifted lambda nor a
+    /// specialised copy (whose parameters are not its member's): when it has requires rows,
+    /// each in the fragment ([`Self::row_in_fragment`]), they are assumed in its body and its
+    /// calls checked against them. A row outside the fragment leaves its obligations posed
+    /// unassumed, as before item 3. Each abstracted callee whose rows are all in the fragment
+    /// has its calls checked too (its proved props may rest on them), with nothing to assume.
+    /// Returns whether it registered any rows.
     fn assume_own_rows(&mut self) -> R<bool> {
         if !self.own_requires {
             return Ok(false);
@@ -1226,6 +1237,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             .filter_map(|s| s.fun)
             .filter(|f| {
                 let fun = &self.funs[*f];
+                // A lifted `letrec` member's parameters are not its member's either (LR1).
                 !fun.opaque && !fun.lambda && fun.lifted.is_none() && fun.fns.is_empty()
             })
             .chain((0..self.funs.len()).filter(|f| self.funs[*f].opaque))
@@ -1242,15 +1254,14 @@ impl<'a, 'p> Mono<'a, 'p> {
                 continue;
             }
             let opaque = self.funs[f].opaque;
-            // An abstracted callee's rows are its proved props' guard: in the fragment.
-            if !opaque {
-                let mut ok = true;
-                for (_, rm) in &rows {
-                    ok &= self.row_in_fragment(*rm)?;
-                }
-                if !ok {
-                    continue;
-                }
+            // No proof assumes a row outside the fragment (nor the others with it), so an
+            // abstracted callee's calls need not meet such rows either.
+            let mut ok = true;
+            for (_, rm) in &rows {
+                ok &= self.row_in_fragment(*rm)?;
+            }
+            if !ok {
+                continue;
             }
             let who = self.term_name(m)?;
             let params = self.funs[f].params.clone();
@@ -1259,6 +1270,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                 let rf = self.row_instance(rm, &params, &who)?;
                 if !opaque {
                     self.assumes.push((Some(f), rf));
+                    self.assumed_rows.push((format!("{who}/{row}"), rm));
                 }
                 own.push((row, rf));
             }

@@ -55,8 +55,9 @@ impl Memo {
 /// obligations and recorded its assume-total, so abstracting `callee` loses neither (A6, as
 /// refined after the final review). Since V5.1 item 3 those obligations may assume `callee`'s
 /// requires rows, so they hold only for calls that meet them: every call of an abstracted
-/// callee is checked against its rows (a call obligation, `query::call_obligations`). A prop that ignores its subject never reaches it. A copy
-/// specialised for function arguments (V5.1 P-1) is not that body: it does not count.
+/// callee is checked against its rows (a call obligation, `query::call_obligations`). A prop
+/// that ignores its subject never reaches it. A copy specialised for function arguments (V5.1
+/// P-1) is not that body: it does not count.
 fn reaches(cb: &Codebase, q: &PropInfo, callee: MemberRef) -> bool {
     mono::property(cb, q.member, &q.name, Some(callee)).is_ok_and(|prog| {
         prog.funs.iter().any(|f| {
@@ -137,7 +138,7 @@ impl<'a> Interfaces<'a> {
             return Ok(None);
         };
         let Some(assumptions) =
-            proofcache::valid_assumptions(row.encoding, &row.assumptions, self.active)
+            proofcache::valid_assumptions(self.cb, row.encoding, &row.assumptions, self.active)
         else {
             return Ok(None);
         };

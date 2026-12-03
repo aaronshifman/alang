@@ -5,12 +5,16 @@
 //! code and data they reach. A modular row is keyed by the hash of its query's text, so it
 //! holds while the callees' interfaces still give that exact query. Either is valid while its
 //! encoding is the current one and every assumption it rests on is still made, non-stale, for
-//! the same member. Validity needs no solver.
+//! the same member, and (V5.1 item 3) every requires row its obligations assumed is still a
+//! current row of its callee. Validity needs no solver.
 
 use alang_store::{Assumption, Codebase, Hash, MemberRef, ModularRecord, ProofRecord, PropInfo};
 use alang_syntax::Diagnostic;
 
-use crate::prove::{Interfaces, Memo, Pair, Proof, ProofStatus, assumption_names, modular_key_of};
+use crate::prove::{
+    Interfaces, Memo, Pair, Proof, ProofStatus, REQUIRES_TAG, assumption_names, modular_key_of,
+    requires_named,
+};
 
 /// The assumptions `cb` makes now that are not stale: what a cached proof may rest on. Load
 /// once per `check`/`cached` call.
@@ -23,7 +27,8 @@ pub(crate) struct Proved<'a> {
     /// `smt`, or `induction on xs`.
     pub(crate) method: &'a str,
     pub(crate) solver: &'a str,
-    /// The assumptions it rests on, `(name, at)` (A26).
+    /// The assumptions it rests on, `(name, at)` (A26), and the requires rows it assumed
+    /// (V5.1 item 3, tagged `REQUIRES_TAG`).
     pub(crate) assumed: &'a [(String, MemberRef)],
     /// The abstracted callees (V6): empty unless it is modular.
     pub(crate) callees: &'a [String],
@@ -172,7 +177,7 @@ pub(crate) fn plain_valid(
         return Ok(None);
     };
     Ok(
-        valid_assumptions(row.encoding, &row.assumptions, active).map(|assumptions| Proof {
+        valid_assumptions(cb, row.encoding, &row.assumptions, active).map(|assumptions| Proof {
             status: ProofStatus::Proved,
             method: Some(row.method),
             solver: Some(row.solver),
@@ -184,8 +189,10 @@ pub(crate) fn plain_valid(
 }
 
 /// The display names of a row's assumptions, when the row (made under `encoding`, resting on
-/// `assumptions` as [`render`] wrote them) is valid now (A15): `None` when it is not.
+/// `assumptions` as [`render`] wrote them) is valid now (A15): `None` when it is not. A
+/// requires row it assumed (V5.1 item 3) must still be a current row of its callee in `cb`.
 pub(crate) fn valid_assumptions(
+    cb: &Codebase,
     encoding: u32,
     assumptions: &str,
     active: &[Assumption],
@@ -196,8 +203,21 @@ pub(crate) fn valid_assumptions(
     let assumed = parse(assumptions)?;
     assumed
         .iter()
-        .all(|(n, at)| active.iter().any(|a| a.name == *n && a.at == *at))
+        .all(|(n, at)| match n.strip_prefix(REQUIRES_TAG) {
+            Some(row) => current_row(cb, row, *at),
+            None => active.iter().any(|a| a.name == *n && a.at == *at),
+        })
         .then(|| assumption_names(assumed.iter().map(|(n, _)| n.as_str())))
+}
+
+/// V5.1 item 3: whether `CALLEE/ROW` is still `CALLEE`'s requires row `ROW`, as member `at`.
+fn current_row(cb: &Codebase, row: &str, at: MemberRef) -> bool {
+    let Some((callee, name)) = row.rsplit_once('/') else {
+        return false;
+    };
+    requires_named(cb, callee)
+        .iter()
+        .any(|(r, m)| r == name && *m == at)
 }
 
 /// `[["name","<hash hex>",idx],…]` (A14).
@@ -243,5 +263,35 @@ mod tests {
         for junk in ["", "{}", r#"[["gcd","zz",0]]"#, r#"[["gcd"]]"#] {
             assert_eq!(parse(junk), None, "{junk}");
         }
+    }
+
+    #[test]
+    fn an_assumed_row_is_stored_but_never_shown() {
+        // V5.1 item 3: a requires row a proof assumed rides along with its assumptions.
+        let at = MemberRef {
+            hash: Hash([7; 32]),
+            idx: 0,
+        };
+        let a = vec![
+            ("gcd".to_string(), at),
+            (format!("{REQUIRES_TAG}per/nonzero"), at),
+        ];
+        let back = parse(&render(&a)).unwrap();
+        assert_eq!(back, a);
+        assert_eq!(
+            assumption_names(back.iter().map(|(n, _)| n.as_str())),
+            ["gcd"]
+        );
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(
+            "(def per (fn (n) (/ 100 n)))
+(spec per : (-> Int Int) (requires nonzero (fn (n) (not (eq n 0)))))",
+        )
+        .unwrap();
+        let (_, row) = requires_named(&cb, "per").remove(0);
+        assert!(current_row(&cb, "per/nonzero", row));
+        assert!(!current_row(&cb, "per/nonzero", at));
+        assert!(!current_row(&cb, "per/other", row));
+        assert!(!current_row(&cb, "nonzero", row));
     }
 }

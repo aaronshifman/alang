@@ -744,16 +744,16 @@ solver every property says `no_solver` and keeps its sampled (or exhaustive) evi
   `+ - * / % < <= > >= not eq compare char->int`. Int is 63-bit and wraps, as at run time.
 
 `/` and `%` are allowed only where the solver shows the divisor can't be zero on that path,
-given the `if`/`match` conditions inside the function that divides. Each function's check is over
-its own parameters: a guard in a caller or in the property doesn't count, and recursive callees
-are left uninterpreted. A function with `requires` rows is checked assuming them; then every call
-of it in what the property reaches (its own recursive calls included) must meet them, or the
-property is not attempted, with `a call may break NAME/ROW at PATH`. Otherwise, or when the
+given the `if`/`match` conditions inside the function that divides. Each function's check is
+over its own parameters: a guard in a caller or in the property doesn't count, and recursive
+callees are left uninterpreted. A function with `requires` rows is checked assuming them; then
+every call of it in what the property reaches (its own recursive calls included) must meet them,
+or the property is not attempted, with `a call may break NAME/ROW at PATH`. A cached proof that
+assumed a function's rows holds only while they are still its rows. Otherwise, or when the
 solver can't decide (`unknown` or out of time), the property is not attempted, with `possible
-division by zero at PATH`. Anything else outside
-the fragment is not attempted, and the reason names the first offender: `uses String in NAME`,
-`may not terminate: NAME`, `uses a function value in NAME`. Higher-order laws (over `map` or
-`fold` with a lambda) are out.
+division by zero at PATH`. Anything else outside the fragment is not attempted, and the reason
+names the first offender: `uses String in NAME`, `may not terminate: NAME`, `uses a function
+value in NAME`. Higher-order laws (over `map` or `fold` with a lambda) are out.
 
 **How.** First a plain query: the negated property over its inputs. `unsat` is a proof. A
 counterexample from the solver is replayed in the interpreter: if it fails, it's an ordinary
@@ -831,18 +831,18 @@ not mutually recursive, called at the Int instance (props are proved at Int, so 
 about `(List Bool)`), and has at least one proved prop that uses it (calls it, so that its proof
 covered the callee's body, a possible division by zero included, under the callee's `requires`
 rows); its other proved props come along as axioms. Every call of an abstracted callee with
-`requires` rows must meet them, as for an inlined one. Requires rows are always inlined. The modular attempt gets half the property's
-time, at most 4 s; when it can't decide, isn't attempted, or the solver's counterexample passes
-in the interpreter (the interface is too weak), the property falls back to the inlined attempt
-with the rest of its time. If the inlined encoding, asked about that same input, also says the
-property fails there, the encoding is wrong: the result gets a `check.smt_mismatch` warning and
-no proof from the fallback is kept. A modular proof is
-cached by its exact query (the callees' signatures and axioms, not their bodies), so it survives
-any change to a callee's implementation once the callee's props are proved again: until then the
-caller shows its sampled evidence, and re-proving the callee brings the caller's proof back
-without the solver. Changing a callee's props, proving one more of them (a new axiom), renaming a
-callee or withdrawing an assumption a callee's proof rests on gives a new query, so the caller
-needs `--prove` again.
+`requires` rows must meet them, as for an inlined one. Requires rows are always inlined. The
+modular attempt gets half the property's time, at most 4 s; when it can't decide, isn't
+attempted, or the solver's counterexample passes in the interpreter (the interface is too weak),
+the property falls back to the inlined attempt with the rest of its time. If the inlined
+encoding, asked about that same input, also says the property fails there, the encoding is
+wrong: the result gets a `check.smt_mismatch` warning and no proof from the fallback is kept. A
+modular proof is cached by its exact query (the callees' signatures and axioms, not their
+bodies), so it survives any change to a callee's implementation once the callee's props are
+proved again: until then the caller shows its sampled evidence, and re-proving the callee brings
+the caller's proof back without the solver. Changing a callee's props, proving one more of them
+(a new axiom), renaming a callee or withdrawing an assumption a callee's proof rests on gives a
+new query, so the caller needs `--prove` again.
 
 **Call-site checks.** With `--prove` (MCP `prove: true`) only, each call in the implementation
 of each spec being checked to a callee with requires rows is checked: the solver looks for an

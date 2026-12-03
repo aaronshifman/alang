@@ -1173,3 +1173,41 @@ fn a_call_of_an_abstracted_callee_must_meet_its_requires() {
         "{why}"
     );
 }
+
+#[test]
+fn a_proof_that_assumed_requires_rows_holds_only_while_they_are_current() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // V5.1 item 3: per/p's proof assumes `nonzero` in per's division. Replacing the row
+    // leaves p's hash as it was, so the cached proof must check the row itself: else l
+    // proves through it, yet (l 1234567) divides by zero.
+    const P: &str = "(prop p (fn (n) (<= (per (if (eq n 0) 1 n)) 100)))";
+    let mut c = cb(&format!(
+        "(def per (fn (n) (/ 100 n)))
+(spec per : (-> Int Int)
+  (requires nonzero (fn (n) (not (eq n 0))))
+  {P})
+(law l (fn (n) (if (eq n 1234567) (eq (per 0) (per 0)) true)))"
+    ));
+    let p = prove_one(&mut c, "per/p", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert!(p.assumptions.is_empty(), "rows are no assumptions: {p:?}");
+    let shown = |c: &Codebase| {
+        let r = alang_check::cached(c, "per/p").unwrap();
+        r[0].proof
+            .as_ref()
+            .map(|p| (p.status, p.assumptions.clone()))
+    };
+    assert_eq!(shown(&c), Some((ProofStatus::Proved, Vec::new())));
+    let before = member(&c, "per/p");
+    c.update(
+        "per",
+        &format!("(spec per : (-> Int Int) (requires any (fn (n) true)) {P})"),
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    assert_eq!(member(&c, "per/p"), before, "the prop's hash is unchanged");
+    assert_eq!(shown(&c), None, "the proof rested on `nonzero`");
+    let l = prove_one(&mut c, "l", cfg());
+    assert_ne!(l.status, ProofStatus::Proved, "{l:?}");
+}

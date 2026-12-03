@@ -680,7 +680,7 @@ impl Prover {
             Induction::Proved(method) => Attempt::Proved {
                 method,
                 solver: solver.label().to_string(),
-                assumed: prog.assumed.clone(),
+                assumed: rests_on(prog),
                 query: job.query.clone(),
                 callees: Vec::new(),
                 note: None,
@@ -831,7 +831,7 @@ impl Job<'_> {
             Answer::Unsat => Attempt::Proved {
                 method: "smt".into(),
                 solver: label.to_string(),
-                assumed: self.prog.assumed.clone(),
+                assumed: rests_on(self.prog),
                 query: self.query.clone(),
                 callees: Vec::new(),
                 note: None,
@@ -930,9 +930,29 @@ fn proof(status: ProofStatus, solver: Option<String>, reason: Option<String>) ->
     }
 }
 
-/// The display names of assumptions `names` (A26): sorted, without duplicates.
+/// V5.1 item 3: the tag of an assumed requires row among a proof's assumptions, before its
+/// `CALLEE/ROW`. No name has a space, so no assume-total name starts with it.
+pub(crate) const REQUIRES_TAG: &str = "requires ";
+
+/// What a proof of `prog` rests on, as a proof row stores it: its assume-total members (A26),
+/// then each requires row its obligations assumed, tagged [`REQUIRES_TAG`] (V5.1 item 3), so
+/// that the proof holds only while each is still current ([`crate::proofcache`]).
+fn rests_on(prog: &mono::Program) -> Vec<(String, MemberRef)> {
+    let rows = prog
+        .assumed_rows
+        .iter()
+        .map(|(n, rm)| (format!("{REQUIRES_TAG}{n}"), *rm));
+    prog.assumed.iter().cloned().chain(rows).collect()
+}
+
+/// The display names of assumptions `names` (A26): sorted, without duplicates, and without
+/// the requires rows a proof assumed (V5.1 item 3), which are not assumptions a user made.
 pub(crate) fn assumption_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut out: Vec<String> = names.into_iter().map(str::to_string).collect();
+    let mut out: Vec<String> = names
+        .into_iter()
+        .filter(|n| !n.starts_with(REQUIRES_TAG))
+        .map(str::to_string)
+        .collect();
     out.sort();
     out.dedup();
     out

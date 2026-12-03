@@ -13,7 +13,7 @@ use alang_syntax::Diagnostic;
 
 use crate::prove::{
     Interfaces, Memo, Pair, Proof, ProofStatus, REQUIRES_TAG, assumption_names, modular_key_of,
-    requires_named,
+    requires_of,
 };
 
 /// The assumptions `cb` makes now that are not stale: what a cached proof may rest on. Load
@@ -210,12 +210,24 @@ pub(crate) fn valid_assumptions(
         .then(|| assumption_names(assumed.iter().map(|(n, _)| n.as_str())))
 }
 
-/// V5.1 item 3: whether `CALLEE/ROW` is still `CALLEE`'s requires row `ROW`, as member `at`.
-fn current_row(cb: &Codebase, row: &str, at: MemberRef) -> bool {
-    let Some((callee, name)) = row.rsplit_once('/') else {
+/// V5.1 item 3: whether a tagged entry's `HASH.IDX CALLEE/ROW` (after the tag) is still a
+/// requires row `ROW` of callee member `HASH.IDX`, as member `at`. The callee is found by its
+/// member, not its name, which another member may have taken since. An entry in any other
+/// shape is not current.
+fn current_row(cb: &Codebase, entry: &str, at: MemberRef) -> bool {
+    let Some((callee, row)) = entry.split_once(' ') else {
         return false;
     };
-    requires_named(cb, callee)
+    let Some((hash, idx)) = callee.split_once('.') else {
+        return false;
+    };
+    let (Some(hash), Ok(idx)) = (Hash::from_hex(hash), idx.parse()) else {
+        return false;
+    };
+    let Some((_, name)) = row.rsplit_once('/') else {
+        return false;
+    };
+    requires_of(cb, MemberRef { hash, idx })
         .iter()
         .any(|(r, m)| r == name && *m == at)
 }
@@ -249,6 +261,8 @@ fn parse(s: &str) -> Option<Vec<(String, MemberRef)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prove::requires_named;
+    use alang_store::Kind;
 
     #[test]
     fn assumptions_round_trip_and_junk_is_not_trusted() {
@@ -274,7 +288,7 @@ mod tests {
         };
         let a = vec![
             ("gcd".to_string(), at),
-            (format!("{REQUIRES_TAG}per/nonzero"), at),
+            (format!("{REQUIRES_TAG}{}.0 per/nonzero", at.hash), at),
         ];
         let back = parse(&render(&a)).unwrap();
         assert_eq!(back, a);
@@ -288,10 +302,29 @@ mod tests {
 (spec per : (-> Int Int) (requires nonzero (fn (n) (not (eq n 0)))))",
         )
         .unwrap();
+        let per = cb.current_member(Kind::Term, "per").unwrap().unwrap();
         let (_, row) = requires_named(&cb, "per").remove(0);
-        assert!(current_row(&cb, "per/nonzero", row));
-        assert!(!current_row(&cb, "per/nonzero", at));
-        assert!(!current_row(&cb, "per/other", row));
-        assert!(!current_row(&cb, "nonzero", row));
+        let entry = |m: MemberRef, r: &str| format!("{}.{} {r}", m.hash, m.idx);
+        assert!(current_row(&cb, &entry(per, "per/nonzero"), row));
+        assert!(!current_row(&cb, &entry(per, "per/nonzero"), at));
+        assert!(!current_row(&cb, &entry(per, "per/other"), row));
+        assert!(!current_row(&cb, &entry(at, "per/nonzero"), row));
+        for junk in ["per/nonzero", "zz.0 per/nonzero", "nonzero"] {
+            assert!(!current_row(&cb, junk, row), "{junk}");
+        }
+        // `per` renamed `old`, a new `per` with the very same row (the same member), then the
+        // row dropped from `old`: an entry about `old` is not current, whatever its name says.
+        cb.rename(Kind::Term, "per", "old").unwrap();
+        cb.define(
+            "(def per (fn (n) (/ 200 n)))
+(spec per : (-> Int Int) (requires nonzero (fn (n) (not (eq n 0)))))",
+        )
+        .unwrap();
+        assert_eq!(requires_named(&cb, "per"), [("nonzero".to_string(), row)]);
+        assert!(current_row(&cb, &entry(per, "per/nonzero"), row));
+        cb.update("old", "(spec old : (-> Int Int) (prop any (fn (n) true)))")
+            .unwrap_or_else(|d| panic!("{d:?}"));
+        assert_eq!(cb.current_member(Kind::Term, "old").unwrap(), Some(per));
+        assert!(!current_row(&cb, &entry(per, "per/nonzero"), row));
     }
 }

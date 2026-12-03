@@ -272,10 +272,10 @@ pub struct Program {
     /// row ([`crate::query::call_obligations`]). Empty for a definition and a closed
     /// expression.
     pub obligation_calls: Vec<CallSiteId>,
-    /// V5.1 item 3: the requires rows a property's obligations assume, `(CALLEE/ROW, row
-    /// member)`, sorted, deduplicated: a proof of it holds only while each is still a current
-    /// row of its callee. Empty for a definition and a closed expression.
-    pub assumed_rows: Vec<(String, MemberRef)>,
+    /// V5.1 item 3: the requires rows a property's obligations assume, `(CALLEE/ROW, callee
+    /// member, row member)`, sorted, deduplicated: a proof of it holds only while each is still
+    /// a current row of that callee member. Empty for a definition and a closed expression.
+    pub assumed_rows: Vec<(String, MemberRef, MemberRef)>,
     /// A guarded property's requires guard (V6 A3) over its inputs (V5.1 item 5, R8): the
     /// condition `C` of its body `(if C BODY true)`. A proof of it means nothing when `C` can
     /// never hold. `None` for an unguarded property, a definition and a closed expression.
@@ -796,7 +796,7 @@ struct Mono<'a, 'p> {
     /// parameters.
     own_rows: HashMap<FunId, Vec<(String, FunId)>>,
     /// V5.1 item 3: the rows assumed so far, as [`Program::assumed_rows`].
-    assumed_rows: Vec<(String, MemberRef)>,
+    assumed_rows: Vec<(String, MemberRef, MemberRef)>,
     /// V5.1 item 3: the instances `assume_own_rows` has decided.
     rows_done: HashSet<FunId>,
     /// V5.1 item 3: whether each requires row member is in the fragment on its own.
@@ -1281,7 +1281,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                 let rf = self.row_instance(rm, &params, &who)?;
                 if !opaque {
                     self.assumes.push((Some(f), rf));
-                    self.assumed_rows.push((format!("{who}/{row}"), rm));
+                    self.assumed_rows.push((format!("{who}/{row}"), m, rm));
                 }
                 own.push((row, rf));
             }

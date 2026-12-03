@@ -930,18 +930,19 @@ fn proof(status: ProofStatus, solver: Option<String>, reason: Option<String>) ->
     }
 }
 
-/// V5.1 item 3: the tag of an assumed requires row among a proof's assumptions, before its
-/// `CALLEE/ROW`. No name has a space, so no assume-total name starts with it.
+/// V5.1 item 3: the tag of an assumed requires row among a proof's assumptions, before the
+/// callee member and its `CALLEE/ROW` (`requires HASH.IDX CALLEE/ROW`). No name has a space,
+/// so no assume-total name starts with it.
 pub(crate) const REQUIRES_TAG: &str = "requires ";
 
 /// What a proof of `prog` rests on, as a proof row stores it: its assume-total members (A26),
 /// then each requires row its obligations assumed, tagged [`REQUIRES_TAG`] (V5.1 item 3), so
 /// that the proof holds only while each is still current ([`crate::proofcache`]).
 fn rests_on(prog: &mono::Program) -> Vec<(String, MemberRef)> {
-    let rows = prog
-        .assumed_rows
-        .iter()
-        .map(|(n, rm)| (format!("{REQUIRES_TAG}{n}"), *rm));
+    let rows = prog.assumed_rows.iter().map(|(n, callee, rm)| {
+        let at = format!("{}.{}", callee.hash, callee.idx);
+        (format!("{REQUIRES_TAG}{at} {n}"), *rm)
+    });
     prog.assumed.iter().cloned().chain(rows).collect()
 }
 

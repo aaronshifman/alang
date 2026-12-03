@@ -3,8 +3,9 @@ mod common;
 
 use alang_interp::debug::*;
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
-use alang_interp::Slots;
+use alang_interp::{Config, Halt, Slots};
 use alang_store::Codebase;
 use alang_syntax::Diagnostic;
 use common::*;
@@ -393,4 +394,120 @@ fn typing_a_condition_gives_the_slot_back() {
     let r = s.step_with(Mode::Continue, &mut t).unwrap();
     assert_eq!(r.breakpoint, Some(BreakHit { id: 1, error: None }));
     assert_eq!(running, [0]);
+}
+
+/// An interrupt requested while a condition is typed stops at that mark as an interrupt: no
+/// breakpoint label, no error. The condition is kept and runs at the next hits.
+#[test]
+fn an_interrupt_while_a_condition_is_typed_is_no_breakpoint_error() {
+    let interrupt = Halt::new();
+    let opts = Opts {
+        interrupt: interrupt.clone(),
+        ..Opts::default()
+    };
+    let (cb, mut s, _, e) = session_opts(COUNT, "(count 5 0)", opts);
+    s.set_breaks(vec![brk_when(&cb, 1, "count", "(eq n 2)")])
+        .unwrap();
+    let mut inner = typer(&cb);
+    let mut t = |r: &TypeRequest| {
+        interrupt.request();
+        inner(r)
+    };
+    let r = s.step_with(Mode::Continue, &mut t).unwrap();
+    assert!(r.interrupted, "{r:?}");
+    assert_eq!(r.breakpoint, None, "{r:?}");
+    assert!(at(&r).starts_with("in count: (if (< n 1) acc"), "{r:?}");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "n").unwrap(), "5");
+    // The interrupt is taken: the next step runs to the condition's hit.
+    let r = s.step_with(Mode::Continue, &mut t).unwrap();
+    assert!(!r.interrupted, "{r:?}");
+    assert_eq!(r.breakpoint, Some(BreakHit { id: 1, error: None }));
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "n").unwrap(), "2");
+}
+
+/// An interrupt halts a condition that loops; the stop is the interrupt's, not an
+/// `eval.cancelled` breakpoint error.
+#[test]
+fn an_interrupt_while_a_condition_runs_is_no_breakpoint_error() {
+    let interrupt = Halt::new();
+    let opts = Opts {
+        interrupt: interrupt.clone(),
+        ..with_config(Config {
+            max_steps: u64::MAX,
+            ..long()
+        })
+    };
+    let (cb, mut s, _, _) = session_opts(
+        "(def spin (fn (n) (if (< n 0) true (spin (+ n 1)))))\n(def g (fn (n) (* n 2)))",
+        "(g 4)",
+        opts,
+    );
+    s.set_breaks(vec![brk_when(&cb, 1, "g", "(spin n)")])
+        .unwrap();
+    let i = interrupt.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        i.request();
+    });
+    let t = Instant::now();
+    let r = s.step_with(Mode::Continue, &mut typer(&cb)).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+    assert!(r.interrupted, "{r:?}");
+    assert_eq!(r.breakpoint, None, "{r:?}");
+    assert_eq!(at(&r), "in g: (* n 2)");
+    assert!(!interrupt.is_requested());
+    s.set_breaks(vec![]).unwrap();
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 8"]);
+}
+
+/// A false condition over a heap value, hit at every call: the run's value is right and the
+/// condition's runs leave the heap as they found it (the session checks for leaks).
+#[test]
+fn a_false_condition_over_a_string_leaves_the_heap_balanced() {
+    let opts = with_config(Config {
+        check_leaks: true,
+        ..long()
+    });
+    let (cb, mut s, _, _) = session_opts(
+        "(def grow (fn (n s) (if (< n 1) (string-length s) (grow (- n 1) (string-append s \"ab\")))))",
+        "(grow 40 \"\")",
+        opts,
+    );
+    s.set_breaks(vec![brk_when(
+        &cb,
+        1,
+        "grow",
+        "(eq (string-length (string-append s \"x\")) 8)",
+    )])
+    .unwrap();
+    let requests = Requests::default();
+    let r = s
+        .step_with(Mode::Continue, &mut counting(&cb, &requests))
+        .unwrap();
+    assert_eq!(at(&r), "value 80", "{r:?}");
+    assert_eq!(*requests.borrow(), [Ok(true)]);
+}
+
+/// Two conditional breakpoints at one mark: the first is false, the second true and labels
+/// the stop. Each is typed once, and the first is not run again at that pc when the run
+/// resumes from the stop.
+#[test]
+fn of_two_conditions_at_one_mark_the_true_one_labels_the_stop() {
+    let (cb, mut s, _, e) = session_cb(COUNT, "(count 5 0)");
+    s.set_breaks(vec![
+        brk_when(&cb, 1, "count", "(eq n 99)"),
+        brk_when(&cb, 2, "count", "(eq n 3)"),
+    ])
+    .unwrap();
+    let requests = RefCell::new(Vec::new());
+    let mut inner = typer(&cb);
+    let mut t = |r: &TypeRequest| {
+        requests.borrow_mut().push(r.id);
+        inner(r)
+    };
+    let r = s.step_with(Mode::Continue, &mut t).unwrap();
+    assert_eq!(r.breakpoint, Some(BreakHit { id: 2, error: None }));
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "n").unwrap(), "3");
+    assert_eq!(at(&s.step_with(Mode::Continue, &mut t).unwrap()), "value 5");
+    assert_eq!(*requests.borrow(), [1, 2]);
 }

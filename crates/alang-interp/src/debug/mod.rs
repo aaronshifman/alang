@@ -255,7 +255,10 @@ pub struct Start {
     /// Requested from outside to pause a running step at its next stop. It must not also be
     /// `config.halt` (the hook takes it). A request no stop took (one made while paused, or
     /// during a step that ended or faulted first) carries over: the next step pauses at its first
-    /// stop. The MCP tools clear it at the end of each call.
+    /// stop. The MCP tools clear it at the end of each call. Only a stop takes it: a breakpoint
+    /// condition's sub-run is halted by it (so ending or cancelling a step stops a condition
+    /// that loops) but never takes it, and while it is requested no condition runs; a
+    /// conditional breakpoint met then is no hit and no error, the interrupt stops there.
     pub interrupt: Halt,
 }
 

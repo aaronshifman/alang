@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use alang_lower::{BlockId, Fun, FunId, Lowered, Mark, Program, Var};
-use alang_store::{NO_NODE, NodeId, SourceMap};
+use alang_store::{Hash, NO_NODE, NodeId, SourceMap};
 use alang_syntax::Diagnostic;
 
 use super::evaluate::EvalRequest;
@@ -26,6 +26,17 @@ use crate::tasks::{State, TaskId};
 
 /// Where the answer to one command goes.
 pub(crate) type Reply<T> = Sender<Result<T, DebugError>>;
+
+/// What consulting a breakpoint at a mark gave (`DebugHook::verdict`).
+enum Verdict {
+    /// Its condition is false.
+    Pass,
+    /// It stops, labelled.
+    Hit(BreakHit),
+    /// Its condition was not run, or was halted, because the interrupt is requested: the
+    /// interrupt stops there.
+    Interrupted,
+}
 
 /// What the worker asks of a paused session. Each command carries its own reply channel, so
 /// an inspection command is one variant and one arm of `DebugHook::pause`.
@@ -154,6 +165,14 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
         None,
     );
     let stop = match r {
+        // As `eval` checks (`Config::check_leaks`): the run released everything.
+        Ok(Shown::Value(_)) if hook.config.check_leaks && m.heap.live() != 0 => Stop::Fault {
+            code: "internal".into(),
+            message: format!("{} objects are still alive after evaluation", m.heap.live()),
+            location: None,
+            backtrace: Vec::new(),
+            last: true,
+        },
         Ok(Shown::Value(s)) => Stop::Value(s),
         Ok(Shown::Exited(n)) => Stop::Exited(n),
         // Ended by the worker (or idle).
@@ -272,7 +291,7 @@ struct Conditions {
 }
 
 /// What a breakpoint's condition is typed from: kept across `set_breaks` while these agree.
-fn typed_from(s: &BreakSpec) -> (&(alang_store::Hash, u32), NodeId, &Option<String>) {
+fn typed_from(s: &BreakSpec) -> (&(Hash, u32), NodeId, &Option<String>) {
     (&s.member, s.node, &s.when)
 }
 
@@ -280,9 +299,7 @@ impl Breaks {
     /// `specs`, indexed for `prog`: a node breakpoint can stop in every function whose origin is
     /// its member (its closures too); an entry breakpoint in its member's own function or
     /// initializer (D1). A member the program does not lower has no functions in it (every
-    /// origin is a lowered member), so its breakpoints never hit. A replay's first stop is its
-    /// property's or law's entry, made by `Session::start`'s step, so an entry breakpoint there
-    /// does not label it (B3). What was consulted where (`last`) carries over from `old`, the
+    /// origin is a lowered member), so its breakpoints never hit. What was consulted where (`last`) carries over from `old`, the
     /// breakpoints these replace, so a stop's other marks still pass after a `set_breaks` while
     /// paused there; so do the typed conditions of each breakpoint whose id, member, node and
     /// condition are unchanged.
@@ -295,6 +312,8 @@ impl Breaks {
                 None => None,
             };
             match (&spec.at, own) {
+                // A replay's first stop is its property's or law's entry, made by
+                // `Session::start`'s step, so an entry breakpoint there does not label it (B3).
                 (BreakAt::Entry, Some(f)) => by_fun[f as usize].push(i),
                 (BreakAt::Entry, None) => {}
                 (BreakAt::Nodes(_), _) => {
@@ -607,17 +626,21 @@ impl DebugHook {
 
     /// Whether breakpoint `specs[i]`, whose mark the current task's top frame is at (`top`),
     /// stops: without a condition it does; with one, when the condition is true, or with the
-    /// error when it fails to type or faults (B4). `Err` only when the session ends while the
-    /// condition is being typed.
-    fn verdict(&mut self, m: &mut Machine, i: usize) -> Result<Option<BreakHit>, Fault> {
+    /// error when it fails to type or faults (B4). A condition is not run while the interrupt
+    /// is requested, and one the interrupt halts is no error: the interrupt stops there
+    /// instead (`Verdict::Interrupted`). `Err` only when the session ends while the condition
+    /// is being typed.
+    fn verdict(&mut self, m: &mut Machine, i: usize) -> Result<Verdict, Fault> {
         let spec = &self.breaks.specs[i];
         let id = spec.id;
-        let Some(when) = spec.when.clone() else {
-            return Ok(Some(BreakHit { id, error: None }));
-        };
-        let (member, node) = (spec.member, spec.node);
+        if spec.when.is_none() {
+            return Ok(Verdict::Hit(BreakHit { id, error: None }));
+        }
+        if self.interrupt.is_requested() {
+            return Ok(Verdict::Interrupted);
+        }
         let stop = |error| {
-            Ok(Some(BreakHit {
+            Ok(Verdict::Hit(BreakHit {
                 id,
                 error: Some(error),
             }))
@@ -626,48 +649,61 @@ impl DebugHook {
             Ok(site) => site,
             Err(e) => return stop(diagnostics(e)),
         };
-        let c = match self.breaks.condition(id, None) {
-            Some(c) => c.clone(),
-            None => {
-                let shapes = match self.shapes(m, site) {
-                    Ok(shapes) => shapes,
-                    Err(e) => return stop(diagnostics(e)),
-                };
-                match self.breaks.condition(id, Some(&shapes)) {
-                    Some(c) => c.clone(),
-                    None => {
-                        let req = TypeRequest {
-                            id,
-                            member,
-                            node,
-                            when,
-                            shapes: shapes.clone(),
-                            prog: self.prog.clone(),
-                        };
-                        match self.typing(m, req)? {
-                            Ok(c) => {
-                                self.breaks.keep(id, shapes, c.clone());
-                                c
-                            }
-                            // Not kept: the next hit asks again.
-                            Err(ds) => return stop(ds),
-                        }
-                    }
-                }
-            }
+        // Typed for every instance, or else at the paused locals' shapes.
+        let shapes = match self.breaks.condition(id, None) {
+            Some(_) => None,
+            None => match self.shapes(m, site) {
+                Ok(shapes) => Some(shapes),
+                Err(e) => return stop(diagnostics(e)),
+            },
         };
+        if self.breaks.condition(id, shapes.as_ref()).is_none() {
+            let spec = &self.breaks.specs[i];
+            let shapes = shapes
+                .clone()
+                .expect("a condition for every instance was found");
+            let req = TypeRequest {
+                id,
+                member: spec.member,
+                node: spec.node,
+                when: spec.when.clone().expect("a conditional breakpoint"),
+                shapes: shapes.clone(),
+                prog: self.prog.clone(),
+            };
+            match self.typing(m, req)? {
+                Ok(c) => self.breaks.keep(id, shapes, c),
+                // Not kept: the next hit asks again.
+                Err(ds) => return stop(ds),
+            }
+            // Requested while the front end typed it.
+            if self.interrupt.is_requested() {
+                return Ok(Verdict::Interrupted);
+            }
+        }
+        let c = self
+            .breaks
+            .condition(id, shapes.as_ref())
+            .expect("the condition was just kept");
         // Like a pause, the condition's run is not the program's running time; its steps are
-        // its own (the session's limits afresh). An interrupt halts it.
+        // its own (the session's limits afresh). The interrupt halts it, but only the stop
+        // takes the interrupt (`Start::interrupt`).
         let mut since = Instant::now();
         let r = self.run_probe(m, site, &c.ext, &c.scope, self.interrupt.clone());
         not_running(m, &mut since);
         match r {
-            Ok(v) if v == "true" => Ok(Some(BreakHit { id, error: None })),
-            Ok(v) if v == "false" => Ok(None),
+            // `compile_condition` checked that the condition is a Bool.
+            Ok(v) if v == "true" => Ok(Verdict::Hit(BreakHit { id, error: None })),
+            Ok(v) if v == "false" => Ok(Verdict::Pass),
             Ok(v) => stop(vec![Diagnostic::new(
                 "internal",
                 format!("the condition gave `{v}`, not a Bool"),
             )]),
+            Err(DebugError::Diagnostics(ds))
+                if ds.first().is_some_and(|d| d.code == "eval.cancelled")
+                    && self.interrupt.is_requested() =>
+            {
+                Ok(Verdict::Interrupted)
+            }
             Err(e) => stop(diagnostics(e)),
         }
     }
@@ -675,7 +711,8 @@ impl DebugHook {
     /// Asks the front end to type a condition (B5): sends `req` on the step's reply channel and
     /// waits for `Cmd::Typed`, as a pause waits: the eval slot is given back and the wait is
     /// not running time. Other commands cannot come (the front end is in `step_with`); one that
-    /// does is refused. `Err` when the session ends meanwhile.
+    /// does is refused. `Err` when the session ends meanwhile, as it does when the typer takes
+    /// longer than `idle` (the wait for a command).
     fn typing(
         &mut self,
         m: &mut Machine,
@@ -706,18 +743,18 @@ impl DebugHook {
 
 /// Answers `cmd` with `BadFrame(why)`.
 fn refuse(cmd: Cmd, why: &str) {
-    fn no<T>(why: &str) -> Result<T, DebugError> {
-        Err(DebugError::BadFrame(why.into()))
+    fn no<T>(r: Reply<T>, why: &str) {
+        let _ = r.send(Err(DebugError::BadFrame(why.into())));
     }
-    let _ = match cmd {
-        Cmd::Step(_, r) => r.send(no(why)).is_ok(),
-        Cmd::Breaks(_, r) => r.send(no(why)).is_ok(),
-        Cmd::Frames(r) => r.send(no(why)).is_ok(),
-        Cmd::Site(_, _, r) => r.send(no(why)).is_ok(),
-        Cmd::Shapes(_, r) => r.send(no(why)).is_ok(),
-        Cmd::Eval(_, r) => r.send(no(why)).is_ok(),
-        Cmd::Typed(_) | Cmd::End => true,
-    };
+    match cmd {
+        Cmd::Step(_, r) => no(r, why),
+        Cmd::Breaks(_, r) => no(r, why),
+        Cmd::Frames(r) => no(r, why),
+        Cmd::Site(_, _, r) => no(r, why),
+        Cmd::Shapes(_, r) => no(r, why),
+        Cmd::Eval(_, r) => no(r, why),
+        Cmd::Typed(_) | Cmd::End => {}
+    }
 }
 
 /// A condition's failure as the diagnostics a `BreakHit` carries.
@@ -842,22 +879,32 @@ impl Hook for DebugHook {
                 Vec::new()
             };
             // A breakpoint is consulted only where the mode would not stop anyway (B3): the
-            // first whose condition holds (or fails) stops.
+            // first whose condition holds (or fails) stops. While the interrupt is requested no
+            // condition runs: the interrupt stops here, unlabelled.
             let mut hit = None;
-            if !mode_stops {
+            let mut interrupts = false;
+            if !mode_stops && !matching.is_empty() {
+                // `site` and `shapes` read frame 0's point from it.
+                self.top = Point {
+                    node,
+                    finished: true,
+                };
                 for &i in &matching {
                     self.breaks.consulted(t, here, self.breaks.specs[i].id);
-                    self.top = Point {
-                        node,
-                        finished: true,
-                    };
-                    hit = self.verdict(m, i)?;
-                    if hit.is_some() {
-                        break;
+                    match self.verdict(m, i)? {
+                        Verdict::Pass => {}
+                        Verdict::Hit(h) => {
+                            hit = Some(h);
+                            break;
+                        }
+                        Verdict::Interrupted => {
+                            interrupts = true;
+                            break;
+                        }
                     }
                 }
             }
-            if !stop && hit.is_none() {
+            if !stop && hit.is_none() && !interrupts {
                 continue;
             }
             // An interrupt pauses at the first stop, whatever the mode (C5 plan, A7, B9).

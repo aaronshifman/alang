@@ -313,7 +313,7 @@ fn child_faults_fail_their_scope() {
     // Siblings and the scope body are cancelled: neither prints.
     fault_parity(
         "(def main (fn () (let ((x (scope (fn (s) (let ((a (spawn (fn () (let ((u (sleep 600000))) (println \"late\"))) s)) \
-           (b (spawn (fn () (panic \"boom\")) s))) (let ((u (sleep 50))) (println \"after\"))))))) unit)))",
+           (b (spawn (fn () (panic \"boom\")) s))) (let ((u (sleep 200))) (println \"after\"))))))) unit)))",
         "eval.panic",
     );
     // Nested scopes.

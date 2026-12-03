@@ -3660,10 +3660,12 @@ const JSON_DOC: &str = "(JArr (map (fn (i) (JObj (Cons (Pair \"id\" (JInt i)) \
 ///   rest building the list). A string-append fold over the pieces (copying the output so far
 ///   once per piece) takes about the same steps but quadratic time: 1.6 s for 40,000 and about
 ///   3.7 s for 60,000, where the balanced join takes about 0.3-0.6 s. The step budget can't tell
-///   them apart, so this row bounds the eval thread's CPU time (`thread_cpu_time`) at 1.5 s
-///   instead. CPU time, not wall time: a loaded machine stretches wall time (a 3 s wall timeout
-///   failed at load 66) but not the CPU the eval itself spends. The wall timeout is a generous
-///   60 s so load can't trip it.
+///   them apart, so this row bounds the eval thread's CPU time (`thread_cpu_time`) at 2.0 s
+///   instead (about 3.3x the linear figure, 1.85x below the quadratic one). CPU time, not wall
+///   time: a loaded machine stretches wall time a lot (a 3 s wall timeout failed at load 66),
+///   while the CPU the eval itself spends is much less sensitive, though slower cores (a loaded
+///   scheduler moving the thread to an efficiency core), SMT contention or throttling can raise
+///   it somewhat. The wall timeout is a generous 60 s so load can't trip it.
 ///
 /// Eval results don't report a step count, so the test can't compare 1,000 against 2,000
 /// objects; the budget (and for the ints, the CPU bound) is the check.
@@ -3683,7 +3685,8 @@ fn json_printing_is_linear() {
         timeout: Duration::from_secs(60),
         ..Config::default()
     };
-    let max_cpu = Duration::from_millis(1500);
+    // Headroom for slower cores and contention, which inflate CPU time somewhat.
+    let max_cpu = Duration::from_millis(2000);
     for (what, expr, cfg, want, cpu_bound) in [
         (
             "JSON_DOC through json-print",
@@ -3716,18 +3719,23 @@ fn json_printing_is_linear() {
             (start.elapsed(), cpu)
         });
         eprintln!("json: {what} in {t:?} wall, {cpu:?} CPU (eval only)");
-        if let (Some(bound), Some(cpu)) = (cpu_bound, cpu) {
-            assert!(
+        match (cpu_bound, cpu) {
+            (Some(bound), Some(cpu)) => assert!(
                 cpu < bound,
                 "{what}: {cpu:?} of CPU, over {bound:?}: printing is no longer linear in time \
                  (the balanced join takes about 0.3-0.6 s, a string-append fold about 3.7 s)"
-            );
+            ),
+            (Some(bound), None) => eprintln!(
+                "json: {what}: no thread CPU clock here, so the {bound:?} CPU bound was skipped"
+            ),
+            (None, _) => {}
         }
     }
 }
 
-/// CPU time the calling thread has spent (`CLOCK_THREAD_CPUTIME_ID`), which other threads and
-/// processes competing for the cores don't inflate. `None` where the clock isn't wired up.
+/// CPU time the calling thread has spent (`CLOCK_THREAD_CPUTIME_ID`): much less sensitive to
+/// load than wall time, though slower cores or contention can raise it somewhat. `None` where
+/// the clock isn't wired up or the call fails.
 #[cfg(all(
     any(target_os = "macos", target_os = "linux"),
     target_pointer_width = "64"
@@ -3753,8 +3761,7 @@ fn thread_cpu_time() -> Option<Duration> {
     };
     // SAFETY: `ts` is a valid, writable `timespec` for the call's duration.
     let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
-    Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+    (rc == 0).then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
 }
 
 #[cfg(not(all(

@@ -354,6 +354,18 @@ fn a_let_that_names_itself_points_at_letrec() {
              (letrec ((go (fn …))) …)"
         )
     );
+    // Not a function: rename it. The hint stands even for a name std has.
+    let ds = f
+        .call(
+            "define",
+            json!({"source": "(def g (fn (n) (let ((string-split (+ string-split 1))) string-split)))"}),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some("a let binding can't see itself; bind the earlier value under another name")
+    );
 }
 
 #[test]

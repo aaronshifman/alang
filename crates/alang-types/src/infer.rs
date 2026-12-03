@@ -1046,7 +1046,7 @@ impl<'e> Checker<'e> {
         for (i, (name, value)) in binds.iter().enumerate() {
             let (vc, scheme, tparams, rows) = self
                 .binding(value, &path.bind(i))
-                .map_err(|d| let_names_itself(d, name))?;
+                .map_err(|d| let_names_itself(d, name, value))?;
             let id = self.new_local(name, scheme);
             self.record_owners(Owner::Local(id), &tparams);
             self.record_row_owners(Owner::Local(id), &rows);

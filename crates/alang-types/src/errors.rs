@@ -1,6 +1,6 @@
 //! Diagnostics shared by inference and program checking.
 
-use alang_syntax::{AstPath, Diagnostic};
+use alang_syntax::{AstPath, Diagnostic, Expr};
 
 use crate::effects::{Labels, RowLabels};
 use crate::env::OPAQUE_TYPES;
@@ -336,15 +336,24 @@ pub(crate) fn unknown_name<'a>(
     }
 }
 
-/// `d`, from checking the value of the `let` binding `name`: when it is about `name` itself
-/// being unknown, the hint says a `let` can't see itself and points at `letrec` (LR1).
-pub(crate) fn let_names_itself(d: Diagnostic, name: &str) -> Diagnostic {
-    if d.code == "resolve.unknown_var" && d.message == format!("unknown variable `{name}`") {
-        return d.hint(format!(
-            "a let binding can't see itself; for a recursive local function use (letrec (({name} (fn …))) …)"
-        ));
+/// `d`, from checking `value`, the value of the `let` binding `name`: when it is about `name`
+/// itself being unknown, the hint says a `let` can't see itself, and points a function at
+/// `letrec` (LR1) and any other value at another name (`letrec` binds only functions).
+pub(crate) fn let_names_itself(d: Diagnostic, name: &str, value: &Expr) -> Diagnostic {
+    if d.code != "resolve.unknown_var" || d.message != format!("unknown variable `{name}`") {
+        return d;
     }
-    d
+    let mut v = value;
+    while let Expr::The(_, e) = v {
+        v = e;
+    }
+    if matches!(v, Expr::Fn(..)) {
+        d.hint(format!(
+            "a let binding can't see itself; for a recursive local function use (letrec (({name} (fn …))) …)"
+        ))
+    } else {
+        d.hint("a let binding can't see itself; bind the earlier value under another name")
+    }
 }
 
 pub(crate) fn duplicate_binding(name: &str, path: &AstPath) -> Diagnostic {

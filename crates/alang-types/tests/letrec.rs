@@ -418,4 +418,17 @@ fn a_let_that_names_itself_hints_letrec() {
         "a let binding can't see itself; for a recursive local function use \
          (letrec ((go (fn …))) …)"
     );
+    // A value that isn't a function can't be a letrec member: the hint says to rename.
+    for src in [
+        "(def h (fn (n) (let ((x (+ x 1))) x)))",
+        "(def h (fn (n) (let ((x (the Int (+ x 1)))) x)))",
+    ] {
+        let ds = check_program(&Env::new(), &parse_program(src).unwrap()).unwrap_err();
+        assert_eq!(ds[0].code, "resolve.unknown_var", "{src}");
+        assert_eq!(
+            ds[0].hint.as_deref(),
+            Some("a let binding can't see itself; bind the earlier value under another name"),
+            "{src}"
+        );
+    }
 }

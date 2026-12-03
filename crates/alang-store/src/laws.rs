@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use alang_syntax::{EffectLawDecl, Form, TopLevel};
+use alang_syntax::{ConformsDecl, EffectLawDecl, Form, TopLevel};
 use rusqlite::{Connection, params};
 
 use crate::codebase::stored_form;
@@ -78,4 +78,36 @@ pub(crate) fn effect_with_laws(conn: &Connection, name: &str) -> DbResult<TopLev
             .collect();
     }
     Ok(form)
+}
+
+/// Every current conformance row, `(name, member, form)`, in name order: one query, like
+/// `effect_law_rows`. Each stored form names its law (`(conforms H E L)`).
+pub(crate) fn conformance_rows(
+    conn: &Connection,
+) -> DbResult<Vec<(String, MemberRef, ConformsDecl)>> {
+    let rows = named(
+        conn,
+        "SELECT n.name, n.hash, n.idx FROM names n JOIN groups g ON g.hash = n.hash \
+         WHERE n.kind = ?1 AND substr(g.bytes, 1, ?2) = ?3 ORDER BY n.name",
+        params![Kind::Law.as_str(), CONFORMS_TAG.len() as i64, CONFORMS_TAG],
+    )?;
+    let mut out = Vec::new();
+    for (n, m) in rows {
+        let Form::Conforms(c) = stored_prop_form(conn, Kind::Law, &n)? else {
+            return Err(internal(format!("conformance `{n}` holds no conforms")));
+        };
+        out.push((n, m, c));
+    }
+    Ok(out)
+}
+
+/// The current conformance rows of `handler`, in name order.
+pub(crate) fn conformances_of(
+    conn: &Connection,
+    handler: &str,
+) -> DbResult<Vec<(String, MemberRef, ConformsDecl)>> {
+    Ok(conformance_rows(conn)?
+        .into_iter()
+        .filter(|(_, _, c)| c.handler == handler)
+        .collect())
 }

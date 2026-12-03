@@ -687,7 +687,7 @@ impl Codebase {
                 )))
             }
             (Kind::Law | Kind::Spec, form) => {
-                let (expr, root) = property_expr(cx.env(), &form)?;
+                let (expr, root) = property_expr(&self.conn, cx.env(), &form)?;
                 // As `prepare_spec_prop` reports a spec property's errors.
                 let reroots = match &form {
                     Form::Spec(s) => vec![

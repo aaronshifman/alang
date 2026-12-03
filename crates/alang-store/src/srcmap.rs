@@ -1040,8 +1040,20 @@ impl Codebase {
                 l.law.body,
                 false,
             ),
-            (Kind::Law, Some(Form::Conforms(_))) => {
-                return Err(no_map(&name, "V8: not yet"));
+            // Re-elaborated from its effect's stored law, as it was prepared.
+            (Kind::Law, Some(form @ Form::Conforms(_))) => {
+                let env = self.env()?;
+                let (expr, _) =
+                    crate::props::property_expr(&self.conn, &env, &form).map_err(|ds| {
+                        no_map(
+                            &name,
+                            format!(
+                                "it no longer elaborates: {}",
+                                ds.first().map_or("", |d| d.message.as_str())
+                            ),
+                        )
+                    })?;
+                (AstPath::root(name.clone()).body(), expr, false)
             }
             (Kind::Spec, Some(Form::Spec(s))) if s.props.len() == 1 => {
                 let p = &s.props[0];

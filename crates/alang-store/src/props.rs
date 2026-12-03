@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alang_syntax::{
-    AstPath, Diagnostic, EffLabel, EffRow, EffectLawDecl, Expr, Form, LawDecl, PropDecl,
-    RefinesDecl, RequiresDecl, SpecDecl, TopLevel, Type as SType, parse_forms, prop_name,
+    AstPath, ConformsDecl, Diagnostic, EffLabel, EffRow, EffectLawDecl, Expr, Form, LawDecl,
+    PropDecl, RefinesDecl, RequiresDecl, SpecDecl, TopLevel, Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
     CheckedDef, Core, Env, Holes, Labels, Position, Scheme, Tvs, Ty, VarKind, annotation,
@@ -23,7 +23,7 @@ use crate::decode::decode_term_group;
 use crate::group::{HashedGroup, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::HDef;
-use crate::laws::{CONFORMS_TAG, EFFECT_LAW_TAG, effect_law_rows};
+use crate::laws::{CONFORMS_TAG, EFFECT_LAW_TAG, conformance_rows, effect_law_rows, laws_of};
 use crate::refs::{effect_member, term_effect_refs, term_refs};
 use crate::requires::{
     REQUIRES_TAG, RequiresShape, calls_subject_on_inputs, checked_name, guard, requires_def,
@@ -210,8 +210,8 @@ pub(crate) fn with_self(env: &Env, target: &str, ty: &SType, body: &Expr) -> Exp
 
 /// The expression a stored property form is checked as, and the root its check is at: a law's
 /// (or an effect law's) body, a `refines` law's elaboration, or a spec's (single) property
-/// wrapped by `with_self`.
-pub(crate) fn property_expr(env: &Env, form: &Form) -> Res<(Expr, String)> {
+/// wrapped by `with_self`, or a conformance's elaboration from its effect's stored law.
+pub(crate) fn property_expr(conn: &Connection, env: &Env, form: &Form) -> Res<(Expr, String)> {
     match form {
         Form::Law(l) => Ok((l.body.clone(), format!("{}/body", l.name))),
         Form::Refines(r) => Ok((elaborate_refines(env, r)?.expr, r.name.clone())),
@@ -224,7 +224,14 @@ pub(crate) fn property_expr(env: &Env, form: &Form) -> Res<(Expr, String)> {
             d.law.body.clone(),
             alang_types::law_root(&d.effect, &d.law.name).to_string(),
         )),
-        Form::Conforms(_) => Err(vec![internal("V8: not yet")]),
+        Form::Conforms(c) => {
+            let [d] = conformed_laws(conn, c)?
+                .try_into()
+                .map_err(|_| vec![internal("a stored conformance names no law")])?;
+            let name = prop_name(&c.handler, &d.law.name);
+            let conformed = elaborate_conformance(env, c, &d)?;
+            Ok((conformed.expr, body_root(&name)))
+        }
         _ => Err(vec![internal("not a stored property's form")]),
     }
 }
@@ -271,7 +278,7 @@ pub(crate) fn prepare_props(
             out
         }
         _ => {
-            let mut ps = prepare_all(view, form)?;
+            let mut ps = prepare_all(conn, view, form)?;
             let mut state = StateIndex::new(conn);
             for p in &mut ps {
                 refuse_shared_state(conn, &mut state, p).map_err(|d| vec![d])?;
@@ -391,13 +398,24 @@ pub(crate) fn prepare_spec_rows(
     Ok(rows)
 }
 
-/// Prepares a law (a spec goes through `prepare_spec_rows`).
-fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
+/// Prepares a law (a spec goes through `prepare_spec_rows`). A conformance reads its effect's
+/// laws from their rows in `conn`.
+fn prepare_all(conn: &Connection, view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
     match form {
         Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
         Form::Refines(r) => Ok(vec![prepare_refines(view, r)?]),
         Form::EffectLaw(d) => Ok(vec![prepare_effect_law(view, d)?]),
-        Form::Conforms(_) => Err(vec![internal("V8: not yet")]),
+        Form::Conforms(c) => {
+            let mut out = Vec::new();
+            let mut errs = Vec::new();
+            for d in conformed_laws(conn, c)? {
+                match prepare_conformance(view, c, &d) {
+                    Ok(p) => out.push(p),
+                    Err(ds) => errs.extend(ds),
+                }
+            }
+            if errs.is_empty() { Ok(out) } else { Err(errs) }
+        }
         Form::Spec(_) | Form::Top(_) | Form::AssumeTotal(_) => Err(vec![internal(
             "prepare_all takes a law, not a spec, code or an assumption",
         )]),
@@ -482,6 +500,99 @@ fn refuse_ungeneratable(
         .at_path(path)
         .hint(hint),
     ])
+}
+
+/// The laws of `c.effect` that `c` covers, from their rows: every one, or the one it names.
+/// `c.effect` must be a current effect with laws.
+pub(crate) fn conformed_laws(conn: &Connection, c: &ConformsDecl) -> Res<Vec<EffectLawDecl>> {
+    let (handler, effect) = (&c.handler, &c.effect);
+    if get_name(conn, Kind::Effect, effect)
+        .map_err(|d| vec![d])?
+        .is_none()
+    {
+        return Err(vec![
+            Diagnostic::new(
+                "resolve.unknown_type",
+                format!("`{effect}` is not an effect"),
+            )
+            .at_path(&AstPath::root(handler.as_str()))
+            .hint("a handler conforms to the laws of an effect: (conforms HANDLER EFFECT)"),
+        ]);
+    }
+    let laws: Vec<EffectLawDecl> = laws_of(conn, effect)
+        .map_err(|d| vec![d])?
+        .into_iter()
+        .map(|(_, _, d)| d)
+        .collect();
+    if laws.is_empty() {
+        return Err(vec![
+            Diagnostic::new(
+                "conforms.no_laws",
+                format!("`{effect}` has no laws for `{handler}` to conform to"),
+            )
+            .at_path(&AstPath::root(handler.as_str()))
+            .hint(format!("add (law NAME (fn …)) rows to `{effect}`")),
+        ]);
+    }
+    let Some(law) = &c.law else {
+        return Ok(laws);
+    };
+    if let Some(d) = laws.iter().find(|d| &d.law.name == law) {
+        return Ok(vec![d.clone()]);
+    }
+    let known: Vec<String> = laws.iter().map(|d| format!("`{}`", d.law.name)).collect();
+    Err(vec![
+        Diagnostic::new(
+            "conforms.unknown_law",
+            format!("`{effect}` has no law `{law}`"),
+        )
+        .at_path(&AstPath::root(prop_name(handler, law)))
+        .hint(format!(
+            "`{effect}`'s laws are {}; leave the law out to conform to all of them",
+            known.join(", ")
+        )),
+    ])
+}
+
+/// `alang_types::elaborate_conformance` of `c.handler` to the stored law `d`, its diagnostics
+/// told as a law's are: at the row's body `H/L/body`, but for `conforms.*` ones (about the
+/// row as a whole, at `H/L`).
+fn elaborate_conformance(
+    env: &Env,
+    c: &ConformsDecl,
+    d: &EffectLawDecl,
+) -> Res<alang_types::Conformed> {
+    alang_types::elaborate_conformance(env, &c.handler, &c.effect, &d.law.name, &d.law.body)
+        .map_err(|ds| {
+            let row = prop_name(&c.handler, &d.law.name);
+            let (own, other): (Vec<Diagnostic>, Vec<Diagnostic>) = with_std_hints(env, ds)
+                .into_iter()
+                .partition(|d| d.code.starts_with("conforms."));
+            own.into_iter()
+                .chain(reroot(other, &row, &body_root(&row)))
+                .collect()
+        })
+}
+
+/// The conformance row `H/L` of handler `c.handler` to the stored law `d` of `c.effect`: an
+/// ordinary law once elaborated, so `finish` applies the effect rule to it.
+fn prepare_conformance(view: &View, c: &ConformsDecl, d: &EffectLawDecl) -> Res<PreparedProp> {
+    let conformed = elaborate_conformance(&view.env, c, d)?;
+    let name = prop_name(&c.handler, &d.law.name);
+    let form = Form::Conforms(ConformsDecl {
+        handler: c.handler.clone(),
+        effect: c.effect.clone(),
+        law: Some(d.law.name.clone()),
+    });
+    finish(
+        view,
+        Kind::Law,
+        &name,
+        form,
+        conformed.checked,
+        &body_root(&name),
+        CONFORMS_TAG,
+    )
 }
 
 fn prepare_refines(view: &View, r: &RefinesDecl) -> Res<PreparedProp> {
@@ -1252,6 +1363,8 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
     };
     let builtins = Env::new().builtins;
     let mut effect_laws: Vec<String> = Vec::new();
+    // The conformance rows of the batch so far, with their effects.
+    let mut conformances: Vec<(String, String)> = Vec::new();
     for f in forms {
         let (kind, name) = match f {
             Form::Spec(s) => (Kind::Spec, s.name.as_str()),
@@ -1278,7 +1391,40 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
                 effect_laws.push(row);
                 continue;
             }
-            Form::Conforms(_) => return Err(vec![internal("V8: not yet")]),
+            Form::Conforms(c) => {
+                let mut laws: Vec<String> = laws_of(conn, &c.effect)
+                    .map_err(|d| vec![d])?
+                    .into_iter()
+                    .map(|(_, _, d)| d.law.name)
+                    .collect();
+                // A law of the batch is bound before the conformance is prepared.
+                laws.extend(forms.iter().filter_map(|f| match f {
+                    Form::EffectLaw(d) if d.effect == c.effect => Some(d.law.name.clone()),
+                    _ => None,
+                }));
+                laws.sort();
+                laws.dedup();
+                // An unknown effect, law or a missing one is reported when it is prepared.
+                laws.retain(|l| c.law.as_ref().is_none_or(|w| w == l));
+                for l in laws {
+                    let row = prop_name(&c.handler, &l);
+                    let clash = if batch_rows.contains(&row) {
+                        Some(
+                            Diagnostic::new(
+                                "store.name_exists",
+                                format!("a spec property named `{row}` exists"),
+                            )
+                            .at_path(&AstPath::root(row.as_str()))
+                            .hint("law names and spec property names (`target/prop`) must differ"),
+                        )
+                    } else {
+                        conformance_clash(conn, c, &row, &conformances).map_err(|d| vec![d])?
+                    };
+                    errs.extend(clash);
+                    conformances.push((row, c.effect.clone()));
+                }
+                continue;
+            }
         };
         let path = AstPath::root(name);
         if name.contains('#') {
@@ -1390,8 +1536,7 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
                 found
             }
             // Checked above.
-            Form::Top(_) | Form::AssumeTotal(_) | Form::EffectLaw(_) => None,
-            Form::Conforms(_) => return Err(vec![internal("V8: not yet")]),
+            Form::Top(_) | Form::AssumeTotal(_) | Form::EffectLaw(_) | Form::Conforms(_) => None,
         };
         if let Some(what) = clash {
             errs.push(
@@ -1420,6 +1565,61 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
         seen.push((kind, name));
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// `conforms.law_clash` when the row `row` of `c` is a conformance of its handler to another
+/// effect with a law of the same name (in the codebase, or in `seen`: the batch's rows so far,
+/// with their effects); `store.name_exists` when it is taken otherwise.
+pub(crate) fn conformance_clash(
+    conn: &Connection,
+    c: &ConformsDecl,
+    row: &str,
+    seen: &[(String, String)],
+) -> DbResult<Option<Diagnostic>> {
+    let path = AstPath::root(row);
+    // `Some(effect)` for a conformance, `None` for another law.
+    let bound = match seen.iter().find(|(r, _)| r == row) {
+        Some((_, e)) => Some(Some(e.clone())),
+        None if get_name(conn, Kind::Law, row)?.is_some() => {
+            match stored_prop_form(conn, Kind::Law, row)? {
+                Form::Conforms(o) => Some(Some(o.effect)),
+                _ => Some(None),
+            }
+        }
+        None => None,
+    };
+    Ok(match bound {
+        Some(Some(e)) if e != c.effect => Some(
+            Diagnostic::new(
+                "conforms.law_clash",
+                format!(
+                    "`{}` conforms to `{e}` and `{}`, which both have a law `{}`",
+                    c.handler,
+                    c.effect,
+                    prop_part(row)
+                ),
+            )
+            .at_path(&path)
+            .hint("rename one of the laws"),
+        ),
+        Some(_) => Some(
+            Diagnostic::new(
+                "store.name_exists",
+                format!("the law `{row}` is already defined"),
+            )
+            .at_path(&path)
+            .hint("use update to replace it (on the command line: alang update NAME FILE)"),
+        ),
+        None if get_name(conn, Kind::Spec, row)?.is_some() => Some(
+            Diagnostic::new(
+                "store.name_exists",
+                format!("a spec property named `{row}` exists"),
+            )
+            .at_path(&path)
+            .hint("law names and spec property names (`target/prop`) must differ"),
+        ),
+        None => None,
+    })
 }
 
 /// Rejects property names in an updated spec that could not be bound: a `#`, or a row name a law
@@ -1657,6 +1857,26 @@ impl Codebase {
             }
         }
         Ok(out)
+    }
+
+    /// What the law row `name` conforms (V8 §3): `(conforms H E L)`, or `None` when `name` is
+    /// not a current conformance row.
+    pub fn conformance(&self, name: &str) -> Result<Option<ConformsDecl>, Diagnostic> {
+        if get_name(&self.conn, Kind::Law, name)?.is_none() {
+            return Ok(None);
+        }
+        Ok(match stored_prop_form(&self.conn, Kind::Law, name)? {
+            Form::Conforms(c) => Some(c),
+            _ => None,
+        })
+    }
+
+    /// Every current conformance row, `(name, form)`, in name order: one query.
+    pub fn conformances(&self) -> Result<Vec<(String, ConformsDecl)>, Diagnostic> {
+        Ok(conformance_rows(&self.conn)?
+            .into_iter()
+            .map(|(n, _, c)| (n, c))
+            .collect())
     }
 
     /// The current requires rows of `target`'s spec (V6), in name order.

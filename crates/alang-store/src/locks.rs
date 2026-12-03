@@ -14,7 +14,7 @@ use crate::db::{
     DbResult, Kind, MemberRef, dependencies, get_name, hash_of, in_todo, internal, member,
     name_source, names_pointing_to,
 };
-use crate::laws::laws_of;
+use crate::laws::{conformances_of, laws_of};
 use crate::libs::refuse_read_only;
 use crate::props::spec_rows;
 
@@ -187,8 +187,8 @@ pub(crate) fn all_locks(conn: &Connection) -> DbResult<Vec<Lock>> {
 }
 
 /// The rows `name` denotes: a law, one spec property (`target/prop`), every law of the effect
-/// `name` (V8), or every property of the spec for definition `name`; then the assumption about
-/// `name`, if there is one.
+/// `name` (V8), or every property of the spec for definition `name` and its conformance rows
+/// (V8 `name/L`); then the assumption about `name`, if there is one.
 fn rows_for(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String, MemberRef)>> {
     let mut out = if let Some(m) = get_name(conn, Kind::Law, name)? {
         vec![(Kind::Law, name.to_string(), m)]
@@ -200,10 +200,13 @@ fn rows_for(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String, Member
             .map(|(n, m, _)| (Kind::Law, n, m))
             .collect()
     } else {
-        spec_rows(conn, name)?
+        let specs = spec_rows(conn, name)?
             .into_iter()
-            .map(|(n, m)| (Kind::Spec, n, m))
-            .collect()
+            .map(|(n, m)| (Kind::Spec, n, m));
+        let conforms = conformances_of(conn, name)?
+            .into_iter()
+            .map(|(n, m, _)| (Kind::Law, n, m));
+        specs.chain(conforms).collect()
     };
     if let Some(m) = get_name(conn, Kind::Assumption, name)? {
         out.push((Kind::Assumption, name.to_string(), m));
@@ -344,6 +347,7 @@ pub(crate) fn refuse_locked_drops(
     Err(locked(
         kind,
         owner,
+        &dropped,
         &format!("it would remove {}", quoted(&dropped)),
     ))
 }
@@ -375,6 +379,7 @@ pub(crate) fn refuse_locked_changes(
     Err(locked(
         kind,
         owner,
+        &changed,
         &format!("it would change {}", quoted(&changed)),
     ))
 }
@@ -382,15 +387,21 @@ pub(crate) fn refuse_locked_changes(
 /// `spec.locked` for renaming a locked row.
 pub(crate) fn refuse_locked_rename(conn: &Connection, kind: Kind, name: &str) -> DbResult<()> {
     if kind.is_lockable() && get_lock(conn, kind, name)?.is_some() {
-        return Err(locked(kind, name, &format!("`{name}` would be renamed")));
+        return Err(locked(
+            kind,
+            name,
+            &[name.to_string()],
+            &format!("`{name}` would be renamed"),
+        ));
     }
     Ok(())
 }
 
 /// `spec.locked` for renaming or moving the definition `name` while a lock names it: a locked
 /// spec row `name/…`, or a locked assumption that `name` is total. Likewise for the effect
-/// `name` and its locked law rows `name/…` (V8). The lock would follow the
-/// definition off `name`, which could then be defined again without it (review R2).
+/// `name` and its locked law rows `name/…`, and for a handler's locked conformance rows (V8).
+/// The lock would follow the definition off `name`, which could then be defined again without
+/// it (review R2).
 pub(crate) fn refuse_locked_target_rename(conn: &Connection, name: &str) -> DbResult<()> {
     // Only rows that exist move; a drifted lock whose row is gone stays where it is.
     let mut rows = Vec::new();
@@ -399,7 +410,8 @@ pub(crate) fn refuse_locked_target_rename(conn: &Connection, name: &str) -> DbRe
             continue;
         }
         match k {
-            // A spec property, or a law of the effect `name` (V8).
+            // A spec property, or a law of the effect `name` or the handler `name`'s conformance
+            // (V8).
             Kind::Spec => rows.push(n),
             Kind::Law if n != name => rows.push(n),
             Kind::Assumption => rows.push(format!("(assume-total {n})")),
@@ -425,11 +437,15 @@ pub(crate) fn refuse_locked_target_rename(conn: &Connection, name: &str) -> DbRe
     )))
 }
 
-/// How a diagnostic names the locked thing: a law is itself locked; a spec has locked properties.
-fn subject(kind: Kind, owner: &str) -> String {
+/// How a diagnostic names the locked thing (its locked `rows`): a law is itself locked; a spec
+/// has locked properties.
+fn subject(kind: Kind, owner: &str, rows: &[String]) -> String {
     // An effect owns its law rows `EFFECT/LAW` (V8); a law's own name is never a type's.
     if kind == Kind::Law && !owner.contains('/') && alang_syntax::is_ctor_name(owner) {
         format!("the effect `{owner}` has locked laws")
+    } else if kind == Kind::Law && rows.iter().any(|r| r != owner) {
+        // A handler owns its conformance rows `HANDLER/LAW` (V8).
+        format!("`{owner}` has locked conformance laws")
     } else if kind == Kind::Law {
         format!("the law `{owner}` is locked")
     } else if kind == Kind::Assumption {
@@ -447,7 +463,7 @@ fn quoted(names: &[String]) -> String {
         .join(", ")
 }
 
-fn locked(kind: Kind, owner: &str, why: &str) -> Diagnostic {
+fn locked(kind: Kind, owner: &str, rows: &[String], why: &str) -> Diagnostic {
     let hint = if kind == Kind::Assumption {
         "a locked assumption states a human's claim and only `alang unlock` (CLI) releases it; you may change the definition, or re-affirm the claim with (assume-total NAME)"
     } else {
@@ -455,7 +471,7 @@ fn locked(kind: Kind, owner: &str, why: &str) -> Diagnostic {
     };
     Diagnostic::new(
         "spec.locked",
-        format!("{}, and {why}", subject(kind, owner)),
+        format!("{}, and {why}", subject(kind, owner, rows)),
     )
     .at_path(&alang_syntax::AstPath::root(owner))
     .hint(hint)

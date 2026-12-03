@@ -842,6 +842,10 @@ fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)], shapes: &Held
         let v = &held.iter().rev().find(|(m, _)| m == n)?.1;
         (v != "<moved>" && v != "…").then_some(v)
     };
+    let is = match poly.vars.len() {
+        1 => "is",
+        _ => "are",
+    };
     // Why a local's value doesn't show the variables.
     let why = |x: &str| -> String {
         let shape = shapes.iter().rev().find(|(n, _)| n == x).map(|(_, s)| s);
@@ -849,10 +853,14 @@ fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)], shapes: &Held
             (Some(Shape::Opaque(Opacity::Function)), _) => {
                 format!("`{x}` is a function, and a function's type can't be read from its value")
             }
+            (Some(Shape::Opaque(Opacity::Object)), _) => format!(
+                "`{x}` holds a runtime object (a task, channel or code), and its type can't be \
+                 read from its value"
+            ),
             (Some(Shape::Opaque(Opacity::Cut)), _) => {
                 format!("`{x}`'s value is too large to read its type from")
             }
-            (_, Some(v)) => format!("`{x}` holds `{v}`, which doesn't show what {vars} is"),
+            (_, Some(v)) => format!("`{x}` holds `{v}`, which doesn't show what {vars} {is}"),
             (_, None) => format!("`{x}`'s value can't be read here"),
         }
     };
@@ -896,4 +904,53 @@ pub fn end(st: &mut State, p: DebugSessionParams) -> Reply {
         st.debug.get(p.session, st.generation)?;
     }
     Ok(json!({ "ended": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame of `def` whose locals `locals` have the variables `vars`.
+    fn poly(vars: &[&str], locals: &[&str]) -> Polymorphic {
+        Polymorphic {
+            def: "k".into(),
+            vars: vars.iter().map(|v| v.to_string()).collect(),
+            locals: locals.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_hint_says_why_each_local_s_value_does_not_show_its_variables() {
+        // Several variables agree in number.
+        let held = [("xs".to_string(), "(N)".to_string())];
+        let shapes = [(
+            "xs".to_string(),
+            Shape::Ctor {
+                ty: "L".to_string(),
+                index: 0,
+                fields: vec![],
+            },
+        )];
+        let hint = polymorphic_hint(&poly(&["a", "b"], &["xs"]), &held, &shapes);
+        assert!(
+            hint.contains("`xs` holds `(N)`, which doesn't show what `a`, `b` are;"),
+            "{hint}"
+        );
+        let hint = polymorphic_hint(&poly(&["a"], &["xs"]), &held, &shapes);
+        assert!(
+            hint.contains("`xs` holds `(N)`, which doesn't show what `a` is;"),
+            "{hint}"
+        );
+        // A runtime object.
+        let held = [("t".to_string(), "<task>".to_string())];
+        let shapes = [("t".to_string(), Shape::Opaque(Opacity::Object))];
+        let hint = polymorphic_hint(&poly(&["a"], &["t"]), &held, &shapes);
+        assert!(
+            hint.contains(
+                "`t` holds a runtime object (a task, channel or code), and its type can't be \
+                 read from its value;"
+            ),
+            "{hint}"
+        );
+    }
 }

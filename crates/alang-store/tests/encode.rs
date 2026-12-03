@@ -587,18 +587,17 @@ fn the_decoder_refuses_a_bad_return_clause_tag() {
     assert!(decode_term_group(&def_bytes(&le(0), &gen0(), &handle(2))).is_err());
 }
 
+/// Pre-row (`…/v1`) groups exist only in format-0 images, which every opener refuses before
+/// decoding, so the decoder refuses their domain.
 #[test]
-fn legacy_groups_have_no_user_labels_operations_or_handlers() {
+fn pre_row_groups_are_refused() {
     assert!(decode_term_group(&def_bytes(&le(0), &user_row(&[1]), &UNIT)).is_ok());
     assert!(decode_term_group(&def_bytes(&le(0), &gen0(), &op(1))).is_ok());
-    assert!(decode_term_group(&legacy_def_bytes(&gen0(), &UNIT)).is_ok());
-    for (what, bytes) in [
-        ("tag 5", legacy_def_bytes(&user_row(&[1]), &UNIT)),
-        ("tag 12", legacy_def_bytes(&gen0(), &op(1))),
-        ("tag 13", legacy_def_bytes(&gen0(), &handle(0))),
-    ] {
-        assert!(decode_term_group(&bytes).is_err(), "{what}");
-    }
+    let e = decode_term_group(&legacy_def_bytes(&gen0(), &UNIT)).unwrap_err();
+    assert!(
+        e.0.contains("unknown group domain alang/term-group/v1"),
+        "{e:?}"
+    );
 }
 
 #[test]

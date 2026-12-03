@@ -4,9 +4,7 @@ use alang_syntax::Lit;
 
 use alang_types::Labels;
 
-use crate::encode::{
-    DATA_DOMAIN, DATA_DOMAIN_V1, EFFECT_DOMAIN, TASK_ROWS_BIT, TERM_DOMAIN, TERM_DOMAIN_V1,
-};
+use crate::encode::{DATA_DOMAIN, EFFECT_DOMAIN, TASK_ROWS_BIT, TERM_DOMAIN};
 use crate::hash::Hash;
 use crate::hir::*;
 
@@ -22,9 +20,6 @@ struct Dec<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: u32,
-    /// Decoding a group in the format before effect rows (`…/v1`): two-field arrows, which
-    /// become closed empty rows, and no rows or evaluation effects on definitions.
-    legacy: bool,
 }
 
 impl<'a> Dec<'a> {
@@ -140,17 +135,12 @@ impl<'a> Dec<'a> {
         Ok(match self.u8()? {
             0 => HTy::Gen(self.u32()?),
             1 => HTy::Con(self.ty_ref()?, self.many(Self::ty)?),
-            2 if self.legacy => HTy::Fun(
-                Box::new(self.ty()?),
-                Box::new(HTy::Row(vec![], vec![], None)),
-                Box::new(self.ty()?),
-            ),
             2 => HTy::Fun(
                 Box::new(self.ty()?),
                 Box::new(self.ty()?),
                 Box::new(self.ty()?),
             ),
-            tag @ (3 | 5) if !self.legacy => {
+            tag @ (3 | 5) => {
                 let labels = self.labels()?;
                 let user = if tag == 5 {
                     self.user_labels()?
@@ -164,7 +154,7 @@ impl<'a> Dec<'a> {
                 };
                 HTy::Row(labels, user, tail)
             }
-            4 if !self.legacy => HTy::RowGen(self.u32()?),
+            4 => HTy::RowGen(self.u32()?),
             t => return Err(bad_tag("type", t)),
         })
     }
@@ -259,12 +249,12 @@ impl<'a> Dec<'a> {
             },
             10 => HCore::Quote(b(self)?),
             11 => HCore::Splice(b(self)?),
-            12 if !self.legacy => HCore::Op {
+            12 => HCore::Op {
                 effect: self.hash()?,
                 index: self.u32()?,
                 inst: self.many(Self::ty)?,
             },
-            13 if !self.legacy => HCore::Handle {
+            13 => HCore::Handle {
                 effect: self.hash()?,
                 inst: self.many(Self::ty)?,
                 body: b(self)?,
@@ -295,13 +285,11 @@ impl<'a> Dec<'a> {
     }
 
     fn data_inner(&mut self) -> R<HData> {
-        let legacy = self.legacy;
         let params = self.u32()?;
-        let row_params = if legacy { 0 } else { self.u32()? };
-        // Bit 0: a tag follows; bit 1: options follow (L1, never in the legacy domain).
+        let row_params = self.u32()?;
+        // Bit 0: a tag follows; bit 1: options follow (L1).
         let flags = self.u8()?;
-        let allowed = if legacy { 1 } else { 3 };
-        if flags & !allowed != 0 {
+        if flags & !3 != 0 {
             return Err(bad_tag("data tag", flags));
         }
         let tag = if flags & 1 != 0 {
@@ -331,7 +319,7 @@ impl<'a> Dec<'a> {
                 Ok(HCtor {
                     name: d.str()?,
                     vars: d.u32()?,
-                    row_vars: if legacy { 0 } else { d.u32()? },
+                    row_vars: d.u32()?,
                     fields: d.many(Self::ty)?,
                     result: d.many(Self::ty)?,
                 })
@@ -348,7 +336,7 @@ impl<'a> Dec<'a> {
 
     fn def(&mut self) -> R<HDef> {
         let (first_order, sendable) = self.many(Self::flag)?.into_iter().unzip();
-        let rows = if self.legacy { 0 } else { self.u32()? };
+        let rows = self.u32()?;
         let (rows, task_rows) = if rows & TASK_ROWS_BIT == 0 {
             (rows, vec![])
         } else {
@@ -364,7 +352,7 @@ impl<'a> Dec<'a> {
         };
         let ty = self.ty()?;
         let tyvars = self.many(Self::bool)?;
-        let effects = if self.legacy { vec![] } else { self.labels()? };
+        let effects = self.labels()?;
         Ok(HDef {
             scheme: HScheme {
                 first_order,
@@ -379,15 +367,12 @@ impl<'a> Dec<'a> {
         })
     }
 
-    /// Reads the domain string: `current` decodes the current format, `legacy` the format
-    /// before effect rows.
-    fn domain(&mut self, current: &str, legacy: &str) -> R<()> {
+    /// Reads the domain string, which must be `current`. The format before effect rows
+    /// (`…/v1`) only ever appeared in format-0 images, which every opener refuses
+    /// (`store.needs_rewrite`) before decoding anything.
+    fn domain(&mut self, current: &str) -> R<()> {
         let got = self.str()?;
         if got == current {
-            self.legacy = false;
-            Ok(())
-        } else if got == legacy {
-            self.legacy = true;
             Ok(())
         } else {
             Err(DecodeError(format!(
@@ -441,7 +426,6 @@ pub fn decode_effect(bytes: &[u8]) -> Result<HEffect, DecodeError> {
         bytes: rest,
         pos: 0,
         depth: 0,
-        legacy: false,
     };
     let v = d.effect()?;
     d.finish(v)
@@ -452,9 +436,8 @@ pub fn decode_data_group(bytes: &[u8]) -> Result<Vec<HData>, DecodeError> {
         bytes,
         pos: 0,
         depth: 0,
-        legacy: false,
     };
-    d.domain(DATA_DOMAIN, DATA_DOMAIN_V1)?;
+    d.domain(DATA_DOMAIN)?;
     let v = d.many(Dec::data)?;
     d.finish(v)
 }
@@ -464,9 +447,8 @@ pub fn decode_term_group(bytes: &[u8]) -> Result<Vec<HDef>, DecodeError> {
         bytes,
         pos: 0,
         depth: 0,
-        legacy: false,
     };
-    d.domain(TERM_DOMAIN, TERM_DOMAIN_V1)?;
+    d.domain(TERM_DOMAIN)?;
     let v = d.many(Dec::def)?;
     d.finish(v)
 }

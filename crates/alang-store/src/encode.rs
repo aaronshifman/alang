@@ -9,10 +9,6 @@ use crate::hir::*;
 
 pub(crate) const DATA_DOMAIN: &str = "alang/data-group/v2";
 pub(crate) const TERM_DOMAIN: &str = "alang/term-group/v2";
-/// The domains before effect rows (V3): two-field arrows, no rows, no evaluation effects. Only
-/// decoded, for `alang migrate`.
-pub(crate) const DATA_DOMAIN_V1: &str = "alang/data-group/v1";
-pub(crate) const TERM_DOMAIN_V1: &str = "alang/term-group/v1";
 /// An effect's group starts with these raw bytes (not a length-prefixed string), so its hash can
 /// never equal a data or term group's (H11).
 pub const EFFECT_DOMAIN: &[u8] = b"alang-effect\0";

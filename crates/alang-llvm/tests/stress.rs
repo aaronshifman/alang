@@ -57,6 +57,51 @@ fn a_million_channel_messages() {
     );
 }
 
+/// N receivers parked on one channel and N sends cost O(N) wakeups, not O(N²) (F2): 8x the
+/// receivers takes well under 64x the time. Best of 3, one worker. Each send waits for its
+/// receiver's ack, and with one worker tasks run FIFO (A10), so the sender runs again only after
+/// every task its send woke has run: under wake_all, all the receivers still parked, which re-park.
+#[test]
+fn parked_receivers_wake_in_linear_time() {
+    if !have_clang() {
+        return;
+    }
+    let prog = |n: u64| {
+        format!(
+            "{LISTS}(def recv-one (fn (c ack) (match (recv c) ((None) 0) ((Some x) (let ((u (send 0 ack))) x)))))\n\
+             (def spawn-n (fn (s c ack n acc) (if (<= n 0) acc \
+               (spawn-n s c ack (- n 1) (Cons (spawn (fn () (recv-one c ack)) s) acc)))))\n\
+             (def send-n (fn (c ack n) (if (<= n 0) unit (let ((u (send n c)) (a (recv ack))) (send-n c ack (- n 1))))))\n\
+             (def sum-await (fn (ts acc) (match ts ((Nil) acc) ((Cons t r) (sum-await r (+ acc (await t)))))))\n\
+             (def main (fn () (println (show (scope (fn (s) (let ((c (the (Chan Int) (chan 0))) \
+               (ack (the (Chan Int) (chan 1))) (ts (spawn-n s c ack {n} (Nil))) (u (send-n c ack {n}))) \
+               (sum-await ts 0))))))))"
+        )
+    };
+    let time = |n: u64| {
+        let b = build_main(&codebase(&prog(n)));
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let r = run_with_timeout(&b.path, 1, &here(), LIMIT);
+                assert_eq!(r.stdout, format!("{}\n", n * (n + 1) / 2), "{}", r.stderr);
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (small, large) = (time(1000), time(8000));
+    eprintln!(
+        "1000 receivers: {small:?}, 8000: {large:?} ({:.1}x)",
+        large.as_secs_f64() / small.as_secs_f64()
+    );
+    assert!(
+        large < small * 24,
+        "8x the receivers took {:.1}x the time ({small:?} vs {large:?})",
+        large.as_secs_f64() / small.as_secs_f64()
+    );
+}
+
 /// 8 tasks walk one large immutable tree at the same time: every inc and dec on it is atomic.
 #[test]
 fn a_shared_tree_under_eight_workers() {

@@ -1737,6 +1737,14 @@ static void yield_point(int32_t fid) {
 static void wake_all(WaitQ *q) {
     for (Task *t; (t = wq_pop(q));) wake(t);
 }
+/* Wakes the first task waiting on `q`, if any. A channel event wakes one waiter per unit of
+ * change (a value, or room for one); a woken waiter that leaves without using it (cancelled)
+ * passes the wake on, so no wake is lost (F2: wake_all on every event was quadratic). Close and a
+ * task's end still wake all. */
+static void wake_one(WaitQ *q) {
+    Task *t = wq_pop(q);
+    if (t) wake(t);
+}
 /* Registers `t` as a receiver on channel `c` (0: none). Under the channel's lock; `rlock` lets
  * leave_channel read it without that lock. */
 static void set_receiving(Task *t, W c) {
@@ -2136,7 +2144,9 @@ W rt_p_chan(int32_t fid, W n) {
 
 /* `(send v c)`: waits while the buffer holds cap + (registered receivers) values (R7). As in the
  * interpreter, sendability is checked before the channel is closed. Takes ownership of neither.
- * Cancellable: after every wake, a cancellation is checked first. */
+ * Cancellable: after every wake, a cancellation is checked first. A woken sender either uses the
+ * room, parks again only when there is none, or (cancelled) passes the room's wake on: it may
+ * have been woken for it, possibly while still queued after its cancel (wake_one). */
 W rt_p_send(int32_t fid, W v, W c) {
     yield_point(fid);
     not_sendable(fid, v, "the value sent on a channel");
@@ -2146,6 +2156,7 @@ W rt_p_send(int32_t fid, W v, W c) {
     lock(&ch->lock);
     for (;;) {
         if (interrupt_pending(me)) {
+            if (ch->len < ch->cap + ch->receivers) wake_one(&ch->senders); /* pass the room on */
             unlock(&ch->lock);
             raise_interrupt(me);
         }
@@ -2163,14 +2174,22 @@ W rt_p_send(int32_t fid, W v, W c) {
     if (ch->len == ch->bcap) chan_grow(fid, ch);
     ch->buf[(ch->head + ch->len++) % ch->bcap] = v;
     rt_inc(v);
-    wake_all(&ch->recvs);
+    wake_one(&ch->recvs);
     unlock(&ch->lock);
     return UNIT;
 }
 
 /* `(recv c)`: `(Some v)`, or `(None)` once the channel is closed and drained. A waiting receiver
  * counts toward the buffer's room (R7) from when it registers until it retries, or until it is
- * cancelled (leave_channel). Cancellable: after every wake, a cancellation is checked first. */
+ * cancelled (leave_channel). Cancellable: after every wake, a cancellation is checked first.
+ *
+ * Wakes (wake_one): a send wakes one receiver. A woken receiver takes a value, parks again only
+ * when the buffer is empty, or (cancelled) passes a value's wake on to the next receiver, so a
+ * value never sits in the buffer while receivers stay parked. That pass-on doesn't depend on
+ * `was_waiting`: a cancelled receiver stays queued until it runs (leave_channel only unregisters
+ * it), so a send may pop it after leave_channel. Taking a value wakes one sender for its room, as
+ * does a new registration (a receiver counts toward the room); a retry's re-registration only
+ * restores the room its unregistering took, so it wakes nobody. */
 W rt_p_recv(int32_t fid, W c) {
     yield_point(fid);
     ChanO *ch = want_chan(fid, c);
@@ -2184,10 +2203,9 @@ W rt_p_recv(int32_t fid, W c) {
             set_receiving(me, 0);
         }
         if (interrupt_pending(me)) {
-            if (was_waiting) { /* the room shrank: as leave_channel */
-                wake_all(&ch->senders);
-                wake_all(&ch->recvs);
-            }
+            /* Pass a value's wake on: another receiver takes it. (The room this receiver gave
+             * shrank, which lets no sender proceed.) */
+            if (ch->len > 0) wake_one(&ch->recvs);
             unlock(&ch->lock);
             raise_interrupt(me);
         }
@@ -2195,7 +2213,7 @@ W rt_p_recv(int32_t fid, W c) {
             W v = ch->buf[ch->head];
             ch->head = (ch->head + 1) % ch->bcap;
             ch->len--;
-            wake_all(&ch->senders);
+            wake_one(&ch->senders);
             unlock(&ch->lock);
             return mk_ctor1(fid, P_SOME, v);
         }
@@ -2207,7 +2225,7 @@ W rt_p_recv(int32_t fid, W c) {
         set_receiving(me, c);
         /* A sender blocked on a full rendezvous may proceed now. Only a new receiver can change
          * that: waking on a retry would let two receivers wake each other forever. */
-        if (!was_waiting) wake_all(&ch->senders);
+        if (!was_waiting) wake_one(&ch->senders);
         wq_push(&ch->recvs, me);
         park(&ch->lock, "recv", fid);
         me = cur_task();
@@ -2223,6 +2241,11 @@ W rt_p_recv(int32_t fid, W c) {
  * channel: once `rlock` is released, `t` can leave rt_p_recv and drop its own reference first.
  * So a caller that is not a task which retires after this returns (the timer thread) must be
  * waited for before the leak check (timer_main: expiring).
+ *
+ * Leaving passes a value's wake on (wake_one): `t` may have been woken for a value it will never
+ * take, here possibly on the timer thread for an expired `within`. (It passes it on again when it
+ * runs, which covers a send that pops it, still queued, after this.) The room `t` gave only
+ * shrinks, which lets no sender proceed.
  *
  * `pause_ms` is test-only: the timer thread passes ALANG_TEST_EXPIRE_PAUSE_MS (unsupported), a
  * pause before that rt_dec, so tests/catch.rs can widen the window the task retires in. */
@@ -2240,8 +2263,7 @@ static void leave_channel(Task *t, long pause_ms) {
     if (still) {
         ch->receivers--;
         set_receiving(t, 0);
-        wake_all(&ch->senders);
-        wake_all(&ch->recvs);
+        if (ch->len > 0) wake_one(&ch->recvs);
     }
     unlock(&ch->lock);
     if (pause_ms > 0) {

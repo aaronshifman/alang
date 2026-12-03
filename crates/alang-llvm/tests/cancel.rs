@@ -613,3 +613,66 @@ fn a_timeout_cuts_off_a_suspended_handler() {
         "(Some 2)\n"
     );
 }
+
+/// A woken receiver that is cancelled before it takes the value passes its wake on, so the
+/// other receiver gets the value instead of the run deadlocking (F2, wake_one).
+#[test]
+fn a_cancelled_receiver_passes_its_wake_on() {
+    if !have_clang() {
+        return;
+    }
+    let src = "(def main (fn () (let ((c (the (Chan Int) (chan 0))) \
+        (r (scope (fn (s) (let ((a (spawn (fn () (recv c)) s)) (b (spawn (fn () (recv c)) s)) \
+          (y (sleep 20)) (u (cancel a)) (v (send 5 c))) (await b)))))) (println (show r)))))";
+    for _ in 0..5 {
+        assert_eq!(agrees(src), "(Some 5)\n");
+    }
+}
+
+/// The same for a woken sender: the room it was woken for goes to the next sender. Main awaits
+/// `b` before its second recv, whose registration would otherwise wake `b` itself (R7).
+#[test]
+fn a_cancelled_sender_passes_its_wake_on() {
+    if !have_clang() {
+        return;
+    }
+    let src = "(def main (fn () (let ((c (the (Chan Int) (chan 1))) (u (send 0 c)) \
+        (r (scope (fn (s) (let ((a (spawn (fn () (send 1 c)) s)) (b (spawn (fn () (send 2 c)) s)) \
+          (y (sleep 20)) (v (cancel a)) (x (recv c)) (w (await b)) (z (recv c))) (Pair x z)))))) \
+        (println (show r)))))";
+    for _ in 0..5 {
+        assert_eq!(agrees(src), "(Pair (Some 0) (Some 2))\n");
+    }
+}
+
+/// A receiver whose `within` expires while it waits leaves the channel on the timer thread
+/// (leave_channel) and passes on a wake it may have been given: the single send lands at about
+/// the deadline, and exactly one of `a` and `b` gets it. If `a` got it, a second send lets `b`
+/// finish; either way the run prints the same and never hangs with the value buffered and `b`
+/// parked (F2, wake_one). The interpreter's virtual clock settles the race one way; natively it
+/// is repeated under 8 workers.
+#[test]
+fn an_expiring_receiver_passes_its_wake_on() {
+    if !have_clang() {
+        return;
+    }
+    let src = "(def main (fn () (let ((c (the (Chan Int) (chan 0))) \
+        (r (scope (fn (s) (let ((a (spawn (fn () (within 20 (fn () (recv c)))) s)) \
+          (b (spawn (fn () (recv c)) s)) (y (sleep 20)) (v (send 5 c))) \
+          (match (await a) ((Some x) (let ((u (send 6 c))) (Pair x (await b)))) \
+            ((None) (Pair (await b) (Some 6))))))))) (println (show r)))))";
+    let c = codebase(src);
+    let want = interp(&c).unwrap_or_else(|code| panic!("interpreter faulted: {code}"));
+    assert_eq!(want, "(Pair (Some 5) (Some 6))\n");
+    let b = build_main(&c);
+    for (threads, runs) in [(1, 3), (2, 5), (8, 20)] {
+        for _ in 0..runs {
+            let r = run_with_timeout(&b.path, threads, &here(), LIMIT);
+            assert_eq!(
+                (r.stdout.as_str(), r.stderr.as_str(), r.code),
+                (want.as_str(), "", 0),
+                "ALANG_THREADS={threads}"
+            );
+        }
+    }
+}

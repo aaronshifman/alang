@@ -112,9 +112,10 @@ recursive ones, use `letrec`:
 Every binding is a `fn` (anything else is `parse.bad_letrec`). Each member is in scope in every
 binding and in the body, and may capture outer locals. Inside the group members are
 monomorphic; the body sees them generalized, and a `letrec` whose body is a value counts as a
-value for generalization. An annotation, `(NAME : TYPE (fn …))`, is checked like `(the TYPE …)`. Totality works as for a
-top-level group: structural recursion on a parameter adds no `div`, otherwise callers get `div`
-(here `(- n 1)` isn't structural, so `ev10` is `(-> Unit (! [div] Bool))`). `assume-total`
+value for generalization. An annotation, `(NAME : TYPE (fn …))`, is checked like
+`(the TYPE …)`. Totality works as for a top-level group: structural recursion on a parameter
+adds no `div`, otherwise callers get `div` (here `(- n 1)` isn't structural, so `ev10` is
+`(-> Unit (! [div] Bool))`). `assume-total`
 doesn't apply to local groups: use a top-level definition for that. `letrec` isn't allowed
 inside `quote`. The debugger steps into members, but they show as absent locals for now. `prove`
 lifts members to top-level functions when they recurse structurally (a definition whose `div`

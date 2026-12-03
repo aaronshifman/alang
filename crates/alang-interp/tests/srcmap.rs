@@ -12,9 +12,11 @@ fn corpus_files() -> Vec<std::path::PathBuf> {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
             // `http_stress` uses std.http, and these codebases hold no std (alang-mcp's
-            // tests/http_stress.rs runs it).
+            // tests/http_stress.rs runs it). `letrec` has no source map until LR1 Task 7, which
+            // removes this exception.
             if p.extension().is_some_and(|x| x == "alang")
-                && p.file_stem().is_some_and(|s| s != "http_stress")
+                && p.file_stem()
+                    .is_some_and(|s| s != "http_stress" && s != "letrec")
             {
                 v.push(p);
             }

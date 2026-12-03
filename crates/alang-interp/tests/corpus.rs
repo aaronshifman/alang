@@ -43,7 +43,7 @@ fn corpus() {
         ran += 1;
     }
     // keep in sync with the llvm differential test's corpus count
-    assert_eq!(ran, 22);
+    assert_eq!(ran, 23);
 }
 
 /// Not a correctness test: times `eval` of every corpus program (after defining it once), so

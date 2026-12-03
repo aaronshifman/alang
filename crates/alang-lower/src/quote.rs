@@ -63,6 +63,7 @@ impl Lowerer<'_> {
                 scope.push(Bound {
                     var: id,
                     site: Binder::NONE,
+                    code: None,
                 });
                 let b = self.code(fb, cx, scope, body);
                 scope.pop();
@@ -74,6 +75,7 @@ impl Lowerer<'_> {
                 scope.push(Bound {
                     var: id,
                     site: Binder::NONE,
+                    code: None,
                 });
                 let b = self.code(fb, cx, scope, body);
                 scope.pop();
@@ -138,6 +140,7 @@ impl Lowerer<'_> {
                 scope.push(Bound {
                     var: id,
                     site: Binder::NONE,
+                    code: None,
                 });
                 Self::op(fb, CodeOp::PBind, vec![id])
             }

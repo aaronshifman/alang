@@ -421,6 +421,50 @@ fn a_lambda_function_names_its_captured_binders() {
 }
 
 #[test]
+fn a_letrec_makes_no_closure_that_captures_a_member() {
+    // LR1 (spec §6 AM2): every group closure holds the group's outer captures (just `k`), never
+    // a member, and a call to a sibling is direct.
+    let cb = codebase("(def f (fn (k) (letrec ((a (fn (n) (b n))) (b (fn (n) (+ n k)))) a)))");
+    let p = lower_in(&cb, "((f 1) 2)");
+    let ids: Vec<FunId> = p
+        .funs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.name.starts_with("f/rec"))
+        .map(|(i, _)| i as FunId)
+        .collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "{:?}",
+        p.funs.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+    let (a, b) = (ids[0], ids[1]);
+    for f in &p.funs {
+        for o in ops(f) {
+            if let Op::MakeClosure { captured, .. } = o {
+                assert!(captured.len() <= 1, "{}: {o:?}", f.name);
+            }
+        }
+    }
+    let fa = &p.funs[a as usize];
+    assert_eq!(fa.params.len(), 2);
+    assert!(
+        fa.blocks.iter().any(|bl| matches!(
+            &bl.term,
+            Term::TailCall { fun, args } if *fun == b && args.len() == 2
+        )),
+        "{fa:#?}"
+    );
+    // `f` returns `a` re-made over the group closure's capture.
+    let f = fun_named(&p, "f");
+    assert!(ops(f).iter().any(|o| matches!(
+        o,
+        Op::MakeClosure { fun, captured } if *fun == a && captured.len() == 1
+    )));
+}
+
+#[test]
 fn program_members_record_functions_and_cafs() {
     let p = lowered("(def k 5)\n(def f (fn (x y) x))", "(f k 1)");
     let kinds: Vec<&Lowered> = p.members.values().collect();

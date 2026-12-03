@@ -142,6 +142,10 @@ impl Nodes {
 pub(crate) struct Bound {
     pub var: Var,
     pub site: Binder,
+    /// A `letrec` member (LR1): `var` is a closure of its group (any member's: they all hold the
+    /// group's captures, `n` of them), and the member is the function `F` over that
+    /// environment. Its value is re-made from `var` (`remake`); a call passes `var` to `F`.
+    pub code: Option<(FunId, u32)>,
 }
 
 impl Bound {
@@ -149,13 +153,18 @@ impl Bound {
     const ABSENT: Bound = Bound {
         var: Var::MAX,
         site: Binder::NONE,
+        code: None,
     };
 }
 
 /// Pushes `var` holding `site` onto `scope`, recording the binder.
 pub(crate) fn bind(fb: &mut FnBuilder, scope: &mut Vec<Bound>, var: Var, site: Binder) {
     fb.bind(var, site);
-    scope.push(Bound { var, site });
+    scope.push(Bound {
+        var,
+        site,
+        code: None,
+    });
 }
 
 /// Marks `body` as its function's body (unless it is a lambda, which builds a closure).
@@ -213,8 +222,25 @@ fn lookup_bound(scope: &[Bound], index: u32) -> Result<Bound, LowerError> {
         .ok_or_else(|| LowerError::Internal(format!("unbound variable {index}")))
 }
 
+/// The variable holding `index`'s value. A `letrec` member's slot holds no such variable (its
+/// value is re-made, see `Bound::code`), so it is refused.
 fn lookup(scope: &[Bound], index: u32) -> Result<Var, LowerError> {
-    lookup_bound(scope, index).map(|b| b.var)
+    let b = lookup_bound(scope, index)?;
+    match b.code {
+        None => Ok(b.var),
+        Some(_) => Err(LowerError::Internal(format!(
+            "variable {index} is a letrec member, whose value must be re-made"
+        ))),
+    }
+}
+
+/// The closure of `letrec` member `f` over `env`, a closure of its group that holds `n`
+/// captures.
+fn remake(fb: &mut FnBuilder, f: FunId, env: Var, n: u32) -> Var {
+    let captured = (0..n)
+        .map(|k| fb.emit(Op::Field { obj: env, index: k }))
+        .collect();
+    fb.emit(Op::MakeClosure { fun: f, captured })
 }
 
 pub(crate) fn constant(l: &Lit) -> Const {
@@ -638,6 +664,7 @@ impl<'a> Lowerer<'a> {
                 e,
                 HCore::App(..)
                     | HCore::Let { .. }
+                    | HCore::LetRec { .. }
                     | HCore::If(..)
                     | HCore::Match { .. }
                     | HCore::Handle { .. }
@@ -664,7 +691,11 @@ impl<'a> Lowerer<'a> {
                 Ok(deliver(fb, v, cont))
             }
             HCore::Var { index, .. } => {
-                let v = lookup(scope, *index)?;
+                let b = lookup_bound(scope, *index)?;
+                let v = match b.code {
+                    None => b.var,
+                    Some((f, n)) => remake(fb, f, b.var, n),
+                };
                 Ok(deliver(fb, v, cont))
             }
             HCore::Ctor {
@@ -729,11 +760,48 @@ impl<'a> Lowerer<'a> {
                 what: "splice",
                 def: cx.name.clone(),
             }),
-            // Temporary until LR1 Task 6 lowers the group.
-            HCore::LetRec { .. } => Err(LowerError::Unsupported {
-                what: "letrec",
-                def: cx.name.clone(),
-            }),
+            HCore::LetRec { binds, body } => {
+                let n = binds.len() as u32;
+                // The group's outer free variables, as indices into `scope`: a value's indices
+                // below `n` are the members.
+                let mut free = BTreeSet::new();
+                for b in binds {
+                    free.extend(
+                        free_vars(&b.value)
+                            .into_iter()
+                            .filter_map(|i| i.checked_sub(n)),
+                    );
+                }
+                let ncap = free.len() as u32;
+                let ids: Vec<FunId> = binds.iter().map(|_| self.reserve()).collect();
+                for (j, b) in binds.iter().enumerate() {
+                    self.member(cx, scope, e, &free, &ids, j, &b.value)?;
+                }
+                // Every group closure holds the captures only, never a member, so no cycle.
+                let captured: Vec<Var> = free
+                    .iter()
+                    .map(|i| lookup_bound(scope, *i).map(|b| b.var))
+                    .collect::<Result<_, _>>()?;
+                let first = *ids
+                    .first()
+                    .ok_or_else(|| LowerError::Internal("an empty letrec".into()))?;
+                let env = fb.emit(Op::MakeClosure {
+                    fun: first,
+                    captured,
+                });
+                for (j, id) in ids.iter().enumerate() {
+                    let site = cx.nodes.site(e, 0, j as u32);
+                    fb.bind(env, site);
+                    scope.push(Bound {
+                        var: env,
+                        site,
+                        code: Some((*id, ncap)),
+                    });
+                }
+                let r = self.expr(fb, cx, scope, body, cont);
+                scope.truncate(scope.len() - binds.len());
+                r
+            }
             HCore::Handle {
                 effect,
                 body,
@@ -872,24 +940,50 @@ impl<'a> Lowerer<'a> {
             head = f;
         }
         args.reverse();
-        let (callee, arity, head_value) = match head {
-            HCore::Ref { target, .. } => match self.known_of(cx, target)? {
-                Lowered::Fun { id, arity } => (Some(Callee::Fun(id)), arity, None),
-                Lowered::Caf(g) => (None, 0, Some(fb.emit(Op::Global(g)))),
-            },
-            HCore::Builtin { name, .. } => {
-                let p = Prim::of(name)
-                    .ok_or_else(|| LowerError::Internal(format!("unknown builtin `{name}`")))?;
-                (Some(Callee::Prim(p)), p.arity(), None)
-            }
-            HCore::Op { effect, index, .. } => {
-                let e = self.effect_id(effect)?;
-                let n = self.op_arity(e, *index)?;
-                (Some(Callee::Op(e, *index)), (n as usize).max(1), None)
-            }
-            _ => (None, 0, Some(self.value(fb, cx, scope, head)?)),
-        };
         let mut rest: &[&HCore] = &args;
+        // A `letrec` member's call is direct: its function, with the group closure as its
+        // environment (LR1).
+        let member = match head {
+            HCore::Var { index, .. } => {
+                let b = lookup_bound(scope, *index)?;
+                b.code.map(|(f, _)| (f, b.var))
+            }
+            _ => None,
+        };
+        let (callee, arity, head_value) = if let Some((f, env)) = member {
+            let a0 = self.value(fb, cx, scope, args[0])?;
+            rest = &args[1..];
+            if rest.is_empty() && matches!(cont, Cont::Tail) {
+                fb.terminate(Term::TailCall {
+                    fun: f,
+                    args: vec![env, a0],
+                });
+                return Ok(None);
+            }
+            let v = fb.emit(Op::Call {
+                fun: f,
+                args: vec![env, a0],
+            });
+            (None, 0, Some(v))
+        } else {
+            match head {
+                HCore::Ref { target, .. } => match self.known_of(cx, target)? {
+                    Lowered::Fun { id, arity } => (Some(Callee::Fun(id)), arity, None),
+                    Lowered::Caf(g) => (None, 0, Some(fb.emit(Op::Global(g)))),
+                },
+                HCore::Builtin { name, .. } => {
+                    let p = Prim::of(name)
+                        .ok_or_else(|| LowerError::Internal(format!("unknown builtin `{name}`")))?;
+                    (Some(Callee::Prim(p)), p.arity(), None)
+                }
+                HCore::Op { effect, index, .. } => {
+                    let e = self.effect_id(effect)?;
+                    let n = self.op_arity(e, *index)?;
+                    (Some(Callee::Op(e, *index)), (n as usize).max(1), None)
+                }
+                _ => (None, 0, Some(self.value(fb, cx, scope, head)?)),
+            }
+        };
         let mut v = match (callee, head_value) {
             (Some(callee), _) => {
                 if args.len() < arity {
@@ -1064,9 +1158,10 @@ impl<'a> Lowerer<'a> {
         body: &HCore,
         lam: Option<&HCore>,
     ) -> Result<Var, LowerError> {
+        // A captured `letrec` member is its group closure, and keeps its `code`.
         let captured: Vec<Var> = free
             .iter()
-            .map(|i| lookup(scope, *i))
+            .map(|i| lookup_bound(scope, *i).map(|b| b.var))
             .collect::<Result<_, _>>()?;
         self.lambdas += 1;
         let id = self.reserve();
@@ -1087,9 +1182,13 @@ impl<'a> Lowerer<'a> {
                 obj: env,
                 index: j as u32,
             });
-            let site = lookup_bound(scope, *i)?.site;
-            inner.bind(var, site);
-            iscope[depth - 1 - *i as usize] = Bound { var, site };
+            let outer = lookup_bound(scope, *i)?;
+            inner.bind(var, outer.site);
+            iscope[depth - 1 - *i as usize] = Bound {
+                var,
+                site: outer.site,
+                code: outer.code,
+            };
         }
         if let Some(lam) = lam {
             bind(&mut inner, &mut iscope, x, cx.nodes.site(lam, 0, 0));
@@ -1098,5 +1197,66 @@ impl<'a> Lowerer<'a> {
         self.expr(&mut inner, cx, &mut iscope, body, Cont::Tail)?;
         self.funs[id as usize] = Some(inner.finish()?);
         Ok(fb.emit(Op::MakeClosure { fun: id, captured }))
+    }
+
+    /// `F_j` of a `letrec` (LR1): a function of (env, x), where `env` is any closure of the
+    /// group (holding `free`, indices into `scope`, in order). Its body sees the group's members
+    /// over `env`, and `x` bound to the lambda `lam`'s parameter.
+    #[allow(clippy::too_many_arguments)]
+    fn member(
+        &mut self,
+        cx: &DefCtx,
+        scope: &[Bound],
+        group: &HCore,
+        free: &BTreeSet<u32>,
+        ids: &[FunId],
+        j: usize,
+        lam: &HCore,
+    ) -> Result<(), LowerError> {
+        let HCore::Lam { body, .. } = lam else {
+            return Err(LowerError::Internal(
+                "a letrec member that is not a lambda".into(),
+            ));
+        };
+        self.lambdas += 1;
+        let mut inner = FnBuilder::new(
+            &format!("{}/rec{}", cx.name, self.lambdas),
+            &cx.name,
+            cx.origin,
+        );
+        let env = inner.param();
+        let x = inner.param();
+        // The captures are loaded for the body.
+        inner.set_origin(cx.nodes.of(body));
+        let depth = free.iter().next_back().map_or(0, |m| *m as usize + 1);
+        let mut iscope = vec![Bound::ABSENT; depth];
+        for (k, i) in free.iter().enumerate() {
+            let outer = lookup_bound(scope, *i)?;
+            let var = inner.emit(Op::Field {
+                obj: env,
+                index: k as u32,
+            });
+            inner.bind(var, outer.site);
+            iscope[depth - 1 - *i as usize] = Bound {
+                var,
+                site: outer.site,
+                code: outer.code,
+            };
+        }
+        let ncap = free.len() as u32;
+        for (m, id) in ids.iter().enumerate() {
+            let site = cx.nodes.site(group, 0, m as u32);
+            inner.bind(env, site);
+            iscope.push(Bound {
+                var: env,
+                site,
+                code: Some((*id, ncap)),
+            });
+        }
+        bind(&mut inner, &mut iscope, x, cx.nodes.site(lam, 0, 0));
+        body_mark(&mut inner, cx, body);
+        self.expr(&mut inner, cx, &mut iscope, body, Cont::Tail)?;
+        self.funs[ids[j] as usize] = Some(inner.finish()?);
+        Ok(())
     }
 }

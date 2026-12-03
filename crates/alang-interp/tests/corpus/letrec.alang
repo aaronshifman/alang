@@ -1,0 +1,15 @@
+(data (List a) (Nil) (Cons a (List a)))
+
+(def evens (fn (xs)
+  (letrec ((keep (fn (ys) (match ys ((Nil) (Nil)) ((Cons y r) (if (eq (% y 2) 0) (Cons y (skip r)) (skip r))))))
+           (skip (fn (ys) (keep ys))))
+    (keep xs))))
+
+(def count-down (fn (n) (letrec ((go (fn (k acc) (if (eq k 0) acc (go (- k 1) (+ acc 1)))))) (go n 0))))
+
+(def adders (fn (k) (letrec ((add (fn (x) (+ x k)))) (Cons add (Cons (fn (y) (add (add y))) (Nil))))))
+
+(def main (fn ()
+  (do (println (show (evens (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Nil))))))))
+      (println (show (count-down 2000000)))
+      (match (adders 5) ((Cons a (Cons b (Nil))) (println (show (+ (a 1) (b 1))))) (_ unit)))))

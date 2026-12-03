@@ -75,7 +75,7 @@ fn corpus_matches_the_interpreter() {
         ran += 1;
     }
     // keep in sync with the interpreter corpus test's corpus count
-    assert_eq!(ran, 22);
+    assert_eq!(ran, 23);
 }
 
 /// A canonical function that compares values of its own type: `compare`, `eq`, `show` and `hash`

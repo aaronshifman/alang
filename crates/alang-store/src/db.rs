@@ -188,10 +188,17 @@ CREATE TABLE IF NOT EXISTS libs (
 /// 4 = N4's prelude names (NetError, Conn, Listener) and net builtins, 5 = S1's argument order
 /// (builtins and std take their subject last), 6 = data options (L1), 7 = N6's prelude names
 /// (TlsError, TlsConn) and TLS builtins, 8 = Y1's keywords (`do cond else ->>`), 9 = N7a's
-/// builtins catch-fault, within and real-path. Images below `REWRITE_BELOW` (0 to 4) are
-/// `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one before the current format
-/// (5 to 8) are `store.needs_migration`, and `alang migrate` copies them by export and import, so
-/// every source is resolved and inferred again by this alang.
+/// builtins catch-fault, within and real-path, 10 = LR1's keyword `letrec` and the letrec form.
+/// Images below `REWRITE_BELOW` (0 to 4) are `store.needs_rewrite`; images from `REWRITE_BELOW`
+/// up to the one before the current format (5 to 9) are `store.needs_migration`, and `alang
+/// migrate` copies them by export and import, so every source is resolved and inferred again by
+/// this alang.
+///
+/// Format 10 adds no table or column and moves no hash: it marks the images written since
+/// `letrec` became a keyword (LR1). An older image's sources may use it as a name, so `alang
+/// migrate` refuses a format-9 or older image whose sources do (`keywords.rs`), scanning it only
+/// for the keywords reserved since its format. Newer images may hold expression tag 14 (the
+/// letrec form), which older alangs can't decode.
 ///
 /// Format 9 adds no table or column: it marks the images written since `catch-fault`, `within`
 /// and `real-path` became built-ins, so `alang migrate` refuses a format-8 or older image whose
@@ -230,12 +237,17 @@ CREATE TABLE IF NOT EXISTS libs (
 /// counterexample or adequacy records, so no record made before B1 (or L1) reaches a newer
 /// image. No cache key covers builtin semantics at all, so any future change to what a builtin
 /// does must ship with an image bump or a new cache key component.
-pub const IMAGE_VERSION: i64 = 9;
+pub const IMAGE_VERSION: i64 = 10;
 
 /// The first image format whose images are post-Y1: since it, `do`, `cond`, `else` and `->>`
 /// are keywords. `alang migrate` scans only older images for them (`keywords.rs`): a newer one
 /// prints `(do …)` legitimately. Keep this literal when IMAGE_VERSION moves on later bumps.
 pub const KEYWORDS_SINCE: i64 = 8;
+
+/// The first image format whose images are post-LR1: since it, `letrec` is a keyword. `alang
+/// migrate` scans only older images for it (`keywords.rs`): a newer one may hold the letrec form.
+/// Keep this literal when IMAGE_VERSION moves on later bumps.
+pub const LETREC_SINCE: i64 = 10;
 
 /// Images below this format were written before S1 reordered builtin and std arguments: their
 /// stored sources call them in the old order, and no automatic migration rewrites them (S1 spec

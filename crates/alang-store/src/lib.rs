@@ -40,8 +40,8 @@ pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};
 pub use codebase::{Codebase, Defined, Item, Moved, Refinement, Source, TodoItem, Updated, Viewed};
 pub use context::EvalContext;
 pub use db::{
-    CheckRecord, IMAGE_VERSION, KEYWORDS_SINCE, Kind, LogEntry, MemberRef, OLDER_ALANG_HINT,
-    REWRITE_HINT, UNPRINTABLE_HINT, UNPRINTABLE_MIGRATE_HINT, spec_key,
+    CheckRecord, IMAGE_VERSION, KEYWORDS_SINCE, Kind, LETREC_SINCE, LogEntry, MemberRef,
+    OLDER_ALANG_HINT, REWRITE_HINT, UNPRINTABLE_HINT, UNPRINTABLE_MIGRATE_HINT, spec_key,
 };
 pub use decode::{DecodeError, decode_data_group, decode_effect, decode_term_group};
 pub use effect::hash_effect;

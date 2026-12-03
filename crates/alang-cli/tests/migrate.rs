@@ -4,9 +4,9 @@
 //! builtins and std in the old order, and no migration rewrites them (S1 spec O-4). So most copy
 //! tests run on a current image; the pre-L1 ones on a format-5 image and the pre-N6 ones on a
 //! format-6 image, the pre-Y1 ones on a format-7 image (`KEYWORDS_SINCE - 1`) and the pre-N7a
-//! ones on a format-8 image (`IMAGE_VERSION - 1`). The late-builtin refusals
-//! (`refuse_late_builtins`) run on every migrate, and their images are current ones (or
-//! format-8 ones) with names renamed in SQL.
+//! ones on a format-8 image (`PRE_N7A`), the pre-LR1 ones on a format-9 image
+//! (`LETREC_SINCE - 1`). The late-builtin refusals (`refuse_late_builtins`) run on every
+//! migrate, and their images are current ones (or format-8 ones) with names renamed in SQL.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -996,6 +996,9 @@ fn migrate_refuses_an_image_from_a_newer_alang() {
 /// The first image format whose images hold the tls prelude group (TlsError, N6).
 const TLS_GROUP_FROM: i64 = 7;
 
+/// The format before N7a's (9, its builtins `catch-fault`, `within` and `real-path`): Y1's.
+const PRE_N7A: i64 = alang_store::KEYWORDS_SINCE;
+
 /// An image at `dir/old.alang` stamped with format `format`: a current image with a data type, a
 /// term using it, a namespaced term, a spec and a law, besides std, and `extra` defined too; `sql`
 /// runs on it afterwards. At `IMAGE_VERSION` the stamp is a no-op. Below it, std is removed: the
@@ -1321,7 +1324,7 @@ fn migrate_refuses_names_that_are_now_catch_builtins() {
     ]
     .concat();
     // The format before N7a.
-    let old = old_image_with(d, IMAGE_VERSION - 1, "(def geo.withix 4)", &sql);
+    let old = old_image_with(d, PRE_N7A, "(def geo.withix 4)", &sql);
     let msg = prelude_conflict(d, &old);
     assert!(
         msg.contains(
@@ -1350,7 +1353,7 @@ fn migrate_refuses_names_that_are_now_real_path() {
     ]
     .concat();
     // The format before N7a.
-    let old = old_image_with(d, IMAGE_VERSION - 1, "(def geo.realx 4)", &sql);
+    let old = old_image_with(d, PRE_N7A, "(def geo.realx 4)", &sql);
     let msg = prelude_conflict(d, &old);
     assert!(
         msg.contains(
@@ -1364,7 +1367,7 @@ fn migrate_refuses_names_that_are_now_real_path() {
 
 #[test]
 fn opening_an_image_from_before_n7a_needs_migration() {
-    let format = IMAGE_VERSION - 1;
+    let format = PRE_N7A;
     let tmp = temp("pre-n7a-open");
     let d = tmp.path();
     let old = old_image_with(d, format, "", "");
@@ -2407,6 +2410,107 @@ fn an_image_in_the_y1_format_is_not_scanned() {
         .unwrap();
     assert!(stored.contains("(do "), "{stored}");
     migrate_ok(&old, &d.join("new.alang"));
+}
+
+// LR1: `letrec` is a keyword since `LETREC_SINCE`. An image is scanned only for the words
+// reserved since its format: a format-(`LETREC_SINCE` - 1) image for `letrec` alone (its
+// printed sources use `do` legitimately), an older one for Y1's words too.
+
+#[test]
+fn migrate_lists_every_source_that_uses_letrec_as_a_name() {
+    let tmp = temp("lr1-letrec");
+    let d = tmp.path();
+    let do_src = "(def w (fn () (do (println \"a\") 1)))";
+    let sql = [
+        rename_sql("term", "side", "letrec", "(def letrec 2)"),
+        set_source("term", "walk", "(def walk (fn (letrec) letrec))"),
+        set_source("term", "w", do_src),
+    ]
+    .concat();
+    let old = old_image_with(
+        d,
+        alang_store::LETREC_SINCE - 1,
+        &format!("(def walk (fn (x) x))\n{do_src}"),
+        &sql,
+    );
+    let (msg, hint) = keyword_refusal(d, &old);
+    assert!(
+        msg.contains(
+            "this codebase's sources use words that are now keywords: term `letrec` \
+             (uses `letrec`), term `walk` (uses `letrec`)"
+        ),
+        "{msg}"
+    );
+    assert!(!msg.contains("term `w`"), "`do` is not scanned: {msg}");
+    assert_eq!(hint, alang_store::OLDER_ALANG_HINT, "only user names");
+}
+
+#[test]
+fn an_image_from_before_y1_is_scanned_for_letrec_too() {
+    let tmp = temp("lr1-y1-letrec");
+    let d = tmp.path();
+    let sql = [
+        set_source("term", "walk", "(def walk (fn (do letrec) (letrec do)))"),
+        set_source(
+            "term",
+            "lets",
+            "(def lets (fn (x) (let ((letrec x)) letrec)))",
+        ),
+    ]
+    .concat();
+    let old = old_image_with(
+        d,
+        alang_store::KEYWORDS_SINCE - 1,
+        "(def walk (fn (x y) (x y)))\n(def lets (fn (x) x))",
+        &sql,
+    );
+    let (msg, _) = keyword_refusal(d, &old);
+    assert!(
+        msg.contains(
+            "this codebase's sources use words that are now keywords: term `lets` \
+             (uses `letrec`), term `walk` (uses `do`, `letrec`)"
+        ),
+        "{msg}"
+    );
+}
+
+#[test]
+fn an_image_from_before_lr1_using_do_migrates() {
+    // `do` was a keyword already in its format, so its printed `(do …)` is not scanned.
+    let tmp = temp("lr1-do");
+    let d = tmp.path();
+    let src = "(def w (fn () (do (println \"a\") 1)))";
+    let old = old_image_with(
+        d,
+        alang_store::LETREC_SINCE - 1,
+        src,
+        &set_source("term", "w", src),
+    );
+    let before = {
+        let c = Codebase::open_legacy(&old).unwrap();
+        c.view("w").unwrap().item.hash
+    };
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let c = Codebase::open(&new).unwrap();
+    let v = c.view("w").unwrap();
+    assert_eq!(v.item.hash, before);
+    assert_eq!(v.source, src);
+}
+
+#[test]
+fn a_current_image_using_the_letrec_form_migrates_with_the_same_hash() {
+    let tmp = temp("lr1-current");
+    let d = tmp.path();
+    let src = "(def f (fn (n) (letrec ((g (fn (k) k))) (g n))))";
+    let old = old_image_with(d, IMAGE_VERSION, src, "");
+    let before = Codebase::open(&old).unwrap().view("f").unwrap().item.hash;
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let c = Codebase::open(&new).unwrap();
+    let v = c.view("f").unwrap();
+    assert_eq!(v.item.hash, before);
+    assert_eq!(v.source, src);
 }
 
 #[test]

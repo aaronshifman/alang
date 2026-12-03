@@ -1955,9 +1955,10 @@ impl Codebase {
         crate::prelude::refuse_late_builtins(&self.conn)
     }
 
-    /// `parse.reserved_word` when an image older than Y1's format (`KEYWORDS_SINCE`) has current
-    /// sources, libraries' included, that use `do`, `cond`, `else` or `->>` as names: `alang
-    /// migrate` refuses it up front, with every use listed. Reads only.
+    /// `parse.reserved_word` when an image has current sources, libraries' included, that use a
+    /// word reserved since its format as a name: `do`, `cond`, `else` or `->>` below Y1's format
+    /// (`KEYWORDS_SINCE`), `letrec` below LR1's (`LETREC_SINCE`). `alang migrate` refuses it up
+    /// front, with every use listed. Reads only.
     pub fn refuse_late_keywords(&self) -> Result<(), Diagnostic> {
         crate::keywords::refuse_late_keywords(&self.conn)
     }

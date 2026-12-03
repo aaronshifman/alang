@@ -33,7 +33,8 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 
 ### Upgrading
 
-The current image format is 9 (N7a: the builtins `catch-fault`, `within` and `real-path`).
+The current image format is 10 (LR1: the keyword `letrec` and the letrec form). Format 9 is
+N7a's (the builtins `catch-fault`, `within` and `real-path`).
 Format 8 is Y1's (the keywords `do`, `cond`, `else` and `->>`). Format 7 is N6's (the prelude
 type `TlsError`, the type `TlsConn` and the TLS builtins; std 0.7.0). Format 6 is L1's (data options, `(opaque)`, `(generate-via f)` and
 `(canonical-via g)`; std 0.5.0 made Map and Set opaque, and 0.6.0 gives every public std definition
@@ -53,7 +54,7 @@ in the parent's `[deps.NAME]` entry, then the parent's own when it is refused in
 again. An export tree from before S1 is refused likewise, with `import.needs_rewrite`.
 A bundle packed by an alang before L1 can also be refused with `lib.state_mismatch`, since L1
 changed some definitions' hashes: re-pack it from its source with this alang.
-A format-5, 6, 7 or 8 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
+A format-5, 6, 7, 8 or 9 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
 new file in the current format, leaving the old file untouched; an image without std gains the
 builtin std. Every source is resolved and inferred again (a heap read at a type variable now has
 `div`, so some hashes change; fresh locks and notes follow their definitions to the new ones).
@@ -69,7 +70,7 @@ and the like; images of format 8 or older: `catch-fault`, `within`, `real-path`)
 Upgrade such a library before you `lib unmount --keep` it, export the image or `lib pack` it:
 the three refuse a name that would now hide a built-in, before writing anything
 (`resolve.reserved_name`), as importing what they wrote would.
-Migrating an image older than format 8 is refused with `parse.reserved_word`, with every use listed, when a source (a library's included) uses `do`, `cond`, `else` or `->>` where a keyword can't stand: as a local binder, a type variable, an un-namespaced name or operation, a library's name at its root, or as the last segment of a name that also uses internal names. Other namespaced names such as `geo.do` print in full and migrate. Export refuses anything it can't write back with `export.unprintable`.
+Migrating an older image is refused with `parse.reserved_word`, with every use listed, when a source (a library's included) uses a word that became a keyword after its format, `do`, `cond`, `else` or `->>` (format 8) or `letrec` (format 10), where a keyword can't stand: as a local binder, a type variable, an un-namespaced name or operation, a library's name at its root, or as the last segment of a name that also uses internal names. Other namespaced names such as `geo.do` print in full and migrate. Export refuses anything it can't write back with `export.unprintable`.
 
 ## Using it from Claude Code
 
@@ -599,7 +600,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | Command | What it does |
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
-| `alang migrate OLD NEW` | Copy a format-5, 6, 7, 8 or current (9) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
+| `alang migrate OLD NEW` | Copy a format-5, 6, 7, 8, 9 or current (10) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
 | `alang serve [--allow-net] [--allow-fs]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking); `--allow-fs` lets them use files outside the codebase's directory (see File access). |
 | `alang define <source-file\|->` | Add the forms in a file (or stdin, with `-`). Creates the codebase if missing. |
 | `alang update <name> <source-file\|->` | Replace one name with the single form in a file or stdin (a spec by its target's name), as the MCP `update` tool does. |

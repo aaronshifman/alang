@@ -1,7 +1,7 @@
-//! Words reserved since images may have been written (Y1: `do`, `cond`, `else`, `->>`). An
-//! older image whose current sources use one where it can't be written back can't be imported,
-//! and nothing renames a local binder, so `alang migrate` refuses it up front with every use
-//! listed.
+//! Words reserved since images may have been written (Y1: `do`, `cond`, `else`, `->>`; LR1:
+//! `letrec`). An older image whose current sources use one where it can't be written back can't
+//! be imported, and nothing renames a local binder, so `alang migrate` refuses it up front with
+//! every use listed. An image is scanned only for the words reserved since its format.
 //!
 //! What can't be written back is a whole symbol that is a keyword: a local binder, a type
 //! variable, a top-level name such as `(def do 1)` and its callers' `(do x)`, or an operation of
@@ -31,29 +31,47 @@ use alang_syntax::{Diagnostic, Sexpr, last_segment, namespace_of, read_all, segm
 use rusqlite::Connection;
 
 use crate::db::{
-    DbResult, KEYWORDS_SINCE, Kind, OLDER_ALANG_HINT, name_source, names, user_version,
+    DbResult, KEYWORDS_SINCE, Kind, LETREC_SINCE, OLDER_ALANG_HINT, name_source, names,
+    user_version,
 };
 use crate::libs::{all_libs, relative, under};
 use crate::props::spec_target;
 use crate::resolve::visible;
 
-/// The keywords Y1 added.
-pub(crate) const LATE_KEYWORDS: &[&str] = &["do", "cond", "else", "->>"];
+/// The keywords added since images may have been written, each with the first image format
+/// written since it became one: Y1's, then LR1's.
+pub(crate) const LATE_KEYWORDS: &[(&str, i64)] = &[
+    ("do", KEYWORDS_SINCE),
+    ("cond", KEYWORDS_SINCE),
+    ("else", KEYWORDS_SINCE),
+    ("->>", KEYWORDS_SINCE),
+    ("letrec", LETREC_SINCE),
+];
 
-/// The late keywords among `syms` (a source's `symbols`), each once, in `LATE_KEYWORDS` order.
+/// The late keywords an image of format `version` may use as names: those reserved since, in
+/// `LATE_KEYWORDS` order.
+fn late_since(version: i64) -> Vec<&'static str> {
+    LATE_KEYWORDS
+        .iter()
+        .filter(|(_, since)| *since > version)
+        .map(|(w, _)| *w)
+        .collect()
+}
+
+/// The words of `keywords` among `syms` (a source's `symbols`), each once, in `keywords` order.
 /// A symbol is one when it is the keyword, or when it is under one of `mounts` and is the
 /// keyword relative to it (its library's bundle writes it so).
-fn late_words(syms: &[&str], mounts: &[&str]) -> Vec<&'static str> {
-    let mut found = [false; LATE_KEYWORDS.len()];
+fn late_words(keywords: &[&'static str], syms: &[&str], mounts: &[&str]) -> Vec<&'static str> {
+    let mut found = vec![false; keywords.len()];
     for n in syms {
         let spellings = std::iter::once(*n).chain(mounts.iter().filter_map(|m| relative(m, n)));
         for w in spellings {
-            if let Some(i) = LATE_KEYWORDS.iter().position(|k| *k == w) {
+            if let Some(i) = keywords.iter().position(|k| *k == w) {
                 found[i] = true;
             }
         }
     }
-    LATE_KEYWORDS
+    keywords
         .iter()
         .zip(found)
         .filter_map(|(k, f)| f.then_some(*k))
@@ -92,20 +110,22 @@ fn symbols(forms: &[Sexpr]) -> Vec<&str> {
     out
 }
 
-/// The late keyword a namespaced `name` ends in (`geo.do`), if any.
-fn keyword_tail(name: &str) -> Option<&'static str> {
+/// The word of `keywords` a namespaced `name` ends in (`geo.do`), if any.
+fn keyword_tail(keywords: &[&'static str], name: &str) -> Option<&'static str> {
     if segments(name).len() < 2 {
         return None;
     }
     let last = last_segment(name);
-    LATE_KEYWORDS.iter().find(|k| **k == last).copied()
+    keywords.iter().find(|k| **k == last).copied()
 }
 
 /// Every current name, libraries' included, whose stored source uses a late keyword, or that is
-/// printed at the root for one while using its namespace's `internal` names; none for an image
-/// in the Y1 format or later.
+/// printed at the root for one while using its namespace's `internal` names. An image is
+/// scanned only for the keywords reserved since its format (`late_since`): none for an image in
+/// the latest such format or later.
 fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
-    if user_version(conn)? >= KEYWORDS_SINCE {
+    let keywords = late_since(user_version(conn)?);
+    if keywords.is_empty() {
         return Ok(Vec::new());
     }
     let mounts: Vec<String> = all_libs(conn)?.into_iter().map(|l| l.mount).collect();
@@ -126,7 +146,7 @@ fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
             mounts
                 .iter()
                 .filter_map(|m| relative(m, n))
-                .any(|r| LATE_KEYWORDS.contains(&r))
+                .any(|r| keywords.contains(&r))
         })
         .collect();
     let mut out = Vec::new();
@@ -142,7 +162,7 @@ fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
             .filter(|m| under(m, name))
             .collect();
         let syms = symbols(&forms);
-        let mut uses: Vec<String> = late_words(&syms, &within)
+        let mut uses: Vec<String> = late_words(&keywords, &syms, &within)
             .iter()
             .map(|w| format!("`{w}`"))
             .collect();
@@ -170,14 +190,14 @@ fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
             Kind::Spec => spec_target(name),
             _ => name.as_str(),
         };
-        let tail = written(printed_as).and_then(|w| keyword_tail(&w));
+        let tail = written(printed_as).and_then(|w| keyword_tail(&keywords, &w));
         // An effect is printed at the root too when one of its operations (in its namespace)
         // ends in a keyword: `fx.do` of `fx.E`.
         let op = (*kind == Kind::Effect)
             .then(|| {
                 syms.iter().copied().find(|s| {
                     namespace_of(s) == namespace_of(name)
-                        && written(s).is_some_and(|w| keyword_tail(&w).is_some())
+                        && written(s).is_some_and(|w| keyword_tail(&keywords, &w).is_some())
                 })
             })
             .flatten();
@@ -259,7 +279,7 @@ mod tests {
     use super::*;
 
     fn words(src: &str) -> Vec<&'static str> {
-        late_words(&symbols(&read_all(src).unwrap()), &[])
+        late_words(&late_since(0), &symbols(&read_all(src).unwrap()), &[])
     }
 
     #[test]
@@ -297,7 +317,26 @@ mod tests {
         let forms =
             read_all("(def lib.geo.twice (fn (x) (lib.geo.do (lib.geo.sub.cond x))))").unwrap();
         let syms = symbols(&forms);
-        assert_eq!(late_words(&syms, &["lib.geo"]), ["do"]);
-        assert!(late_words(&syms, &[]).is_empty());
+        let all = late_since(0);
+        assert_eq!(late_words(&all, &syms, &["lib.geo"]), ["do"]);
+        assert!(late_words(&all, &syms, &[]).is_empty());
+    }
+
+    #[test]
+    fn an_image_is_scanned_only_for_the_words_reserved_since_its_format() {
+        assert_eq!(late_since(0), ["do", "cond", "else", "->>", "letrec"]);
+        assert_eq!(late_since(KEYWORDS_SINCE - 1), late_since(0));
+        assert_eq!(late_since(KEYWORDS_SINCE), ["letrec"]);
+        assert_eq!(late_since(LETREC_SINCE - 1), ["letrec"]);
+        assert!(late_since(LETREC_SINCE).is_empty());
+        assert!(late_since(crate::IMAGE_VERSION).is_empty());
+    }
+
+    #[test]
+    fn letrec_is_a_late_keyword_and_found_after_the_y1_ones() {
+        assert_eq!(
+            words("(def w (fn (letrec) (do letrec)))\n(def geo.letrec 1)"),
+            ["do", "letrec"]
+        );
     }
 }

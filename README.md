@@ -841,11 +841,11 @@ the property falls back to the inlined attempt with the rest of its time. If the
 encoding, asked about that same input, also says the property fails there, the encoding is
 wrong: the result gets a `check.smt_mismatch` warning and no proof from the fallback is kept. A
 modular proof is cached by its exact query (the callees' signatures and axioms, not their
-bodies), so it survives any change to a callee's implementation once the callee's props are
+bodies), so it survives any change to a callee's implementation once the props it used are
 proved again: until then the caller shows its sampled evidence, and re-proving the callee brings
 the caller's proof back without the solver. A modular proof stays valid while every callee prop
-it used is still proved: proving more of them keeps it. Changing a prop it used, renaming a
-callee or withdrawing an assumption a callee's proof rests on needs `--prove` again.
+it used is still proved: proving more of a callee's props keeps it. Changing a prop it used,
+renaming a callee or withdrawing an assumption a callee's proof rests on needs `--prove` again.
 
 **Call-site checks.** With `--prove` (MCP `prove: true`) only, each call in the implementation
 of each spec being checked to a callee with requires rows is checked: the solver looks for an

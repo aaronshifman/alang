@@ -130,21 +130,48 @@ impl<'a> Interfaces<'a> {
         chain.push((q.member, imp));
         let mut below = Interfaces::new(cb, active, chain, self.memo);
         // The query mono gives now, with every usable interface: valid when its row is.
-        if let Some((prog, key)) = keyed(cb, q, imp, &mut below)
-            && let Some(row) = cb.modular_proof(key)?
-            && let Some(v) = valid_row(cb, active, row, prog)
-        {
-            return Ok(Some(v));
+        let mut now = None;
+        if let Some((prog, key)) = keyed(cb, q, imp, &mut below) {
+            now = Some(key);
+            if let Some(row) = cb.modular_proof(key)?
+                && let Some(v) = valid_row(cb, active, row, prog)
+            {
+                return Ok(Some(v));
+            }
         }
         // V5.1 item 4: a row proved with fewer axioms than the callees have now (a prop proved
         // since). The restricted program is the query the row proved (its key), and each of its
         // axioms is a prop that is valid now: so the query's `unsat` still proves the property.
         // A row from before V5.1 has no axiom set: it is valid for its exact query alone.
+        // Rows that can't be valid are skipped before mono (skipping only ever loses a proof).
+        let mut tried: Vec<Vec<MemberRef>> = Vec::new();
         for row in cb.modular_proofs_for(&q.name, MONOTONE_ROWS)? {
+            if Some(row.key) == now || row.encoding != alang_smt::ENCODING_VERSION {
+                continue;
+            }
             let Some(allowed) = proofcache::parse_axioms(&row.axioms) else {
                 continue;
             };
             if allowed.is_empty() {
+                continue;
+            }
+            // Restricted matches axioms by prop, so two sets of the same props are one query.
+            let mut props: Vec<MemberRef> = allowed.iter().map(|(_, p)| *p).collect();
+            props.sort();
+            props.dedup();
+            if tried.contains(&props) {
+                continue;
+            }
+            tried.push(props);
+            // A prop recorded against a callee that is still current must still be usable
+            // for it (`usable` rests on the memoised validity).
+            let unusable = allowed.iter().any(|(c, p)| {
+                below.current_name(*c).is_some()
+                    && !below
+                        .usable(*c)
+                        .is_some_and(|us| us.iter().any(|u| u.member == *p))
+            });
+            if unusable {
                 continue;
             }
             let mut restricted = Restricted {
@@ -210,7 +237,9 @@ impl<'a> Interfaces<'a> {
 }
 
 /// How many of a property's newest modular rows its validity rebuilds from their axioms
-/// (V5.1 item 4), when the query mono gives now has no valid row.
+/// (V5.1 item 4), when the query mono gives now has no valid row. Older rows are not
+/// considered (the property is proved again); "newest" is by the image's rowid, which a
+/// replaced or merged row renews.
 const MONOTONE_ROWS: usize = 8;
 
 /// `q`'s program against `imp` under `specs`, and its modular key, when mono gives one that
@@ -253,8 +282,8 @@ fn valid_row(
 }
 
 impl mono::Specs for Interfaces<'_> {
-    /// `callee`'s usable props (see [`Interfaces::usable`]); `None` unless one of them reaches
-    /// `callee` (see [`reaches`]), or when none are left, or `callee` has no current name.
+    /// `callee`'s usable props (see [`Interfaces::usable`]), when one of them reaches `callee`
+    /// (see [`reaches`]); otherwise `None`.
     fn interface(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
         let usable = self.usable(callee)?;
         self.covered(callee, &usable).then_some(usable)
@@ -266,10 +295,13 @@ impl mono::Specs for Interfaces<'_> {
 }
 
 /// The interfaces as `inner` gives them, cut down to the axioms `allowed`: a callee is
-/// abstracted only when every allowed prop of it is still usable, with exactly those props, in
-/// `inner`'s order (V5.1 item 4). Mono then gives the query a modular row was proved with,
-/// when its axioms are all still proved. Requires rows are `inner`'s, unchanged (V5.1 item 3):
-/// the rows the proof assumed are checked with its assumptions.
+/// abstracted only when every allowed prop among its current spec props is still usable, with
+/// exactly those props, in `inner`'s order (V5.1 item 4). Mono then gives the query a modular
+/// row was proved with, when its axioms are all still proved. Axioms are matched by prop, not
+/// by the callee member they were recorded against, so a callee reimplemented since (its props
+/// proved again) still gives them; `allowed` only filters, and the key must match. Requires
+/// rows are `inner`'s, unchanged (V5.1 item 3): the rows the proof assumed are checked with its
+/// assumptions.
 struct Restricted<'r, 'a> {
     inner: &'r mut Interfaces<'a>,
     allowed: &'r [(MemberRef, MemberRef)],
@@ -277,11 +309,15 @@ struct Restricted<'r, 'a> {
 
 impl mono::Specs for Restricted<'_, '_> {
     fn interface(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
+        let name = self.inner.current_name(callee)?;
         let want: Vec<MemberRef> = self
-            .allowed
-            .iter()
-            .filter(|(c, _)| *c == callee)
-            .map(|(_, p)| *p)
+            .inner
+            .cb
+            .spec_props(&name)
+            .ok()?
+            .into_iter()
+            .map(|q| q.member)
+            .filter(|m| self.allowed.iter().any(|(_, p)| p == m))
             .collect();
         if want.is_empty() {
             return None;

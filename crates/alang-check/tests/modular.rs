@@ -19,6 +19,13 @@ const SPECS: &str = "(spec append : (forall (a) (-> (List a) (List a) (List a)))
 (def rev (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev r) (Cons x (Nil)))))))
 (spec rev : (forall (a) (-> (List a) (List a))) (prop len (fn (xs) (eq (length (rev xs)) (length xs)))))";
 
+/// [`SPECS`] with a second prop of append's, `nil-right`, which rev/len's proof doesn't need.
+const SPECS2: &str = "(spec append : (forall (a) (-> (List a) (List a) (List a)))
+  (prop len-sum (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys)))))
+  (prop nil-right (fn (xs) (eq (append xs (Nil)) xs))))
+(def rev (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev r) (Cons x (Nil)))))))
+(spec rev : (forall (a) (-> (List a) (List a))) (prop len (fn (xs) (eq (length (rev xs)) (length xs)))))";
+
 /// Two seconds, for an attempt whose outcome does not matter.
 fn short() -> ProveConfig {
     ProveConfig {
@@ -1250,13 +1257,6 @@ fn a_row_outside_the_fragment_leaves_an_abstracted_callees_other_rows_checked() 
 
 // V5.1 item 4: the monotone modular key.
 
-/// [`SPECS`] with a second prop of append's, `nil-right`, which rev/len's proof doesn't need.
-const SPECS2: &str = "(spec append : (forall (a) (-> (List a) (List a) (List a)))
-  (prop len-sum (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys)))))
-  (prop nil-right (fn (xs) (eq (append xs (Nil)) xs))))
-(def rev (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev r) (Cons x (Nil)))))))
-(spec rev : (forall (a) (-> (List a) (List a))) (prop len (fn (xs) (eq (length (rev xs)) (length xs)))))";
-
 #[test]
 fn proving_one_more_callee_prop_keeps_the_callers_modular_proof() {
     if alang_smt::test_solver().is_none() {
@@ -1385,4 +1385,67 @@ fn a_kept_modular_proof_still_needs_the_assumptions_it_rests_on() {
     c.define("(assume-total gcd)").unwrap();
     let r = plain(&mut c, "l");
     assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+}
+
+#[test]
+fn a_kept_modular_proof_survives_a_reimplemented_callee_once_its_props_are_proved_again() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // rev/len's row used len-sum, recorded against the append of the time. After nil-right
+    // is proved (the row kept by its axioms) and append is reimplemented, proving both of
+    // append's props again brings the row back: its axioms are matched by prop.
+    let mut c = cb(SPECS2);
+    rev_proved_modularly(&mut c);
+    let row = the_modular_row(&c);
+    assert_eq!(
+        prove_one(&mut c, "append/nil-right", cfg()).status,
+        ProofStatus::Proved
+    );
+    assert_eq!(plain(&mut c, "rev/len").evidence, Some(Evidence::Proved));
+    c.update(
+        "append",
+        "(def append (fn (xs ys) (match xs ((Cons x r) (Cons x (append r ys))) ((Nil) ys))))",
+    )
+    .unwrap();
+    assert_eq!(plain(&mut c, "rev/len").evidence, Some(Evidence::Sampled));
+    for p in ["append/len-sum", "append/nil-right"] {
+        assert_eq!(
+            prove_one(&mut c, p, cfg()).status,
+            ProofStatus::Proved,
+            "{p}"
+        );
+    }
+    let r = plain(&mut c, "rev/len");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof.unwrap().callees, ["append"]);
+    assert_eq!(the_modular_row(&c), row);
+}
+
+#[test]
+fn a_kept_modular_row_whose_assumptions_are_withdrawn_is_not_valid() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // rev/len's row is kept by its axioms (V5.1 item 4) once nil-right is proved. The row,
+    // rewritten to rest on an assumption nobody makes, has the very key the restricted
+    // program gives, so only its assumptions can reject it.
+    let mut c = cb(SPECS2);
+    rev_proved_modularly(&mut c);
+    assert_eq!(
+        prove_one(&mut c, "append/nil-right", cfg()).status,
+        ProofStatus::Proved
+    );
+    assert_eq!(plain(&mut c, "rev/len").evidence, Some(Evidence::Proved));
+    let row = the_modular_row(&c);
+    let unmade = ModularRecord {
+        assumptions: format!(r#"[["nosuch","{}",0]]"#, alang_store::Hash([7; 32])),
+        ..row.clone()
+    };
+    c.record_modular_proof(&unmade).unwrap();
+    let r = plain(&mut c, "rev/len");
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof, None, "{r:?}");
+    c.record_modular_proof(&row).unwrap();
+    assert_eq!(plain(&mut c, "rev/len").evidence, Some(Evidence::Proved));
 }

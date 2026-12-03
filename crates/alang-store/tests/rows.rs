@@ -302,6 +302,7 @@ fn modular(k: u8, solver: &str) -> ModularRecord {
         encoding: 1,
         assumptions: "[]".into(),
         callees: "[\"append\"]".into(),
+        // Opaque to the store: not the format alang-check writes.
         axioms: format!("[[\"{k}\"]]"),
     }
 }

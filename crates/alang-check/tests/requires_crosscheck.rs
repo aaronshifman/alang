@@ -1,20 +1,30 @@
 //! V5.1 item 3 (D3), cross-checked: small generated caller/callee programs whose callee has
 //! requires rows. Every property reported proved (fresh, or from the cache after the callee's
 //! rows change) is run in the interpreter on boundary inputs, and must never fault or return
-//! false there.
+//! false there. Only that is checked: the interpreter does not enforce requires rows, so a
+//! call that breaks a row the callee's obligations never assumed is fine (see below).
 //!
 //! Each case defines a callee `f` (dividing by its input, by its input minus a constant, or
 //! guarded) with a row `main` and perhaps a row outside the fragment, two props (one guarded
 //! by the rows, one not), and every caller law (calls at its input, behind a guard, at
-//! constants). It proves `f`'s props or not, changes its rows (not at all, weakened,
-//! strengthened, a row outside the fragment added), proves the props again or leaves them
-//! cached, then proves each law, modularly when `f`'s props are valid and inlined otherwise.
-//! Every body, row, extra row and change is covered, some in two modes (see [`cases`]); the
-//! cases are split over a few tests so that they run in parallel.
+//! constants, and one that is false if `f` is not `(/ 100 n)` where it is defined). It proves
+//! `f`'s props or not, changes its rows (not at all, weakened, strengthened, a row outside the
+//! fragment added), proves the props again or leaves them cached, then proves each law,
+//! modularly when `f`'s props are valid and inlined otherwise. Every body, row, extra row and
+//! change is covered, some in two modes, and a few cases are pinned to the mode where nothing
+//! of `f` is proved, so that laws are proved inlined on a body that can fault (see [`cases`]).
+//! The cases are split over a few tests so that they run in parallel; each asserts that it
+//! cross-checked at least some proofs, and that a few fixed cases prove what they should
+//! ([`expected`]), so that the check can't go vacuous.
+//!
+//! D3 as intended: calls must meet a function's rows only when its obligations assumed them.
+//! A callee with a row outside the fragment assumes none, so calls of it are not checked
+//! against its other rows either: its body was shown safe unassumed, so such a call is safe
+//! at run time, and the cross-check agrees.
 //!
 //! Reverting any of the fixes for item 3's three soundness holes (an abstracted callee's
-//! calls, stale assumed rows, an abstracted callee with a row outside the fragment) makes
-//! this fail.
+//! calls, stale assumed rows, an abstracted callee with a row outside the fragment), or
+//! dropping the inlined attempt's call obligations, makes this fail.
 
 mod common;
 
@@ -40,7 +50,7 @@ const ROWS: [&str; 3] = ["(not (eq n 0))", "(> n 0)", "(not (eq n 3))"];
 /// A row outside the fragment (String), always true.
 const SHORT: &str = "(requires short (fn (n) (eq (string-length \"ab\") 2)))";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Change {
     None,
     /// `main` becomes `true`.
@@ -59,26 +69,30 @@ const CHANGES: [Change; 4] = [
 ];
 
 /// The caller laws' bodies over their input `x`, laws `l0`…: every case defines them all.
-const CALLERS: [&str; 5] = [
+/// `l4` guards the call itself; `l5` is false where `f` is defined and differs from
+/// `(/ 100 n)` (body 1), so a wrong proof of it shows as `false`, not only as a fault.
+const CALLERS: [&str; 6] = [
     "(eq (f x) (f x))",
     "(eq (f 0) (f 0))",
     "(eq (f 3) (f 3))",
     "(if (> x 0) (eq (f x) (f x)) true)",
-    "(if (eq x 3) true (eq (f x) (f x)))",
+    "(if (eq x 0) true (eq (f x) (f x)))",
+    "(if (eq x 0) true (eq (f x) (/ 100 x)))",
 ];
 
-/// The boundary inputs every proved property runs on: 0, ±1, the templates' constant, and
-/// the Int extremes.
-const INPUTS: [&str; 6] = [
+/// The boundary inputs every proved property runs on: 0, ±1, the templates' constant, the
+/// strengthened row's edge, and the Int extremes.
+const INPUTS: [&str; 7] = [
     "0",
     "1",
     "-1",
     "3",
+    "6",
     "4611686018427387903",
     "(- -4611686018427387903 1)",
 ];
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Case {
     body: usize,
     row: usize,
@@ -145,10 +159,25 @@ impl Lcg {
 
 const SHARDS: usize = 8;
 
+/// The never mode: nothing of `f` is proved, so every law that is proved is proved inlined.
+fn never(body: usize, row: usize) -> Case {
+    Case {
+        body,
+        row,
+        short: false,
+        change: Change::None,
+        before: false,
+        fresh: false,
+    }
+}
+
+/// Cases pinned in the never mode, on the bodies that can fault (see the module doc).
+const PINNED: [(usize, usize); 4] = [(0, 0), (0, 1), (0, 2), (1, 2)];
+
 /// The sample: every body, row, extra row and change, once with the callee's proof made
 /// before the change and left cached (the case the cache must get right); and, for about one
-/// in three of them (a fixed-seed generator's choice), once more in a mode it picks among the
-/// other three (proved before and again after, only after, never).
+/// in eight of them (a fixed-seed generator's choice), once more in a mode it picks among the
+/// other three (proved before and again after, only after, never). Then the [`PINNED`] cases.
 fn cases() -> Vec<Case> {
     let mut g = Lcg(0x5eed_d3d3);
     let mut out = Vec::new();
@@ -165,7 +194,7 @@ fn cases() -> Vec<Case> {
                         fresh: false,
                     };
                     out.push(case);
-                    if g.below(3) == 0 {
+                    if g.below(8) == 0 {
                         let (before, fresh) =
                             [(true, true), (false, true), (false, false)][g.below(3)];
                         out.push(Case {
@@ -178,6 +207,7 @@ fn cases() -> Vec<Case> {
             }
         }
     }
+    out.extend(PINNED.iter().map(|&(body, row)| never(body, row)));
     out
 }
 
@@ -199,8 +229,9 @@ fn holds(c: &Codebase, var: &str, body: &str, input: &str) -> Result<(), String>
 }
 
 /// Runs `case` (on a [`alang_smt::STACK`]-sized stack: `cached` may decide a modular row's
-/// validity), and returns what was proved and cross-checked, or the first disagreement.
-fn run(case: &Case) -> Result<Vec<&'static str>, String> {
+/// validity), and returns what was proved and cross-checked (`f/same`, `l2 modular`, …), or
+/// the first disagreement.
+fn run(case: &Case) -> Result<Vec<String>, String> {
     let mut checked = Vec::new();
     let laws: Vec<String> = CALLERS
         .iter()
@@ -238,7 +269,7 @@ fn run(case: &Case) -> Result<Vec<&'static str>, String> {
         for i in INPUTS {
             holds(&c, "n", &body, i).map_err(|e| format!("f/same proved, but {e}"))?;
         }
-        checked.push("f/same");
+        checked.push("f/same".to_string());
     }
     let shown = alang_check::cached(&c, "f/cover").map_err(|d| format!("cached: {d:?}"))?;
     if shown[0].proof.as_ref().map(|p| p.status) == Some(ProofStatus::Proved) {
@@ -246,7 +277,7 @@ fn run(case: &Case) -> Result<Vec<&'static str>, String> {
             holds(&c, "n", &format!("({COVER} n)"), i)
                 .map_err(|e| format!("f/cover proved, but {e}"))?;
         }
-        checked.push("f/cover");
+        checked.push("f/cover".to_string());
     }
     for (k, body) in CALLERS.iter().enumerate() {
         let l = prove_one(&mut c, &format!("l{k}"), quick());
@@ -255,28 +286,48 @@ fn run(case: &Case) -> Result<Vec<&'static str>, String> {
                 holds(&c, "x", body, i)
                     .map_err(|e| format!("l{k} proved ({:?}), but {e}", l.callees))?;
             }
-            checked.push(if l.callees.is_empty() {
+            let how = if l.callees.is_empty() {
                 "inlined"
             } else {
                 "modular"
-            });
+            };
+            checked.push(format!("l{k} {how}"));
         }
     }
     Ok(checked)
 }
 
+/// Runs every `SHARDS`th case from `k`; asserts that it cross-checked at least `MIN_CHECKED`
+/// proofs, so that a change that proves (and so checks) nothing fails here.
 fn shard(k: usize) {
     if alang_smt::test_solver().is_none() {
         return;
     }
+    let mut total = 0;
     for (i, case) in cases().iter().enumerate().filter(|(i, _)| i % SHARDS == k) {
         let case = *case;
         match alang_smt::on_stack(move || run(&case)) {
-            Ok(checked) => eprintln!("case {i} {case:?}: {checked:?}"),
+            Ok(checked) => {
+                eprintln!("case {i} {case:?}: {checked:?}");
+                for w in expected(&case) {
+                    assert!(
+                        checked.iter().any(|g| g == w),
+                        "case {i}: {w} not in {checked:?}"
+                    );
+                }
+                total += checked.len();
+            }
             Err(e) => panic!("case {i} {case:?}: {e}"),
         }
     }
+    assert!(
+        total >= MIN_CHECKED,
+        "shard {k} checked only {total} proofs"
+    );
 }
+
+/// The fewest proofs a shard cross-checks (each checks well over this today).
+const MIN_CHECKED: usize = 10;
 
 #[test]
 fn requires_cross_check_0() {
@@ -318,12 +369,39 @@ fn requires_cross_check_7() {
     shard(7);
 }
 
+/// What a few fixed cases must prove (checked by the shard that runs them): modularly
+/// through cached callee proofs, and inlined on a body that faults outside its row.
+fn expected(case: &Case) -> &'static [&'static str] {
+    let cached = Case {
+        before: true,
+        ..never(0, 0)
+    };
+    if *case == cached {
+        &EXPECT_CACHED
+    } else if *case == never(0, 0) {
+        &EXPECT_NEVER
+    } else {
+        &[]
+    }
+}
+
+/// Body 0, row 0, no change, `f`'s props proved and cached.
+const EXPECT_CACHED: [&str; 6] = [
+    "f/same",
+    "f/cover",
+    "l2 modular",
+    "l3 modular",
+    "l4 modular",
+    "l5 inlined",
+];
+/// Body 0, row 0, nothing of `f` proved: laws proved inlined on a body that faults at 0.
+const EXPECT_NEVER: [&str; 4] = ["l2 inlined", "l3 inlined", "l4 inlined", "l5 inlined"];
+
 /// Every mode occurs in the sample.
 #[test]
 fn the_sample_covers_each_mode() {
     let cs = cases();
-    let combos = BODIES.len() * ROWS.len() * 2 * CHANGES.len();
-    assert!(cs.len() > combos && cs.len() < 2 * combos, "{}", cs.len());
+    assert_eq!(cs.len(), 78 + PINNED.len());
     for (before, fresh) in [(true, false), (true, true), (false, true), (false, false)] {
         assert!(
             cs.iter().any(|c| c.before == before && c.fresh == fresh),

@@ -309,7 +309,15 @@ mod tests {
         assert!(!current_row(&cb, &entry(per, "per/nonzero"), at));
         assert!(!current_row(&cb, &entry(per, "per/other"), row));
         assert!(!current_row(&cb, &entry(at, "per/nonzero"), row));
-        for junk in ["per/nonzero", "zz.0 per/nonzero", "nonzero"] {
+        let no_idx = format!("{}.x per/nonzero", per.hash);
+        let no_slash = format!("{}.{} nonzero", per.hash, per.idx);
+        for junk in [
+            "per/nonzero",
+            "zz.0 per/nonzero",
+            "nonzero",
+            &no_idx,
+            &no_slash,
+        ] {
             assert!(!current_row(&cb, junk, row), "{junk}");
         }
         // `per` renamed `old`, a new `per` with the very same row (the same member), then the

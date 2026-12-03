@@ -734,8 +734,8 @@ pub fn set_break(st: &mut State, p: DebugBreakParams) -> Reply {
     if enable {
         open.entry_breaks.push(member);
     }
-    // The body is where a member reached only through its functions stops; a member without
-    // a map is stopped at by its own function's body mark, as before.
+    // An entry breakpoint stops at its member's own function's body mark; `node` is where a
+    // condition would be typed (none here until the registry, D2a Task 6).
     let specs = open
         .entry_breaks
         .iter()

@@ -1010,7 +1010,7 @@ impl SourceMap {
                 }
             } else {
                 match &at[info.parent as usize] {
-                    At::Path(p) => At::Path(format!("{p}{}", apply(AstPath::root(""), info.seg))),
+                    At::Path(p) => At::Path(format!("{p}{}", seg_text(info.seg))),
                     At::Wrapper(k) if WRAPPED_BODY[*k] == info.seg => match k + 1 {
                         n if n == WRAPPED_BODY.len() => At::Path(root.clone()),
                         n => At::Wrapper(n),
@@ -1073,6 +1073,12 @@ impl SourceMap {
                 | (Expr::Handle(_), HCore::Handle { .. } | HCore::Lam { .. })
         ) || matches!((self.expr(n), h), (Expr::App(_, args), HCore::Lit(Lit::Unit)) if args.is_empty())
     }
+}
+
+/// `seg` as a path prints it, with its leading `/` (`/arg[1]`): what a child's path adds to its
+/// parent's.
+fn seg_text(seg: Seg) -> String {
+    apply(AstPath::root(""), seg).to_string()
 }
 
 /// Each surface expression's path (`SourceMap::surf_paths`).
@@ -1261,14 +1267,14 @@ impl Codebase {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::Codebase;
 
-    fn map_of(src: &str, name: &str) -> (Codebase, super::SourceMap) {
+    /// A codebase with `src` defined, and the map of its term `name` (`breakat`'s tests too).
+    pub(crate) fn map_of(src: &str, name: &str) -> (Codebase, super::SourceMap) {
         let mut cb = Codebase::open_in_memory().unwrap();
         cb.define(src).unwrap_or_else(|d| panic!("{d:#?}"));
-        let (h, i) = cb.eval_context().unwrap().resolver().term(name).unwrap();
-        let m = cb.source_map(&h, i).unwrap_or_else(|d| panic!("{d:#?}"));
+        let m = term_map(&cb, name);
         (cb, m)
     }
 
@@ -1673,7 +1679,8 @@ mod tests {
     const RUN: &str =
         "(def run (fn (s) (handle (put (+ (get) 1)) (put (v k) (k unit)) (get (k) (k s)))))";
 
-    fn term_map(cb: &super::Codebase, name: &str) -> super::SourceMap {
+    /// The map of `cb`'s term `name`.
+    pub(crate) fn term_map(cb: &super::Codebase, name: &str) -> super::SourceMap {
         let (h, i) = cb.eval_context().unwrap().resolver().term(name).unwrap();
         cb.source_map(&h, i).unwrap_or_else(|d| panic!("{d:#?}"))
     }

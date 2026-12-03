@@ -449,3 +449,33 @@ fn breakpoints_at_a_law_s_and_a_property_s_paths_stop_in_a_replay() {
     assert_eq!(l.render(), "in recip/agrees: (recip n)");
     assert_eq!(at.breakpoint.map(|h| h.id), Some(2));
 }
+
+/// An entry breakpoint on a replayed property names the replay's first stop, which
+/// `Session::start`'s step makes: the breakpoint does not label it (B3), and the replay enters
+/// the property once, so it does not stop again.
+#[test]
+fn an_entry_breakpoint_on_a_replayed_property_is_its_unlabelled_first_stop() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(def recip (fn (n) (/ 100 n)))\n\
+         (spec recip : (-> Int Int) (prop agrees (fn (n) (eq (recip n) (recip n)))))",
+    )
+    .unwrap();
+    check_all(&mut cb);
+    let r = alang_check::replay(&cb, "recip/agrees", None).unwrap();
+    let entry = brk(&cb, 1, "recip/agrees");
+    assert_eq!(entry.at, alang_interp::debug::BreakAt::Entry);
+    let (mut s, first) = start(&cb, &r);
+    let Stop::Paused(l) = &first.stop else {
+        panic!("{first:?}")
+    };
+    assert_eq!(l.render(), "in recip/agrees: (eq (recip n) (recip n))");
+    assert_eq!(first.breakpoint, None);
+    s.set_breaks(vec![entry]).unwrap();
+    let end = s.step(Mode::Continue).unwrap();
+    assert!(
+        matches!(&end.stop, Stop::Fault { code, .. } if code == "eval.div_by_zero"),
+        "{end:?}"
+    );
+    assert_eq!(end.breakpoint, None);
+}

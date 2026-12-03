@@ -34,10 +34,8 @@ pub struct BreakTarget {
     pub name: String,
     /// Where in the member it stops.
     pub at: BreakAt,
-    /// Where a `when` is typed: the path's first outermost node (the body for `Entry`). A
-    /// property's entry and a spliced definition's entry are typed where D1's entry is: in the
-    /// property's wrapper, and in the splice; so a `when` there cannot name the property's
-    /// inputs or the expanded function's parameters.
+    /// Where a `when` is typed: the path's first outermost node (the body for `Entry`; see
+    /// `Codebase::debug_break_at` for a property's and a spliced definition's entry).
     pub node: NodeId,
 }
 
@@ -175,18 +173,7 @@ fn missing(map: &SourceMap, name: &str, path: &str) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn map_of(src: &str, name: &str) -> (Codebase, SourceMap) {
-        let mut cb = Codebase::open_in_memory().unwrap();
-        cb.define(src).unwrap_or_else(|d| panic!("{d:#?}"));
-        let m = term_map(&cb, name);
-        (cb, m)
-    }
-
-    fn term_map(cb: &Codebase, name: &str) -> SourceMap {
-        let (h, i) = cb.eval_context().unwrap().resolver().term(name).unwrap();
-        cb.source_map(&h, i).unwrap_or_else(|d| panic!("{d:#?}"))
-    }
+    use crate::srcmap::tests::{map_of, term_map};
 
     #[test]
     fn a_break_path_resolves_to_its_member_and_nodes() {

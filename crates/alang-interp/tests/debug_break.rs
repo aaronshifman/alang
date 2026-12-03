@@ -32,6 +32,7 @@ fn breakpoints_survive_a_pause_and_resume() {
     let r = steps(&mut s, &[Continue, Step, Next, Continue, Continue]);
     assert_eq!(r[0], "in f: (+ (g x) 1)");
     assert_eq!(r[1], "in f: (g x)");
+    assert_eq!(r[2], "in expr: (f 4)");
     assert_eq!(r[3], "in f: (+ (g x) 1)");
     assert_eq!(r[4], "value 16");
 }
@@ -142,4 +143,84 @@ fn two_breakpoints_at_one_mark_make_one_stop() {
     let r = s.step(Mode::Continue).unwrap();
     assert_eq!((at(&r).as_str(), hit(&r)), ("in g: (* n 2)", Some(1)));
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 11"]);
+}
+
+/// B2's safeguard: one breakpoint naming two nodes that begin at one pc stops there once, and a
+/// stop the step's mode makes at the first passes the second. `debug_break_at` keeps only
+/// outermost nodes, which rarely share a pc, so the spec names `g`'s body call and its `n` by
+/// hand.
+#[test]
+fn one_breakpoint_with_two_marks_at_one_pc_stops_once() {
+    let (cb, mut s, _, _) = session_cb(F, "(f 5)");
+    let g = member(&cb, "g");
+    let map = cb.source_map(&g.0, g.1).unwrap();
+    let (call, n) = (
+        map.nodes_at("g/body/fn-body")[0],
+        map.nodes_at("g/body/fn-body/arg[0]")[0],
+    );
+    let both = BreakSpec {
+        at: BreakAt::Nodes(vec![call, n]),
+        ..brk(&cb, 1, "g/body/fn-body")
+    };
+    s.set_breaks(vec![both.clone()]).unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!((at(&r).as_str(), hit(&r)), ("in g: (* n 2)", Some(1)));
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 11"]);
+
+    let (cb, mut s, _, _) = session_cb(F, "(f 5)");
+    s.set_breaks(vec![brk(&cb, 2, "f/body/fn-body/else/arg[0]"), both])
+        .unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!((at(&r).as_str(), hit(&r)), ("in f: (g x)", Some(2)));
+    // `step` stops at the call anyway (unlabelled); the breakpoint's `n` there passes.
+    let r = s.step(Mode::Step).unwrap();
+    assert_eq!((at(&r).as_str(), hit(&r)), ("in g: (* n 2)", None));
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 11"]);
+}
+
+#[test]
+fn a_breakpoint_stops_inside_a_finish() {
+    let (cb, mut s, _, _) = session_cb(F, "(f 5)");
+    assert_eq!(
+        steps(&mut s, &[Mode::Step]),
+        ["in f: (if (< x 2) (g x) (+ (g x) 1))"]
+    );
+    s.set_breaks(vec![brk(&cb, 1, "g/body/fn-body/arg[0]")])
+        .unwrap();
+    let r = s.step(Mode::Finish).unwrap();
+    assert_eq!((at(&r).as_str(), hit(&r)), ("in g: n", Some(1)));
+}
+
+/// A breakpoint replaced by an equal one while paused at it still passes its other marks at
+/// that pc (`set_breaks` keeps what was consulted where).
+#[test]
+fn set_breaks_while_paused_keeps_the_pc_s_consulted_breakpoints() {
+    let (cb, mut s, _, _) = session_cb(F, "(f 5)");
+    let g = member(&cb, "g");
+    let map = cb.source_map(&g.0, g.1).unwrap();
+    let both = BreakSpec {
+        at: BreakAt::Nodes(vec![
+            map.nodes_at("g/body/fn-body")[0],
+            map.nodes_at("g/body/fn-body/arg[0]")[0],
+        ]),
+        ..brk(&cb, 1, "g/body/fn-body")
+    };
+    s.set_breaks(vec![both.clone()]).unwrap();
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["in g: (* n 2)"]);
+    s.set_breaks(vec![both]).unwrap();
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 11"]);
+}
+
+/// Breakpoints set while paused apply to the marks still to come at the paused pc.
+#[test]
+fn breakpoints_set_while_paused_apply_at_the_same_pc() {
+    let (cb, mut s, _, _) = session_cb(F, "(f 5)");
+    assert_eq!(
+        steps(&mut s, &[Mode::Step]),
+        ["in f: (if (< x 2) (g x) (+ (g x) 1))"]
+    );
+    s.set_breaks(vec![brk(&cb, 1, "f/body/fn-body/cond/arg[0]")])
+        .unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!((at(&r).as_str(), hit(&r)), ("in f: x", Some(1)));
 }

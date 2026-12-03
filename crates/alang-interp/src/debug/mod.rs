@@ -97,7 +97,10 @@ pub enum Stop {
 pub struct BreakSpec {
     /// The front end's id for it, which a stop it makes reports.
     pub id: u32,
+    /// The member its path names (`BreakTarget::member`): it can stop in every function the
+    /// program has from it.
     pub member: (Hash, u32),
+    /// Where in the member it stops (`BreakTarget::at`).
     pub at: BreakAt,
     /// Where `when` is typed (`BreakTarget::node`); for `Entry`, the body its entry marks.
     pub node: NodeId,
@@ -108,6 +111,7 @@ pub struct BreakSpec {
 /// The breakpoint a stop was made by.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BreakHit {
+    /// The breakpoint's `BreakSpec::id`.
     pub id: u32,
     /// Its condition failed to type or faulted: the stop is made with the error (B4).
     pub error: Option<Vec<Diagnostic>>,

@@ -89,7 +89,7 @@ Workflow:
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval, check and debug runs, which run off the queue: each sees the codebase as of its arrival at the server, and other calls don't wait for it. Pipelined requests may reach the server in any order, so wait for a reply before sending a call that depends on it. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
-  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, task.*, net.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree. A failed call changes nothing."#;
+  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, task.*, net.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree; a reader error (unbalanced parens, a bad literal) has "line" and "column" (from 1, column in chars) and "offset" (bytes from 0) into the text sent instead. A failed call changes nothing."#;
 
 /// The note on ordering that ends the description of every tool answered on the worker.
 macro_rules! one_at_a_time {
@@ -531,6 +531,17 @@ mod tests {
         let mut want: Vec<String> = tools::TOOLS.iter().map(|s| s.to_string()).collect();
         want.sort();
         assert_eq!(names, want);
+    }
+
+    /// A reader error's position fields, with their bases (F2 Task 17).
+    #[test]
+    fn instructions_give_a_reader_errors_position_fields() {
+        for want in [
+            "\"line\" and \"column\" (from 1, column in chars)",
+            "\"offset\" (bytes from 0)",
+        ] {
+            assert!(INSTRUCTIONS.contains(want), "INSTRUCTIONS lack {want}");
+        }
     }
 
     #[test]

@@ -1041,11 +1041,11 @@ fn std_names(env: &Env, kind: NameKind) -> Vec<&str> {
 pub(crate) fn with_std_hints(env: &Env, ds: Vec<Diagnostic>) -> Vec<Diagnostic> {
     ds.into_iter()
         .map(|mut d| {
-            // The type checker's do/cond hints (alang-types errors.rs `unknown_name`) start with this prefix.
-            let has_own_hint = d
-                .hint
-                .as_deref()
-                .is_some_and(|h| h.starts_with("alang has no"));
+            // The type checker's own hints (alang-types errors.rs `unknown_name` and
+            // `let_names_itself`) start with one of these prefixes.
+            let has_own_hint = d.hint.as_deref().is_some_and(|h| {
+                h.starts_with("alang has no") || h.starts_with("a let binding can't see itself")
+            });
             if has_own_hint {
                 return d;
             }

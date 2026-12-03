@@ -98,6 +98,27 @@ The tools are `define`, `update`, `eval`, `typeof`, `view`, `ls`, `find`, `depen
 state in memory, such as its cache of expanded splices, that a write from another process
 doesn't invalidate. Close the session first, or restart the server afterwards.
 
+## Local recursive functions
+
+`let` bindings can't see themselves. For a recursive local function, or several mutually
+recursive ones, use `letrec`:
+
+```lisp
+(def ev10 (fn () (letrec ((ev? (fn (n) (if (eq n 0) true (od? (- n 1)))))
+                          (od? : (-> Int Bool) (fn (n) (if (eq n 0) false (ev? (- n 1))))))
+                   (ev? 10))))
+```
+
+Every binding is a `fn` (anything else is `parse.bad_letrec`). Each member is in scope in every
+binding and in the body, and may capture outer locals. Inside the group members are
+monomorphic; the body sees them generalized, and a `letrec` whose body is a value is a value.
+An annotation, `(NAME : TYPE (fn …))`, is checked like `(the TYPE …)`. Totality works as for a
+top-level group: structural recursion on a parameter adds no `div`, otherwise callers get `div`
+(here `(- n 1)` isn't structural, so `ev10` is `(-> Unit (! [div] Bool))`). `assume-total`
+doesn't apply to local groups: use a top-level definition for that. `letrec` isn't allowed
+inside `quote`. The debugger steps into members, but they show as absent locals for now. `prove`
+lifts members to top-level functions, so properties over code with local helpers can be proved.
+
 ## Data types
 
 A data type may declare options after its head. std's map is

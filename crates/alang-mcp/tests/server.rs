@@ -170,8 +170,8 @@ async fn the_instructions_examples_work() {
         ("true", "true", "Bool"),
         ("false", "false", "Bool"),
         ("unit", "unit", "Unit"),
-        ("(let ((x 1) (y 2)) (* x y))", "2", "Int"),
-        ("(if (< 1 2) \"yes\" \"no\")", "\"yes\"", "String"),
+        ("(let ((x 1) (y x)) y)", "1", "Int"),
+        ("(if (< 1 2) 1 0)", "1", "Int"),
         ("(the Int 5)", "5", "Int"),
         ("(do (println \"a\") 1)", "1", "Int"),
         (
@@ -194,6 +194,10 @@ async fn the_instructions_examples_work() {
         ("(Nil)", "(forall (a) (List a))"),
         ("(Cons 1 (Nil))", "(List Int)"),
         ("(quote 2)", "(Code Int)"),
+        (
+            "(letrec ((f (fn (n) (g n))) (g (fn (n) (f n)))) f)",
+            "(forall (a b) (-> a (! [div] b)))",
+        ),
         (
             "(fn (f x) (f x))",
             "(forall (a b e) (-> (-> a (! e b)) a (! e b)))",

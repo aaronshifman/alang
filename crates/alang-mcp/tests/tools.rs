@@ -338,6 +338,25 @@ fn do_and_cond_evaluate_and_begin_and_progn_point_at_do() {
 }
 
 #[test]
+fn a_let_that_names_itself_points_at_letrec() {
+    let f = fx();
+    let ds = f
+        .call(
+            "define",
+            json!({"source": "(def f (fn (n) (let ((go (fn (k) (go k)))) (go n))))"}),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some(
+            "a let binding can't see itself; for a recursive local function use \
+             (letrec ((go (fn …))) …)"
+        )
+    );
+}
+
+#[test]
 fn queries() {
     let f = fx();
     f.ok("define", json!({"source": format!("{LIST}\n{LENGTH}")}));

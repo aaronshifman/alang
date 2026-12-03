@@ -12,7 +12,7 @@ use crate::env::Env;
 use crate::env::OPAQUE_TYPES;
 use crate::errors::{
     ctor_arity, duplicate_binding, duplicate_labels, effect_error, handle_label_conflict,
-    unify_error, unknown_name,
+    let_names_itself, unify_error, unknown_name,
 };
 use crate::instance::Shape;
 use crate::print::{Namer, type_text};
@@ -1044,7 +1044,9 @@ impl<'e> Checker<'e> {
     ) -> Result<(Core, Ty), Diagnostic> {
         let mut bound = Vec::new();
         for (i, (name, value)) in binds.iter().enumerate() {
-            let (vc, scheme, tparams, rows) = self.binding(value, &path.bind(i))?;
+            let (vc, scheme, tparams, rows) = self
+                .binding(value, &path.bind(i))
+                .map_err(|d| let_names_itself(d, name))?;
             let id = self.new_local(name, scheme);
             self.record_owners(Owner::Local(id), &tparams);
             self.record_row_owners(Owner::Local(id), &rows);

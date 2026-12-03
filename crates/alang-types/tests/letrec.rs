@@ -397,3 +397,25 @@ fn the_letrec_hint_adds_to_the_generic_one_when_more_is_refused() {
         "{hint}"
     );
 }
+
+#[test]
+fn a_let_that_names_itself_hints_letrec() {
+    let src = "(def f (fn (n) (let ((go (fn (k) (go k)))) (go n))))";
+    let ds = check_program(&Env::new(), &parse_program(src).unwrap()).unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some(
+            "a let binding can't see itself; for a recursive local function use \
+             (letrec ((go (fn …))) …)"
+        )
+    );
+    // Another unknown name in a let value keeps its usual hint.
+    let src = "(def g (fn (n) (let ((go (fn (k) (gox k)))) (go n))))";
+    let ds = check_program(&Env::new(), &parse_program(src).unwrap()).unwrap_err();
+    assert_ne!(
+        ds[0].hint.as_deref().unwrap_or(""),
+        "a let binding can't see itself; for a recursive local function use \
+         (letrec ((go (fn …))) …)"
+    );
+}

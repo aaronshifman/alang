@@ -37,8 +37,9 @@ pub struct Probe {
     /// The binders in scope, outermost first (the lambdas' order), with their source names and
     /// whether EXPR uses each.
     pub scope: Vec<(Binder, String, bool)>,
-    /// EXPR's type, as `typeof` prints types (with effect rows). EXPR is not generalized (it
-    /// is a thunk's body in the probe), so a type variable nothing constrains prints as `Unit`.
+    /// EXPR's type, as `typeof` prints types (with effect rows), at `instance`. EXPR is not
+    /// generalized (it is a thunk's body in the probe), so a type variable nothing constrains
+    /// prints as `Unit`.
     pub type_text: String,
     /// The labels of EXPR's effect row: what evaluating it may do. A tail the row may have
     /// (effects of a function in scope that the checker cannot name, such as a parameter's

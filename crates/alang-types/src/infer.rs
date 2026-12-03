@@ -143,6 +143,8 @@ pub(crate) struct Watch {
     pub found: Option<(String, Ty, Ty)>,
     pub held: Vec<(String, Shape<String>)>,
     pub instance: Vec<(String, String)>,
+    /// The `instance` as the skolems assumed and their (ground) types.
+    pub assumed: Vec<(u32, Ty)>,
     pub clashes: Vec<String>,
 }
 
@@ -866,7 +868,7 @@ impl<'e> Checker<'e> {
         };
         let solved = crate::instance::solve(self.env, &locals, vars.len(), &var);
         let mark = self.tvs.local_mark();
-        let (mut instance, mut clashes) = (Vec::new(), Vec::new());
+        let (mut instance, mut assumed, mut clashes) = (Vec::new(), Vec::new(), Vec::new());
         for (i, (name, id)) in vars.iter().enumerate() {
             if solved.clashed[i] {
                 clashes.push(name.clone());
@@ -880,14 +882,16 @@ impl<'e> Checker<'e> {
             if self.tvs.assume(self.env, *id, &t).is_ok() {
                 let text = type_text(&self.tvs.to_surface(&t, &mut Namer::new()));
                 instance.push((name.clone(), text));
+                assumed.push((*id, t));
             }
         }
-        let assumed = !instance.is_empty();
+        let any = !instance.is_empty();
         if let Some(w) = &mut self.watch {
             w.instance = instance;
+            w.assumed = assumed;
             w.clashes = clashes;
         }
-        assumed.then_some(mark)
+        any.then_some(mark)
     }
 
     fn lambda(

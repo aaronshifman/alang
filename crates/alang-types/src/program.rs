@@ -17,7 +17,7 @@ use crate::env::{Env, TypeInfo};
 use crate::finalize::Finalizer;
 use crate::infer::{Checker, Owner, TvRef, Watch, is_value};
 use crate::instance::Shape;
-use crate::ty::{Scheme, SchemeVar, TaskFlag, Ty, argument_rows, subst_scheme};
+use crate::ty::{Scheme, SchemeVar, TaskFlag, Ty, argument_rows, subst_gen, subst_scheme};
 
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
 /// else can refer to it, so this is sound even when it is not a syntactic value.
@@ -44,7 +44,7 @@ pub struct Watched {
     /// Its type, as the enclosing definition's scheme is typed: `Gen(i)` for the
     /// definition-wide type parameters (`CheckedDef.tyvars`), `RowGen(j)` for the definition's
     /// quantified row variables; other free row variables are closed, and other free type
-    /// variables are `Unit`. Inside a GADT arm, a type the arm knows to be concrete may show
+    /// variables are `Unit`. The parameters in `instance` are their types there instead. Inside a GADT arm, a type the arm knows to be concrete may show
     /// as the skolem it refines (this only affects display).
     pub ty: Ty,
     /// The enclosing definition's type variables the paused frame's values showed, with the
@@ -75,6 +75,7 @@ fn watch(ck: &mut Checker, at: Option<&AstPath>, held: &[(String, Shape<String>)
         found: None,
         held: held.to_vec(),
         instance: Vec::new(),
+        assumed: Vec::new(),
         clashes: Vec::new(),
     });
 }
@@ -94,7 +95,29 @@ fn finish_watched(
         let (body, tyvars) = fin.finish(core);
         return (body, tyvars, None);
     };
+    // The assumed skolems' `Gen` indices: the definition's own, so known before `finish_with`.
+    let assumed: Vec<(u32, Ty)> = w
+        .assumed
+        .iter()
+        .filter_map(
+            |(id, t)| match fin.scheme_ty(&Ty::Skolem(*id, String::new())) {
+                Ty::Gen(i) => Some((i, t.clone())),
+                _ => None,
+            },
+        )
+        .collect();
     let (body, tyvars, ty) = fin.finish_with(core, lam);
+    // The lambda's type at the instance: the variables the frame's values showed are those
+    // values' types there, wherever they occur (in a type fixed only after the lambda, too).
+    let args: Vec<Ty> = (0..tyvars.len() as u32)
+        .map(|i| {
+            assumed
+                .iter()
+                .find(|(j, _)| *j == i)
+                .map_or(Ty::Gen(i), |(_, t)| t.clone())
+        })
+        .collect();
+    let ty = subst_gen(&ty, &args);
     // `row_parts` panics on a non-row; this is always a row `lambda` built (`fresh_row`), and
     // unification only binds a row variable to a row.
     let (labels, user, _) = ck.tvs.row_parts(row);

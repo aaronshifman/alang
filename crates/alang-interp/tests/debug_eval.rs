@@ -291,6 +291,16 @@ fn an_expression_the_instance_breaks_is_typed_for_every_instance() {
 }
 
 #[test]
+fn a_probe_s_type_is_at_the_instance() {
+    let (cb, mut s, _, _) = session_cb(ACC, "(acc 3)");
+    s.set_break(member(&cb, "kk2"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let p = probe_in(&cb, &mut s, 1, "(ref-get r)").unwrap();
+    assert_eq!(p.instance, vec![("a".to_string(), "Int".to_string())]);
+    assert_eq!(p.type_text, "(L Int)");
+}
+
+#[test]
 fn a_moved_local_is_unavailable() {
     // `s` is consumed by the call to g (its last use), so f's frame no longer owns it.
     let (cb, mut sess, _, e) = session_cb(

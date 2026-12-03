@@ -134,6 +134,13 @@ fn defining_a_main_with_an_unhandled_effect_warns() {
 /// `main` that leaves an effect unhandled, as `define` does (F2 Task 17).
 #[test]
 fn update_marks_an_inferred_row_and_warns_about_main() {
+    // The `moved` entry for `name`, found by name: an update may move dependents too.
+    fn moved<'a>(r: &'a Value, name: &str) -> &'a Value {
+        r["moved"]
+            .as_array()
+            .and_then(|m| m.iter().find(|e| e["name"] == name))
+            .unwrap_or_else(|| panic!("no moved entry for {name}: {r}"))
+    }
     let f = fx();
     f.ok(
         "define",
@@ -143,14 +150,13 @@ fn update_marks_an_inferred_row_and_warns_about_main() {
         "update",
         json!({ "name": "fizz", "source": "(def fizz : (-> Int String) (fn (n) (if (eq (% n 3) 0) \"Fizz\" (show n))))" }),
     );
-    assert_eq!(r["moved"][0]["name"], "fizz", "{r}");
-    assert_eq!(r["moved"][0]["effects_inferred"], true, "{r}");
+    assert_eq!(moved(&r, "fizz")["effects_inferred"], true, "{r}");
     assert!(r.get("warnings").is_none(), "{r}");
     let r = f.ok(
         "update",
         json!({ "name": "main", "source": "(def main (fn () (step)))" }),
     );
-    assert!(r["moved"][0].get("effects_inferred").is_none(), "{r}");
+    assert!(moved(&r, "main").get("effects_inferred").is_none(), "{r}");
     let w = &r["warnings"][0];
     assert_eq!(w["code"], "effect.main_unhandled", "{r}");
     assert_eq!(w["severity"], "warning");

@@ -89,12 +89,6 @@ pub struct Defined {
     pub warnings: Vec<Diagnostic>,
 }
 
-/// Whether `ann` (as written) leaves out `!` on an arrow whose result in `actual` (the stored
-/// type) has a non-empty row: the row came from inference (Q1). A row that is only a row
-/// variable (no labels, a tail) doesn't count: that is effect polymorphism, not a concrete
-/// effect. Shapes that differ compare false (the stored type may print an arrow another way):
-/// no mark. A known miss: a curried annotation like `(-> Int (-> Int Int))` stored uncurried
-/// as `(-> Int Int (! [exn] Int))` differs in shape, so it isn't marked.
 /// The definitions in `code` with an annotation, and the annotation as written: what
 /// `effects_inferred` compares with the stored types once checked.
 fn annotations(code: &[TopLevel]) -> Vec<(String, SType)> {
@@ -121,6 +115,12 @@ fn effects_inferred(anns: Vec<(String, SType)>, items: &[Item]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `ann` (as written) leaves out `!` on an arrow whose result in `actual` (the stored
+/// type) has a non-empty row: the row came from inference (Q1). A row that is only a row
+/// variable (no labels, a tail) doesn't count: that is effect polymorphism, not a concrete
+/// effect. Shapes that differ compare false (the stored type may print an arrow another way):
+/// no mark. A known miss: a curried annotation like `(-> Int (-> Int Int))` stored uncurried
+/// as `(-> Int Int (! [exn] Int))` differs in shape, so it isn't marked.
 fn row_widened(ann: &SType, actual: &SType) -> bool {
     use SType::*;
     fn strip(t: &SType) -> &SType {

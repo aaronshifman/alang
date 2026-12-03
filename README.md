@@ -741,7 +741,8 @@ solver every property says `no_solver` and keeps its sampled (or exhaustive) evi
 - over Int, Bool, Char and Unit, and data types and GADTs built from them (no String, Float,
   Bytes, Array, Ref, …; no existential constructors);
 - built from literals, variables, calls, constructors, `let`, `if`, `match` and the builtins
-  `+ - * / % < <= > >= not eq compare char->int`. Int is 63-bit and wraps, as at run time.
+  `+ - * / % < <= > >= not eq compare char->int int->char`. Int is 63-bit and wraps, as at run
+  time.
 
 `/` and `%` are allowed only where the solver shows the divisor can't be zero on that path,
 given the `if`/`match` conditions inside the function that divides. Each function's check is
@@ -751,7 +752,9 @@ every call of it in what the property reaches (its own recursive calls included)
 or the property is not attempted, with `a call may break NAME/ROW at PATH`. A cached proof that
 assumed a function's rows holds only while they are still its rows. Otherwise, or when the
 solver can't decide (`unknown` or out of time), the property is not attempted, with `possible
-division by zero at PATH`. Anything else outside the fragment is not attempted, and the reason
+division by zero at PATH`. `int->char` is allowed only where the solver shows the Int is a
+Unicode scalar value (0–0x10FFFF, not a surrogate), with `possible invalid int->char at PATH`
+otherwise. Anything else outside the fragment is not attempted, and the reason
 names the first offender: `uses String in NAME`, `may not terminate: NAME`, `uses a function
 value in NAME`. Higher-order laws (over `map` or `fold` with a lambda) are out.
 

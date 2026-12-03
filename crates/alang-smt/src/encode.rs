@@ -437,7 +437,7 @@ impl<'a> Printer<'a> {
     }
 
     /// `s` itself when it is an atom; else a fresh local, with its binding added to `binds`.
-    fn operand(&mut self, s: String, binds: &mut Vec<String>) -> String {
+    pub(crate) fn operand(&mut self, s: String, binds: &mut Vec<String>) -> String {
         if is_atom(&s) {
             return s;
         }
@@ -499,6 +499,8 @@ impl<'a> Printer<'a> {
                 };
                 self.binary(head, a, b, out);
             }
+            // V5.1 item 1: its site's obligation keeps the Int a scalar value, below 2^21.
+            MExpr::IntToChar(_, x) => self.args("(_ extract 20 0)", std::slice::from_ref(x), out),
             MExpr::Eq(_, a, b) => self.binary("=", a, b, out),
             MExpr::Compare(t, a, b) => {
                 let a = self.expr(a);
@@ -819,7 +821,7 @@ fn triggers(
             }
             MExpr::Let(_, v, b) => vec![(v, depth), (b, depth + 1)],
             MExpr::If(c, t, f) => vec![(c, depth), (t, depth), (f, depth)],
-            MExpr::Site(_, call) => vec![(&**call, depth)],
+            MExpr::Site(_, call) | MExpr::IntToChar(_, call) => vec![(&**call, depth)],
             MExpr::Match(_, s, arms) => {
                 let mut k = vec![(&**s, depth)];
                 for (pat, rhs) in arms {

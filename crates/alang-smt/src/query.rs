@@ -1,5 +1,6 @@
 //! Query construction: the plain query (the negated property over free inputs), structural
-//! induction's cases (A19) and the definedness obligations of division sites (A1).
+//! induction's cases (A19) and the definedness obligations of division and `int->char` sites
+//! (A1, V5.1 item 1).
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -62,7 +63,8 @@ pub fn guard(p: &Program, e: &Encoded) -> Option<Query> {
     })
 }
 
-/// One per division site (A1): `unsat` means the site can't divide by zero.
+/// One per obligation site (A1, V5.1 item 1): `unsat` means the site can't divide by zero, or
+/// can't pass `int->char` a non-scalar value.
 #[derive(Debug, Clone)]
 pub struct Obligation {
     /// The site, an index into [`Program::sites`].
@@ -72,14 +74,18 @@ pub struct Obligation {
     pub query: Query,
 }
 
-/// The definedness obligations of `p`'s division sites, in site order (A1).
+/// The definedness obligations of `p`'s obligation sites, in site order (A1, V5.1 item 1).
 ///
 /// Site `s` in body `B` (its function's body over that function's parameters `|p0|…`, or the
 /// property's over its inputs `|x0|…`, declared free and valid) asks `Z_s(B)`: "evaluating `B`
-/// reaches `s` with a zero divisor". `Z` is printed with the encoder's own [`Printer`], so its
-/// lets and match binders are the encoding's:
+/// reaches `s` with a zero divisor" (or, at `int->char`, with an Int that is no Unicode
+/// scalar value). `Z` is printed with the encoder's own [`Printer`], so its lets and match
+/// binders are the encoding's:
 /// - `Z_s(e) = false` when `s` is not inside `e`;
 /// - `Div(_, s', a, b)`: `Z_s(a) ∨ Z_s(b) ∨ (s' = s ∧ ENC(b) = 0)`;
+/// - `IntToChar(s', x)`: `Z_s(x) ∨ (s' = s ∧ ¬(0 ≤ ENC(x) ≤ 0x10FFFF ∧
+///   ¬(0xD800 ≤ ENC(x) ≤ 0xDFFF)))`, signed. With it `unsat`, the encoding's 21-bit extract
+///   is the scalar value itself, a valid Char;
 /// - `Prim`, `Eq`, `Compare`, `Ctor`, `Call`: the disjunction over the operands (a callee's
 ///   own sites have their own obligations, over its parameters);
 /// - `Let(v, body)`: `Z_s(v) ∨ (let ((|lK| ENC(v))) Z_s(body))`;
@@ -114,7 +120,9 @@ pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
                 &mut |pr, at| match at {
                     // `SiteKind::Div`: the divisor is zero.
                     MExpr::Div(_, _, _, b) => format!("(= {} {ZERO})", pr.expr(b)),
-                    _ => unreachable!("an obligation site is a division"),
+                    // `SiteKind::IntToChar`: the Int is no scalar value.
+                    MExpr::IntToChar(_, x) => not_scalar(pr, x),
+                    _ => unreachable!("an obligation site is a division or int->char"),
                 },
             );
             let _ = writeln!(script, "(assert {z})");
@@ -127,6 +135,23 @@ pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
             }
         })
         .collect()
+}
+
+/// V5.1 item 1: "`x` is not a Unicode scalar value" (negative, above 0x10FFFF, or a
+/// surrogate), over the 63-bit signed Int, with `x` let-bound when it is no atom.
+fn not_scalar(pr: &mut Printer<'_>, x: &MExpr) -> String {
+    let mut binds = Vec::new();
+    let x = pr.expr(x);
+    let v = pr.operand(x, &mut binds);
+    let body = format!(
+        "(not (and (bvsle {ZERO} {v}) (bvsle {v} (_ bv1114111 63)) \
+         (not (and (bvsge {v} (_ bv55296 63)) (bvsle {v} (_ bv57343 63))))))"
+    );
+    if binds.is_empty() {
+        body
+    } else {
+        format!("(let ({}) {body})", binds.join(" "))
+    }
 }
 
 /// The precondition query (V6 A12) of requires row `row` (an index into the site's
@@ -326,6 +351,7 @@ fn contains(e: &MExpr, t: Target, inside: &mut HashSet<*const MExpr>) -> bool {
             any(&mut args.iter())
         }
         MExpr::Div(_, s2, a, b) => any(&mut [&**a, &**b].into_iter()) | (t == Target::Site(*s2)),
+        MExpr::IntToChar(s2, x) => any(&mut std::iter::once(&**x)) | (t == Target::Site(*s2)),
         MExpr::Site(c, call) => any(&mut std::iter::once(&**call)) | (t == Target::Call(*c)),
         MExpr::Eq(_, a, b) | MExpr::Compare(_, a, b) | MExpr::Let(_, a, b) => {
             any(&mut [&**a, &**b].into_iter())
@@ -396,6 +422,13 @@ fn reach<'a>(pr: &mut Printer<'a>, e: &MExpr, w: &mut Walk<'_, '_, 'a>, out: &mu
         }
         MExpr::Div(_, s2, a, b) => {
             let mut parts = operands(pr, &mut [&**a, &**b].into_iter(), w);
+            if w.t == Target::Site(*s2) {
+                parts.push((w.leaf)(pr, e));
+            }
+            or(parts)
+        }
+        MExpr::IntToChar(s2, x) => {
+            let mut parts = operands(pr, &mut std::iter::once(&**x), w);
             if w.t == Target::Site(*s2) {
                 parts.push((w.leaf)(pr, e));
             }

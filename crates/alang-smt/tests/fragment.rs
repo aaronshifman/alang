@@ -1,6 +1,7 @@
 //! The fragment check (A1–A6): which properties are attempted, and the reasons for the rest.
 //! No solver is needed.
 
+use alang_smt::SiteKind;
 use alang_smt::mono::{self, MExpr, MTy, NotAttempted};
 use alang_store::{Codebase, HDef};
 
@@ -88,7 +89,10 @@ fn other_syntax_reasons() {
     assert!(attempt(&c, "p1").is_ok());
     assert_eq!(why("p2"), "uses a function value in p2");
     assert_eq!(why("p3"), "uses a polymorphic let in p3");
-    assert_eq!(why("p4"), "uses `int->char` in p4");
+    // V5.1 item 1: `int->char` is in the fragment, each use an obligation site.
+    let p = attempt(&c, "p4").unwrap_or_else(|n| panic!("{n:?}"));
+    assert_eq!(p.sites.len(), 2, "{:?}", p.sites);
+    assert!(p.sites.iter().all(|s| s.kind == SiteKind::IntToChar));
     assert_eq!(why("p5"), "uses Float in p5");
     // p7 reaches the Bytes literal; p8's Bytes parameter is refused by its type first.
     assert_eq!(why("p7"), "uses Bytes in p7");
@@ -885,12 +889,20 @@ fn a_definition_passing_a_function_with_requires_is_not_attempted() {
 fn a_function_argument_outside_the_fragment_names_itself() {
     // V5.1 P-1: a builtin outside the whitelist passed as an argument is the offender, rather
     // than the call it is passed to.
-    let c = cb(
-        "(law ic (fn (xs) (eq (map int->char xs) (map int->char xs))))
-(law sl (fn (xs) (eq (map string-length xs) (map string-length xs))))",
-    );
+    let c = cb("(law ih (fn (xs) (eq (map hash xs) (map hash xs))))
+(law sl (fn (xs) (eq (map string-length xs) (map string-length xs))))
+(law ic (fn (xs) (eq (map int->char xs) (map int->char xs))))");
     let why = |l| attempt(&c, l).unwrap_err().0;
-    assert_eq!(why("ic"), "uses `int->char` in ic");
+    assert_eq!(why("ih"), "uses `hash` in ih");
+    // V5.1 item 1: `int->char` is whitelisted, so it is a known function argument, and its
+    // site is in `map`'s copy.
+    let p = attempt(&c, "ic").unwrap_or_else(|n| panic!("{n:?}"));
+    assert!(!p.sites.is_empty());
+    assert!(
+        p.sites
+            .iter()
+            .all(|s| s.kind == SiteKind::IntToChar && s.fun.is_some())
+    );
     // A String list input is refused at the input, before the argument is reached.
     assert_eq!(why("sl"), "uses String in sl");
 }

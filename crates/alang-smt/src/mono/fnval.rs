@@ -484,8 +484,8 @@ impl<'a, 'p> Mono<'a, 'p> {
 }
 
 /// Whether `a` and `b` are the same code but for their call sites' ids (V5.1 item 3): a call
-/// site is a transparent wrapper, and each walk records its own. Division sites' ids count,
-/// so a body with one is never shared (see `share_lifted`).
+/// site is a transparent wrapper, and each walk records its own. Obligation sites' ids
+/// (division and `int->char`) count, so a body with one is never shared (see `share_lifted`).
 fn same_code(a: &MExpr, b: &MExpr) -> bool {
     let all = |xs: &[MExpr], ys: &[MExpr]| {
         xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_code(x, y))
@@ -498,6 +498,7 @@ fn same_code(a: &MExpr, b: &MExpr) -> bool {
         (MExpr::Div(o, s, x1, x2), MExpr::Div(p, t, y1, y2)) => {
             o == p && s == t && same_code(x1, y1) && same_code(x2, y2)
         }
+        (MExpr::IntToChar(s, x), MExpr::IntToChar(t, y)) => s == t && same_code(x, y),
         (MExpr::Eq(t, x1, x2), MExpr::Eq(u, y1, y2))
         | (MExpr::Compare(t, x1, x2), MExpr::Compare(u, y1, y2))
         | (MExpr::Let(t, x1, x2), MExpr::Let(u, y1, y2)) => {

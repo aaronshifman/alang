@@ -449,3 +449,59 @@ fn calls_in_lambdas_and_specialised_copies_are_checked_against_the_requires() {
     let p = prove_one(&mut c, "lambda-ok", cfg());
     assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
 }
+
+/// Whether evaluating `src` faults with an invalid `int->char`.
+fn bad_char(c: &Codebase, src: &str) -> bool {
+    match alang_interp::eval(c, src, &Default::default()) {
+        Ok(v) => panic!("{src} evaluates to {:?}", v.outcome),
+        Err(ds) => ds.iter().any(|d| d.code == "eval.invalid_char"),
+    }
+}
+
+#[test]
+fn int_to_char_is_proved_where_guarded_and_declined_where_not() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(law round (fn (n) (if (if (>= n 0) (< n 55296) false) (eq (char->int (int->char n)) n) true)))
+(law raw (fn (n) (eq (int->char n) (int->char n))))
+(law surrogate (fn (n) (if (if (>= n 55296) (<= n 57343) false) (eq (int->char n) #\\a) true)))
+(law high (fn (n) (if (> n 1114111) (eq (int->char n) #\\a) true)))
+(law top (fn (n) (if (if (> n 57343) (<= n 1114111) false) (eq (char->int (int->char n)) n) true)))
+(def code (fn (c) (int->char (char->int c))))
+(law via-char (fn (c) (eq (code c) c)))");
+    proved(&mut c, "round");
+    proved(&mut c, "top");
+    proved(&mut c, "via-char");
+    for (law, run) in [
+        ("raw", "(int->char -1)"),
+        ("surrogate", "(int->char 55296)"),
+        ("high", "(int->char 1114112)"),
+    ] {
+        let why = declined(&mut c, law, cfg());
+        assert!(
+            why.starts_with(&format!("possible invalid int->char at {law}")),
+            "{why}"
+        );
+        assert!(!why.contains(" (the solver "), "{law}: {why}");
+        assert!(bad_char(&c, run), "{run}");
+    }
+}
+
+#[test]
+fn an_int_to_char_guarded_only_by_its_own_requires_is_proved() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // V5.1 items 1 and 3: the rows are assumed in `to-c`'s own obligation, and the law's call
+    // meets them.
+    let mut c = cb("(def to-c (fn (n) (int->char n)))
+(spec to-c : (-> Int Char)
+  (requires nonneg (fn (n) (>= n 0)))
+  (requires low (fn (n) (< n 55296)))
+  (prop back (fn (n) (eq (char->int (to-c n)) n))))
+(law bad (fn (n) (eq (to-c (- n 1)) (to-c (- n 1)))))");
+    proved(&mut c, "to-c/back");
+    let why = declined(&mut c, "bad", cfg());
+    assert!(why.starts_with("a call may break to-c/"), "{why}");
+}

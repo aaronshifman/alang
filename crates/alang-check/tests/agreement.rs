@@ -106,6 +106,12 @@ const ROWS: &[&str] = &[
     "#\\\u{10FFFF}",
     "#\\\u{E000}",
     "(eq #\\\u{D7FF} #\\\u{E000})",
+    // int->char (V5.1 item 1) at the scalar-value edges
+    "(int->char 97)",
+    "(int->char 1114111)",
+    "(int->char 55295)",
+    "(int->char 57344)",
+    "(char->int (int->char 0))",
     // Bool and Unit
     "(compare false true)",
     "(compare true false)",
@@ -396,11 +402,11 @@ fn all_defined<'r>(env: &Env, s: &mut Solver, rows: impl IntoIterator<Item = &'r
     sites
 }
 
-/// Every row's division sites are safe (A1): the rows never divide by zero, so each
-/// obligation is `unsat`. That the rows' sites (and those of gcd and safe-div, which they
-/// reach) are checked at all is asserted too.
+/// Every row's obligation sites are safe (A1, V5.1 item 1): the rows never divide by zero and
+/// pass `int->char` only scalar values, so each obligation is `unsat`. That the rows' sites
+/// (and those of gcd and safe-div, which they reach) are checked at all is asserted too.
 #[test]
-fn every_corpus_division_is_proved_defined() {
+fn every_corpus_site_is_proved_defined() {
     let Some(spec) = alang_smt::test_solver() else {
         return;
     };
@@ -414,6 +420,24 @@ fn every_corpus_division_is_proved_defined() {
         let os = alang_smt::query::definedness(&p, &enc);
         assert_eq!(os.len(), 1);
         assert_eq!(s.query(&os[0].query, EASY).answer, Answer::Sat);
+        // and so is each kind of closed invalid int->char, and none of its valid edges
+        for (n, want) in [
+            ("-1", Answer::Sat),
+            ("-4611686018427387904", Answer::Sat),
+            ("55296", Answer::Sat),
+            ("57343", Answer::Sat),
+            ("1114112", Answer::Sat),
+            ("4611686018427387903", Answer::Sat),
+            ("0", Answer::Unsat),
+            ("55295", Answer::Unsat),
+            ("57344", Answer::Unsat),
+            ("1114111", Answer::Unsat),
+        ] {
+            let (p, enc) = program(&env, &format!("(char->int (int->char (+ 0 {n})))"));
+            let os = alang_smt::query::definedness(&p, &enc);
+            assert_eq!(os.len(), 1, "{n}");
+            assert_eq!(s.query(&os[0].query, EASY).answer, want, "{n}");
+        }
     });
 }
 

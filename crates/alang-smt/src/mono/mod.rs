@@ -90,7 +90,7 @@ pub enum SiteKind {
     /// `/` or `%`: the divisor is not zero.
     Div,
     /// `int->char`: the Int is a Unicode scalar value.
-    IntToChar, // built by int->char sites (V5.1 item 1)
+    IntToChar,
 }
 
 impl SiteKind {
@@ -130,6 +130,9 @@ pub enum MExpr {
     Prim(Prim, Vec<MExpr>),
     /// `/` or `%` (A1): dividend, divisor.
     Div(DivOp, SiteId, Box<MExpr>, Box<MExpr>),
+    /// `int->char` (V5.1 item 1): defined when the Int is a Unicode scalar value, which its
+    /// site's obligation checks.
+    IntToChar(SiteId, Box<MExpr>),
     Eq(MTy, Box<MExpr>, Box<MExpr>),
     Compare(MTy, Box<MExpr>, Box<MExpr>),
     /// A constructor by its position in `MData::ctors`.
@@ -615,6 +618,8 @@ enum Inst<'e> {
 enum Builtin {
     Prim(Prim, usize),
     Div(DivOp),
+    /// `int->char` (V5.1 item 1): an obligation site, like a division.
+    IntToChar,
     Eq,
     Compare,
 }
@@ -624,6 +629,7 @@ impl Builtin {
     fn arity(&self) -> usize {
         match self {
             Builtin::Prim(_, n) => *n,
+            Builtin::IntToChar => 1,
             Builtin::Div(_) | Builtin::Eq | Builtin::Compare => 2,
         }
     }
@@ -640,6 +646,7 @@ impl Builtin {
             }
             Builtin::Prim(Prim::Not, _) => (vec![MTy::Bool], MTy::Bool),
             Builtin::Prim(Prim::CharToInt, _) => (vec![MTy::Char], MTy::Int),
+            Builtin::IntToChar => (vec![MTy::Int], MTy::Char),
             Builtin::Eq | Builtin::Compare => {
                 let [t] = inst else { return None };
                 let ret = if matches!(self, Builtin::Eq) {
@@ -665,6 +672,7 @@ fn builtin(name: &str) -> Option<Builtin> {
         ">=" => B::Prim(Prim::Ge, 2),
         "not" => B::Prim(Prim::Not, 1),
         "char->int" => B::Prim(Prim::CharToInt, 1),
+        "int->char" => B::IntToChar,
         "/" => B::Div(DivOp::Div),
         "%" => B::Div(DivOp::Rem),
         "eq" => B::Eq,
@@ -910,7 +918,8 @@ impl<'a, 'p> Mono<'a, 'p> {
             match l.as_str() {
                 "io" => return Err(no(format!("does io in {who}"))),
                 "st" => return Err(no(format!("uses st in {who}"))),
-                // A1: only `/` and `%`, which get definedness obligations.
+                // A1: only `/`, `%` and `int->char` (V5.1 item 1), which get definedness
+                // obligations.
                 "exn" => {}
                 "div" => {
                     if let Some(n) = self.active.get(&m) {
@@ -2005,7 +2014,7 @@ impl<'a, 'p> Mono<'a, 'p> {
     }
 
     /// Whitelisted builtin `op` (A3) at instance `inst`, applied to the converted arguments
-    /// `es` of types `ts` (exactly its arity); `node` is the call, a division's site.
+    /// `es` of types `ts` (exactly its arity); `node` is the call, where an obligation site goes.
     fn builtin_call(
         &mut self,
         b: &mut Body,
@@ -2025,6 +2034,11 @@ impl<'a, 'p> Mono<'a, 'p> {
                 let site = self.site(b, node, SiteKind::Div);
                 let [x, y]: [MExpr; 2] = es.try_into().expect("two arguments");
                 MExpr::Div(d, site, Box::new(x), Box::new(y))
+            }
+            Builtin::IntToChar => {
+                let site = self.site(b, node, SiteKind::IntToChar);
+                let [x]: [MExpr; 1] = es.try_into().expect("one argument");
+                MExpr::IntToChar(site, Box::new(x))
             }
             Builtin::Eq | Builtin::Compare => {
                 let [x, y]: [MExpr; 2] = es.try_into().expect("two arguments");

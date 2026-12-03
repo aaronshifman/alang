@@ -1,7 +1,7 @@
 //! Checking properties: choosing which to run, running them (remembered counterexamples first,
 //! then generated inputs, then shrinking a failure), and caching the results.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alang_interp::Config;
@@ -166,12 +166,13 @@ pub enum Scope {
     Stale,
     /// After a mutation of these names: runs what `Stale` runs, and also reports the results
     /// known without a run of each property whose owner (a spec's target, or the law) or own
-    /// name is listed.
+    /// name is listed, and of each conformance row whose handler or effect is.
     Touched(Vec<String>),
     /// Every property outside mounted libraries: known results as they are, the rest run.
     All,
     /// A spec's properties (by the definition's name), one property (`target/prop`), or a law,
-    /// library ones included; reported like `All`.
+    /// library ones included; reported like `All`. A handler's or an effect's name also covers
+    /// its conformance rows.
     Named(String),
 }
 
@@ -475,9 +476,11 @@ fn select(cb: &Codebase, scope: &Scope, laws: Vec<RoundTrip>) -> Result<Selected
             .collect();
         return Ok((chosen, broken));
     };
+    // A handler's or an effect's name also selects its conformance rows (V8 §3).
+    let rows = conformances_of(cb, std::slice::from_ref(n))?;
     let chosen: Vec<PropInfo> = props
         .into_iter()
-        .filter(|p| &p.name == n || p.target.as_deref() == Some(n))
+        .filter(|p| &p.name == n || p.target.as_deref() == Some(n) || rows.contains(&p.name))
         .chain(ok)
         .collect();
     if chosen.is_empty() && broken.is_empty() {
@@ -495,6 +498,30 @@ fn select(cb: &Codebase, scope: &Scope, laws: Vec<RoundTrip>) -> Result<Selected
         }));
     }
     Ok((chosen, broken))
+}
+
+/// The conformance rows (`H/L`, V8 §3) whose handler or effect is one of `names`.
+fn conformances_of(cb: &Codebase, names: &[String]) -> Result<HashSet<String>, Diagnostic> {
+    Ok(cb
+        .conformances()?
+        .into_iter()
+        .filter(|(_, c)| names.iter().any(|n| *n == c.handler || *n == c.effect))
+        .map(|(row, _)| row)
+        .collect())
+}
+
+/// `scope`, with a `Touched` scope also listing the conformance rows of the handlers and
+/// effects it lists: a conformance row is a law with no target, so its owners are not
+/// otherwise known from its name.
+fn with_conformances(cb: &Codebase, scope: &Scope) -> Result<Scope, Diagnostic> {
+    let Scope::Touched(names) = scope else {
+        return Ok(scope.clone());
+    };
+    let mut out = names.clone();
+    out.extend(conformances_of(cb, names)?);
+    out.sort();
+    out.dedup();
+    Ok(Scope::Touched(out))
 }
 
 /// The hint for a spec's requires rows: check its props, or, when it has none, add one.
@@ -770,6 +797,7 @@ fn check_with(
     prover: Option<Prover>,
 ) -> Result<CheckReport, Diagnostic> {
     let deadline = Instant::now() + cfg.time;
+    let scope = &with_conformances(cb, scope)?;
     let (selected, broken) = select_to_run(cb, scope)?;
     // Under `prove`, callees first (see `order.rs`), so a caller's modular proof sees its
     // callees' final props; results are still reported in the scope's order (`ranks`).

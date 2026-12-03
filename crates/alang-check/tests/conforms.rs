@@ -1,0 +1,191 @@
+//! Conformance rows (V8 §3, §6): plain laws `H/L`, run by `check` like any other, and selected
+//! by their handler's or their effect's name.
+
+use std::time::Duration;
+
+use alang_check::adequacy::{AdequacyConfig, adequacy};
+use alang_check::{CheckConfig, CheckResult, Scope, Status, check};
+use alang_interp::Config;
+use alang_store::{Codebase, Kind};
+
+fn generous() -> CheckConfig {
+    let d = CheckConfig::default();
+    CheckConfig {
+        time: Duration::from_secs(60),
+        trial: Config {
+            timeout: Duration::from_secs(30),
+            ..d.trial
+        },
+        ..d
+    }
+}
+
+// The same text as crates/alang-store/tests/conforms.rs STORE (test crates share no modules).
+const STORE: &str = "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int)))\n\
+  (law put-get (fn (k v) (do (put k v) (eq (get k) (Some v)))))\n\
+  (law get-get (fn (k) (eq (get k) (get k)))))\n\
+(data (List a) (Nil) (Cons a (List a)))\n\
+(def lookup (fn (k xs) (match xs ((Nil) (None)) ((Cons (Pair j v) r) (if (eq j k) (Some v) (lookup k r))))))\n\
+(def with-memory-store (fn (th) ((handle (th unit)\n\
+   (put (k v resume) (fn (s) ((resume unit) (Cons (Pair k v) s))))\n\
+   (get (k resume) (fn (s) ((resume (lookup k s)) s)))\n\
+   (return (x) (fn (s) x))) (Nil))))";
+
+/// A store that drops every `put`.
+const FORGETFUL: &str = "(def with-forgetful-store (fn (th) ((handle (th unit)\n\
+   (put (k v resume) (fn (s) ((resume unit) s)))\n\
+   (get (k resume) (fn (s) ((resume (lookup k s)) s)))\n\
+   (return (x) (fn (s) x))) (Nil))))";
+
+fn names(r: &[CheckResult]) -> Vec<&str> {
+    r.iter().map(|c| c.property.as_str()).collect()
+}
+
+#[test]
+fn a_correct_handler_conforms() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    let r = check(&mut cb, &Scope::All, &generous()).unwrap();
+    assert_eq!(
+        names(&r),
+        ["with-memory-store/get-get", "with-memory-store/put-get"],
+        "{r:?}"
+    );
+    assert!(r.iter().all(|c| c.status == Status::Passed), "{r:?}");
+}
+
+#[test]
+fn a_forgetful_handler_gets_a_counterexample() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n{FORGETFUL}")).unwrap();
+    // A conformance that fails its check is stored all the same: `check` reports it.
+    cb.define("(conforms with-forgetful-store Store)").unwrap();
+    let put_get = Scope::Named("with-forgetful-store/put-get".into());
+    let r = check(&mut cb, &put_get, &generous()).unwrap();
+    assert_eq!(r[0].status, Status::Failed, "{r:?}");
+    // `k` and `v`, shrunk.
+    assert_eq!(r[0].counterexample.as_ref().unwrap().len(), 2, "{r:?}");
+    let get_get = Scope::Named("with-forgetful-store/get-get".into());
+    let r = check(&mut cb, &get_get, &generous()).unwrap();
+    assert_eq!(r[0].status, Status::Passed, "{r:?}");
+}
+
+#[test]
+fn results_are_cached_per_handler_and_law() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!(
+        "{STORE}\n{FORGETFUL}\n(conforms with-memory-store Store)\n\
+         (conforms with-forgetful-store Store)"
+    ))
+    .unwrap();
+    let a = check(&mut cb, &Scope::All, &generous()).unwrap();
+    let b = check(&mut cb, &Scope::All, &generous()).unwrap();
+    assert_eq!(a.len(), 4, "{a:?}");
+    let key = |v: &[CheckResult]| {
+        v.iter()
+            .map(|c| (c.property.clone(), c.status, c.seed, c.trials))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(key(&a), key(&b));
+}
+
+#[test]
+fn checking_an_effect_by_name_runs_its_conformances() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!(
+        "{STORE}\n{FORGETFUL}\n(conforms with-memory-store Store)\n\
+         (conforms with-forgetful-store Store)"
+    ))
+    .unwrap();
+    let r = check(&mut cb, &Scope::Named("Store".into()), &generous()).unwrap();
+    assert_eq!(
+        names(&r),
+        [
+            "with-forgetful-store/get-get",
+            "with-forgetful-store/put-get",
+            "with-memory-store/get-get",
+            "with-memory-store/put-get"
+        ],
+        "{r:?}"
+    );
+}
+
+#[test]
+fn checking_a_handler_by_name_runs_its_conformances() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!(
+        "{STORE}\n{FORGETFUL}\n(conforms with-memory-store Store)\n\
+         (conforms with-forgetful-store Store)"
+    ))
+    .unwrap();
+    let r = check(
+        &mut cb,
+        &Scope::Named("with-memory-store".into()),
+        &generous(),
+    )
+    .unwrap();
+    assert_eq!(
+        names(&r),
+        ["with-memory-store/get-get", "with-memory-store/put-get"],
+        "{r:?}"
+    );
+}
+
+#[test]
+fn touching_the_handler_or_the_effect_reports_its_conformances() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    check(&mut cb, &Scope::All, &generous()).unwrap();
+    // Cached now: only a scope that reports known results shows them.
+    let stale = check(&mut cb, &Scope::Stale, &generous()).unwrap();
+    assert!(stale.is_empty(), "{stale:?}");
+    for touched in [
+        Scope::touched([(Kind::Term, "with-memory-store")]),
+        Scope::touched([(Kind::Effect, "Store")]),
+    ] {
+        let r = check(&mut cb, &touched, &generous()).unwrap();
+        assert_eq!(
+            names(&r),
+            ["with-memory-store/get-get", "with-memory-store/put-get"],
+            "{touched:?}: {r:?}"
+        );
+    }
+    let other = check(
+        &mut cb,
+        &Scope::touched([(Kind::Term, "lookup")]),
+        &generous(),
+    )
+    .unwrap();
+    assert!(other.is_empty(), "{other:?}");
+}
+
+#[test]
+fn effect_laws_never_run_on_their_own() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(STORE).unwrap();
+    let r = check(&mut cb, &Scope::All, &generous()).unwrap();
+    assert!(r.is_empty(), "{r:?}");
+}
+
+#[test]
+fn mutating_the_handler_kills_mutants_of_a_conformance() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    let cfg = AdequacyConfig {
+        check: generous(),
+        time: Duration::from_secs(120),
+        ..AdequacyConfig::default()
+    };
+    let a = adequacy(
+        &mut cb,
+        "with-memory-store/put-get",
+        Some("with-memory-store"),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(a.subject, "with-memory-store", "{a:#?}");
+    assert!(a.killed > 0, "{a:#?}");
+}

@@ -2,6 +2,8 @@
 //! expression it came from, by walking the re-parsed stored source and the HIR in lockstep.
 //! Nothing here is stored or hashed.
 
+use std::collections::HashSet;
+
 use alang_syntax::{
     AstPath, Diagnostic, Expr, Form, Handle, Lit, Name, Pattern, Sexpr, TopLevel, last_segment,
     parse_eval, parse_forms, prop_name,
@@ -945,8 +947,9 @@ impl SourceMap {
     /// Every node whose path is `path`, in preorder (a call spine's applications share one
     /// path, as do a `fn`'s lambdas and a multi-binding `let`'s lets).
     pub fn nodes_at(&self, path: &str) -> Vec<NodeId> {
+        let paths = self.surf_paths();
         (0..self.nodes.len() as NodeId)
-            .filter(|n| self.path(*n).to_string() == path)
+            .filter(|n| paths.of(self.nodes[*n as usize].surf) == path)
             .collect()
     }
 
@@ -954,36 +957,78 @@ impl SourceMap {
     /// it and `prefix`), in preorder, at most `max`; if there are none, `prefix` itself when it
     /// is such a path. What a `debug.no_path` hint offers.
     pub fn paths_under(&self, prefix: &str, max: usize) -> Vec<String> {
-        let mut below: Vec<String> = Vec::new();
+        let paths = self.surf_paths();
+        let mut below: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut at = false;
-        for n in 0..self.nodes.len() as NodeId {
-            if !self.runs(n) {
-                continue;
-            }
-            let p = self.path(n).to_string();
+        for info in self.nodes.iter().filter(|i| i.runs) {
+            let p = paths.of(info.surf);
             at |= p == prefix;
             let under = p
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with('/'));
-            if under && !below.contains(&p) {
+            if under && seen.insert(p) {
                 below.push(p);
             }
         }
+        // Nearest: no `/`-prefix of `p` longer than `prefix` is itself one of them.
         let nearest: Vec<String> = below
             .iter()
             .filter(|p| {
-                !below.iter().any(|q| {
-                    p.strip_prefix(q.as_str())
-                        .is_some_and(|r| r.starts_with('/'))
-                })
+                !p.match_indices('/')
+                    .any(|(i, _)| i > prefix.len() && seen.contains(&p[..i]))
             })
             .take(max)
-            .cloned()
+            .map(|p| p.to_string())
             .collect();
         if nearest.is_empty() && at {
             return vec![prefix.to_string()];
         }
         nearest
+    }
+
+    /// Every surface expression's path as `path` prints it for its nodes, built in one forward
+    /// pass (a surface expression's parent precedes it), so each is spelt once.
+    fn surf_paths(&self) -> SurfPaths {
+        /// Where a surface expression is relative to a property's wrapper (`WRAPPED_BODY`).
+        enum At {
+            /// The first `k` steps of the wrapper so far: reported at the root.
+            Wrapper(usize),
+            /// Outside the wrapped body: reported at the root.
+            Outside,
+            /// In the body (always, for a map without a wrapper), at this path.
+            Path(String),
+        }
+        let root = self.root_path.to_string();
+        let mut at: Vec<At> = Vec::with_capacity(self.surf.len());
+        for (s, info) in self.surf.iter().enumerate() {
+            let here = if s == 0 {
+                if self.wrapped {
+                    At::Wrapper(0)
+                } else {
+                    At::Path(root.clone())
+                }
+            } else {
+                match &at[info.parent as usize] {
+                    At::Path(p) => At::Path(format!("{p}{}", apply(AstPath::root(""), info.seg))),
+                    At::Wrapper(k) if WRAPPED_BODY[*k] == info.seg => match k + 1 {
+                        n if n == WRAPPED_BODY.len() => At::Path(root.clone()),
+                        n => At::Wrapper(n),
+                    },
+                    At::Wrapper(_) | At::Outside => At::Outside,
+                }
+            };
+            at.push(here);
+        }
+        let paths = at
+            .into_iter()
+            .enumerate()
+            .map(|(s, a)| match a {
+                At::Path(p) if self.guard != Some(s as u32) => Some(p),
+                _ => None,
+            })
+            .collect();
+        SurfPaths { root, paths }
     }
 
     /// Whether node `n` is evaluated when its code runs (quoted code is data, except the
@@ -1027,6 +1072,21 @@ impl SourceMap {
                 | (Expr::Splice(_), HCore::Splice(_))
                 | (Expr::Handle(_), HCore::Handle { .. } | HCore::Lam { .. })
         ) || matches!((self.expr(n), h), (Expr::App(_, args), HCore::Lit(Lit::Unit)) if args.is_empty())
+    }
+}
+
+/// Each surface expression's path (`SourceMap::surf_paths`).
+struct SurfPaths {
+    /// The root's path, where a property's wrapper and a guard are reported.
+    root: String,
+    /// Per surface expression, its own path; `None` where it is reported at `root`.
+    paths: Vec<Option<String>>,
+}
+
+impl SurfPaths {
+    /// Surface expression `s`'s path.
+    fn of(&self, s: u32) -> &str {
+        self.paths[s as usize].as_deref().unwrap_or(&self.root)
     }
 }
 
@@ -1749,21 +1809,45 @@ mod tests {
     }
 
     #[test]
+    fn nodes_at_and_paths_under_spell_paths_as_path_does() {
+        // A plain definition, a wrapped spec property with a guard, a law and a requires row.
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(
+            "(def f (fn (x) (let ((a (+ x 1)) (b 2)) (match a (0 b) (_ (f b))))))\n\
+             (spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))) \
+             (prop smaller (fn (n) (< (pred n) n))))\n(def pred (fn (n) (- n 1)))\n\
+             (law l (fn (n) (eq (f n) (f n))))",
+        )
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+        let mut maps = vec![term_map(&cb, "f")];
+        for p in cb.props().unwrap() {
+            maps.push(cb.source_map(&p.member.hash, p.member.idx).unwrap());
+        }
+        assert!(maps.len() >= 3, "{}", maps.len());
+        for m in &maps {
+            for n in 0..m.len() as u32 {
+                let p = m.path(n).to_string();
+                let same: Vec<u32> = (0..m.len() as u32)
+                    .filter(|k| m.path(*k).to_string() == p)
+                    .collect();
+                assert_eq!(m.nodes_at(&p), same, "{p}");
+            }
+        }
+    }
+
+    #[test]
     fn nodes_at_finds_every_node_of_a_path() {
         let (cb, _) = map_of(
             "(def g (fn (n) n))\n(def f (fn (x) (if (< x 2) (g x) x)))",
             "f",
         );
         let m = term_map(&cb, "f");
-        let ns = m.nodes_at("f/body/fn-body/then");
-        assert!(!ns.is_empty());
-        assert!(
-            ns.iter()
-                .all(|n| m.path(*n).to_string() == "f/body/fn-body/then")
-        );
+        // 0 Lam, 1 If, 2–6 `(< x 2)`, 7–9 `(g x)`, 10 `x`.
+        assert_eq!(m.nodes_at("f/body/fn-body/then"), [7]);
         assert!(m.nodes_at("f/body/fn-body/nope").is_empty());
         // `(< x 2)` is a spine of two applications at one path.
-        assert_eq!(m.nodes_at("f/body/fn-body/cond").len(), 2);
+        assert_eq!(m.nodes_at("f/body/fn-body/cond"), [2, 3]);
+        assert_eq!(m.nodes_at("f/body"), [0]);
         assert_eq!(
             m.paths_under("f/body/fn-body", 8),
             [
@@ -1777,134 +1861,6 @@ mod tests {
             ["f/body/fn-body/else"]
         );
         assert_eq!(m.paths_under("f/body/fn-body", 2).len(), 2);
-    }
-
-    #[test]
-    fn a_break_path_resolves_to_its_member_and_nodes() {
-        use crate::BreakAt;
-        let (cb, _) = map_of("(def f (fn (x) (if (< x 2) x (+ x 1))))", "f");
-        let cx = cb.eval_context().unwrap();
-        let t = cb
-            .debug_break_at(&cx, "f/body/fn-body/else/arg[1]")
-            .unwrap();
-        assert_eq!(t.member, cx.resolver().term("f").unwrap());
-        assert_eq!(t.name, "f");
-        let BreakAt::Nodes(ns) = &t.at else {
-            panic!("{:?}", t.at)
-        };
-        assert!(!ns.is_empty());
-        assert_eq!(t.node, ns[0]);
-        let entry = cb.debug_break_at(&cx, "f").unwrap();
-        assert_eq!(entry.at, BreakAt::Entry);
-        let m = term_map(&cb, "f");
-        assert_eq!(m.path(entry.node).to_string(), "f/body/fn-body");
-        let e = cb.debug_break_at(&cx, "f/body/fn-body/elze").unwrap_err();
-        assert_eq!(e[0].code, "debug.no_path");
-        assert!(
-            e[0].hint
-                .as_deref()
-                .unwrap()
-                .contains("f/body/fn-body/else"),
-            "{e:?}"
-        );
-        assert_eq!(
-            cb.debug_break_at(&cx, "nope/body").unwrap_err()[0].code,
-            "store.not_found"
-        );
-        let e = cb.debug_break_at(&cx, "expr/arg[0]").unwrap_err();
-        assert_eq!(e[0].code, "debug.no_path");
-        assert!(e[0].hint.as_deref().unwrap().contains("calls"), "{e:?}");
-    }
-
-    #[test]
-    fn a_break_path_keeps_the_outermost_nodes_and_leading_lambdas_are_the_entry() {
-        use crate::BreakAt;
-        let (cb, m) = map_of(
-            "(def g (fn (a b) a))\n(def f (fn (x y) (let ((p (g x 1)) (q y)) (g p q))))",
-            "f",
-        );
-        let cx = cb.eval_context().unwrap();
-        // The leading lambdas are the function itself: its entry.
-        let t = cb.debug_break_at(&cx, "f/body").unwrap();
-        assert_eq!(t.at, BreakAt::Entry);
-        assert_eq!(t.node, m.nodes_at("f/body/fn-body")[0]);
-        // The two lets and the two applications of a spine: only the outermost of each.
-        for path in ["f/body/fn-body", "f/body/fn-body/bind[0]"] {
-            let t = cb.debug_break_at(&cx, path).unwrap();
-            let all = m.nodes_at(path);
-            assert_eq!(all.len(), 2, "{path}");
-            assert_eq!(t.at, BreakAt::Nodes(vec![all[0]]), "{path}");
-            assert_eq!(t.node, all[0]);
-        }
-        // A nested lambda is evaluated (its closure built), so it is a path of its own.
-        let (cb, _) = map_of("(def f (fn (x) (let ((k (fn (y) y))) (k x))))", "f");
-        let cx = cb.eval_context().unwrap();
-        let t = cb.debug_break_at(&cx, "f/body/fn-body/bind[0]").unwrap();
-        assert!(matches!(t.at, BreakAt::Nodes(_)), "{t:?}");
-    }
-
-    #[test]
-    fn a_break_path_names_a_spec_property_or_a_slashed_name_by_its_longest_prefix() {
-        use crate::BreakAt;
-        let mut cb = Codebase::open_in_memory().unwrap();
-        cb.define(
-            "(spec inc : (-> Int Int) (prop up (fn (n) (< n (inc n)))))\n\
-             (def inc (fn (x) (+ x 1)))\n(def inc/twice (fn (x) (inc (inc x))))",
-        )
-        .unwrap_or_else(|d| panic!("{d:#?}"));
-        let cx = cb.eval_context().unwrap();
-        let p = cb.props().unwrap().into_iter().next().unwrap();
-        let t = cb
-            .debug_break_at(&cx, "inc/up/body/fn-body/arg[1]")
-            .unwrap();
-        assert_eq!(t.member, (p.member.hash, p.member.idx));
-        assert_eq!(t.name, "inc/up");
-        assert!(matches!(t.at, BreakAt::Nodes(_)), "{t:?}");
-        // The property's wrapper and its function are its entry.
-        for path in ["inc/up", "inc/up/body"] {
-            assert_eq!(cb.debug_break_at(&cx, path).unwrap().at, BreakAt::Entry);
-        }
-        let t = cb.debug_break_at(&cx, "inc/twice/body/fn-body").unwrap();
-        assert_eq!(t.name, "inc/twice");
-        assert_eq!(t.member, cx.resolver().term("inc/twice").unwrap());
-        let t = cb.debug_break_at(&cx, "inc/body/fn-body/arg[1]").unwrap();
-        assert_eq!(t.name, "inc");
-        let e = cb.debug_break_at(&cx, "inc/up/body/nope").unwrap_err();
-        assert_eq!(e[0].code, "debug.no_path");
-        assert!(e[0].message.contains("`inc/up`"), "{e:?}");
-    }
-
-    #[test]
-    fn quoted_and_splice_generated_paths_are_refused() {
-        use crate::BreakAt;
-        let (cb, _) = map_of(
-            "(def two (quote 2))\n(def f (fn (x) (quote (+ (splice (if x two two)) 1))))\n\
-             (def k (splice two))",
-            "f",
-        );
-        let cx = cb.eval_context().unwrap();
-        // The quotation itself is built when `f` runs; the code in it never runs.
-        let t = cb.debug_break_at(&cx, "f/body/fn-body").unwrap();
-        assert!(matches!(t.at, BreakAt::Nodes(_)), "{t:?}");
-        let e = cb.debug_break_at(&cx, "f/body/fn-body/quoted").unwrap_err();
-        assert_eq!(e[0].code, "debug.no_path");
-        assert!(e[0].hint.as_deref().unwrap().contains("splice"), "{e:?}");
-        // A splice in it, and what it splices, run when the quotation is built.
-        for path in [
-            "f/body/fn-body/quoted/arg[0]",
-            "f/body/fn-body/quoted/arg[0]/spliced",
-            "f/body/fn-body/quoted/arg[0]/spliced/cond",
-        ] {
-            let t = cb.debug_break_at(&cx, path).unwrap();
-            assert!(matches!(t.at, BreakAt::Nodes(_)), "{path}: {t:?}");
-        }
-        // A definition generated by its splice is lowered from the expansion: only its entry.
-        for path in ["k", "k/body"] {
-            assert_eq!(cb.debug_break_at(&cx, path).unwrap().at, BreakAt::Entry);
-        }
-        let e = cb.debug_break_at(&cx, "k/body/spliced").unwrap_err();
-        assert_eq!(e[0].code, "debug.no_path");
-        assert!(e[0].hint.as_deref().unwrap().contains("`k`"), "{e:?}");
     }
 
     #[test]

@@ -301,6 +301,48 @@ fn a_probe_s_type_is_at_the_instance() {
 }
 
 #[test]
+fn a_closure_frame_is_refined_through_its_captures() {
+    let (cb, mut s, _, e) = session_cb(
+        "(def k (fn (v) v))\n(def mk (fn (x) (fn (u) (Pair (k 0) (Pair x u)))))",
+        "((mk 3) \"s\")",
+    );
+    s.set_break(member(&cb, "k"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    // Frame 1 is the closure `mk` returned: `x` is its capture, `u` its parameter.
+    let p = probe_in(&cb, &mut s, 1, "(Pair x u)").unwrap();
+    assert_eq!(p.type_text, "(Pair Int String)", "{:?}", p.instance);
+    assert_eq!(
+        eval_at(&cb, &e, &mut s, 1, "(+ x (string-length u))").unwrap(),
+        "4"
+    );
+}
+
+#[test]
+fn a_task_frame_is_refined_from_its_values() {
+    let (cb, mut s, _, e) = session_cb(
+        "(def id (fn (x) x))\n(def go (fn (u) (scope (fn (sc) (await (spawn (fn () (id 3)) sc))))))",
+        "(go 0)",
+    );
+    s.set_break(member(&cb, "id"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    assert_eq!(probe_at(&cb, &mut s, "x").type_text, "Int");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(+ x 1)").unwrap(), "4");
+}
+
+#[test]
+fn a_let_polymorphic_local_is_skipped() {
+    let (cb, mut s, _, e) = session_cb(
+        "(def g (fn (n) n))\n(def f (fn (x) (let ((k (fn (y) y))) (Pair (g (k x)) (Pair (k 1) x)))))",
+        "(f 3)",
+    );
+    s.set_break(member(&cb, "g"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    // `k` is generalised, so its value isn't read; `x` still refines `a`.
+    assert_eq!(probe_in(&cb, &mut s, 1, "(k x)").unwrap().type_text, "Int");
+    assert_eq!(eval_at(&cb, &e, &mut s, 1, "(k \"s\")").unwrap(), "\"s\"");
+}
+
+#[test]
 fn a_moved_local_is_unavailable() {
     // `s` is consumed by the call to g (its last use), so f's frame no longer owns it.
     let (cb, mut sess, _, e) = session_cb(

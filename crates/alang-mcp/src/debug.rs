@@ -773,18 +773,18 @@ fn eval_prepare(
         let probe = cb
             .debug_probe_held(&cx, at, site.node, &p.expr, &shapes)
             .map_err(|mut ds| {
-                let mut held = None;
+                let mut printed = None;
                 for d in ds.iter_mut() {
                     if let Some(poly) = cb.debug_polymorphic(&cx, at, site.node, d, &shapes) {
                         // The frame's locals, as `debug_frames` prints them.
-                        let held = held.get_or_insert_with(|| {
+                        let printed = printed.get_or_insert_with(|| {
                             let ts = s.frames().unwrap_or_default();
                             let t = ts.into_iter().find(|t| t.task == site.task);
                             t.and_then(|t| t.frames.into_iter().find(|f| f.index == site.frame))
                                 .map(|f| f.locals)
                                 .unwrap_or_default()
                         });
-                        let hint = polymorphic_hint(&poly, held, &shapes);
+                        let hint = polymorphic_hint(&poly, printed, &shapes);
                         d.hint = Some(match d.hint.take() {
                             Some(h) => format!("{hint}; {h}"),
                             None => hint,
@@ -831,17 +831,22 @@ fn eval_prepare(
 
 /// The hint for a probe's type mismatch on the frame's own type variables that the locals'
 /// values didn't show (D1.5): which locals have them, and why each one's value doesn't show
-/// them. `held` is the locals as `debug_frames` prints them, `shapes` what their values show.
-fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)], shapes: &Held) -> String {
+/// them. `printed` is the locals as `debug_frames` prints them, `shapes` what their values
+/// show.
+fn polymorphic_hint(poly: &Polymorphic, printed: &[(String, String)], shapes: &Held) -> String {
     let tick = |xs: &[String]| xs.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>();
     let (def, vars) = (&poly.def, tick(&poly.vars).join(", "));
     let advice = "read values with `debug_frames`, or break in a caller where the type is concrete";
-    // The innermost binding of a name is the one in scope; a moved or unprintable one is
-    // left out.
-    let value = |n: &str| {
-        let v = &held.iter().rev().find(|(m, _)| m == n)?.1;
-        (v != "<moved>" && v != "…").then_some(v)
+    // How a local prints: the innermost binding of a name is the one in scope. Its `value`
+    // leaves out a moved or unprintable one.
+    let shown = |n: &str| {
+        printed
+            .iter()
+            .rev()
+            .find(|(m, _)| m == n)
+            .map(|(_, v)| v.as_str())
     };
+    let value = |n: &str| shown(n).filter(|v| *v != "<moved>" && *v != "…");
     let is = match poly.vars.len() {
         1 => "is",
         _ => "are",
@@ -861,19 +866,29 @@ fn polymorphic_hint(poly: &Polymorphic, held: &[(String, String)], shapes: &Held
                 format!("`{x}`'s value is too large to read its type from")
             }
             (_, Some(v)) => format!("`{x}` holds `{v}`, which doesn't show what {vars} {is}"),
+            (Some(Shape::Opaque(Opacity::Unknown)), None) if shown(x) == Some("<moved>") => {
+                format!("`{x}` was moved or freed, so its value can't be read here")
+            }
             (_, None) => format!("`{x}`'s value can't be read here"),
         }
     };
     match poly.locals.as_slice() {
         [] => {
-            let (are, s) = match poly.vars.len() {
-                1 => ("is a type variable", ""),
-                _ => ("are type variables", "s"),
+            let (are, stays, value) = match poly.vars.len() {
+                1 => (
+                    "is a type variable",
+                    "it stays a type variable",
+                    "a value of that type",
+                ),
+                _ => (
+                    "are type variables",
+                    "they stay type variables",
+                    "values of those types",
+                ),
             };
             format!(
-                "{vars} {are} of `{def}`: debug_eval types the expression as `{def}` itself is \
-                 typed, for every instance of the variable{s}, so a value of that type can't be \
-                 used at a concrete type here; {advice}"
+                "{vars} {are} of `{def}` that no local's value here shows, so {stays} and \
+                 {value} can't be used at a concrete type; {advice}"
             )
         }
         xs => {
@@ -922,7 +937,7 @@ mod tests {
     #[test]
     fn a_hint_says_why_each_local_s_value_does_not_show_its_variables() {
         // Several variables agree in number.
-        let held = [("xs".to_string(), "(N)".to_string())];
+        let printed = [("xs".to_string(), "(N)".to_string())];
         let shapes = [(
             "xs".to_string(),
             Shape::Ctor {
@@ -931,20 +946,20 @@ mod tests {
                 fields: vec![],
             },
         )];
-        let hint = polymorphic_hint(&poly(&["a", "b"], &["xs"]), &held, &shapes);
+        let hint = polymorphic_hint(&poly(&["a", "b"], &["xs"]), &printed, &shapes);
         assert!(
             hint.contains("`xs` holds `(N)`, which doesn't show what `a`, `b` are;"),
             "{hint}"
         );
-        let hint = polymorphic_hint(&poly(&["a"], &["xs"]), &held, &shapes);
+        let hint = polymorphic_hint(&poly(&["a"], &["xs"]), &printed, &shapes);
         assert!(
             hint.contains("`xs` holds `(N)`, which doesn't show what `a` is;"),
             "{hint}"
         );
         // A runtime object.
-        let held = [("t".to_string(), "<task>".to_string())];
+        let printed = [("t".to_string(), "<task>".to_string())];
         let shapes = [("t".to_string(), Shape::Opaque(Opacity::Object))];
-        let hint = polymorphic_hint(&poly(&["a"], &["t"]), &held, &shapes);
+        let hint = polymorphic_hint(&poly(&["a"], &["t"]), &printed, &shapes);
         assert!(
             hint.contains(
                 "`t` holds a runtime object (a task, channel or code), and its type can't be \
@@ -952,5 +967,40 @@ mod tests {
             ),
             "{hint}"
         );
+    }
+
+    #[test]
+    fn a_hint_with_no_local_says_no_value_shows_the_variable() {
+        let hint = polymorphic_hint(&poly(&["a"], &[]), &[], &[]);
+        assert_eq!(
+            hint,
+            "`a` is a type variable of `k` that no local's value here shows, so it stays a type \
+             variable and a value of that type can't be used at a concrete type; read values \
+             with `debug_frames`, or break in a caller where the type is concrete"
+        );
+        let hint = polymorphic_hint(&poly(&["a", "b"], &[]), &[], &[]);
+        assert!(
+            hint.starts_with(
+                "`a`, `b` are type variables of `k` that no local's value here shows, so they \
+                 stay type variables and values of those types can't be used at a concrete type;"
+            ),
+            "{hint}"
+        );
+        assert!(!hint.contains("every instance"), "{hint}");
+    }
+
+    #[test]
+    fn a_hint_says_a_moved_local_was_moved() {
+        let printed = [("xs".to_string(), "<moved>".to_string())];
+        let shapes = [("xs".to_string(), Shape::Opaque(Opacity::Unknown))];
+        let hint = polymorphic_hint(&poly(&["a"], &["xs"]), &printed, &shapes);
+        assert!(
+            hint.contains("`xs` was moved or freed, so its value can't be read here;"),
+            "{hint}"
+        );
+        // A value too large to print is not said to be moved.
+        let printed = [("xs".to_string(), "…".to_string())];
+        let hint = polymorphic_hint(&poly(&["a"], &["xs"]), &printed, &shapes);
+        assert!(hint.contains("`xs`'s value can't be read here;"), "{hint}");
     }
 }

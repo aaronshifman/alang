@@ -6,7 +6,7 @@ use alang_store::{HCore, HPat};
 use crate::LowerError;
 use crate::builder::FnBuilder;
 use crate::ir::*;
-use crate::lower::{Bound, DefCtx, Lowerer, constant};
+use crate::lower::{Bound, DefCtx, Lowerer, constant, mark};
 
 impl Lowerer<'_> {
     pub(crate) fn quote(
@@ -101,8 +101,12 @@ impl Lowerer<'_> {
                 }
                 Self::op(fb, CodeOp::Match, args)
             }
-            // Back to stage 0: the spliced expression's value is a Code.
-            HCore::Splice(inner) => self.value(fb, cx, scope, inner)?,
+            // Back to stage 0: the spliced expression's value is a Code. The splice is
+            // evaluated (and marked) here; the quoted nodes around it are data, never marked.
+            HCore::Splice(inner) => {
+                mark(fb, cx, e);
+                self.value(fb, cx, scope, inner)?
+            }
             HCore::Quote(_) => {
                 return Err(LowerError::Unsupported {
                     what: "nested quotation",

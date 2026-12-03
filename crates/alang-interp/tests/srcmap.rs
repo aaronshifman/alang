@@ -95,13 +95,24 @@ fn every_reachable_member_of_the_corpus_has_a_total_map() {
                     .flat_map(|f| f.blocks.iter().flat_map(|b| &b.marks))
                     .map(|mk| mk.node)
                     .collect();
-                // Every marked application, `if`, `match`, `handle` and `letrec` is a stop (which
-                // `let`s stop is the map's choice)...
+                // Every expression is marked (D2a), but stepping stops only at stops: every
+                // marked application (but a spine's inner ones, in function position), `if`,
+                // `match`, `handle` and `letrec` is a stop (which `let`s stop is the map's
+                // choice)...
+                let fun_pos: HashSet<*const HCore> = pre
+                    .iter()
+                    .filter_map(|e| match e {
+                        HCore::App(f, _) => Some(&**f as *const HCore),
+                        _ => None,
+                    })
+                    .collect();
                 for f in &funs {
                     for mk in f.blocks.iter().flat_map(|b| &b.marks) {
+                        let e = pre[mk.node as usize];
                         if !mk.body
+                            && !fun_pos.contains(&(e as *const HCore))
                             && matches!(
-                                pre[mk.node as usize],
+                                e,
                                 HCore::App(..)
                                     | HCore::If(..)
                                     | HCore::Match { .. }

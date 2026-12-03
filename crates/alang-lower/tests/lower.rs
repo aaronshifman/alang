@@ -371,8 +371,111 @@ fn every_statement_of_a_definition_has_an_origin() {
     }
 }
 
+/// The nodes of `body` a run evaluates, as `preorder` indices, sorted: every node but the
+/// definition's leading lambdas (the function itself) and quoted code (data), whose splices
+/// are evaluated.
+fn evaluated(body: &alang_store::HCore) -> Vec<u32> {
+    use alang_store::HCore;
+    fn walk(e: &HCore, quoted: bool, out: &mut Vec<*const HCore>) {
+        if !quoted || matches!(e, HCore::Splice(_)) {
+            out.push(e);
+        }
+        match e {
+            HCore::Ctor { args, .. } => args.iter().for_each(|a| walk(a, quoted, out)),
+            HCore::App(f, a) => [f, a].into_iter().for_each(|x| walk(x, quoted, out)),
+            HCore::Lam { body, .. } => walk(body, quoted, out),
+            HCore::Let { value, body, .. } => {
+                [value, body].into_iter().for_each(|x| walk(x, quoted, out))
+            }
+            HCore::If(a, b, c) => [a, b, c].into_iter().for_each(|x| walk(x, quoted, out)),
+            HCore::Match { scrut, arms, .. } => {
+                walk(scrut, quoted, out);
+                arms.iter().for_each(|(_, b)| walk(b, quoted, out));
+            }
+            HCore::Quote(b) => walk(b, true, out),
+            HCore::Splice(b) => walk(b, false, out),
+            HCore::Handle {
+                body, clauses, ret, ..
+            } => {
+                walk(body, quoted, out);
+                clauses.iter().for_each(|c| walk(c, quoted, out));
+                ret.iter().for_each(|r| walk(r, quoted, out));
+            }
+            _ => {}
+        }
+    }
+    let mut inner = body;
+    while let HCore::Lam { body, .. } = inner {
+        inner = body;
+    }
+    let mut out = Vec::new();
+    walk(inner, false, &mut out);
+    let index: std::collections::HashMap<*const HCore, u32> = body
+        .preorder()
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| (e as *const HCore, i as u32))
+        .collect();
+    let mut ids: Vec<u32> = out.iter().map(|e| index[e]).collect();
+    ids.sort();
+    ids
+}
+
+/// The nodes marked in the functions lowered from the definition `name`, sorted.
+fn marked_nodes(cb: &Codebase, p: &Program, name: &str) -> Vec<u32> {
+    let key = cb.eval_context().unwrap().resolver().term(name).unwrap();
+    let mut ids: Vec<u32> = p
+        .funs
+        .iter()
+        .filter(|f| f.origin == Some(key))
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.marks))
+        .map(|m| m.node)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 #[test]
-fn marks_are_spine_heads_lets_ifs_matches_and_bodies() {
+fn every_expression_node_is_marked_where_it_begins() {
+    let cb = codebase("(def g (fn (a b) a))\n(def h (fn (n) n))\n(def f (fn (x y) (g x (h y))))");
+    let p = lower_in(&cb, "(f 1 2)");
+    let f = fun_named(&p, "f");
+    let marks: Vec<_> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, bl)| bl.marks.iter().map(move |m| (b, m.pc, m.node, m.body)))
+        .collect();
+    // 0, 1 the lambdas (the function itself); 2 (g x (h y)), the body; 3 (g x); 4 g; 5 x;
+    // 6 (h y); 7 h; 8 y. Nothing runs before the call to h, so all begin at one point, outer
+    // node first.
+    let pc = marks[0].1;
+    assert_eq!(
+        marks,
+        [2, 3, 4, 5, 6, 7, 8].map(|n| (0, pc, n, n == 2)),
+        "{marks:?}"
+    );
+}
+
+#[test]
+fn every_evaluated_node_of_lambdas_matches_handles_and_quotes_is_marked() {
+    let defs = format!(
+        "{STATE}{RUN}\n(data (List a) (Nil) (Cons a (List a)))\n(def two (quote 2))\n\
+         (def k (fn (xs) (let ((add (fn (a b) (+ a b))) (q (quote (+ (splice two) 1)))) \
+         (match xs ((Cons h _) (if (< h 0) (add h 1) ((fn (z) z) h))) \
+         ((Nil) (let ((u (run 0))) 0))))))"
+    );
+    let cb = codebase(&defs);
+    let p = lower_in(&cb, "(k (Cons 1 (Nil)))");
+    for name in ["k", "run"] {
+        let body = term_body(&cb, name);
+        assert_eq!(marked_nodes(&cb, &p, name), evaluated(&body), "{name}");
+    }
+}
+
+#[test]
+fn marks_follow_evaluation_and_only_the_body_is_a_body() {
     let src = "(def f (fn (x y) (let ((z (+ x y))) (if (< z 0) (g z) (match z (0 1) (_ (g (g z))))))))\n(def g (fn (n) n))";
     let cb = codebase(src);
     let p = lower_in(&cb, "(f 1 2)");
@@ -380,9 +483,13 @@ fn marks_are_spine_heads_lets_ifs_matches_and_bodies() {
     let body = term_body(&cb, "f");
     assert_eq!(
         mark_kinds(&body, f),
-        // body (the let) is one mark with body = true; then (+ x y); if; (< z 0); (g z); match;
-        // (g (g z)) and its inner (g z) at one pc.
-        ["Let", "App", "If", "App", "App", "Match", "App", "App"]
+        // body (the let) is one mark with body = true; then (+ x y) with its inner (+ x), +, x
+        // and y; if; (< z 0) and its parts; (g z), g, z; match, z; arm 0's 1; (g (g z)), g and
+        // the inner (g z), g, z.
+        [
+            "Let", "App", "App", "Builtin", "Var", "Var", "If", "App", "App", "Builtin", "Var",
+            "Lit", "App", "Ref", "Var", "Match", "Var", "Lit", "App", "Ref", "App", "Ref", "Var"
+        ]
     );
     assert!(f.blocks[0].marks[0].body);
     assert!(
@@ -392,9 +499,10 @@ fn marks_are_spine_heads_lets_ifs_matches_and_bodies() {
             .skip(1)
             .all(|m| !m.body)
     );
-    // Inner spine nodes of (f 1 2) and (+ x y) are never marked.
+    // The entry (f 1 2) is marked too: its body (merged with the spine's mark), the inner
+    // (f 1), f, 1 and 2.
     let entry = &p.funs[p.entry as usize];
-    assert_eq!(entry.blocks.iter().map(|b| b.marks.len()).sum::<usize>(), 1);
+    assert_eq!(entry.blocks.iter().map(|b| b.marks.len()).sum::<usize>(), 5);
 }
 
 #[test]

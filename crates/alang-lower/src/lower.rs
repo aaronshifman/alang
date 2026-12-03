@@ -118,7 +118,8 @@ impl Nodes {
         }
     }
 
-    /// Whether nodes other than function bodies are marked.
+    /// Whether nodes other than function bodies are marked (an expanded splice's are all one
+    /// node, which only its body mark names).
     fn marks(&self) -> bool {
         matches!(self, Nodes::Index(_))
     }
@@ -165,6 +166,14 @@ pub(crate) fn bind(fb: &mut FnBuilder, scope: &mut Vec<Bound>, var: Var, site: B
         site,
         code: None,
     });
+}
+
+/// Marks that `e` begins evaluating at the current point (see `Lowerer::expr`).
+pub(crate) fn mark(fb: &mut FnBuilder, cx: &DefCtx, e: &HCore) {
+    let node = cx.nodes.of(e);
+    if cx.nodes.marks() && node != NO_NODE {
+        fb.mark(node, false);
+    }
 }
 
 /// Marks `body` as its function's body (unless it is a lambda, which builds a closure).
@@ -426,6 +435,8 @@ impl<'a> Lowerer<'a> {
             bind(&mut fb, &mut scope, v, cx.nodes.site(body, 0, 0));
             body = b;
         }
+        // The leading lambdas are not marked: they are this function, which nothing in it
+        // evaluates (a path naming them is the definition's entry, its body mark).
         body_mark(&mut fb, cx, body);
         self.expr(&mut fb, cx, &mut scope, body, Cont::Tail)?;
         fb.finish()
@@ -647,8 +658,9 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lowers `e`, delivering its value to `cont`. Returns `Some` only for `Cont::Value`. What
-    /// it emits has `e`'s origin (except what its subexpressions emit), and spine heads, lets,
-    /// ifs and matches are marked where they begin.
+    /// it emits has `e`'s origin (except what its subexpressions emit), and every expression
+    /// is marked where it begins (so a breakpoint can name any path); stepping stops only at
+    /// the marks of `SourceMap::is_stop` nodes.
     pub(crate) fn expr(
         &mut self,
         fb: &mut FnBuilder,
@@ -659,19 +671,7 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Option<Var>, LowerError> {
         let node = cx.nodes.of(e);
         let saved = fb.set_origin(node);
-        if cx.nodes.marks()
-            && matches!(
-                e,
-                HCore::App(..)
-                    | HCore::Let { .. }
-                    | HCore::LetRec { .. }
-                    | HCore::If(..)
-                    | HCore::Match { .. }
-                    | HCore::Handle { .. }
-            )
-        {
-            fb.mark(node, false);
-        }
+        mark(fb, cx, e);
         let r = self.expr_node(fb, cx, scope, e, cont);
         fb.set_origin(saved);
         r
@@ -787,6 +787,10 @@ impl<'a> Lowerer<'a> {
                     .iter()
                     .map(|i| lookup_bound(scope, *i).map(|b| b.var))
                     .collect::<Result<_, _>>()?;
+                // The members' lambdas are evaluated (their closures built) here.
+                for b in binds {
+                    mark(fb, cx, &b.value);
+                }
                 let first = *group
                     .ids
                     .first()
@@ -819,13 +823,20 @@ impl<'a> Lowerer<'a> {
             } => {
                 let effect = self.effect_id(effect)?;
                 let body = self.thunk(fb, cx, scope, body)?;
+                // Each clause's lambda is evaluated (its closure built) here.
                 let clauses = clauses
                     .iter()
-                    .map(|c| self.closure(fb, cx, scope, c))
+                    .map(|c| {
+                        mark(fb, cx, c);
+                        self.closure(fb, cx, scope, c)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let ret = ret
                     .as_deref()
-                    .map(|r| self.closure(fb, cx, scope, r))
+                    .map(|r| {
+                        mark(fb, cx, r);
+                        self.closure(fb, cx, scope, r)
+                    })
                     .transpose()?;
                 let v = fb.emit(Op::Handle {
                     effect,
@@ -946,6 +957,10 @@ impl<'a> Lowerer<'a> {
         while let HCore::App(f, a) = head {
             args.push(a);
             head = f;
+            // The spine's inner applications (`e` itself is marked by `expr`) begin with it.
+            if matches!(head, HCore::App(..)) {
+                mark(fb, cx, head);
+            }
         }
         args.reverse();
         let mut rest: &[&HCore] = &args;
@@ -958,6 +973,17 @@ impl<'a> Lowerer<'a> {
             }
             _ => None,
         };
+        // A head lowered as a value is marked by `expr`; a callee's (a `letrec` member's too)
+        // begins here (when `e` is the bare head, `expr` already marked it, and
+        // `FnBuilder::mark` merges the two).
+        if member.is_some()
+            || matches!(
+                head,
+                HCore::Ref { .. } | HCore::Builtin { .. } | HCore::Op { .. }
+            )
+        {
+            mark(fb, cx, head);
+        }
         let (callee, arity, head_value) = if let Some((f, env)) = member {
             let a0 = args
                 .first()

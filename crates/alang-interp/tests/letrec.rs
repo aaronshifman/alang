@@ -126,5 +126,7 @@ fn letrec_in_quote_is_refused() {
         "(quote (letrec ((f (fn (x) x))) f))",
         &Config::default(),
     );
-    assert!(format!("{r:?}").contains("letrec"), "{r:?}");
+    let ds = r.expect_err("a letrec inside a quote lowers");
+    assert_eq!(ds[0].code, "eval.unsupported", "{ds:#?}");
+    assert!(ds[0].message.contains("`letrec` inside `quote`"), "{ds:#?}");
 }

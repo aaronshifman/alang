@@ -462,6 +462,72 @@ fn a_letrec_makes_no_closure_that_captures_a_member() {
         o,
         Op::MakeClosure { fun, captured } if *fun == a && captured.len() == 1
     )));
+    // No closure of `f` or of a member captures a member's closure.
+    let group: Vec<&Fun> = p
+        .funs
+        .iter()
+        .filter(|g| g.name == "f" || g.name.starts_with("f/rec"))
+        .collect();
+    for g in &group {
+        let members: Vec<Var> = g
+            .blocks
+            .iter()
+            .flat_map(|bl| bl.stmts.iter())
+            .filter_map(|s| match s {
+                Stmt::Let(v, Op::MakeClosure { fun, .. }) if ids.contains(fun) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        for o in ops(g) {
+            if let Op::MakeClosure { captured, .. } = o {
+                assert!(
+                    captured.iter().all(|v| !members.contains(v)),
+                    "{}: {o:?}",
+                    g.name
+                );
+            }
+        }
+    }
+    // No binder names a member: the closure a member's slot holds may be another member's.
+    let node = term_body(&cb, "f")
+        .preorder()
+        .iter()
+        .position(|e| matches!(e, alang_store::HCore::LetRec { .. }))
+        .unwrap() as u32;
+    for g in &group {
+        assert!(
+            g.binders.iter().all(|(_, b)| b.node != node),
+            "{}: {:?}",
+            g.name,
+            g.binders
+        );
+    }
+}
+
+#[test]
+fn a_letrec_member_loads_only_the_captures_it_uses() {
+    let cb = codebase(
+        "(def f (fn (k m) (letrec ((a (fn (n) (b (+ n k)))) (b (fn (n) (+ n m)))) (a 1))))",
+    );
+    let p = lower_in(&cb, "(f 1 2)");
+    let fields = |name: &str| {
+        let g = p
+            .funs
+            .iter()
+            .filter(|g| g.name.starts_with("f/rec"))
+            .nth(if name == "a" { 0 } else { 1 })
+            .unwrap();
+        ops(g)
+            .iter()
+            .filter_map(|o| match o {
+                Op::Field { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // The group holds k (field 1) and m (field 0), in increasing de Bruijn order.
+    assert_eq!(fields("a"), [1]);
+    assert_eq!(fields("b"), [0]);
 }
 
 #[test]

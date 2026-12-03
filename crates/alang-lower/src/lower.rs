@@ -773,25 +773,33 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 let ncap = free.len() as u32;
-                let ids: Vec<FunId> = binds.iter().map(|_| self.reserve()).collect();
+                let group = Group {
+                    node: e,
+                    ids: binds.iter().map(|_| self.reserve()).collect(),
+                    free,
+                };
                 for (j, b) in binds.iter().enumerate() {
-                    self.member(cx, scope, e, &free, &ids, j, &b.value)?;
+                    self.member(cx, scope, &group, j, &b.value)?;
                 }
                 // Every group closure holds the captures only, never a member, so no cycle.
-                let captured: Vec<Var> = free
+                let captured: Vec<Var> = group
+                    .free
                     .iter()
                     .map(|i| lookup_bound(scope, *i).map(|b| b.var))
                     .collect::<Result<_, _>>()?;
-                let first = *ids
+                let first = *group
+                    .ids
                     .first()
                     .ok_or_else(|| LowerError::Internal("an empty letrec".into()))?;
                 let env = fb.emit(Op::MakeClosure {
                     fun: first,
                     captured,
                 });
-                for (j, id) in ids.iter().enumerate() {
+                // The member sites get no binder: `env` is a closure of one member (or of the
+                // caller), so the debugger would show the others as the wrong function. They
+                // read as absent locals until the debugger can re-make them.
+                for (j, id) in group.ids.iter().enumerate() {
                     let site = cx.nodes.site(e, 0, j as u32);
-                    fb.bind(env, site);
                     scope.push(Bound {
                         var: env,
                         site,
@@ -951,7 +959,10 @@ impl<'a> Lowerer<'a> {
             _ => None,
         };
         let (callee, arity, head_value) = if let Some((f, env)) = member {
-            let a0 = self.value(fb, cx, scope, args[0])?;
+            let a0 = args
+                .first()
+                .ok_or_else(|| LowerError::Internal("a letrec member applied to nothing".into()))?;
+            let a0 = self.value(fb, cx, scope, a0)?;
             rest = &args[1..];
             if rest.is_empty() && matches!(cont, Cont::Tail) {
                 fb.terminate(Term::TailCall {
@@ -1174,22 +1185,7 @@ impl<'a> Lowerer<'a> {
         let x = inner.param();
         // The captures are loaded for the body.
         inner.set_origin(cx.nodes.of(body));
-        // A scope in which each captured index resolves to the closure field holding it.
-        let depth = free.iter().next_back().map_or(0, |m| *m as usize + 1);
-        let mut iscope = vec![Bound::ABSENT; depth];
-        for (j, i) in free.iter().enumerate() {
-            let var = inner.emit(Op::Field {
-                obj: env,
-                index: j as u32,
-            });
-            let outer = lookup_bound(scope, *i)?;
-            inner.bind(var, outer.site);
-            iscope[depth - 1 - *i as usize] = Bound {
-                var,
-                site: outer.site,
-                code: outer.code,
-            };
-        }
+        let mut iscope = load_captures(&mut inner, env, scope, &free, &free)?;
         if let Some(lam) = lam {
             bind(&mut inner, &mut iscope, x, cx.nodes.site(lam, 0, 0));
         }
@@ -1200,16 +1196,13 @@ impl<'a> Lowerer<'a> {
     }
 
     /// `F_j` of a `letrec` (LR1): a function of (env, x), where `env` is any closure of the
-    /// group (holding `free`, indices into `scope`, in order). Its body sees the group's members
-    /// over `env`, and `x` bound to the lambda `lam`'s parameter.
-    #[allow(clippy::too_many_arguments)]
+    /// group. Its body sees the group's members over `env`, and `x` bound to the lambda `lam`'s
+    /// parameter.
     fn member(
         &mut self,
         cx: &DefCtx,
         scope: &[Bound],
-        group: &HCore,
-        free: &BTreeSet<u32>,
-        ids: &[FunId],
+        group: &Group,
         j: usize,
         lam: &HCore,
     ) -> Result<(), LowerError> {
@@ -1228,25 +1221,18 @@ impl<'a> Lowerer<'a> {
         let x = inner.param();
         // The captures are loaded for the body.
         inner.set_origin(cx.nodes.of(body));
-        let depth = free.iter().next_back().map_or(0, |m| *m as usize + 1);
-        let mut iscope = vec![Bound::ABSENT; depth];
-        for (k, i) in free.iter().enumerate() {
-            let outer = lookup_bound(scope, *i)?;
-            let var = inner.emit(Op::Field {
-                obj: env,
-                index: k as u32,
-            });
-            inner.bind(var, outer.site);
-            iscope[depth - 1 - *i as usize] = Bound {
-                var,
-                site: outer.site,
-                code: outer.code,
-            };
-        }
-        let ncap = free.len() as u32;
-        for (m, id) in ids.iter().enumerate() {
-            let site = cx.nodes.site(group, 0, m as u32);
-            inner.bind(env, site);
+        // Only the captures this member uses are loaded: the rest would cost an Inc/Dec pair
+        // on every call.
+        let n = group.ids.len() as u32;
+        let used: BTreeSet<u32> = free_vars(lam)
+            .into_iter()
+            .filter_map(|i| i.checked_sub(n))
+            .collect();
+        let mut iscope = load_captures(&mut inner, env, scope, &group.free, &used)?;
+        let ncap = group.free.len() as u32;
+        // No binder for the member sites (see the `LetRec` arm).
+        for (m, id) in group.ids.iter().enumerate() {
+            let site = cx.nodes.site(group.node, 0, m as u32);
             iscope.push(Bound {
                 var: env,
                 site,
@@ -1256,7 +1242,52 @@ impl<'a> Lowerer<'a> {
         bind(&mut inner, &mut iscope, x, cx.nodes.site(lam, 0, 0));
         body_mark(&mut inner, cx, body);
         self.expr(&mut inner, cx, &mut iscope, body, Cont::Tail)?;
-        self.funs[ids[j] as usize] = Some(inner.finish()?);
+        self.funs[group.ids[j] as usize] = Some(inner.finish()?);
         Ok(())
     }
+}
+
+/// A `letrec` group being lowered (LR1).
+struct Group<'e> {
+    /// The `letrec` node.
+    node: &'e HCore,
+    /// The members' functions.
+    ids: Vec<FunId>,
+    /// The outer variables every group closure holds, as indices into the enclosing scope, in
+    /// field order.
+    free: BTreeSet<u32>,
+}
+
+/// The scope of a closure function whose `env` holds `free` (indices into `scope`, in field
+/// order): each index in `used` (a subset of `free`) resolves to the field holding it, loaded
+/// here; every other slot is absent. A captured `letrec` member keeps its `code`, and gets no
+/// binder (see the `LetRec` arm).
+fn load_captures(
+    inner: &mut FnBuilder,
+    env: Var,
+    scope: &[Bound],
+    free: &BTreeSet<u32>,
+    used: &BTreeSet<u32>,
+) -> Result<Vec<Bound>, LowerError> {
+    let depth = free.iter().next_back().map_or(0, |m| *m as usize + 1);
+    let mut iscope = vec![Bound::ABSENT; depth];
+    for (k, i) in free.iter().enumerate() {
+        if !used.contains(i) {
+            continue;
+        }
+        let outer = lookup_bound(scope, *i)?;
+        let var = inner.emit(Op::Field {
+            obj: env,
+            index: k as u32,
+        });
+        if outer.code.is_none() {
+            inner.bind(var, outer.site);
+        }
+        iscope[depth - 1 - *i as usize] = Bound {
+            var,
+            site: outer.site,
+            code: outer.code,
+        };
+    }
+    Ok(iscope)
 }

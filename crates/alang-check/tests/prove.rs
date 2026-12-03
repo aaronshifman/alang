@@ -1125,9 +1125,10 @@ fn letrec_captures_are_read_at_their_own_indices() {
 }
 
 /// An inner member calling an outer one (LR1): `inner` lives in `outer`'s body and calls it
-/// back. The recursion is on Int, so `walk` may diverge: it is proved only once assumed total.
+/// back. The recursion is on Int, so `walk` may diverge, and `assume-total` (which covers only
+/// top-level definitions) doesn't make its members liftable.
 #[test]
-fn an_inner_member_calling_an_outer_one_is_proved_assuming_total() {
+fn an_inner_member_calling_an_outer_one_is_not_attempted_even_assuming_total() {
     if alang_smt::test_solver().is_none() {
         return;
     }
@@ -1138,19 +1139,49 @@ fn an_inner_member_calling_an_outer_one_is_proved_assuming_total() {
     );
     let p = prove_one(&mut c, "walk-3", cfg());
     assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
-    assert!(
-        p.reason
-            .as_deref()
-            .is_some_and(|r| r.contains("may not terminate")),
+    assert_eq!(
+        p.reason.as_deref(),
+        Some("may not terminate: walk"),
         "{p:?}"
     );
     c.define("(assume-total walk)").unwrap();
-    let r = named(&mut c, "walk-3", &prove_cfg(Duration::from_secs(20)));
-    assert_eq!(
-        r.status_text(),
-        "passed (proved, assuming total: walk)",
-        "{r:?}"
+    for l in ["walk-3", "walk-3-off"] {
+        let p = prove_one(&mut c, l, cfg());
+        assert_eq!(p.status, ProofStatus::NotAttempted, "{l}: {p:?}");
+        assert_eq!(
+            p.reason.as_deref(),
+            Some(
+                "may not terminate: a local function in walk (assume-total covers only \
+                 top-level definitions)"
+            ),
+            "{l}: {p:?}"
+        );
+    }
+}
+
+/// `assume-total` of a definition whose local group isn't structural (LR1 §2): lifting `bad`
+/// would assert `bad(k) = 1 + bad(k)`, an inconsistent equation that proves anything, here a
+/// false law. It is not attempted.
+#[test]
+fn assume_total_does_not_lift_a_divergent_local_group() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(
+        "(def f (fn (n) (letrec ((bad (fn (k) (+ 1 (bad k))))) (if (>= (* n n) 0) 0 (bad n)))))
+(assume-total f)
+(law r4 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (f a) 1) true)))",
     );
-    let p = prove_one(&mut c, "walk-3-off", cfg());
-    assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
+    let p = prove_one(&mut c, "r4", cfg());
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    assert_eq!(
+        p.reason.as_deref(),
+        Some(
+            "may not terminate: a local function in f (assume-total covers only top-level \
+             definitions)"
+        ),
+        "{p:?}"
+    );
+    let r = named(&mut c, "r4", &prove_cfg(Duration::from_secs(20)));
+    assert!(!r.status_text().contains("proved"), "{r:?}");
 }

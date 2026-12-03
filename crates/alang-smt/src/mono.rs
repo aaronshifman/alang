@@ -1779,6 +1779,13 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// a saturated call of one is a call of its lifted instance ([`Self::lifted`], filled later
     /// like any function instance), and the value is its body's. A closed expression has no
     /// stored body to lift from, so it declines.
+    ///
+    /// A non-structural group puts `div` on its owner (a lambda, the only other place a call
+    /// could put it, declines the walk), and [`Self::effects`] refuses an unassumed `div`. An
+    /// assumed one may be the group's own, whose lifted equations may be inconsistent, and
+    /// `assume-total` covers only top-level definitions (LR1 §2). Core rows are erased (H16),
+    /// so nothing tells the group's `div` from a callee's: every group in such an owner
+    /// declines.
     fn letrec(
         &mut self,
         b: &mut Body,
@@ -1790,6 +1797,16 @@ impl<'a, 'p> Mono<'a, 'p> {
         let Some(owner) = b.member else {
             return Err(unsupported(&b.who));
         };
+        if self.active.contains_key(&owner) {
+            let (defs, i) = self.def(owner)?;
+            if labels(&defs[i]).iter().any(|l| l == "div") {
+                return Err(no(format!(
+                    "may not terminate: a local function in {} (assume-total covers only \
+                     top-level definitions)",
+                    b.who
+                )));
+            }
+        }
         let Some((at, _)) = self.locate(b, node) else {
             return Err(cannot_follow(&b.who));
         };

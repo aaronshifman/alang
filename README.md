@@ -117,7 +117,9 @@ top-level group: structural recursion on a parameter adds no `div`, otherwise ca
 (here `(- n 1)` isn't structural, so `ev10` is `(-> Unit (! [div] Bool))`). `assume-total`
 doesn't apply to local groups: use a top-level definition for that. `letrec` isn't allowed
 inside `quote`. The debugger steps into members, but they show as absent locals for now. `prove`
-lifts members to top-level functions, so properties over code with local helpers can be proved.
+lifts members to top-level functions when they recurse structurally (a definition whose `div`
+only `assume-total` removes has none lifted), so properties over code with local helpers can be
+proved.
 
 ## Data types
 

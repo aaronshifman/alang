@@ -1831,7 +1831,7 @@ fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {
            source = replace(source, 'internal.balanced', 'internal.within') \
            WHERE display_name LIKE 'lib.std.queue.%';
          PRAGMA user_version = {};",
-            IMAGE_VERSION - 1
+            PRE_N7A
         ),
     );
     let new = d.join("new.alang");
@@ -2471,6 +2471,44 @@ fn an_image_from_before_y1_is_scanned_for_letrec_too() {
              (uses `letrec`), term `walk` (uses `do`, `letrec`)"
         ),
         "{msg}"
+    );
+}
+
+#[test]
+fn a_name_ending_in_letrec_migrates() {
+    // `geo.letrec` (no internal names) prints in full, so a format-(`LETREC_SINCE` - 1) image
+    // holding it and a user of it migrates with their hashes.
+    let tmp = temp("lr1-tail");
+    let d = tmp.path();
+    let old = old_image_with(
+        d,
+        alang_store::LETREC_SINCE - 1,
+        "(def geo.letrec 2)\n(def geo.user (fn (x) (+ x geo.letrec)))",
+        "",
+    );
+    let before = {
+        let c = Codebase::open_legacy(&old).unwrap();
+        ["geo.letrec", "geo.user"].map(|n| c.view(n).unwrap().item.hash)
+    };
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let c = Codebase::open(&new).unwrap();
+    assert_eq!(
+        ["geo.letrec", "geo.user"].map(|n| c.view(n).unwrap().item.hash),
+        before
+    );
+    assert_eq!(c.view("geo.letrec").unwrap().source, "(def geo.letrec 2)");
+    assert_eq!(
+        c.view("geo.user").unwrap().source,
+        "(namespace geo)\n(def user (fn (x) (+ x geo.letrec)))"
+    );
+    drop(c);
+    let out = alang(&["eval", "--codebase", new.to_str().unwrap(), "(geo.user 1)"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "3 : Int",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 

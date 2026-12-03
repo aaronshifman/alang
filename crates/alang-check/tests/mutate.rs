@@ -350,6 +350,12 @@ fn a_defined_letrec_is_mutated_inside_its_members() {
         ),
         "{ls:#?}"
     );
+    // Nor the other way: `top`'s `zs` (a list, as `ys` is) is never offered in `go`.
+    assert!(
+        !ms.iter()
+            .any(|m| m.path.contains("/bind[0]/") && m.to == "zs"),
+        "{ls:#?}"
+    );
     assert!(
         !ms.iter()
             .any(|m| m.path.contains("/arm[0]/") && ["y", "r"].contains(&m.to.as_str())),

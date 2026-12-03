@@ -505,12 +505,50 @@ fn a_letrec_makes_no_closure_that_captures_a_member() {
 }
 
 #[test]
+fn a_lambda_inside_a_letrec_member_has_no_binder_naming_a_member() {
+    // As for the members' own functions: a lambda (`f/fn…`) inside a member that captures a
+    // member's closure names no binder after the group.
+    let cb = codebase(
+        "(def f (fn (k) (letrec ((a (fn (n) (b n))) \
+         (b (fn (n) (let ((h (fn (y) (+ y (a k))))) (h n))))) a)))",
+    );
+    let p = lower_in(&cb, "((f 1) 2)");
+    let node = term_body(&cb, "f")
+        .preorder()
+        .iter()
+        .position(|e| matches!(e, alang_store::HCore::LetRec { .. }))
+        .unwrap() as u32;
+    let funs: Vec<&Fun> = p
+        .funs
+        .iter()
+        .filter(|g| g.name.starts_with("f/rec") || g.name.starts_with("f/fn"))
+        .collect();
+    let names: Vec<&String> = funs.iter().map(|g| &g.name).collect();
+    assert_eq!(
+        funs.iter().filter(|g| g.name.starts_with("f/fn")).count(),
+        1,
+        "{names:?}"
+    );
+    for g in funs {
+        // The lambda names its parameter `y` (and its other captures) at least.
+        assert!(!g.binders.is_empty(), "{}", g.name);
+        assert!(
+            g.binders.iter().all(|(_, b)| b.node != node),
+            "{}: {:?}",
+            g.name,
+            g.binders
+        );
+    }
+}
+
+#[test]
 fn a_letrec_member_loads_only_the_captures_it_uses() {
     let cb = codebase(
         "(def f (fn (k m) (letrec ((a (fn (n) (b (+ n k)))) (b (fn (n) (+ n m)))) (a 1))))",
     );
     let p = lower_in(&cb, "(f 1 2)");
     let fields = |name: &str| {
+        // Members' functions are reserved in binding order, so `a`'s is the first `f/rec` one.
         let g = p
             .funs
             .iter()

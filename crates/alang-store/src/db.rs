@@ -197,8 +197,8 @@ CREATE TABLE IF NOT EXISTS libs (
 /// Format 10 adds no table or column and moves no hash: it marks the images written since
 /// `letrec` became a keyword (LR1). An older image's sources may use it as a name, so `alang
 /// migrate` refuses a format-9 or older image whose sources do (`keywords.rs`), scanning it only
-/// for the keywords reserved since its format. Newer images may hold expression tag 14 (the
-/// letrec form), which older alangs can't decode.
+/// for the keywords reserved since its format. Format-10 and newer images may hold expression
+/// tag 14 (the letrec form), which older alangs can't decode.
 ///
 /// Format 9 adds no table or column: it marks the images written since `catch-fault`, `within`
 /// and `real-path` became built-ins, so `alang migrate` refuses a format-8 or older image whose

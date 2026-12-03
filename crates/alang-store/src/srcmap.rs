@@ -600,9 +600,15 @@ impl SourceMap {
                     kids.push(kid);
                     true
                 }
-                (Item::Expr(Expr::LetRec(lr)), HCore::LetRec { binds, body: hb })
-                    if lr.binds.len() == binds.len() =>
-                {
+                (Item::Expr(Expr::LetRec(lr)), HCore::LetRec { binds, body: hb }) => {
+                    if lr.binds.len() != binds.len() {
+                        let at = path_of(&root_path, &surf, s);
+                        return Err(format!(
+                            "at {at}: the source's letrec has {} members but the code's has {}",
+                            lr.binds.len(),
+                            binds.len()
+                        ));
+                    }
                     stop = true;
                     // Every member is in scope in every value and in the body.
                     let enters: Vec<(Binder, String)> = lr
@@ -1332,6 +1338,21 @@ mod tests {
         let err = super::SourceMap::build("f", alang_syntax::AstPath::root("f"), e, body, &cb)
             .unwrap_err();
         assert!(err.contains("f/fn-body"), "{err}");
+    }
+
+    #[test]
+    fn a_letrec_member_count_mismatch_is_named() {
+        let (cb, _) = map_of("(def f (fn (x) (letrec ((g (fn (k) k))) (g x))))", "f");
+        let (h, i) = cb.eval_context().unwrap().resolver().term("f").unwrap();
+        let body = &cb.term_group(&h).unwrap()[i as usize].body;
+        let e = alang_syntax::parse_expr("(fn (x) (letrec ((g (fn (k) k)) (u (fn (k) k))) (g x)))")
+            .unwrap();
+        let err = super::SourceMap::build("f", alang_syntax::AstPath::root("f"), e, body, &cb)
+            .unwrap_err();
+        assert!(
+            err.contains("at f/fn-body: the source's letrec has 2 members but the code's has 1"),
+            "{err}"
+        );
     }
 
     const STATE: &str = "(effect (State s) (get : (-> s)) (put : (-> s Unit)))\n";

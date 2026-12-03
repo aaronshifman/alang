@@ -70,7 +70,7 @@ and the like; images of format 8 or older: `catch-fault`, `within`, `real-path`)
 Upgrade such a library before you `lib unmount --keep` it, export the image or `lib pack` it:
 the three refuse a name that would now hide a built-in, before writing anything
 (`resolve.reserved_name`), as importing what they wrote would.
-Migrating an older image is refused with `parse.reserved_word`, with every use listed, when a source (a library's included) uses a word that became a keyword after its format, `do`, `cond`, `else` or `->>` (format 8) or `letrec` (format 10), where a keyword can't stand: as a local binder, a type variable, an un-namespaced name or operation, a library's name at its root, or as the last segment of a name that also uses internal names. Other namespaced names such as `geo.do` print in full and migrate. Export refuses anything it can't write back with `export.unprintable`.
+Migrating an older image is refused with `parse.reserved_word`, with every use listed, when a source (a library's included) uses a word that became a keyword after its format (`do`, `cond`, `else` or `->>` in format 8; `letrec` in format 10) where a keyword can't stand (as a local binder, a type variable, an un-namespaced name or operation, a library's name at its root, or as the last segment of a name that also uses internal names). Other namespaced names such as `geo.do` print in full and migrate. Export refuses anything it can't write back with `export.unprintable`.
 
 ## Using it from Claude Code
 
@@ -111,8 +111,8 @@ recursive ones, use `letrec`:
 
 Every binding is a `fn` (anything else is `parse.bad_letrec`). Each member is in scope in every
 binding and in the body, and may capture outer locals. Inside the group members are
-monomorphic; the body sees them generalized, and a `letrec` whose body is a value is a value.
-An annotation, `(NAME : TYPE (fn …))`, is checked like `(the TYPE …)`. Totality works as for a
+monomorphic; the body sees them generalized, and a `letrec` whose body is a value counts as a
+value for generalization. An annotation, `(NAME : TYPE (fn …))`, is checked like `(the TYPE …)`. Totality works as for a
 top-level group: structural recursion on a parameter adds no `div`, otherwise callers get `div`
 (here `(- n 1)` isn't structural, so `ev10` is `(-> Unit (! [div] Bool))`). `assume-total`
 doesn't apply to local groups: use a top-level definition for that. `letrec` isn't allowed

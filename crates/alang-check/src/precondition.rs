@@ -785,7 +785,8 @@ mod tests {
 
     /// `rebuild` counts nodes through a letrec as `preorder` does: the node of a preorder index
     /// inside the second member is the one replaced, and nothing else changes. The members are
-    /// alike, so a walk that counted them out of order would replace the first one's literal.
+    /// alike in shape, so a walk that counted them out of order would replace the first one's
+    /// literal.
     #[test]
     fn rebuild_replaces_a_node_in_a_second_letrec_member_by_its_preorder_index() {
         let mut cb = Codebase::open_in_memory().unwrap();

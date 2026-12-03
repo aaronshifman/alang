@@ -119,9 +119,9 @@ takes a Map or Set apart or builds one outside std.map or std.set in todo
 (`resolve.opaque_ctor`). Opening a format-5, 6, 7, 8 or 9 image says to migrate it
 (`store.needs_migration`). Migrating an older image is refused with `parse.reserved_word`, with
 every use listed, when a source (a library's included) uses a word that became a keyword after
-its format, do, cond, else or ->> (format 8) or letrec (format 10), where a keyword can't stand:
-as a local binder, a type variable, an un-namespaced name or operation, a library's name at its
-root, or as the last segment of a name that also uses internal names. Other namespaced names
+its format (do, cond, else or ->> in format 8; letrec in format 10) where a keyword can't stand
+(as a local binder, a type variable, an un-namespaced name or operation, a library's name at its
+root, or as the last segment of a name that also uses internal names). Other namespaced names
 such as geo.do print in full and migrate. Export refuses anything it can't write back with
 `export.unprintable`. An image from before S1 (format 4 or older) is refused with
 `store.needs_rewrite`: export it with the alang that made it, edit the sources to the new

@@ -1185,3 +1185,36 @@ fn assume_total_does_not_lift_a_divergent_local_group() {
     let r = named(&mut c, "r4", &prove_cfg(Duration::from_secs(20)));
     assert!(!r.status_text().contains("proved"), "{r:?}");
 }
+
+/// A local group in a function argument (V5.1 P-1 with LR1). `h` is assumed total, and its own
+/// `div` sits on `g`'s row, which absorbs the lambda's: `r` has no `div`, though `bad`'s group
+/// isn't structural. Lifting `bad` would assert `bad(k) = 1 + bad(k)`, so a group in an argument
+/// whose row already has `div` is not lifted. Passed to `ap`, which has no `div`, a group is.
+#[test]
+fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def h (fn (g n) (if (eq n n) (g n) (h g n))))
+(assume-total h)
+(def ap (fn (g n) (g n)))
+(law r (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777))
+  (eq (h (fn (x) (letrec ((bad (fn (k) (+ 1 (bad k))))) (if (>= (* x x) 0) 0 (bad x)))) a) 1)
+  true)))
+(law inc-h (fn (a) (eq (h (fn (x) (letrec ((inc (fn (y) (+ y 1)))) (inc x))) a) (+ a 1))))
+(law inc-ap (fn (a) (eq (ap (fn (x) (letrec ((inc (fn (y) (+ y 1)))) (inc x))) a) (+ a 1))))");
+    for l in ["r", "inc-h"] {
+        let p = prove_one(&mut c, l, cfg());
+        assert_eq!(p.status, ProofStatus::NotAttempted, "{l}: {p:?}");
+        assert_eq!(
+            p.reason.as_deref(),
+            Some(&*format!(
+                "may not terminate: a local function in {l} (assume-total covers only top-level \
+                 definitions)"
+            )),
+            "{l}: {p:?}"
+        );
+    }
+    let p = prove_one(&mut c, "inc-ap", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+}

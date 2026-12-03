@@ -31,6 +31,21 @@ fn peel(h: &HTy, n: usize) -> Option<(Vec<&HTy>, &HTy)> {
     Some((ps, t))
 }
 
+/// Whether a row on function type `t`'s spine has `div` (V5.1 P-1 with LR1): a function
+/// passed for a parameter of that type has its own `div` absorbed there.
+fn spine_has_div(t: &HTy) -> bool {
+    let mut t = t;
+    while let HTy::Fun(_, row, r) = t {
+        if let HTy::Row(ls, _, _) = &**row
+            && ls.iter().any(|l| l == "div")
+        {
+            return true;
+        }
+        t = r;
+    }
+    false
+}
+
 /// The number of leading `Fun`s of a function type: the arity a known function passed for it
 /// must have (V5.1 P-1).
 fn fun_arity(t: &HTy) -> usize {
@@ -246,7 +261,10 @@ impl<'a, 'p> Mono<'a, 'p> {
                     depth: 0,
                 }))
             }
-            HCore::Lam { .. } if arity(a) == n => self.lift(b, a, scope).map(Some),
+            HCore::Lam { .. } if arity(a) == n => {
+                let hidden = spine_has_div(want);
+                self.lift(b, a, scope, hidden).map(Some)
+            }
             _ => Ok(None),
         }
     }
@@ -261,8 +279,15 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// instance's parameters. Its division sites are the lambda's (`fun` is the lifted
     /// instance), placed by the enclosing member's source map. Its result type is the one its
     /// body synthesises; `call` checks it against the callee's parameter. Its depth (D1) is
-    /// the enclosing instance's.
-    pub(super) fn lift(&mut self, b: &mut Body, lam: &HCore, scope: &[Entry]) -> R<FnVal> {
+    /// the enclosing instance's. `hidden`: the parameter it is passed for already has `div`,
+    /// so its own would leave no trace ([`Body::div_hidden`]).
+    pub(super) fn lift(
+        &mut self,
+        b: &mut Body,
+        lam: &HCore,
+        scope: &[Entry],
+        hidden: bool,
+    ) -> R<FnVal> {
         let keep = self.captured(lam, scope, &b.who)?;
         let captures: Vec<usize> = (0..scope.len())
             .filter(|&p| keep[p] && is_value(&scope[p]))
@@ -320,6 +345,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         let mut lb = Body::new(b.member, Some(f), &b.who, b.subst.clone(), b.root);
         lb.axiom = b.axiom;
         lb.in_lambda = b.calls || b.in_lambda || b.local_calls;
+        lb.div_hidden = b.div_hidden || hidden;
         lb.located = b.located.take();
         let r = self.expr(&mut lb, e, &mut syn);
         b.located = lb.located.take();

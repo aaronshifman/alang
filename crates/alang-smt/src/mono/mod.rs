@@ -579,6 +579,10 @@ struct Body<'d> {
     /// V5.1 P-1: a lambda lifted from a definition's own body (or from such a lambda): its calls
     /// of callees with requires rows would be no sites, so they are not attempted.
     in_lambda: bool,
+    /// V5.1 P-1 with LR1: a lambda (or one nested in it) passed for a parameter whose row
+    /// already has `div`, typically an assumed-total callee's own: a non-structural `letrec`
+    /// in it adds no `div` anywhere, so none is lifted.
+    div_hidden: bool,
 }
 
 impl<'d> Body<'d> {
@@ -601,6 +605,7 @@ impl<'d> Body<'d> {
             calls: false,
             local_calls: false,
             in_lambda: false,
+            div_hidden: false,
         }
     }
 
@@ -2340,12 +2345,14 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// like any function instance), and the value is its body's. A closed expression has no
     /// stored body to lift from, so it declines.
     ///
-    /// A non-structural group puts `div` on its owner (a lambda, the only other place a call
-    /// could put it, declines the walk), and [`Self::effects`] refuses an unassumed `div`. An
-    /// assumed one may be the group's own, whose lifted equations may be inconsistent, and
-    /// `assume-total` covers only top-level definitions (LR1 §2). Core rows are erased (H16),
-    /// so nothing tells the group's `div` from a callee's: every group in such an owner
-    /// declines.
+    /// A non-structural group puts `div` on its owner, or on the lambda holding it, and
+    /// [`Self::effects`] refuses an unassumed `div`. An assumed one may be the group's own,
+    /// whose lifted equations may be inconsistent, and `assume-total` covers only top-level
+    /// definitions (LR1 §2). Core rows are erased (H16), so nothing tells the group's `div`
+    /// from a callee's: every group in such an owner declines. A lambda's `div` reaches its
+    /// owner through the callee it is passed to (V5.1 P-1), unless that callee's parameter row
+    /// already has `div` (an assumed-total callee's own): every group in such a lambda
+    /// declines too ([`Body::div_hidden`]).
     fn letrec(
         &mut self,
         b: &mut Body,
@@ -2357,15 +2364,19 @@ impl<'a, 'p> Mono<'a, 'p> {
         let Some(owner) = b.member else {
             return Err(unsupported(&b.who));
         };
-        if self.active.contains_key(&owner) {
+        // V5.1 P-1: in a function argument whose row already has `div`, the group's own `div`
+        // would be absorbed there too, leaving the owner none to show for it.
+        let mut hidden = b.div_hidden;
+        if !hidden && self.active.contains_key(&owner) {
             let (defs, i) = self.def(owner)?;
-            if labels(&defs[i]).iter().any(|l| l == "div") {
-                return Err(no(format!(
-                    "may not terminate: a local function in {} (assume-total covers only \
-                     top-level definitions)",
-                    b.who
-                )));
-            }
+            hidden = labels(&defs[i]).iter().any(|l| l == "div");
+        }
+        if hidden {
+            return Err(no(format!(
+                "may not terminate: a local function in {} (assume-total covers only \
+                 top-level definitions)",
+                b.who
+            )));
         }
         let Some((at, _)) = self.locate(b, node) else {
             return Err(cannot_follow(&b.who));

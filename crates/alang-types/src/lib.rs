@@ -17,6 +17,7 @@ mod finalize;
 mod handle;
 mod infer;
 mod instance;
+mod laws;
 mod prelude;
 mod print;
 mod program;
@@ -40,6 +41,7 @@ pub use effects::{
 };
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, EffectInfo, Env, OPAQUE_TYPES, OpInfo, TypeInfo};
 pub use instance::{Opacity, SHAPE_NODES, Shape};
+pub use laws::{Conformed, check_effect_law, elaborate_conformance};
 pub use prelude::{PRELUDE, PRELUDE_NET, PRELUDE_TLS};
 pub use print::{Namer, type_text};
 pub use program::{

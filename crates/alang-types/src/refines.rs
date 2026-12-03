@@ -36,7 +36,12 @@ pub struct Refined {
 
 /// The type of the term `name`, instantiated in `tvs`; for an unknown name, the checker's own
 /// diagnostic (with its suggestions).
-fn term_type(env: &Env, tvs: &mut Tvs, name: &str, root: &str) -> Result<Ty, Vec<Diagnostic>> {
+pub(crate) fn term_type(
+    env: &Env,
+    tvs: &mut Tvs,
+    name: &str,
+    root: &str,
+) -> Result<Ty, Vec<Diagnostic>> {
     let Some(scheme) = env.globals.get(name).or_else(|| env.builtins.get(name)) else {
         return Err(
             match check_expr_at(env, &Expr::Var(name.to_string()), root) {
@@ -55,7 +60,7 @@ fn term_type(env: &Env, tvs: &mut Tvs, name: &str, root: &str) -> Result<Ty, Vec
 }
 
 /// `t`'s argument types and its final result, peeling every arrow.
-fn peel(tvs: &Tvs, t: &Ty) -> (Vec<Ty>, Ty) {
+pub(crate) fn peel(tvs: &Tvs, t: &Ty) -> (Vec<Ty>, Ty) {
     let mut args = Vec::new();
     let mut cur = tvs.zonk(t);
     while let Ty::Fun(a, _, r) = cur {

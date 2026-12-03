@@ -462,13 +462,14 @@ fn every_expression_node_is_marked_where_it_begins() {
 fn every_evaluated_node_of_lambdas_matches_handles_and_quotes_is_marked() {
     let defs = format!(
         "{STATE}{RUN}\n(data (List a) (Nil) (Cons a (List a)))\n(def two (quote 2))\n\
+         (def ret (fn (s) (handle (get) (get (k) (k s)) (put (v k) (k unit)) (return (x) (+ x 1)))))\n\
          (def k (fn (xs) (let ((add (fn (a b) (+ a b))) (q (quote (+ (splice two) 1)))) \
          (match xs ((Cons h _) (if (< h 0) (add h 1) ((fn (z) z) h))) \
-         ((Nil) (let ((u (run 0))) 0))))))"
+         ((Nil) (let ((u (run 0)) (r (ret 0))) 0))))))"
     );
     let cb = codebase(&defs);
     let p = lower_in(&cb, "(k (Cons 1 (Nil)))");
-    for name in ["k", "run"] {
+    for name in ["k", "run", "ret"] {
         let body = term_body(&cb, name);
         assert_eq!(marked_nodes(&cb, &p, name), evaluated(&body), "{name}");
     }

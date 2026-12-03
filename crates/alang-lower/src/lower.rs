@@ -957,7 +957,8 @@ impl<'a> Lowerer<'a> {
         while let HCore::App(f, a) = head {
             args.push(a);
             head = f;
-            // The spine's inner applications (`e` itself is marked by `expr`) begin with it.
+            // The spine's inner applications (`e` itself is marked by `expr`) begin where the
+            // spine does.
             if matches!(head, HCore::App(..)) {
                 mark(fb, cx, head);
             }

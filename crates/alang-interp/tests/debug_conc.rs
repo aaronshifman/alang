@@ -108,7 +108,7 @@ fn time_spent_paused_is_not_running_time() {
         "(count 20000)",
         with_config(config),
     );
-    s.set_break(member(&cb, "done"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "done")]).unwrap();
     let paused = std::time::Instant::now();
     while paused.elapsed() < Duration::from_millis(1200) {
         assert!(!s.frames().unwrap().is_empty());
@@ -146,7 +146,7 @@ fn the_real_clock_stands_still_while_paused() {
         "(go unit)",
         with_config(config),
     );
-    s.set_break(member(&cb, "mark"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "mark")]).unwrap();
     assert!(
         steps(&mut s, &[Mode::Continue])[0].starts_with("in mark"),
         "paused at the breakpoint"

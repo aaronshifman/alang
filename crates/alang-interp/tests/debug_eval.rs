@@ -51,7 +51,7 @@ fn eval_reads_locals_and_calls_definitions() {
         "(def g (fn (n) (* n 2)))\n(def f (fn (x) (let ((y (+ x 1))) (+ 0 (g y)))))",
         "(+ 0 (f 5))",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     assert_eq!(eval_at(&cb, &e, &mut s, 0, "(+ n 1)").unwrap(), "7");
     assert_eq!(eval_at(&cb, &e, &mut s, 1, "(g (+ x y))").unwrap(), "22");
@@ -67,7 +67,7 @@ fn eval_sees_closures_and_refs_by_reference() {
         "(def ap (fn (h r) (h (ref-get r))))\n(def f (fn (k) (let ((r (ref 41))) (ap (fn (v) (+ v k)) r))))",
         "(f 1)",
     );
-    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "ap")]).unwrap();
     s.step(Mode::Continue).unwrap();
     assert_eq!(
         eval_at(&cb, &e, &mut s, 0, "(h (ref-get r))").unwrap(),
@@ -80,7 +80,7 @@ fn eval_sees_closures_and_refs_by_reference() {
 fn effects_are_refused() {
     // (A polymorphic `n` would refuse `ref-set!` at its type; this one is a `(Ref Int)`.)
     let (cb, mut s, _, e) = session_cb("(def g (fn (n) (+ 0 (ref-get n))))", "(g (ref 1))");
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap(); // in g: n is a Ref made before the eval
     // io and async are refused statically, from the expression's row (A16).
     for (x, label) in [
@@ -130,7 +130,7 @@ fn effects_are_refused() {
 #[test]
 fn type_errors_and_missing_locals_are_reported() {
     let (cb, mut s, _, e) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(string-length n)") else {
         panic!()
@@ -154,7 +154,7 @@ fn a_polymorphic_local_is_typed_at_its_value() {
         "(def id (fn (x) x))",
     ] {
         let (cb, mut s, _, e) = session_cb(def, "(id 3)");
-        s.set_break(member(&cb, "id"), true).unwrap();
+        s.set_breaks(vec![brk(&cb, 1, "id")]).unwrap();
         s.step(Mode::Continue).unwrap();
         assert_eq!(
             eval_at(&cb, &e, &mut s, 0, "(+ x 1)").unwrap(),
@@ -170,7 +170,7 @@ fn nested_data_refines_its_arguments() {
         "(data (List a) (Nil) (Cons a (List a)))\n(def hd (fn (xs d) (match xs ((Cons y _) y) ((Nil) d))))",
         "(hd (Cons (Pair 1 \"s\") (Nil)) (Pair 0 \"\"))",
     );
-    s.set_break(member(&cb, "hd"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "hd")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let probe = probe_at(&cb, &mut s, "xs");
     assert_eq!(probe.type_text, "(List (Pair Int String))");
@@ -193,7 +193,7 @@ fn an_empty_list_and_a_function_stay_rigid() {
         "(data (List a) (Nil) (Cons a (List a)))\n(def ap (fn (f xs) (match xs ((Nil) 0) ((Cons y _) (f y)))))",
         "(ap (fn (k) k) (Nil))",
     );
-    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "ap")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let probe = probe_at(&cb, &mut s, "xs");
     assert_eq!(probe.type_text, "(List a)");
@@ -212,7 +212,7 @@ fn locals_that_share_a_variable_refine_it_together() {
         "(data (List a) (Nil) (Cons a (List a)))\n(def push (fn (xs y) (Cons y xs)))",
         "(push (Nil) 3)",
     );
-    s.set_break(member(&cb, "push"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "push")]).unwrap();
     s.step(Mode::Continue).unwrap();
     // `xs` (Nil) says nothing; `y` (3) says `a` is Int, so `xs` is a `(List Int)` too.
     assert_eq!(probe_at(&cb, &mut s, "xs").type_text, "(List Int)");
@@ -228,7 +228,7 @@ fn an_opaque_type_refines_to_itself() {
         "(data (Box a) (opaque) (MkBox a))\n(def id (fn (x) x))",
         "(id (MkBox 3))",
     );
-    s.set_break(member(&cb, "id"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "id")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let probe = probe_at(&cb, &mut s, "x");
     assert_eq!(probe.type_text, "(Box Int)");
@@ -242,7 +242,7 @@ fn an_opaque_type_refines_to_itself() {
 #[test]
 fn effects_are_still_refused_at_the_instance() {
     let (cb, mut s, _, e) = session_cb("(def id (fn (x) x))", "(id 3)");
-    s.set_break(member(&cb, "id"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "id")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(println (show (+ x 1)))")
     else {
@@ -277,7 +277,7 @@ const ACC: &str = "(data (L a) (N) (C a (L a)))\n(def kk2 (fn (z) (Pair z 0)))\n
 #[test]
 fn an_expression_the_instance_breaks_is_typed_for_every_instance() {
     let (cb, mut s, _, e) = session_cb(ACC, "(acc 3)");
-    s.set_break(member(&cb, "kk2"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "kk2")]).unwrap();
     s.step(Mode::Continue).unwrap();
     // At the instance, EXPR would fix `r`'s element type to Int, which the definition's own
     // `(ref-set! (C x (N)) r)` (at the rigid `a`) then clashes with: typed for every instance.
@@ -295,7 +295,7 @@ fn an_expression_the_instance_breaks_is_typed_for_every_instance() {
 #[test]
 fn a_probe_s_type_is_at_the_instance() {
     let (cb, mut s, _, _) = session_cb(ACC, "(acc 3)");
-    s.set_break(member(&cb, "kk2"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "kk2")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let p = probe_in(&cb, &mut s, 1, "(ref-get r)").unwrap();
     assert_eq!(p.instance, vec![("a".to_string(), "Int".to_string())]);
@@ -309,7 +309,7 @@ fn a_closure_frame_is_refined_through_its_captures() {
         "(def k (fn (v) v))\n(def mk (fn (x) (fn (u) (Pair (k 0) (Pair x u)))))",
         "((mk 3) \"s\")",
     );
-    s.set_break(member(&cb, "k"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "k")]).unwrap();
     s.step(Mode::Continue).unwrap();
     // Frame 1 is the closure `mk` returned: `x` is its capture, `u` its parameter.
     let p = probe_in(&cb, &mut s, 1, "(Pair x u)").unwrap();
@@ -326,7 +326,7 @@ fn a_task_frame_is_refined_from_its_values() {
         "(def id (fn (x) x))\n(def go (fn (u) (scope (fn (sc) (await (spawn (fn () (id 3)) sc))))))",
         "(go 0)",
     );
-    s.set_break(member(&cb, "id"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "id")]).unwrap();
     s.step(Mode::Continue).unwrap();
     assert_eq!(probe_at(&cb, &mut s, "x").type_text, "Int");
     assert_eq!(eval_at(&cb, &e, &mut s, 0, "(+ x 1)").unwrap(), "4");
@@ -338,7 +338,7 @@ fn a_let_polymorphic_local_is_skipped() {
         "(def g (fn (n) n))\n(def f (fn (x) (let ((k (fn (y) y))) (Pair (g (k x)) (Pair (k 1) x)))))",
         "(f 3)",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     // `k` is generalised, so its value isn't read; `x` still refines `a`.
     assert_eq!(probe_in(&cb, &mut s, 1, "(k x)").unwrap().type_text, "Int");
@@ -352,7 +352,7 @@ fn a_moved_local_is_unavailable() {
         "(def g (fn (t) (string-length t)))\n(def f (fn (s) (+ 0 (g s))))",
         "(+ 0 (f \"abc\"))",
     );
-    sess.set_break(member(&cb, "g"), true).unwrap();
+    sess.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     sess.step(Mode::Continue).unwrap();
     let r = eval_at(&cb, &e, &mut sess, 1, "(string-length s)");
     assert!(
@@ -367,7 +367,7 @@ fn a_moved_local_is_unavailable() {
 #[test]
 fn a_bad_frame_is_reported() {
     let (cb, mut s, _, e) = session_cb("(def g (fn (n) n))", "(g 1)");
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let r = eval_at(&cb, &e, &mut s, 9, "1");
     assert!(matches!(r, Err(DebugError::BadFrame(_))), "{r:?}");
@@ -376,7 +376,7 @@ fn a_bad_frame_is_reported() {
 #[test]
 fn a_probe_reports_its_type() {
     let (cb, mut s, _, _) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let site = s.frame_site(None, 0).unwrap();
     let cx = cb.eval_context().unwrap();
@@ -400,7 +400,7 @@ fn a_probe_reports_its_type() {
 #[test]
 fn a_fault_in_the_expression_is_reported_and_the_session_goes_on() {
     let (cb, mut s, _, e) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(/ n 0)") else {
         panic!()
@@ -448,7 +448,7 @@ fn objects_the_paused_program_freed_do_not_make_new_state_look_old() {
         "(def g (fn (n) (+ n 0)))",
         "(g (string-length (string-append (show 12345) (show 678))))",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     assert_eq!(
         eval_at(
@@ -468,7 +468,7 @@ fn objects_the_paused_program_freed_do_not_make_new_state_look_old() {
 #[test]
 fn an_unconstrained_type_prints_as_unit() {
     let (cb, mut s, _, _) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let site = s.frame_site(None, 0).unwrap();
     let (h, i) = site.member.unwrap();
@@ -487,7 +487,7 @@ fn an_expression_that_conflicts_with_a_local_s_later_use_is_its_own_error() {
         "(def b (fn () true))\n(def f (fn (k) (let ((h (fn (v) (if (b) v (+ v k))))) (h 1))))",
         "(f 2)",
     );
-    s.set_break(member(&cb, "b"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "b")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 1, "(string-length v)") else {
         panic!()
@@ -506,7 +506,7 @@ fn a_monomorphic_definition_s_parameters_keep_their_types() {
         "(def b (fn () true))\n(def f (fn (x) (if (b) x (+ x 1))))",
         "(f 1)",
     );
-    s.set_break(member(&cb, "b"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "b")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 1, "(string-length x)") else {
         panic!()
@@ -532,8 +532,8 @@ fn a_site_the_session_has_moved_on_from_is_refused() {
         "(def h (fn (t) (string-length t)))\n(def g (fn (n) (+ n (h \"ab\"))))",
         "(g 1)",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
-    s.set_break(member(&cb, "h"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g"), brk(&cb, 2, "h")])
+        .unwrap();
     s.step(Mode::Continue).unwrap();
     let site = s.frame_site(None, 0).unwrap();
     let cx = cb.eval_context().unwrap();
@@ -565,7 +565,7 @@ fn a_site_the_session_has_moved_on_from_is_refused() {
 #[test]
 fn a_program_that_is_not_an_extension_is_refused() {
     let (cb, mut s, _, _) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let site = s.frame_site(None, 0).unwrap();
     let cx = cb.eval_context().unwrap();
@@ -620,7 +620,7 @@ fn an_eval_out_of_steps_leaves_the_session_running() {
         "(g 1)",
         with_config(config),
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(spin 1)") else {
         panic!()
@@ -677,7 +677,7 @@ fn a_fault_in_a_definition_the_expression_calls_says_where() {
         "(def d (fn (x) (/ 10 x)))\n(def d2 (fn (x) (/ 20 x)))\n(def g (fn (n) (* n 2)))",
         "(+ (g 1) (d 1))",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let Err(DebugError::Diagnostics(ds)) = eval_at(&cb, &e, &mut s, 0, "(d 0)") else {
         panic!()
@@ -700,7 +700,7 @@ fn a_closure_from_the_paused_heap_that_does_io_is_refused() {
         "(def ap (fn (h) (h 1)))",
         "(ap (fn (x) (let ((u (println \"hi\"))) x)))",
     );
-    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "ap")]).unwrap();
     let r = s.step(Mode::Continue).unwrap();
     assert_eq!(r.stdout, "");
     // `h`'s row is `ap`'s row variable: open, with no labels, so the expression passes the
@@ -724,7 +724,7 @@ fn async_and_writes_to_old_arrays_are_refused() {
         "(def g (fn (a) (+ 0 (array-length a))))",
         "(g (array-new 2 0))",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     for x in [
         "(scope (fn (sc) 1))",
@@ -774,7 +774,7 @@ fn async_and_writes_to_old_arrays_are_refused() {
 #[test]
 fn a_static_refusal_names_every_refused_label_and_runs_nothing() {
     let (cb, mut s, _, e) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let Err(DebugError::Diagnostics(ds)) = eval_at(
         &cb,
@@ -807,7 +807,7 @@ fn exn_div_and_local_st_are_allowed() {
         "(def down (fn (k) (if (< k 1) 0 (down (- k 1)))))\n(def g (fn (n) (* n 2)))",
         "(g 3)",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let site = s.frame_site(None, 0).unwrap();
     let (mh, mi) = site.member.unwrap();
@@ -829,7 +829,7 @@ fn exn_div_and_local_st_are_allowed() {
 #[test]
 fn a_probe_s_type_shows_effect_rows() {
     let (cb, mut s, _, _) = session_cb("(def ap (fn (h x) (h x)))", "(ap (fn (v) (+ v 1)) 2)");
-    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "ap")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let site = s.frame_site(None, 0).unwrap();
     let (mh, mi) = site.member.unwrap();
@@ -850,7 +850,7 @@ fn a_probe_s_type_shows_effect_rows() {
 #[test]
 fn calling_a_parameter_with_its_own_row_and_st_together_is_explained() {
     let (cb, mut s, _, e) = session_cb("(def ap (fn (h) (h 1)))", "(ap (fn (x) (+ x 1)))");
-    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "ap")]).unwrap();
     s.step(Mode::Continue).unwrap();
     for x in [
         "(let ((r (ref 1))) (h (ref-get r)))",
@@ -899,7 +899,7 @@ fn a_frame_s_locals_have_shapes() {
          (def g (fn (x xs ys f r) (Pair x (Pair xs (Pair ys (Pair f r))))))",
         "(g 3 (C (Pair 1 \"s\") (N)) (N) (fn (k) k) (ref 2.5))",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let site = s.frame_site(None, 0).unwrap();
     let shapes = s.frame_shapes(site).unwrap();
@@ -936,7 +936,7 @@ fn runtime_objects_show_what_their_type_records() {
         "(def g (fn (m sc t) (Pair m (Pair sc t))))",
         "(scope (fn (s) (g (mutex 1) s (spawn (fn () 2) s))))",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let site = s.frame_site(None, 0).unwrap();
     let shapes = s.frame_shapes(site).unwrap();
@@ -961,7 +961,7 @@ fn shapes_are_bounded_and_only_visible_binders_are_read() {
          (def g (fn (x) (let ((x (build 500 (N)))) (k x))))",
         "(g 1)",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     // Over the call to `build`, into the let's body, where the inner `x` shadows the parameter
     // (an `Int`, so the frame still holds it).

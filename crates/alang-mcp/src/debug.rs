@@ -15,12 +15,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alang_interp::debug::{
-    DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop, TaskFrames,
+    BreakAt, BreakSpec, DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop,
+    TaskFrames,
 };
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
 };
-use alang_store::{EvalContext, HDef, Held, Polymorphic, ProbeAt};
+use alang_store::{EvalContext, HDef, Hash, Held, NO_NODE, Polymorphic, ProbeAt};
 use alang_syntax::{Diagnostic, Expr, parse_eval};
 use alang_types::{Opacity, Shape};
 use serde_json::{Value, json};
@@ -196,6 +197,8 @@ struct Open {
     /// The `debug_start` request's halt until the client uses the id; requested later means
     /// the reply was dropped.
     start_halt: Option<Halt>,
+    /// The members with an entry breakpoint (`debug_break`), in the order they were set.
+    entry_breaks: Vec<(Hash, u32)>,
 }
 
 impl Open {
@@ -642,6 +645,7 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         config: config.clone(),
         env_read,
         start_halt: Some(halt.clone()),
+        entry_breaks: Vec::new(),
     });
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
@@ -724,7 +728,33 @@ pub fn set_break(st: &mut State, p: DebugBreakParams) -> Reply {
         });
     };
     let enable = p.enable.unwrap_or(true);
-    let r = with_session(&cell, |s| s.set_break(member, enable));
+    // An entry breakpoint per member, re-sent whole (D2a `set_breaks`).
+    let open = st.debug.get(p.session, st.generation)?;
+    open.entry_breaks.retain(|m| *m != member);
+    if enable {
+        open.entry_breaks.push(member);
+    }
+    // The body is where a member reached only through its functions stops; a member without
+    // a map is stopped at by its own function's body mark, as before.
+    let specs = open
+        .entry_breaks
+        .iter()
+        .enumerate()
+        .map(|(i, m)| BreakSpec {
+            id: i as u32 + 1,
+            member: *m,
+            at: BreakAt::Entry,
+            node: st
+                .cb
+                .source_map(&m.0, m.1)
+                .map_or(NO_NODE, |map| map.body()),
+            when: None,
+        })
+        .collect();
+    let r = with_session(&cell, |s| {
+        let reachable = s.program().members.contains_key(&member);
+        s.set_breaks(specs).map(|()| reachable)
+    });
     let reachable = st.debug.settle(p.session, r)?;
     Ok(json!({ "name": p.name, "enabled": enable, "reachable": reachable }))
 }

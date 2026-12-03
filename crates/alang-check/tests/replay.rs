@@ -401,3 +401,51 @@ fn a_failure_through_an_old_generate_via_is_not_replayed() {
         "{ds:?}"
     );
 }
+
+/// A breakpoint spec for `path`, as the front ends build one.
+fn brk(cb: &Codebase, id: u32, path: &str) -> alang_interp::debug::BreakSpec {
+    let t = cb
+        .debug_break_at(&cb.eval_context().unwrap(), path)
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+    alang_interp::debug::BreakSpec {
+        id,
+        member: t.member,
+        at: t.at,
+        node: t.node,
+        when: None,
+    }
+}
+
+#[test]
+fn breakpoints_at_a_law_s_and_a_property_s_paths_stop_in_a_replay() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(def small (fn (n) (< n 4)))\n(law all_small (fn (n) (if (< n 0) true (small n))))\n\
+         (def recip (fn (n) (/ 100 n)))\n\
+         (spec recip : (-> Int Int) (prop agrees (fn (n) (eq (recip n) (recip n)))))",
+    )
+    .unwrap();
+    check_all(&mut cb);
+    // The law's functions carry its member as their origin: its paths and entry stop.
+    let r = alang_check::replay(&cb, "all_small", None).unwrap();
+    let (mut s, _) = start(&cb, &r);
+    s.set_breaks(vec![brk(&cb, 1, "all_small/body/fn-body/else")])
+        .unwrap();
+    let at = s.step(Mode::Continue).unwrap();
+    let Stop::Paused(l) = &at.stop else {
+        panic!("{at:?}")
+    };
+    assert_eq!(l.render(), "in all_small: (small n)");
+    assert_eq!(at.breakpoint.map(|h| h.id), Some(1));
+    // So do a spec property's (its first stop is its entry, so break below it).
+    let r = alang_check::replay(&cb, "recip/agrees", None).unwrap();
+    let (mut s, _) = start(&cb, &r);
+    s.set_breaks(vec![brk(&cb, 2, "recip/agrees/body/fn-body/arg[0]")])
+        .unwrap();
+    let at = s.step(Mode::Continue).unwrap();
+    let Stop::Paused(l) = &at.stop else {
+        panic!("{at:?}")
+    };
+    assert_eq!(l.render(), "in recip/agrees: (recip n)");
+    assert_eq!(at.breakpoint.map(|h| h.id), Some(2));
+}

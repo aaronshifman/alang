@@ -177,7 +177,7 @@ fn output_past_the_limit_says_it_was_truncated() {
         "(+ (p 1) (+ (g (p 2)) (p 3)))",
         with_config(config),
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     let r = s.step(Mode::Continue).unwrap();
     assert_eq!(r.stdout, "abca\n…[output truncated: 2 more bytes]");
     assert_eq!(r.stderr, "xyzx\n…[output truncated: 2 more bytes]");
@@ -336,7 +336,7 @@ fn a_breakpoint_stops_on_every_entry() {
         "(def g (fn (n) (* n 2)))\n(def f (fn (x) (+ (g x) (g 1))))",
         "(f 5)",
     );
-    assert!(s.set_break(member(&cb, "g"), true).unwrap());
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     use Mode::Continue;
     assert_eq!(
         steps(&mut s, &[Continue, Continue, Continue]),
@@ -350,10 +350,9 @@ fn a_disabled_breakpoint_no_longer_stops() {
         "(def g (fn (n) (* n 2)))\n(def f (fn (x) (+ (g x) (g 1))))",
         "(f 5)",
     );
-    let g = member(&cb, "g");
-    assert!(s.set_break(g, true).unwrap());
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["in g: (* n 2)"]);
-    assert!(s.set_break(g, false).unwrap());
+    s.set_breaks(vec![]).unwrap();
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 12"]);
 }
 
@@ -363,7 +362,7 @@ fn a_breakpoint_stops_on_tail_recursive_entries() {
         "(def count (fn (n acc) (if (< n 1) acc (count (- n 1) (+ acc 1)))))",
         "(count 2 0)",
     );
-    assert!(s.set_break(member(&cb, "count"), true).unwrap());
+    s.set_breaks(vec![brk(&cb, 1, "count")]).unwrap();
     let body = "in count: (if (< n 1) acc …)";
     use Mode::Continue;
     assert_eq!(
@@ -375,7 +374,7 @@ fn a_breakpoint_stops_on_tail_recursive_entries() {
 #[test]
 fn a_breakpoint_on_a_constant_stops_in_its_initializer() {
     let (cb, mut s, _, _) = session_cb("(def k (+ 1 2))\n(def f (fn (x) (+ x k)))", "(f 1)");
-    assert!(s.set_break(member(&cb, "k"), true).unwrap());
+    s.set_breaks(vec![brk(&cb, 1, "k")]).unwrap();
     assert_eq!(
         steps(&mut s, &[Mode::Continue, Mode::Continue]),
         ["in k: (+ 1 2)", "value 4"]
@@ -388,7 +387,7 @@ fn breakpoints_on_namespaced_and_library_members() {
         "(namespace geo)\n(def area (fn (w h) (* w h)))",
         "(geo.area 2 3)",
     );
-    assert!(s.set_break(member(&cb, "geo.area"), true).unwrap());
+    s.set_breaks(vec![brk(&cb, 1, "geo.area")]).unwrap();
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["in geo.area: (* w h)"]);
 
     // A library member: pack a one-definition library, install it, and break on it.
@@ -397,7 +396,7 @@ fn breakpoints_on_namespaced_and_library_members() {
     let mut cb = Codebase::open_in_memory().unwrap();
     cb.install(&bundle, None, "test").unwrap();
     let (cb, mut s, _, _) = session_in(cb, "(+ 0 (tri 2))", Opts::default());
-    assert!(s.set_break(member(&cb, "lib.mylib.tri"), true).unwrap());
+    s.set_breaks(vec![brk(&cb, 1, "lib.mylib.tri")]).unwrap();
     assert_eq!(
         steps(&mut s, &[Mode::Continue, Mode::Continue]),
         ["in lib.mylib.tri: (* 3 n)", "value 6"]
@@ -407,7 +406,7 @@ fn breakpoints_on_namespaced_and_library_members() {
 #[test]
 fn a_breakpoint_on_an_unreached_member_is_accepted() {
     let (cb, mut s, _, _) = session_cb("(def g (fn (n) n))\n(def h (fn (n) (+ n 1)))", "(g 1)");
-    assert!(!s.set_break(member(&cb, "h"), true).unwrap());
+    s.set_breaks(vec![brk(&cb, 1, "h")]).unwrap();
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 1"]);
 }
 
@@ -418,7 +417,7 @@ fn frames_show_locations_and_locals_by_source_name() {
         "(def g (fn (n) (* n 2)))\n(def f (fn (x) (let ((y (+ x 1))) (+ 0 (g y)))))",
         "(+ 0 (f 5))",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let ts = s.frames().unwrap();
     assert_eq!(ts.len(), 1);
@@ -448,7 +447,7 @@ fn large_values_are_cut() {
         "(data L (N) (C Int L))\n(def up (fn (n acc) (if (< n 1) acc (up (- n 1) (C n acc)))))\n(def g (fn (l) l))",
         "(g (up 500 (N)))",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let v = &s.frames().unwrap()[0].frames[0].locals[0].1;
     assert!(v.chars().count() <= 201 && v.ends_with('…'), "{v}");
@@ -461,7 +460,7 @@ fn a_moved_pointer_local_is_not_read() {
         "(def g (fn (t) (string-length t)))\n(def f (fn (s) (+ 0 (g s))))",
         "(+ 0 (f \"abc\"))",
     );
-    sess.set_break(member(&cb, "g"), true).unwrap();
+    sess.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     sess.step(Mode::Continue).unwrap();
     let ts = sess.frames().unwrap();
     assert_eq!(
@@ -493,7 +492,7 @@ fn frames_list_every_live_task() {
         "(scope (fn (sc) (let ((t (spawn (fn () (let ((z (sleep 10))) (f 1))) sc))) \
          (let ((u (string-append \"a\" \"b\"))) (let ((n (await t))) (+ n (string-length u)))))))",
     );
-    s.set_break(member(&cb, "f"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "f")]).unwrap();
     let r = s.step(Mode::Continue).unwrap();
     assert_eq!(
         at(&r),
@@ -526,7 +525,7 @@ fn closures_show_captured_locals_only() {
          (def f (fn (x y) (let ((h (fn (z) (+ 0 (g (+ x z)))))) (+ y (h 1)))))",
         "(+ 0 (f 5 7))",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let ts = s.frames().unwrap();
     let lam = &ts[0].frames[1];
@@ -549,7 +548,7 @@ fn a_frame_keeps_its_innermost_32_locals() {
         .join(" ");
     let defs = format!("(def g (fn (n) n))\n(def f (fn (x) (let ({lets}) (+ 0 (g a33)))))");
     let (cb, mut s, _, _) = session_cb(&defs, "(+ 0 (f 0))");
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let names: Vec<String> = s.frames().unwrap()[0].frames[1]
         .locals
@@ -566,7 +565,7 @@ fn frames_at_a_returned_stop_are_at_the_call() {
         "(def g (fn (n) (* n 2)))\n(def f (fn (x) (let ((y (g x))) (+ y 1))))",
         "(f 5)",
     );
-    s.set_break(member(&cb, "g"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "g")]).unwrap();
     s.step(Mode::Continue).unwrap();
     assert_eq!(steps(&mut s, &[Mode::Finish]), ["returned 10 in f: (g x)"]);
     let top = &s.frames().unwrap()[0].frames[0];
@@ -578,10 +577,10 @@ fn frames_at_a_returned_stop_are_at_the_call() {
 #[test]
 fn an_ended_session_has_no_frames_or_breakpoints() {
     let (cb, mut s, _, _) = session_cb("(def g (fn (n) (* n 2)))", "(g 1)");
-    let g = member(&cb, "g");
+    let g = brk(&cb, 1, "g");
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
     assert_eq!(s.frames().unwrap_err(), DebugError::Ended);
-    assert_eq!(s.set_break(g, true).unwrap_err(), DebugError::Ended);
+    assert_eq!(s.set_breaks(vec![g]).unwrap_err(), DebugError::Ended);
 }
 
 #[test]
@@ -590,7 +589,7 @@ fn deep_stacks_are_elided_in_the_middle() {
         "(def bottom (fn (z) z))\n(def down (fn (n) (if (< n 1) (+ 0 (bottom 0)) (+ 0 (down (- n 1))))))",
         "(+ 0 (down 100))",
     );
-    s.set_break(member(&cb, "bottom"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "bottom")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let t = &s.frames().unwrap()[0];
     // bottom, 101 frames of down, the entry.
@@ -713,7 +712,7 @@ fn debug_eval_faults_on_a_perform_its_row_could_not_show() {
         &format!("{ASKER}\n(def ap (fn (g) (+ 0 (g 1))))"),
         "(handle (ap (fn (x) (+ x (ask)))) (ask (k) (k 5)))",
     );
-    s.set_break(member(&cb, "ap"), true).unwrap();
+    s.set_breaks(vec![brk(&cb, 1, "ap")]).unwrap();
     s.step(Mode::Continue).unwrap();
     let e = eval_at(&cb, &entry, &mut s, 0, "(g 2)");
     assert!(

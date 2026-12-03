@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use alang_lower::{Lowered, Program};
+use alang_lower::Program;
 use alang_store::{Binder, Hash, NodeId};
 use alang_syntax::Diagnostic;
 use alang_types::Shape;
@@ -24,6 +24,7 @@ use crate::value::Word;
 use evaluate::EvalRequest;
 use hook::{Cmd, Reply};
 
+pub use alang_store::BreakAt;
 pub use maps::Maps;
 
 /// How long a session waits for its next command before it ends.
@@ -91,6 +92,27 @@ pub enum Stop {
     },
 }
 
+/// A breakpoint as a session holds it (D2a B1–B3): where in its member it stops.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BreakSpec {
+    /// The front end's id for it, which a stop it makes reports.
+    pub id: u32,
+    pub member: (Hash, u32),
+    pub at: BreakAt,
+    /// Where `when` is typed (`BreakTarget::node`); for `Entry`, the body its entry marks.
+    pub node: NodeId,
+    /// A Bool expression; the breakpoint stops only when it is true (Task 4).
+    pub when: Option<String>,
+}
+
+/// The breakpoint a stop was made by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BreakHit {
+    pub id: u32,
+    /// Its condition failed to type or faulted: the stop is made with the error (B4).
+    pub error: Option<Vec<Diagnostic>>,
+}
+
 /// One task's frames while paused.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskFrames {
@@ -132,6 +154,8 @@ pub struct Report {
     /// Notes on the run, in the report of its end (`last`): its first network refusal
     /// (`net.not_allowed`, N4 plan A20).
     pub notes: Vec<Diagnostic>,
+    /// The breakpoint that made this stop; `None` for a stop the step's mode made anyway (B3).
+    pub breakpoint: Option<BreakHit>,
 }
 
 /// Where a frame is, for typing an expression there (`Codebase::debug_probe_held`): its member
@@ -213,6 +237,7 @@ fn internal(message: &str) -> Report {
         last: true,
         interrupted: false,
         notes: Vec::new(),
+        breakpoint: None,
     }
 }
 
@@ -253,20 +278,11 @@ impl Session {
         Ok(self.stopped(r))
     }
 
-    /// Stops on every entry to `member` (A10): the body of its function, or of its initializer
-    /// for a constant. Returns whether the program reaches it; a member it doesn't is accepted
-    /// and kept nowhere.
-    pub fn set_break(&mut self, member: (Hash, u32), enable: bool) -> Result<bool, DebugError> {
-        if self.ended {
-            return Err(DebugError::Ended);
-        }
-        let fun = match self.prog.members.get(&member) {
-            Some(Lowered::Fun { id, .. }) => *id,
-            Some(Lowered::Caf(g)) => self.prog.globals[*g as usize].init,
-            None => return Ok(false),
-        };
-        self.ask(|reply| Cmd::Break(fun, enable, reply))?;
-        Ok(true)
+    /// Replaces the session's breakpoints with `specs` (B1–B3). A breakpoint stops in every
+    /// mode, where the mode would not stop anyway; one whose member the program does not run
+    /// is kept and never hits.
+    pub fn set_breaks(&mut self, specs: Vec<BreakSpec>) -> Result<(), DebugError> {
+        self.ask(|reply| Cmd::Breaks(specs, reply))
     }
 
     /// Every live task's frames, in task order (A11, A12). `Ended` once the program has ended

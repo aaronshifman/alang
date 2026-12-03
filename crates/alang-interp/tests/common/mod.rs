@@ -134,3 +134,18 @@ pub fn steps(s: &mut Session, modes: &[Mode]) -> Vec<String> {
 pub fn member(cb: &Codebase, name: &str) -> (alang_store::Hash, u32) {
     cb.eval_context().unwrap().resolver().term(name).unwrap()
 }
+
+/// A breakpoint spec for `path` (no condition), as the front ends build one.
+pub fn brk(cb: &Codebase, id: u32, path: &str) -> BreakSpec {
+    let cx = cb.eval_context().unwrap();
+    let t = cb
+        .debug_break_at(&cx, path)
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+    BreakSpec {
+        id,
+        member: t.member,
+        at: t.at,
+        node: t.node,
+        when: None,
+    }
+}

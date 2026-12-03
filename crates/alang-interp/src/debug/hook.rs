@@ -1,20 +1,21 @@
 //! The session thread and its hook: pausing before marked instructions, serving commands.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use alang_lower::{BlockId, Fun, FunId, Var};
+use alang_lower::{BlockId, Fun, FunId, Lowered, Mark, Program, Var};
 use alang_store::{NO_NODE, NodeId, SourceMap};
 use alang_syntax::Diagnostic;
 
 use super::evaluate::EvalRequest;
 use super::inspect::resting_point;
 use super::{
-    DebugError, FrameSite, LocalShapes, Location, Maps, Mode, Report, Start, Stop, TaskFrames,
+    BreakAt, BreakHit, BreakSpec, DebugError, FrameSite, LocalShapes, Location, Maps, Mode, Report,
+    Start, Stop, TaskFrames,
 };
 use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
@@ -31,8 +32,8 @@ pub(crate) type Reply<T> = Sender<Result<T, DebugError>>;
 pub(crate) enum Cmd {
     /// Resume; the reply is the next stop.
     Step(Mode, Reply<Report>),
-    /// Sets or clears the breakpoint on a function's entry.
-    Break(FunId, bool, Reply<()>),
+    /// Replaces the breakpoints.
+    Breaks(Vec<BreakSpec>, Reply<()>),
     /// Every live task's frames.
     Frames(Reply<Vec<TaskFrames>>),
     /// Where a frame is, for typing an expression there: task (default: the paused one), frame.
@@ -111,7 +112,8 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
         finish_into: None,
         finish_parked: false,
         pending_return: false,
-        breaks: HashSet::new(),
+        breaks: Breaks::default(),
+        hit: None,
         top: Point {
             node: NO_NODE,
             finished: true,
@@ -185,7 +187,9 @@ pub(crate) struct DebugHook {
     finish_parked: bool,
     /// `finish` ended without a value: the next stop reports `Returned`.
     pending_return: bool,
-    breaks: HashSet<FunId>,
+    breaks: Breaks,
+    /// The breakpoint the stop being made hit, for its report.
+    hit: Option<BreakHit>,
     /// Where the paused task's top frame is.
     pub(super) top: Point,
     /// Per task: the frame serial, block, pc and the last mark index already passed there.
@@ -215,6 +219,95 @@ struct Reported {
     /// Bytes of each dropped past `max_stdout`.
     stdout_dropped: usize,
     stderr_dropped: usize,
+}
+
+/// Where a task is: its top frame's serial, block and pc.
+type Pc = (u64, BlockId, usize);
+
+/// The breakpoints (B1–B3), indexed by the functions they can stop in.
+#[derive(Default)]
+struct Breaks {
+    specs: Vec<BreakSpec>,
+    /// Per function, the breakpoints (indices into `specs`) that can stop in it.
+    by_fun: HashMap<FunId, Vec<InFun>>,
+    /// Per task, the pc (frame serial, block, pc) breakpoints last stopped at, and which: the
+    /// other marks of their paths at that pc pass (B2).
+    last: HashMap<TaskId, (Pc, Vec<u32>)>,
+}
+
+/// A breakpoint that can stop in a function.
+#[derive(Clone, Copy)]
+struct InFun {
+    /// Its index in `Breaks::specs`.
+    spec: usize,
+    /// The function is its member's own (or its initializer): an entry breakpoint stops at its
+    /// body mark, whatever node that names.
+    own: bool,
+}
+
+impl Breaks {
+    /// `specs`, indexed for `prog`: a node breakpoint can stop in every function whose origin is
+    /// its member (its closures too); an entry breakpoint in its member's own function or
+    /// initializer (D1), or, for a member the program reaches only through its functions (a
+    /// replayed property), at the body mark of `node` in those.
+    fn new(prog: &Program, specs: Vec<BreakSpec>) -> Breaks {
+        let mut by_fun: HashMap<FunId, Vec<InFun>> = HashMap::new();
+        for (i, spec) in specs.iter().enumerate() {
+            let own = match prog.members.get(&spec.member) {
+                Some(Lowered::Fun { id, .. }) => Some(*id),
+                Some(Lowered::Caf(g)) => Some(prog.globals[*g as usize].init),
+                None => None,
+            };
+            match (&spec.at, own) {
+                (BreakAt::Entry, Some(f)) => by_fun
+                    .entry(f)
+                    .or_default()
+                    .push(InFun { spec: i, own: true }),
+                _ => {
+                    for (f, fun) in prog.funs.iter().enumerate() {
+                        if fun.origin == Some(spec.member) {
+                            by_fun.entry(f as FunId).or_default().push(InFun {
+                                spec: i,
+                                own: Some(f as FunId) == own,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Breaks {
+            specs,
+            by_fun,
+            last: HashMap::new(),
+        }
+    }
+
+    /// The id of the breakpoint `mark` of function `fun` hits in task `t` at `at` (frame serial,
+    /// block, pc), if one does and has not stopped at that pc already.
+    fn hit(&self, fun: FunId, mark: &Mark, t: TaskId, at: Pc) -> Option<u32> {
+        let stopped: &[u32] = match self.last.get(&t) {
+            Some((p, ids)) if *p == at => ids,
+            _ => &[],
+        };
+        self.by_fun.get(&fun)?.iter().find_map(|b| {
+            let spec = &self.specs[b.spec];
+            let here = match &spec.at {
+                BreakAt::Entry => mark.body && (b.own || mark.node == spec.node),
+                BreakAt::Nodes(ns) => ns.contains(&mark.node),
+            };
+            (here && !stopped.contains(&spec.id)).then_some(spec.id)
+        })
+    }
+
+    /// Records that breakpoint `id` stopped in task `t` at `at`.
+    fn stopped(&mut self, t: TaskId, at: Pc, id: u32) {
+        match self.last.get_mut(&t) {
+            Some((p, ids)) if *p == at => ids.push(id),
+            _ => {
+                self.last.insert(t, (at, vec![id]));
+            }
+        }
+    }
 }
 
 impl DebugHook {
@@ -253,6 +346,7 @@ impl DebugHook {
             last: false,
             interrupted: std::mem::take(&mut self.interrupted),
             notes: Vec::new(),
+            breakpoint: self.hit.take(),
         }
     }
 
@@ -290,12 +384,8 @@ impl DebugHook {
                     self.resume(m, mode);
                     return Ok(());
                 }
-                Ok(Cmd::Break(fun, enable, reply)) => {
-                    if enable {
-                        self.breaks.insert(fun);
-                    } else {
-                        self.breaks.remove(&fun);
-                    }
+                Ok(Cmd::Breaks(specs, reply)) => {
+                    self.breaks = Breaks::new(m.prog, specs);
                     let _ = reply.send(Ok(()));
                 }
                 Ok(Cmd::Frames(reply)) => {
@@ -468,13 +558,22 @@ impl Hook for DebugHook {
         if lo == hi {
             return Ok(());
         }
-        // Nothing here can stop (only a broken function's body mark, or an interrupt, stops
-        // these modes): pass every mark at once.
+        let here = &marks[lo..hi];
+        // Nothing here can stop (only a breakpoint, or an interrupt, stops these modes): pass
+        // every mark at once. Only marks a later step could stop at need recording, for a
+        // parked `Retry` that comes back to this pc (`passed`).
         if matches!(self.mode, Mode::Finish | Mode::Continue)
-            && !self.breaks.contains(&fid)
+            && !self.breaks.by_fun.contains_key(&fid)
             && !self.interrupt.is_requested()
         {
-            self.passed.insert(t, (serial, block, pc, hi - 1));
+            let stops = here.iter().any(|k| k.body)
+                || self.maps.of(fun).is_some_and(|map| {
+                    here.iter()
+                        .any(|k| (k.node as usize) < map.len() && map.is_stop(k.node))
+                });
+            if stops {
+                self.passed.insert(t, (serial, block, pc, hi - 1));
+            }
             return Ok(());
         }
         let maps = self.maps.clone();
@@ -487,25 +586,37 @@ impl Hook for DebugHook {
         };
         for (k, mark) in marks.iter().enumerate().take(hi).skip(start) {
             let node = mark.node;
-            if (node as usize) >= map.len() || !(mark.body || map.is_stop(node)) {
+            if (node as usize) >= map.len() {
                 continue;
             }
-            let bp = mark.body && self.breaks.contains(&fid);
+            let stop = mark.body || map.is_stop(node);
             let depth = m.frames.len();
             let (ft, fdepth, fserial) = self.from;
-            let want = bp
-                || match self.mode {
+            let mode_stops = stop
+                && match self.mode {
                     Mode::Step => true,
                     Mode::Next => {
                         t == ft && (depth < fdepth || (depth == fdepth && serial == fserial))
                     }
                     Mode::Finish | Mode::Continue => false,
                 };
+            // A breakpoint is consulted only where the mode would not stop anyway (B3).
+            let hit = if mode_stops {
+                None
+            } else {
+                self.breaks.hit(fid, mark, t, (serial, block, pc))
+            };
+            if !stop && hit.is_none() {
+                continue;
+            }
             // An interrupt pauses at the first stop, whatever the mode (C5 plan, A7, B9).
             let interrupted = self.interrupt.is_requested() && self.interrupt.take();
-            let want = want || interrupted;
             self.passed.insert(t, (serial, block, pc, k));
-            if want {
+            if mode_stops || hit.is_some() || interrupted {
+                if let Some(id) = hit {
+                    self.breaks.stopped(t, (serial, block, pc), id);
+                    self.hit = Some(BreakHit { id, error: None });
+                }
                 self.interrupted = interrupted;
                 self.top = Point {
                     node,

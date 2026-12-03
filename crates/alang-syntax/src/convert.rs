@@ -3,7 +3,7 @@
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::path::AstPath;
-use crate::reader::{MAX_DEPTH, read_all};
+use crate::reader::{MAX_DEPTH, read_all, read_one};
 use crate::sexpr::Sexpr;
 
 /// Reserved words: never usable as variable names. `do`, `cond`, `else` and `->>` since Y1
@@ -862,7 +862,7 @@ pub fn parse_batch(src: &str) -> Result<Batch, Vec<Diagnostic>> {
 /// Parses an `eval`/`typeof` source: optional directives, then exactly one expression. A form
 /// counts as a directive only when something follows it, so `(use x)` alone is a call.
 pub fn parse_eval(src: &str) -> Result<(Directives, Expr), Diagnostic> {
-    let sexprs = read_all(src)?;
+    let sexprs = read_one(src)?;
     let mut d = Directives::default();
     let mut rest = sexprs.as_slice();
     let mut i = 0;
@@ -1128,7 +1128,7 @@ fn law_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
 
 /// Parses exactly one expression (used by `eval`/`typeof`); paths are rooted at `expr`.
 pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
-    let forms = read_all(src)?;
+    let forms = read_one(src)?;
     match forms.as_slice() {
         [e] => expr_from(e, &AstPath::root("expr")),
         _ => Err(Diagnostic::new(
@@ -1139,7 +1139,7 @@ pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
 }
 
 pub fn parse_type(src: &str) -> Result<Type, Diagnostic> {
-    let forms = read_all(src)?;
+    let forms = read_one(src)?;
     match forms.as_slice() {
         [t] => type_from(t, &AstPath::root("type")),
         _ => Err(Diagnostic::new(

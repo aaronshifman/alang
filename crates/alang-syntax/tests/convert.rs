@@ -457,3 +457,29 @@ fn bad_data_options_are_refused() {
         assert!(d.hint.is_some(), "{src}");
     }
 }
+
+/// A reader error in one expression or type (with any directives) gives its line and column
+/// but names no top-level form; a source of forms still does (F2 Task 17).
+#[test]
+fn a_reader_error_in_one_expression_names_no_form() {
+    let msgs = [
+        parse_eval("(+ 1").unwrap_err().message,
+        parse_eval("(use geo)\n(+ 1").unwrap_err().message,
+        parse_eval(")").unwrap_err().message,
+        parse_expr("(f 1x)").unwrap_err().message,
+        parse_type("(-> Int").unwrap_err().message,
+    ];
+    for m in &msgs {
+        assert!(!m.contains("top-level form"), "{m}");
+        assert!(m.contains("line ") && m.contains("column "), "{m}");
+    }
+    assert!(msgs[0].ends_with("(line 1, column 1)"), "{}", msgs[0]);
+    assert!(msgs[1].ends_with("(line 2, column 1)"), "{}", msgs[1]);
+    let e = parse_batch("(def a 1)\n(def b (+ 1 2)\n").unwrap_err();
+    assert!(
+        e[0].message
+            .ends_with("(in top-level form 2, line 2, column 1)"),
+        "{}",
+        e[0].message
+    );
+}

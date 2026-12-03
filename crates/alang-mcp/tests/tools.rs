@@ -197,6 +197,36 @@ fn update_reports_moves_and_todo() {
     );
 }
 
+/// A reader error in a single expression (eval, debug_eval, debug_start, a type pattern)
+/// names no top-level form; `define` of a source of forms still does (F2 Task 17).
+#[test]
+fn a_reader_error_in_one_expression_names_no_form() {
+    let f = fx();
+    let message = |tool: &str, input: Value| match f.call(tool, input) {
+        Ok(v) => panic!("{tool}: expected an error, got {v}"),
+        Err(ds) => ds[0].message.clone(),
+    };
+    let session = f.ok("debug_start", json!({"expr": "(+ 1 2)"}))["session"].clone();
+    for (tool, input) in [
+        ("eval", json!({"expr": "(+ 1"})),
+        (
+            "debug_eval",
+            json!({"session": session, "frame": 0, "expr": "(+ 1"}),
+        ),
+        ("debug_start", json!({"expr": "(+ 1"})),
+        ("find", json!({"pattern": "(-> Int"})),
+    ] {
+        let m = message(tool, input);
+        assert!(!m.contains("top-level form"), "{tool}: {m}");
+        assert!(m.ends_with("(line 1, column 1)"), "{tool}: {m}");
+    }
+    let m = message("define", json!({"source": "(def a 1)\n(def b (+ 1 2)"}));
+    assert!(
+        m.ends_with("(in top-level form 2, line 2, column 1)"),
+        "{m}"
+    );
+}
+
 #[test]
 fn eval_reports_stderr_only_when_written() {
     let f = fx();

@@ -1,5 +1,5 @@
 //! Text → `Sexpr`. Reader errors carry a byte offset into the source, its line and column, and
-//! the top-level form they are in or after.
+//! (for a source of top-level forms) the form they are in or after.
 
 use crate::convert::{INT_MAX, INT_MIN};
 use crate::diag::Diagnostic;
@@ -7,6 +7,18 @@ use crate::sexpr::{CHAR_NAMES, Sexpr};
 
 /// Reads every top-level form in `src`.
 pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
+    read_forms(src, true)
+}
+
+/// `read_all` for input that is one expression or type (perhaps after directives), not a file
+/// of forms: an error gives its line and column but names no top-level form.
+pub(crate) fn read_one(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
+    read_forms(src, false)
+}
+
+/// Reads every form in `src`; an error names the top-level form it is in or after only when
+/// `numbered`.
+fn read_forms(src: &str, numbered: bool) -> Result<Vec<Sexpr>, Diagnostic> {
     let mut r = Reader {
         src,
         pos: 0,
@@ -26,15 +38,15 @@ pub fn read_all(src: &str) -> Result<Vec<Sexpr>, Diagnostic> {
         let done = out.len();
         let form = r.read().map_err(|d| {
             let stray = d.code == "parse.unbalanced" && r.depth == 0;
-            locate(src, d, done, stray)
+            locate(src, d, numbered.then_some(done), stray)
         })?;
         out.push(form);
     }
 }
 
-/// `d` with the line and column (1-based, in chars) of its offset, and the top-level form it
-/// is in, after or before (`forms_done` forms read before it).
-fn locate(src: &str, d: Diagnostic, forms_done: usize, stray: bool) -> Diagnostic {
+/// `d` with the line and column (1-based, in chars) of its offset, and, given `forms_done`
+/// (how many forms were read before it), the top-level form it is in, after or before.
+fn locate(src: &str, d: Diagnostic, forms_done: Option<usize>, stray: bool) -> Diagnostic {
     debug_assert!(
         d.offset.is_some(),
         "a reader error without an offset: {d:?}"
@@ -48,14 +60,13 @@ fn locate(src: &str, d: Diagnostic, forms_done: usize, stray: bool) -> Diagnosti
     let line = before.matches('\n').count() as u32 + 1;
     let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
     let mut d = d.at_line_col(line, column);
-    let which = if stray && forms_done == 0 {
-        "before any top-level form".to_string()
-    } else if stray {
-        format!("after top-level form {forms_done}")
-    } else {
-        format!("in top-level form {}", forms_done + 1)
+    let which = match forms_done {
+        None => String::new(),
+        Some(0) if stray => "before any top-level form, ".to_string(),
+        Some(n) if stray => format!("after top-level form {n}, "),
+        Some(n) => format!("in top-level form {}, ", n + 1),
     };
-    d.message = format!("{} ({which}, line {line}, column {column})", d.message);
+    d.message = format!("{} ({which}line {line}, column {column})", d.message);
     d
 }
 

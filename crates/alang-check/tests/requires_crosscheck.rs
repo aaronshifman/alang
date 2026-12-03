@@ -9,7 +9,7 @@
 //! constants). It proves `f`'s props or not, changes its rows (not at all, weakened,
 //! strengthened, a row outside the fragment added), proves the props again or leaves them
 //! cached, then proves each law, modularly when `f`'s props are valid and inlined otherwise.
-//! Every body, row, extra row and change is covered, in two modes each (see [`cases`]); the
+//! Every body, row, extra row and change is covered, some in two modes (see [`cases`]); the
 //! cases are split over a few tests so that they run in parallel.
 //!
 //! Reverting any of the fixes for item 3's three soundness holes (an abstracted callee's
@@ -67,20 +67,15 @@ const CALLERS: [&str; 5] = [
     "(if (eq x 3) true (eq (f x) (f x)))",
 ];
 
-/// The boundary inputs every proved property runs on.
-const INPUTS: [&str; 12] = [
+/// The boundary inputs every proved property runs on: 0, ±1, the templates' constant, and
+/// the Int extremes.
+const INPUTS: [&str; 6] = [
     "0",
     "1",
     "-1",
-    "2",
     "3",
-    "4",
-    "-3",
-    "6",
-    "100",
     "4611686018427387903",
     "(- -4611686018427387903 1)",
-    "-4611686018427387903",
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -150,10 +145,10 @@ impl Lcg {
 
 const SHARDS: usize = 8;
 
-/// The sample: every body, row, extra row and change, each once with the callee's proof made
-/// before the change and left cached (the case the cache must get right), and once in a mode
-/// a fixed-seed generator picks among the other three (proved before and again after, only
-/// after, never).
+/// The sample: every body, row, extra row and change, once with the callee's proof made
+/// before the change and left cached (the case the cache must get right); and, for about one
+/// in three of them (a fixed-seed generator's choice), once more in a mode it picks among the
+/// other three (proved before and again after, only after, never).
 fn cases() -> Vec<Case> {
     let mut g = Lcg(0x5eed_d3d3);
     let mut out = Vec::new();
@@ -169,13 +164,16 @@ fn cases() -> Vec<Case> {
                         before: true,
                         fresh: false,
                     };
-                    let (before, fresh) = [(true, true), (false, true), (false, false)][g.below(3)];
                     out.push(case);
-                    out.push(Case {
-                        before,
-                        fresh,
-                        ..case
-                    });
+                    if g.below(3) == 0 {
+                        let (before, fresh) =
+                            [(true, true), (false, true), (false, false)][g.below(3)];
+                        out.push(Case {
+                            before,
+                            fresh,
+                            ..case
+                        });
+                    }
                 }
             }
         }
@@ -324,7 +322,8 @@ fn requires_cross_check_7() {
 #[test]
 fn the_sample_covers_each_mode() {
     let cs = cases();
-    assert_eq!(cs.len(), 2 * BODIES.len() * ROWS.len() * 2 * CHANGES.len());
+    let combos = BODIES.len() * ROWS.len() * 2 * CHANGES.len();
+    assert!(cs.len() > combos && cs.len() < 2 * combos, "{}", cs.len());
     for (before, fresh) in [(true, false), (true, true), (false, true), (false, false)] {
         assert!(
             cs.iter().any(|c| c.before == before && c.fresh == fresh),

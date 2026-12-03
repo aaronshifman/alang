@@ -367,7 +367,9 @@ impl Codebase {
     /// EXPR's names are resolved as if the binders in scope were locals. Errors come back at
     /// `expr/…` paths (see `explain`), unless the member itself no longer checks, which their
     /// hint says. Each of the definition's type variables that `held` shows is concrete while
-    /// EXPR is checked (D1.5); the rest of the definition is checked as before.
+    /// EXPR is checked (D1.5); the rest of the definition is checked as before. When that
+    /// fails but EXPR checks without `held`, EXPR is typed for every instance (an empty
+    /// `instance`): the instance can only clash with the definition's own uses there.
     pub fn debug_probe_held(
         &self,
         cx: &EvalContext,
@@ -421,10 +423,34 @@ impl Codebase {
                 map.name()
             ))));
         }
-        let (checked, thunk_info) = check(cx, &code, Some(&thunk_path), held).map_err(|ds| {
+        let explained = |ds| {
             let stale = check(cx, &original, None, &[]).is_err();
             explain(ds, &expr_path, &original.reroots(), stale)
-        })?;
+        };
+        let (checked, thunk_info) = match check(cx, &code, Some(&thunk_path), held) {
+            Ok(r) => r,
+            Err(ds) if held.is_empty() => return Err(explained(ds)),
+            // At the instance, EXPR can fix an outer unification variable to a concrete type
+            // that the definition's later use, still at the rigid variable, then clashes
+            // with (N1). Typed for every instance, as before D1.5, EXPR is still sound here,
+            // so that typing is used instead.
+            Err(refined) => match check(cx, &code, Some(&thunk_path), &[]) {
+                Ok(r) => r,
+                // Both fail. An error inside EXPR at the instance is EXPR's own, and the one
+                // to report: the instance only made EXPR's types more concrete, and the
+                // reply's hint (`debug_polymorphic`) explains the variables left rigid at it.
+                // An error outside EXPR at the instance is a conflict the instance caused,
+                // which says nothing about EXPR, so the error without it is reported.
+                Err(plain) => {
+                    let inside = refined.iter().any(|d| {
+                        d.path
+                            .as_deref()
+                            .is_some_and(|p| reprefix(p, &expr_path, "").is_some())
+                    });
+                    return Err(explained(if inside { refined } else { plain }));
+                }
+            },
+        };
         let thunk_info =
             thunk_info.ok_or_else(|| one(internal("the probe's thunk was not checked")))?;
         let effects = thunk_info.labels;

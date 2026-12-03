@@ -852,6 +852,26 @@ fn debug_eval_types_a_polymorphic_local_at_its_value() {
     assert_eq!(v, json!({ "value": "1", "type": "Int", "effects": [] }));
 }
 
+/// An expression the instance would make conflict with the definition is typed for every
+/// instance instead, as before D1.5 (no `instance` in the reply).
+#[test]
+fn debug_eval_falls_back_to_every_instance() {
+    let f = fx(
+        "(data (L a) (N) (C a (L a)))\n(def kk2 (fn (z) (Pair z 0)))\n(def acc (fn (x) (let ((r (ref (N)))) (let ((u (kk2 r))) (let ((v (ref-set! (C x (N)) r))) (ref-get r))))))",
+    );
+    let id = f.start("(acc 3)");
+    f.ok("debug_break", json!({ "session": id, "name": "kk2" }));
+    f.step(id, "continue").unwrap();
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 1, "expr": "(C x (ref-get r))" }),
+    );
+    assert_eq!(
+        v,
+        json!({ "value": "(C 3 (N))", "type": "(L a)", "effects": ["st", "div"] })
+    );
+}
+
 /// A type variable no local's value shows stays rigid; refusing an expression over it names
 /// the local and why its value doesn't show the type (D1.5).
 #[test]

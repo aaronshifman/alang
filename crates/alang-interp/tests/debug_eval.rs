@@ -253,12 +253,41 @@ fn effects_are_still_refused_at_the_instance() {
 
 /// `debug_probe_held` of `expr` in the paused task's innermost frame, which is in a member.
 fn probe_at(cb: &Codebase, s: &mut Session, expr: &str) -> Probe {
-    let site = s.frame_site(None, 0).unwrap();
+    probe_in(cb, s, 0, expr).unwrap()
+}
+
+/// `debug_probe_held` of `expr` in frame `frame` of the paused task, which is in a member.
+fn probe_in(
+    cb: &Codebase,
+    s: &mut Session,
+    frame: usize,
+    expr: &str,
+) -> Result<Probe, Vec<alang_syntax::Diagnostic>> {
+    let site = s.frame_site(None, frame).unwrap();
     let cx = cb.eval_context().unwrap();
     let held = cx.name_shapes(s.frame_shapes(site).unwrap());
     let (h, i) = site.member.unwrap();
     cb.debug_probe_held(&cx, ProbeAt::Member(h, i), site.node, expr, &held)
-        .unwrap()
+}
+
+/// The defs of a frame where refining `a` to Int clashes with the definition: EXPR binding
+/// `r`'s element type to Int conflicts with the later `(C x …)` at the rigid `a`.
+const ACC: &str = "(data (L a) (N) (C a (L a)))\n(def kk2 (fn (z) (Pair z 0)))\n(def acc (fn (x) (let ((r (ref (N)))) (let ((u (kk2 r))) (let ((v (ref-set! (C x (N)) r))) (ref-get r))))))";
+
+#[test]
+fn an_expression_the_instance_breaks_is_typed_for_every_instance() {
+    let (cb, mut s, _, e) = session_cb(ACC, "(acc 3)");
+    s.set_break(member(&cb, "kk2"), true).unwrap();
+    s.step(Mode::Continue).unwrap();
+    // At the instance, EXPR would fix `r`'s element type to Int, which the definition's own
+    // `(ref-set! (C x (N)) r)` (at the rigid `a`) then clashes with: typed for every instance.
+    let p = probe_in(&cb, &mut s, 1, "(C x (ref-get r))").unwrap();
+    assert_eq!(p.type_text, "(L a)");
+    assert!(p.instance.is_empty(), "{:?}", p.instance);
+    assert_eq!(
+        eval_at(&cb, &e, &mut s, 1, "(C x (ref-get r))").unwrap(),
+        "(C 3 (N))"
+    );
 }
 
 #[test]

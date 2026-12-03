@@ -1168,6 +1168,7 @@ mod tests {
             config: Config::default(),
             env_read: Arc::new(AtomicBool::new(false)),
             start_halt,
+            entry_breaks: Vec::new(),
         };
         let running = Running::claim(&o.cell).expect("a new cell is idle");
         (s.add(o), running)

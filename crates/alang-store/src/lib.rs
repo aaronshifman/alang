@@ -14,6 +14,7 @@ mod group;
 mod hash;
 mod hir;
 mod keywords;
+mod laws;
 mod libs;
 mod locks;
 mod modular;

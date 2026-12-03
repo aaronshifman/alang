@@ -417,7 +417,10 @@ pub(crate) fn refuse_locked_target_rename(conn: &Connection, name: &str) -> DbRe
 
 /// How a diagnostic names the locked thing: a law is itself locked; a spec has locked properties.
 fn subject(kind: Kind, owner: &str) -> String {
-    if kind == Kind::Law {
+    // An effect owns its law rows `EFFECT/LAW` (V8); a law's own name is never a type's.
+    if kind == Kind::Law && alang_syntax::is_ctor_name(owner) {
+        format!("the effect `{owner}` has locked laws")
+    } else if kind == Kind::Law {
         format!("the law `{owner}` is locked")
     } else if kind == Kind::Assumption {
         format!("the assumption that `{owner}` is total is locked")

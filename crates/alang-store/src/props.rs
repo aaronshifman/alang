@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alang_syntax::{
-    AstPath, Diagnostic, EffLabel, EffRow, Expr, Form, LawDecl, PropDecl, RefinesDecl,
-    RequiresDecl, SpecDecl, TopLevel, Type as SType, parse_forms, prop_name,
+    AstPath, Diagnostic, EffLabel, EffRow, EffectLawDecl, Expr, Form, LawDecl, PropDecl,
+    RefinesDecl, RequiresDecl, SpecDecl, TopLevel, Type as SType, parse_forms, prop_name,
 };
 use alang_types::{
     CheckedDef, Core, Env, Holes, Labels, Position, Scheme, Tvs, Ty, VarKind, annotation,
@@ -23,6 +23,7 @@ use crate::decode::decode_term_group;
 use crate::group::{HashedGroup, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::HDef;
+use crate::laws::{CONFORMS_TAG, EFFECT_LAW_TAG, effect_law_rows};
 use crate::refs::{effect_member, term_effect_refs, term_refs};
 use crate::requires::{
     REQUIRES_TAG, RequiresShape, calls_subject_on_inputs, checked_name, guard, requires_def,
@@ -111,7 +112,9 @@ pub(crate) fn strip_prop_tag(kind: Kind, bytes: &[u8]) -> Option<&[u8]> {
             .or_else(|| bytes.strip_prefix(REQUIRES_TAG)),
         Kind::Law => bytes
             .strip_prefix(LAW_TAG)
-            .or_else(|| bytes.strip_prefix(REFINES_TAG)),
+            .or_else(|| bytes.strip_prefix(REFINES_TAG))
+            .or_else(|| bytes.strip_prefix(EFFECT_LAW_TAG))
+            .or_else(|| bytes.strip_prefix(CONFORMS_TAG)),
         _ => None,
     }
 }
@@ -206,7 +209,8 @@ pub(crate) fn with_self(env: &Env, target: &str, ty: &SType, body: &Expr) -> Exp
 }
 
 /// The expression a stored property form is checked as, and the root its check is at: a law's
-/// body, a `refines` law's elaboration, or a spec's (single) property wrapped by `with_self`.
+/// (or an effect law's) body, a `refines` law's elaboration, or a spec's (single) property
+/// wrapped by `with_self`.
 pub(crate) fn property_expr(env: &Env, form: &Form) -> Res<(Expr, String)> {
     match form {
         Form::Law(l) => Ok((l.body.clone(), format!("{}/body", l.name))),
@@ -216,7 +220,8 @@ pub(crate) fn property_expr(env: &Env, form: &Form) -> Res<(Expr, String)> {
             let root = format!("{}/body", prop_name(&s.name, &p.name));
             Ok((with_self(env, &s.name, &s.ty, &p.body), root))
         }
-        Form::EffectLaw(_) | Form::Conforms(_) => Err(vec![internal("V8: not yet")]),
+        Form::EffectLaw(d) => Ok((d.law.body.clone(), effect_law_root(d).to_string())),
+        Form::Conforms(_) => Err(vec![internal("V8: not yet")]),
         _ => Err(vec![internal("not a stored property's form")]),
     }
 }
@@ -388,7 +393,8 @@ fn prepare_all(view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
     match form {
         Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
         Form::Refines(r) => Ok(vec![prepare_refines(view, r)?]),
-        Form::EffectLaw(_) | Form::Conforms(_) => Err(vec![internal("V8: not yet")]),
+        Form::EffectLaw(d) => Ok(vec![prepare_effect_law(view, d)?]),
+        Form::Conforms(_) => Err(vec![internal("V8: not yet")]),
         Form::Spec(_) | Form::Top(_) | Form::AssumeTotal(_) => Err(vec![internal(
             "prepare_all takes a law, not a spec, code or an assumption",
         )]),
@@ -414,6 +420,52 @@ fn prepare_law(view: &View, l: &LawDecl) -> Res<PreparedProp> {
         &root,
         prop_tag(Kind::Law),
     )
+}
+
+/// Where an effect law's diagnostics point: `EFFECT/LAW/body`.
+fn effect_law_root(d: &EffectLawDecl) -> AstPath {
+    AstPath::root(prop_name(&d.effect, &d.law.name)).body()
+}
+
+/// An effect law (V8 §2): checked by `check_effect_law`, which already refuses every effect but
+/// the law's own, so it skips `finish`'s effect rule. It is never run on its own: the
+/// conformance rows elaborated from it are, with its inputs generated, so an input that can't be
+/// generated is refused here, early.
+fn prepare_effect_law(view: &View, d: &EffectLawDecl) -> Res<PreparedProp> {
+    let name = prop_name(&d.effect, &d.law.name);
+    let path = effect_law_root(d);
+    let checked = alang_types::check_effect_law(&view.env, &d.effect, &d.law.name, &d.law.body)
+        .map_err(|ds| with_std_hints(&view.env, ds))?;
+    let ints = vec![Ty::int(); checked.scheme.vars.len()];
+    let params = property_params(&subst_gen(&checked.scheme.ty, &ints), false)
+        .ok_or_else(|| vec![internal("a checked effect law is not a property")])?;
+    if let Err((i, why)) = generatable(&view.env, &params) {
+        let hint = alang_types::no_generate_via_hint(&view.env, &why).unwrap_or_else(|| {
+            "a law's inputs are generated for each handler that conforms to it; build functions and references inside the law instead".into()
+        });
+        return Err(vec![
+            Diagnostic::new(
+                "check.ungeneratable",
+                format!("parameter {} of `{name}` cannot be generated: {why}", i + 1),
+            )
+            .at_path(&path)
+            .hint(hint),
+        ]);
+    }
+    let group = hash_prop(view, &name, &checked, EFFECT_LAW_TAG)?;
+    Ok(PreparedProp {
+        kind: Kind::Law,
+        name,
+        source: Form::EffectLaw(d.clone()).to_sexpr().to_string(),
+        group,
+        checked,
+        tag: EFFECT_LAW_TAG,
+        mapped: None,
+        effectful: None,
+        effects: Labels::EMPTY,
+        path,
+        requires: false,
+    })
 }
 
 fn prepare_refines(view: &View, r: &RefinesDecl) -> Res<PreparedProp> {
@@ -1191,12 +1243,34 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
         op_names(conn, code).map_err(|d| vec![d])?
     };
     let builtins = Env::new().builtins;
+    let mut effect_laws: Vec<String> = Vec::new();
     for f in forms {
         let (kind, name) = match f {
             Form::Spec(s) => (Kind::Spec, s.name.as_str()),
             Form::Law(_) | Form::Refines(_) => (Kind::Law, f.name()),
             Form::Top(_) | Form::AssumeTotal(_) => continue,
-            Form::EffectLaw(_) | Form::Conforms(_) => return Err(vec![internal("V8: not yet")]),
+            // Its row `E/L`: the parser refuses two laws of one effect with one name, so only a
+            // stored row (or an `effect-law` form beside the effect) can take it.
+            Form::EffectLaw(d) => {
+                let row = prop_name(&d.effect, &d.law.name);
+                let mut taken = effect_laws.contains(&row);
+                for k in [Kind::Law, Kind::Spec, Kind::Term] {
+                    taken |= get_name(conn, k, &row).map_err(|d| vec![d])?.is_some();
+                }
+                if taken {
+                    errs.push(
+                        Diagnostic::new(
+                            "store.name_exists",
+                            format!("`{row}` is already defined"),
+                        )
+                        .at_path(&AstPath::root(row.as_str()))
+                        .hint("update the effect to replace its laws (on the command line: alang update NAME FILE)"),
+                    );
+                }
+                effect_laws.push(row);
+                continue;
+            }
+            Form::Conforms(_) => return Err(vec![internal("V8: not yet")]),
         };
         let path = AstPath::root(name);
         if name.contains('#') {
@@ -1307,8 +1381,9 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
                 }
                 found
             }
-            Form::Top(_) | Form::AssumeTotal(_) => None,
-            Form::EffectLaw(_) | Form::Conforms(_) => return Err(vec![internal("V8: not yet")]),
+            // Checked above.
+            Form::Top(_) | Form::AssumeTotal(_) | Form::EffectLaw(_) => None,
+            Form::Conforms(_) => return Err(vec![internal("V8: not yet")]),
         };
         if let Some(what) = clash {
             errs.push(
@@ -1541,17 +1616,27 @@ fn with_effects(
 
 impl Codebase {
     /// Every current property: spec properties, then laws, each sorted by name. A spec's
-    /// requires rows are not properties (see `requires`).
+    /// requires rows are not properties (see `requires`), nor are effect laws (V8): only the
+    /// conformance rows elaborated from them run.
     pub fn props(&self) -> Result<Vec<PropInfo>, Diagnostic> {
-        self.props_without(&requires_rows(&self.conn)?)
+        self.props_without(&requires_rows(&self.conn)?, &effect_law_rows(&self.conn)?)
     }
 
-    /// `props`, given the requires rows (`requires_rows`) to leave out.
-    fn props_without(&self, reqs: &HashSet<String>) -> Result<Vec<PropInfo>, Diagnostic> {
+    /// `props`, given the requires rows (`requires_rows`) and effect-law rows
+    /// (`effect_law_rows`) to leave out.
+    fn props_without(
+        &self,
+        reqs: &HashSet<String>,
+        effect_laws: &HashSet<String>,
+    ) -> Result<Vec<PropInfo>, Diagnostic> {
         let mut out = Vec::new();
         for kind in [Kind::Spec, Kind::Law] {
             for (name, member) in names(&self.conn, kind)? {
-                if kind == Kind::Spec && reqs.contains(&name) {
+                let hidden = match kind {
+                    Kind::Spec => reqs,
+                    _ => effect_laws,
+                };
+                if hidden.contains(&name) {
                     continue;
                 }
                 let target = (kind == Kind::Spec).then(|| spec_target(&name).to_string());
@@ -1680,7 +1765,7 @@ impl Codebase {
     pub(crate) fn check_todos(&self) -> Result<Vec<TodoItem>, Diagnostic> {
         let view = load_view(&self.conn, &[])?;
         let reqs = requires_rows(&self.conn)?;
-        let props = self.props_without(&reqs)?;
+        let props = self.props_without(&reqs, &effect_law_rows(&self.conn)?)?;
         let mut out = Vec::new();
         let mut failing: BTreeMap<(Kind, String), Vec<String>> = BTreeMap::new();
         let mut known: HashMap<String, Implementation> = HashMap::new();

@@ -1,0 +1,71 @@
+//! V8: effect laws and conformance rows (spec §2, §3). Both are `Kind::Law` rows told apart by
+//! their group's tag: an effect law `EFFECT/LAW` (never run on its own) and a conformance
+//! `HANDLER/LAW` (an ordinary law, elaborated from the effect law).
+//!
+//! An effect's laws are never part of its hash (AM2): the effect is stored with its operations
+//! only, and `view` and export put its law rows back into its form (`effect_with_laws`).
+
+use std::collections::HashSet;
+
+use alang_syntax::{EffectLawDecl, Form, TopLevel};
+use rusqlite::{Connection, params};
+
+use crate::codebase::stored_form;
+use crate::db::{DbResult, Kind, MemberRef, internal, names};
+use crate::props::{spec_target, stored_prop_form};
+
+pub(crate) const EFFECT_LAW_TAG: &[u8] = b"alang-effect-law\0";
+pub(crate) const CONFORMS_TAG: &[u8] = b"alang-conforms\0";
+
+/// The names of every current effect-law row: one query, like `requires_rows`.
+pub(crate) fn effect_law_rows(conn: &Connection) -> DbResult<HashSet<String>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT n.name FROM names n JOIN groups g ON g.hash = n.hash \
+             WHERE n.kind = ?1 AND substr(g.bytes, 1, ?2) = ?3",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(
+            params![
+                Kind::Law.as_str(),
+                EFFECT_LAW_TAG.len() as i64,
+                EFFECT_LAW_TAG
+            ],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(internal)?;
+    rows.collect::<Result<_, _>>().map_err(internal)
+}
+
+/// The current law rows of `effect` (`EFFECT/…`), in name order, with their stored forms.
+pub(crate) fn laws_of(
+    conn: &Connection,
+    effect: &str,
+) -> DbResult<Vec<(String, MemberRef, EffectLawDecl)>> {
+    let tagged = effect_law_rows(conn)?;
+    let mut out = Vec::new();
+    for (n, m) in names(conn, Kind::Law)? {
+        if spec_target(&n) != effect || !tagged.contains(&n) {
+            continue;
+        }
+        let Form::EffectLaw(d) = stored_prop_form(conn, Kind::Law, &n)? else {
+            return Err(internal(format!("effect law `{n}` holds no effect law")));
+        };
+        out.push((n, m, d));
+    }
+    Ok(out)
+}
+
+/// The stored effect `name` with its law rows put back, in name order: how `view` and export
+/// show it.
+pub(crate) fn effect_with_laws(conn: &Connection, name: &str) -> DbResult<TopLevel> {
+    let mut form = stored_form(conn, Kind::Effect, name)?;
+    if let TopLevel::Effect(e) = &mut form {
+        e.laws = laws_of(conn, name)?
+            .into_iter()
+            .map(|(_, _, d)| d.law)
+            .collect();
+    }
+    Ok(form)
+}

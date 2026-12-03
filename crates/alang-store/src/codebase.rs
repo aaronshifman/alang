@@ -5,9 +5,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use alang_syntax::{
-    AssumeDecl, AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, TopLevel, Type as SType,
-    is_ctor_name, is_valid_symbol, is_var_name, last_segment, namespace_of, parse_batch,
-    parse_forms, parse_program, parse_type, prop_name, segments,
+    AssumeDecl, AstPath, CtorDecl, Diagnostic, Directives, EffectLawDecl, Expr, Form, TopLevel,
+    Type as SType, is_ctor_name, is_valid_symbol, is_var_name, last_segment, namespace_of,
+    parse_batch, parse_forms, parse_program, parse_type, prop_name, segments, split_effect_laws,
 };
 use alang_types::{
     BUILTIN_TYPES, Checked, Env, Tvs, Ty, VarKind, ViaChecks, check_program_with, convert_type,
@@ -22,6 +22,7 @@ use crate::decode::{decode_data_group, decode_effect, decode_term_group};
 use crate::effect::load_effect;
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
+use crate::laws::{effect_law_rows, effect_with_laws, laws_of};
 use crate::libs::{all_libs, refuse_mount_overlap, refuse_read_only, refuse_read_only_in};
 use crate::locks::{
     lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename,
@@ -29,8 +30,8 @@ use crate::locks::{
 };
 use crate::notes;
 use crate::props::{
-    bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part, shown_prop_type,
-    spec_display, spec_rows, spec_target, store_prop, stored_prop_form,
+    PreparedProp, bind_prop, check_prop_names, check_updated_rows, prepare_props, prop_part,
+    shown_prop_type, spec_display, spec_rows, spec_target, store_prop, stored_prop_form,
 };
 use crate::refs::{
     data_effect_refs, data_refs, effect_member, effect_refs, erase_rows, normalize_data,
@@ -759,12 +760,13 @@ pub(crate) fn stored_form(conn: &Connection, kind: Kind, name: &str) -> DbResult
 
 /// The current `(kind, name)` as `view` and export show it (namespaces spec §4 "Printing"): a
 /// `(namespace …)` header and short names, resolved against `scope`. A spec row `target/prop`
-/// shows its one property, under its target's namespace.
+/// shows its one property, under its target's namespace; an effect shows its law rows.
 fn display_form(conn: &Connection, scope: &Scope, kind: Kind, name: &str) -> DbResult<String> {
     Ok(match kind {
-        Kind::Data | Kind::Effect | Kind::Term => {
+        Kind::Data | Kind::Term => {
             display_source(scope, name, &Form::Top(stored_form(conn, kind, name)?))
         }
+        Kind::Effect => display_source(scope, name, &Form::Top(effect_with_laws(conn, name)?)),
         Kind::Spec => display_source(
             scope,
             spec_target(name),
@@ -785,7 +787,9 @@ fn resolve_sources(conn: &Connection, sources: &[&str]) -> Res<Vec<Form>> {
         match parse_batch(s) {
             Ok(b) => {
                 let ns = b.directives.namespace.clone().unwrap_or_default();
-                match qualify_binders(&ns, b.forms) {
+                // An effect's laws become rows of their own, whose effect resolves like any
+                // type reference.
+                match qualify_binders(&ns, split_effect_laws(b.forms)) {
                     Ok(forms) => batches.push((i, b.directives, forms)),
                     Err(ds) => errs.extend(ds),
                 }
@@ -1905,6 +1909,65 @@ fn effect_op_moves(conn: &Connection, old: &str, new: &str) -> Res<Vec<(String, 
     Ok(moves)
 }
 
+/// Replaces `owner`'s rows `old` (of `kind`) with the rows `prepare` checks, `kept` naming
+/// them: what `update` does to a spec's rows, a law and an effect's law rows. A locked row may
+/// be neither dropped (checked first: it needs no type-checking) nor changed. Each new row is
+/// stored and bound; an old row not among them is unbound, with its todo entry.
+fn replace_rows(
+    tx: &Connection,
+    kind: Kind,
+    owner: &str,
+    old: &[(String, MemberRef)],
+    kept: &[String],
+    prepare: impl FnOnce() -> Res<Vec<PreparedProp>>,
+) -> Res<(Vec<PreparedProp>, Vec<Moved>)> {
+    refuse_locked_drops(tx, kind, owner, old, kept).map_err(one)?;
+    let prepared = prepare()?;
+    let new_rows: Vec<(String, MemberRef, String)> = prepared
+        .iter()
+        .map(|p| (p.name.clone(), p.member(), p.source.clone()))
+        .collect();
+    refuse_locked_changes(tx, kind, owner, old, &new_rows).map_err(one)?;
+    let mut moved = Vec::new();
+    for p in &prepared {
+        store_prop(tx, p).map_err(one)?;
+        moved.extend(bind_prop(tx, p, "update").map_err(one)?);
+    }
+    for (n, _) in old {
+        if !prepared.iter().any(|p| &p.name == n) {
+            set_name(tx, kind, n, None, "update").map_err(one)?;
+            clear_todo(tx, kind, n).map_err(one)?;
+        }
+    }
+    Ok((prepared, moved))
+}
+
+/// Replaces the law rows of `effect` (just updated, its dependents re-checked) with `laws`.
+fn replace_law_rows(tx: &Connection, effect: &str, laws: &[EffectLawDecl]) -> Res<Vec<Moved>> {
+    let old: Vec<(String, MemberRef)> = laws_of(tx, effect)
+        .map_err(one)?
+        .into_iter()
+        .map(|(n, m, _)| (n, m))
+        .collect();
+    let kept: Vec<String> = laws
+        .iter()
+        .map(|d| prop_name(&d.effect, &d.law.name))
+        .collect();
+    let (_, moved) = replace_rows(tx, Kind::Law, effect, &old, &kept, || {
+        let view = load_view(tx, &[]).map_err(one)?;
+        let mut out = Vec::new();
+        let mut errs = Vec::new();
+        for d in laws {
+            match prepare_props(tx, &view, &Form::EffectLaw(d.clone()), false) {
+                Ok(ps) => out.extend(ps),
+                Err(ds) => errs.extend(ds),
+            }
+        }
+        if errs.is_empty() { Ok(out) } else { Err(errs) }
+    })?;
+    Ok(moved)
+}
+
 impl Codebase {
     /// Another process (a CLI write, say) may hold the image's write lock, for instance while
     /// adequacy runs a long `scratch`. Wait for it rather than failing at once with "database is
@@ -2156,7 +2219,8 @@ impl Codebase {
         let mut code = Vec::new();
         let mut props = Vec::new();
         let mut assumes = Vec::new();
-        for f in forms {
+        // `resolve_sources` has split them; a library's batch comes here unsplit.
+        for f in split_effect_laws(forms) {
             match f {
                 Form::Top(t) => code.push(t),
                 Form::AssumeTotal(a) => assumes.push(a),
@@ -2281,7 +2345,16 @@ impl Codebase {
                 )));
             }
         }
-        if !props.is_empty() {
+        // Effect laws are bound first: a `conforms` of the batch reads its effect's laws from
+        // their rows.
+        let (laws, props): (Vec<Form>, Vec<Form>) = props
+            .into_iter()
+            .partition(|f| matches!(f, Form::EffectLaw(_)));
+        let mut todo = Vec::new();
+        for props in [laws, props] {
+            if props.is_empty() {
+                continue;
+            }
             let view = load_view(&tx, &[]).map_err(one)?;
             let mut prepared = Vec::new();
             for f in &props {
@@ -2293,11 +2366,7 @@ impl Codebase {
             if !errs.is_empty() {
                 return Err(errs);
             }
-            refines = prepared
-                .iter()
-                .filter_map(crate::props::PreparedProp::refinement)
-                .collect();
-            let mut todo = Vec::new();
+            refines.extend(prepared.iter().filter_map(PreparedProp::refinement));
             for p in &prepared {
                 store_prop(&tx, p).map_err(one)?;
                 bind_prop(&tx, p, "define").map_err(one)?;
@@ -2352,6 +2421,17 @@ impl Codebase {
             )
             .at_path(&AstPath::root(name))));
         }
+        // An effect's laws replace its law rows once its operations are updated.
+        let mut split = split_effect_laws(vec![form]).into_iter();
+        let form = split
+            .next()
+            .ok_or_else(|| one(internal("an update with no form")))?;
+        let laws: Vec<EffectLawDecl> = split
+            .filter_map(|f| match f {
+                Form::EffectLaw(d) => Some(d),
+                _ => None,
+            })
+            .collect();
         let form = match form {
             Form::Top(t) => t,
             Form::AssumeTotal(a) => return self.reaffirm(&a.name),
@@ -2411,6 +2491,12 @@ impl Codebase {
             .collect();
         // Propagation re-validates the options of every data type that moved, this one too.
         propagate(&tx, &mut moved, &mut todo, cap, &frozen).map_err(one)?;
+        // Even when the operations (and so the hash) stay: each of the effect's rows is now
+        // rebound or unbound, so propagation's todo entries for them are settled.
+        if kind == Kind::Effect {
+            moved.extend(replace_law_rows(&tx, name, &laws)?);
+            todo.retain(|t| !(t.kind == Kind::Law && spec_target(&t.name) == name));
+        }
         tx.commit().map_err(|e| one(internal(e)))?;
         let moved = merge_moves(moved);
         let terms = moved.iter().filter(|m| m.kind == Kind::Term);
@@ -2461,25 +2547,10 @@ impl Codebase {
                 .collect(),
             _ => vec![name.to_string()],
         };
-        refuse_locked_drops(&tx, kind, name, &old, &kept).map_err(one)?;
-        let view = load_view(&tx, &[]).map_err(one)?;
-        let prepared = prepare_props(&tx, &view, &form, false)?;
-        let new_rows: Vec<(String, MemberRef, String)> = prepared
-            .iter()
-            .map(|p| (p.name.clone(), p.member(), p.source.clone()))
-            .collect();
-        refuse_locked_changes(&tx, kind, name, &old, &new_rows).map_err(one)?;
-        let mut moved = Vec::new();
-        for p in &prepared {
-            store_prop(&tx, p).map_err(one)?;
-            moved.extend(bind_prop(&tx, p, "update").map_err(one)?);
-        }
-        for (n, _) in &old {
-            if !prepared.iter().any(|p| &p.name == n) {
-                set_name(&tx, kind, n, None, "update").map_err(one)?;
-                clear_todo(&tx, kind, n).map_err(one)?;
-            }
-        }
+        let (prepared, moved) = replace_rows(&tx, kind, name, &old, &kept, || {
+            let view = load_view(&tx, &[]).map_err(one)?;
+            prepare_props(&tx, &view, &form, false)
+        })?;
         tx.commit().map_err(|e| one(internal(e)))?;
         let refines = prepared
             .iter()
@@ -2707,6 +2778,34 @@ impl Codebase {
                 // Its lock goes with it, as a spec row's does, still approving the same member.
                 rename_lock(&tx, Kind::Assumption, old, new).map_err(one)?;
                 rename_lock_source(&tx, Kind::Assumption, new, kind, (old, new), &ops)?;
+            }
+        }
+        // The renamed effect's law rows move with it, as a definition's spec does.
+        if kind == Kind::Effect {
+            for (row, lm, d) in laws_of(&tx, old).map_err(one)? {
+                let form =
+                    renamed_prop(&Form::EffectLaw(d), kind, old, new, &row, &ops).map_err(one)?;
+                let new_row = prop_name(new, prop_part(&row));
+                if get_name(&tx, Kind::Law, &new_row).map_err(one)?.is_some() {
+                    return Err(one(Diagnostic::new(
+                        "store.name_exists",
+                        format!("`{old}`'s law `{row}` would become `{new_row}`, which is already defined"),
+                    )
+                    .at_path(&AstPath::root(new))));
+                }
+                set_name(&tx, Kind::Law, &row, None, &format!("rename to {new_row}"))
+                    .map_err(one)?;
+                set_name(
+                    &tx,
+                    Kind::Law,
+                    &new_row,
+                    Some((lm, &form.to_sexpr().to_string())),
+                    &format!("rename from {row}"),
+                )
+                .map_err(one)?;
+                rename_todo(&tx, Kind::Law, &row, &new_row).map_err(one)?;
+                rename_lock(&tx, Kind::Law, &row, &new_row).map_err(one)?;
+                rename_lock_source(&tx, Kind::Law, &new_row, kind, (old, new), &ops)?;
             }
         }
         // Every other current binding whose source mentions `old` free: terms can be mentioned
@@ -3465,6 +3564,7 @@ impl Codebase {
         }
         let scope = Scope::from_env(&load_view(&self.conn, &[])?.env);
         let mounted = crate::libs::mounted_filter(&self.conn)?;
+        let effect_laws = effect_law_rows(&self.conn)?;
         let mut out = Vec::new();
         let mut unprintable = Vec::new();
         for kind in [
@@ -3479,7 +3579,10 @@ impl Codebase {
                     continue;
                 }
                 let form = match kind {
+                    // Written inside their effect.
+                    Kind::Law if effect_laws.contains(&name) => continue,
                     Kind::Law | Kind::Assumption => stored_prop_form(&self.conn, kind, &name)?,
+                    Kind::Effect => Form::Top(effect_with_laws(&self.conn, &name)?),
                     _ => Form::Top(stored_form(&self.conn, kind, &name)?),
                 };
                 let source = display_source(&scope, &name, &form);

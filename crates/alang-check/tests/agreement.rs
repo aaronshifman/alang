@@ -380,8 +380,9 @@ fn interpreter_and_solver_agree_on_the_corpus() {
     });
 }
 
-/// Checks every definedness obligation of every row is `unsat` (the rows never divide by
-/// zero), failing with each one that is not; returns how many there were.
+/// Checks every obligation of every row is `unsat` (the rows never divide by zero and pass
+/// `int->char` only scalar values), failing with each one that is not; returns how many
+/// there were.
 fn all_defined<'r>(env: &Env, s: &mut Solver, rows: impl IntoIterator<Item = &'r str>) -> usize {
     let mut failures = Vec::new();
     let mut sites = 0;
@@ -414,7 +415,7 @@ fn every_corpus_site_is_proved_defined() {
         let mut s = Solver::start(&spec).unwrap_or_else(|e| panic!("{e}"));
         let env = Env::new();
         let sites = all_defined(&env, &mut s, ROWS.iter().copied());
-        assert!(sites >= 30, "only {sites} sites");
+        assert!(sites >= 39, "only {sites} sites");
         // and a closed division by zero is caught
         let (p, enc) = program(&env, "(+ 1 (/ 1 (- 2 (* 2 1))))");
         let os = alang_smt::query::definedness(&p, &enc);
@@ -433,6 +434,8 @@ fn every_corpus_site_is_proved_defined() {
             ("57344", Answer::Unsat),
             ("1114111", Answer::Unsat),
         ] {
+            // `(+ 0 n)`, not `n`: a compound argument, so the obligation let-binds it
+            // (`not_scalar`'s let path).
             let (p, enc) = program(&env, &format!("(char->int (int->char (+ 0 {n})))"));
             let os = alang_smt::query::definedness(&p, &enc);
             assert_eq!(os.len(), 1, "{n}");

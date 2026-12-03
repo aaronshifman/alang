@@ -1041,3 +1041,80 @@ fn a_lambda_in_an_axiom_is_lifted_in_the_axiom() {
         lam.body
     );
 }
+
+/// Each callee's spec props as its interface and its requires rows (V5.1 item 3).
+struct Both<'a>(&'a Codebase);
+
+impl mono::Specs for Both<'_> {
+    fn interface(&mut self, callee: alang_store::MemberRef) -> Option<Vec<alang_store::PropInfo>> {
+        Props(self.0).interface(callee)
+    }
+
+    fn requires(
+        &mut self,
+        callee: alang_store::MemberRef,
+    ) -> Vec<(String, alang_store::MemberRef)> {
+        Rows(self.0).requires(callee)
+    }
+}
+
+const PER: &str = "(def per (fn (n) (/ 100 n)))
+(spec per : (-> Int Int) (requires nonzero (fn (n) (not (eq n 0)))))
+(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))";
+
+fn property_with(c: &Codebase, law: &str) -> Result<mono::Program, NotAttempted> {
+    let p = c
+        .props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == law)
+        .unwrap();
+    mono::property_with(c, p.member, &p.name, None, &mut Both(c))
+}
+
+#[test]
+fn only_an_instance_with_obligation_sites_assumes_its_requires() {
+    // V5.1 item 3: `per` divides, so its row is assumed in its body and both its calls are
+    // call obligations; `pred` has no site, so it assumes nothing and its call is unchecked.
+    let c = cb(&format!(
+        "{PER}\n(law l (fn (n) (eq (+ (per n) (pred n)) (per (pred n)))))"
+    ));
+    let p = property_with(&c, "l").unwrap_or_else(|n| panic!("{n:?}"));
+    let per = p.funs.iter().position(|f| f.display == "per").unwrap();
+    assert_eq!(p.assumes.len(), 1, "{:?}", p.assumes);
+    assert_eq!(p.assumes[0].0, Some(per));
+    assert_eq!(p.calls.len(), 4, "{:?}", p.calls);
+    assert_eq!(p.obligation_calls.len(), 2, "{:?}", p.obligation_calls);
+    for &s in &p.obligation_calls {
+        let call = &p.calls[s];
+        assert_eq!(
+            (call.target, call.fun, call.callee.as_str()),
+            (per, None, "per")
+        );
+        assert_eq!(call.requires.len(), 1);
+        assert_eq!(call.requires[0].0, "nonzero");
+    }
+    // Without requires rows (`property`), nothing changes.
+    let plain = attempt(&c, "l").unwrap();
+    assert!(plain.assumes.is_empty() && plain.calls.is_empty());
+    assert!(plain.obligation_calls.is_empty());
+}
+
+#[test]
+fn a_call_of_an_assumed_instance_in_an_axiom_declines() {
+    // V5.1 item 3: `add1`'s prop, an axiom here, calls `per`, whose row `l` assumes: the
+    // axiom's call would need an obligation of its own, so the program is not attempted.
+    let c = cb(&format!(
+        "{PER}
+(def add1 (fn (n) (+ n 1)))
+(spec add1 : (-> Int Int) (prop p (fn (n) (eq (add1 (per 5)) (+ (per 5) 1)))))
+(law l (fn (n) (eq (add1 (per 4)) 26)))"
+    ));
+    let why = property_with(&c, "l").unwrap_err().0;
+    assert!(
+        why.starts_with("a call may break per/nonzero at add1/p/")
+            && why.ends_with("(in an axiom)"),
+        "{why}"
+    );
+}

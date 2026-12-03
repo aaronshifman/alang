@@ -428,7 +428,7 @@ impl Prover {
                     if prog.guard.is_none() {
                         return a;
                     }
-                    return match mono::property(cb, p.member, &p.name, implementation) {
+                    return match inlined(cb, p, implementation) {
                         Ok(inl) => self.vacuity(&inl, a, until),
                         Err(_) => self.vacuity(&prog, a, until),
                     };
@@ -444,7 +444,7 @@ impl Prover {
                 // pinned to the model's inputs, also calls the property false there: then the
                 // shared encoding is wrong, which is reported. Either way, inline instead.
                 Attempt::TooWeak { svals, inputs } => {
-                    let built = mono::property(cb, p.member, &p.name, implementation);
+                    let built = inlined(cb, p, implementation);
                     if let Ok(inl) = &built {
                         self.confirm(cb, p, inl, &svals, &inputs, until);
                     }
@@ -458,7 +458,7 @@ impl Prover {
                 | Attempt::Timeout(_) => spent = Some(now.elapsed()),
             }
         }
-        let built = inline.unwrap_or_else(|| mono::property(cb, p.member, &p.name, implementation));
+        let built = inline.unwrap_or_else(|| inlined(cb, p, implementation));
         let prog = match built {
             Ok(prog) => prog,
             Err(mono::NotAttempted(why)) => return Attempt::NotAttempted(why),
@@ -613,23 +613,36 @@ impl Prover {
         // A1: a division site is admitted only once its definedness obligation is unsat:
         // `bvsdiv` by zero is defined in SMT, so a proof over it could hide a fault.
         let obligations = query::definedness(prog, &enc);
-        let n = obligations.len();
-        for (i, o) in obligations.iter().enumerate() {
+        // V5.1 item 3 (D3): the obligations above may assume an instance's own requires rows
+        // only once every call of it is shown to meet them.
+        let calls = query::call_obligations(prog, &enc);
+        let n = obligations.len() + calls.len();
+        let checks = obligations
+            .iter()
+            .map(|o| {
+                let site = &prog.sites[o.site];
+                (&o.query, format!("{} at {}", site.kind.reason(), site.path))
+            })
+            .chain(calls.iter().map(|c| {
+                let call = &prog.calls[c.site];
+                let (row, _) = &call.requires[c.row];
+                (
+                    &c.query,
+                    format!("a call may break {}/{row} at {}", call.callee, call.path),
+                )
+            }));
+        for (i, (q, what)) in checks.enumerate() {
             // A1 + A17: an equal share of what remains, everything after the obligations (the
             // plain query and induction) counting as one more.
             let share = limit_for(flavour, remaining() / (n - i + 1) as u32);
-            let cause = match solver.query(&o.query, share).answer {
+            let cause = match solver.query(q, share).answer {
                 Answer::Unsat => continue,
                 Answer::Sat => String::new(),
                 Answer::Timeout => " (the solver ran out of time)".into(),
                 Answer::Unknown(why) => format!(" (the solver could not decide: {why})"),
                 Answer::Cancelled => return Attempt::Cancelled,
             };
-            return Attempt::NotAttempted(format!(
-                "{} at {}{cause}",
-                prog.sites[o.site].kind.reason(),
-                prog.sites[o.site].path
-            ));
+            return Attempt::NotAttempted(format!("{what}{cause}"));
         }
         let job = Job {
             cb,
@@ -751,6 +764,31 @@ struct ToProve<'a> {
     p: &'a PropInfo,
     harness: &'a Harness,
     prog: &'a mono::Program,
+}
+
+/// The inlined attempt's specs (V5.1 item 3): no interfaces, but callees' requires rows, so
+/// that an instance's own rows are assumed in its obligations, with its calls checked.
+struct Inline<'a>(&'a Codebase);
+
+impl mono::Specs for Inline<'_> {
+    fn interface(&mut self, _: MemberRef) -> Option<Vec<PropInfo>> {
+        None
+    }
+
+    fn requires(&mut self, callee: MemberRef) -> Vec<(String, MemberRef)> {
+        requires_of(self.0, callee)
+    }
+}
+
+/// `p`'s inlined program (V5): every callee inlined, with [`Inline`]'s requires rows (V5.1
+/// item 3). R8's guard check and R9's pinned check build it this way too, so that each of
+/// them poses the very program the inlined attempt proves.
+fn inlined(
+    cb: &Codebase,
+    p: &PropInfo,
+    implementation: Option<MemberRef>,
+) -> Result<mono::Program, mono::NotAttempted> {
+    mono::property_with(cb, p.member, &p.name, implementation, &mut Inline(cb))
 }
 
 /// `p`'s modular program (V6 A6): its callees with valid interfaces abstracted, or `None` when

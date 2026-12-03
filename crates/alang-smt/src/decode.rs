@@ -369,6 +369,7 @@ mod tests {
             abstracted: vec![],
             calls: vec![],
             assumes: vec![],
+            obligation_calls: vec![],
             guard: None,
         };
         let e = crate::encode::encode(&p, Default::default());

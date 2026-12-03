@@ -338,3 +338,83 @@ fn an_obligation_out_of_time_says_so() {
         "{reason}"
     );
 }
+
+#[test]
+fn a_division_guarded_only_by_its_own_requires_is_proved() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def per (fn (n) (/ 100 n)))
+(spec per : (-> Int Int)
+  (requires nonzero (fn (n) (not (eq n 0))))
+  (prop bounded (fn (n) (<= (per n) 100))))");
+    let p = prove_one(&mut c, "per/bounded", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+}
+
+/// `per` and its requires, for the call obligation tests (V5.1 item 3).
+const PER: &str = "(def per (fn (n) (/ 100 n)))
+(spec per : (-> Int Int)
+  (requires nonzero (fn (n) (not (eq n 0)))))";
+
+#[test]
+fn a_call_that_breaks_the_requires_keeps_it_not_attempted() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // The law calls `per` at 0 behind the guard's back: the assumption would be unsound.
+    let mut c = cb(&format!(
+        "{PER}\n(law at (fn (n) (eq (per (- n n)) (per 0))))"
+    ));
+    let why = declined(&mut c, "at", cfg());
+    assert!(why.starts_with("a call may break per/nonzero at"), "{why}");
+    assert!(faults(&c, "(per 0)"));
+}
+
+#[test]
+fn a_recursive_call_that_breaks_the_requires_is_caught() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(
+        "(def down (fn (n) (if (< n 1) 0 (+ (/ 10 n) (down (- n 1))))))
+(assume-total down)
+(spec down : (-> Int Int)
+  (requires pos (fn (n) (> n 0)))
+  (prop nonneg (fn (n) (>= (down n) 0))))
+(def safe (fn (n) (if (< n 2) 0 (+ (/ 10 n) (safe (- n 1))))))
+(assume-total safe)
+(spec safe : (-> Int Int)
+  (requires pos (fn (n) (> n 0)))
+  (prop nonneg (fn (n) (>= (safe n) 0))))",
+    );
+    // down's division is safe under `pos`, but its recursive call (down 0), at n = 1, breaks
+    // `pos`.
+    let why = declined(&mut c, "down/nonneg", cfg());
+    assert!(why.starts_with("a call may break down/pos at"), "{why}");
+    // safe calls (safe (- n 1)) only when n >= 2, so `pos` holds at every call.
+    let p = attempt_one(&mut c, "safe/nonneg", cfg());
+    assert_ne!(p.status, ProofStatus::NotAttempted, "{p:?}");
+}
+
+#[test]
+fn calls_in_lambdas_and_specialised_copies_are_checked_against_the_requires() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{PER}
+(def app (fn (f x) (f x)))
+(law in-lambda (fn (n) (eq (app (fn (k) (per (- k k))) n) 0)))
+(law in-copy (fn (n) (eq (app per (- n n)) 0)))
+(law lambda-ok (fn (n) (<= (app (fn (k) (if (eq k 0) 0 (per k))) n) 100)))"
+    ));
+    let why = declined(&mut c, "in-lambda", cfg());
+    assert!(why.starts_with("a call may break per/nonzero at"), "{why}");
+    // A copy of `app` specialised for `per` calls it at whatever `app` is passed.
+    let why = declined(&mut c, "in-copy", cfg());
+    assert!(why.starts_with("a call may break per/nonzero at"), "{why}");
+    // A lambda's call is checked over the lambda's own parameter, so it guards it itself.
+    let p = prove_one(&mut c, "lambda-ok", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+}

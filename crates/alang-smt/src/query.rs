@@ -182,6 +182,73 @@ pub fn precondition(p: &Program, e: &Encoded, site: CallSiteId, row: usize) -> Q
     Query { script, values }
 }
 
+/// One per requires row of each of a property's [`Program::obligation_calls`] (V5.1 item 3):
+/// `unsat` means every evaluation of the site's body that reaches the call meets the row.
+#[derive(Debug, Clone)]
+pub struct CallObligation {
+    /// The call site, an index into [`Program::calls`].
+    pub site: CallSiteId,
+    /// The row, an index into the site's `requires`.
+    pub row: usize,
+    /// [`Encoded::opaque_decls`], the body's parameters declared valid, the rows its body
+    /// assumes, and `(assert V)`; no values.
+    pub query: Query,
+}
+
+/// The call obligations of property `p` (V5.1 item 3, D3), in site then row order: for each
+/// call site of an instance whose requires rows its own obligations assume, and each row, `V`
+/// = "evaluating the site's body reaches the call with the row false": [`definedness`]'s path
+/// walk, whose leaf at the site is `(not (ROW a₀ …))`, `aᵢ` the call's arguments. The body is
+/// posed as [`definedness`] poses its own: over its parameters, under its own assumed rows.
+///
+/// Every call of an assumed instance meets its rows (these obligations), so every invocation
+/// does, by induction on evaluation, and its own obligations may assume them (V5.1 item 3).
+/// Recursive over the body: run it on a [`crate::STACK`]-sized stack.
+pub fn call_obligations(p: &Program, e: &Encoded) -> Vec<CallObligation> {
+    let mut out = Vec::new();
+    for &site in &p.obligation_calls {
+        let call = &p.calls[site];
+        // `mono` declines a program with such a call in an axiom's body.
+        debug_assert!(!call.in_axiom, "a call obligation in an axiom");
+        let fun = call.fun;
+        let (params, body) = match fun {
+            Some(f) => (&p.funs[f].params, &p.funs[f].body),
+            None => (&p.params, &p.body),
+        };
+        for (row, (_, row_fun)) in call.requires.iter().enumerate() {
+            let mut script = e.opaque_decls.clone();
+            declare(&mut script, e, fun, params);
+            assume(&mut script, p, e, fun);
+            let v = reaches(
+                e,
+                fun,
+                body,
+                Target::Call(site),
+                &call.path,
+                &mut |pr, at| {
+                    let MExpr::Site(_, inner) = at else {
+                        unreachable!("a call site is a site")
+                    };
+                    let MExpr::Call(_, args) = &**inner else {
+                        unreachable!("a call site wraps a call")
+                    };
+                    format!("(not {})", pr.expr(&MExpr::Call(*row_fun, args.clone())))
+                },
+            );
+            let _ = writeln!(script, "(assert {v})");
+            out.push(CallObligation {
+                site,
+                row,
+                query: Query {
+                    script,
+                    values: Vec::new(),
+                },
+            });
+        }
+    }
+    out
+}
+
 /// Asserts each requires row `p` assumes of body `fun` (V6 A18, A19) on its parameters.
 fn assume(script: &mut String, p: &Program, e: &Encoded, fun: Option<FunId>) {
     let n = match fun {

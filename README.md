@@ -746,8 +746,11 @@ solver every property says `no_solver` and keeps its sampled (or exhaustive) evi
 `/` and `%` are allowed only where the solver shows the divisor can't be zero on that path,
 given the `if`/`match` conditions inside the function that divides. Each function's check is over
 its own parameters: a guard in a caller or in the property doesn't count, and recursive callees
-are left uninterpreted. Otherwise, or when the solver can't decide (`unknown` or out of time),
-the property is not attempted, with `possible division by zero at PATH`. Anything else outside
+are left uninterpreted. A function with `requires` rows is checked assuming them; then every call
+of it in what the property reaches (its own recursive calls included) must meet them, or the
+property is not attempted, with `a call may break NAME/ROW at PATH`. Otherwise, or when the
+solver can't decide (`unknown` or out of time), the property is not attempted, with `possible
+division by zero at PATH`. Anything else outside
 the fragment is not attempted, and the reason names the first offender: `uses String in NAME`,
 `may not terminate: NAME`, `uses a function value in NAME`. Higher-order laws (over `map` or
 `fold` with a lambda) are out.

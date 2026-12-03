@@ -358,12 +358,17 @@ impl<'a, 'p> Mono<'a, 'p> {
                 old.member == new.member
                     && old.params == new.params
                     && old.ret == new.ret
-                    && old.body == new.body
+                    && same_code(&old.body, &new.body)
             })
         });
         match same {
             Some(g) if self.funs.len() == f + 1 => {
                 self.funs.pop();
+                // V5.1 item 3: its call sites were the last recorded; `g`'s stand for them.
+                while self.calls.last().is_some_and(|c| c.fun == Some(f)) {
+                    self.calls.pop();
+                }
+                debug_assert!(self.calls.iter().all(|c| c.fun != Some(f)));
                 self.lambda_ix.insert(key, g);
                 g
             }
@@ -475,5 +480,41 @@ impl<'a, 'p> Mono<'a, 'p> {
         let f = self.register((m, inst, keys), display, params, ret, false, depth)?;
         self.spec_fns.insert(f, rebased);
         Ok(f)
+    }
+}
+
+/// Whether `a` and `b` are the same code but for their call sites' ids (V5.1 item 3): a call
+/// site is a transparent wrapper, and each walk records its own. Division sites' ids count,
+/// so a body with one is never shared (see `share_lifted`).
+fn same_code(a: &MExpr, b: &MExpr) -> bool {
+    let all = |xs: &[MExpr], ys: &[MExpr]| {
+        xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_code(x, y))
+    };
+    match (a, b) {
+        (MExpr::Site(_, x), MExpr::Site(_, y)) => same_code(x, y),
+        (MExpr::Call(f, xs), MExpr::Call(g, ys)) => f == g && all(xs, ys),
+        (MExpr::Prim(p, xs), MExpr::Prim(q, ys)) => p == q && all(xs, ys),
+        (MExpr::Ctor(d, i, xs), MExpr::Ctor(e, j, ys)) => d == e && i == j && all(xs, ys),
+        (MExpr::Div(o, s, x1, x2), MExpr::Div(p, t, y1, y2)) => {
+            o == p && s == t && same_code(x1, y1) && same_code(x2, y2)
+        }
+        (MExpr::Eq(t, x1, x2), MExpr::Eq(u, y1, y2))
+        | (MExpr::Compare(t, x1, x2), MExpr::Compare(u, y1, y2))
+        | (MExpr::Let(t, x1, x2), MExpr::Let(u, y1, y2)) => {
+            t == u && same_code(x1, y1) && same_code(x2, y2)
+        }
+        (MExpr::If(x1, x2, x3), MExpr::If(y1, y2, y3)) => {
+            same_code(x1, y1) && same_code(x2, y2) && same_code(x3, y3)
+        }
+        (MExpr::Match(t, x, xs), MExpr::Match(u, y, ys)) => {
+            t == u
+                && same_code(x, y)
+                && xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|((p, x), (q, y))| p == q && same_code(x, y))
+        }
+        _ => a == b,
     }
 }

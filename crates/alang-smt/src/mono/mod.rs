@@ -212,19 +212,29 @@ pub struct Axiom {
 }
 
 /// A call in a definition's own body to a callee with requires rows (V6 A12): what one
-/// precondition query per row asks about.
+/// precondition query per row asks about. In a property program (V5.1 item 3), a call of a
+/// function instance (not a copy or a lambda) whose member has requires rows, anywhere in the
+/// program: [`Program::obligation_calls`] are those whose rows are assumed.
 #[derive(Debug, Clone)]
 pub struct CallSite {
-    /// The call's AST path below the definition's name (`body/fn-body` for
-    /// `back/body/fn-body`), so that it reads right under any name the member has; empty when
-    /// it has no source map.
+    /// In a definition's program, the call's AST path below the definition's name
+    /// (`body/fn-body` for `back/body/fn-body`), so that it reads right under any name the
+    /// member has; empty when it has no source map. In a property program, `PATH: TEXT` as a
+    /// [`Site`]'s, or the body's name when it has no source map.
     pub path: String,
+    /// The body holding the call: None = the definition's own body, or the property's.
+    pub fun: Option<FunId>,
+    /// The called instance.
+    pub target: FunId,
+    /// In an axiom's body (V6 A10).
+    pub in_axiom: bool,
     /// The call's node in the definition's stored body (its `NodeId`, preorder).
     pub node: NodeId,
     /// The callee's name.
     pub callee: String,
     /// Each requires row: its name (`pos`, without the callee's) and its function instance,
-    /// instantiated at the arguments' types (unbound type variables at `Unit`).
+    /// instantiated at the arguments' types (unbound type variables at `Unit`). In a property
+    /// program, empty unless the site is one of [`Program::obligation_calls`].
     pub requires: Vec<(String, FunId)>,
     /// The arguments' types.
     pub args: Vec<MTy>,
@@ -247,13 +257,19 @@ pub struct Program {
     pub axioms: Vec<Axiom>,
     /// The abstracted callees (V6 A6): `(term_name, member)`, sorted, deduplicated.
     pub abstracted: Vec<(String, MemberRef)>,
-    /// The checked call sites of a [`definition`]'s own body (V6 A12), in walk order; empty
-    /// for a property.
+    /// The checked call sites of a [`definition`]'s own body (V6 A12), in walk order. For a
+    /// property, every call of an instance with requires rows (V5.1 item 3), in walk order.
     pub calls: Vec<CallSite>,
     /// Requires rows a [`definition`]'s obligations and queries assume (V6 A18, A19): `(body,
     /// row instance)`, the row applied to that body's parameters; `None` is the definition's own
-    /// body (its own requires), `Some(f)` a callee's (the callee's). Empty for a property.
+    /// body (its own requires), `Some(f)` a callee's (the callee's). For a property (V5.1 item
+    /// 3), the rows of each instance with obligation sites outside axioms and with requires
+    /// rows, assumed in its own body: always `Some`.
     pub assumes: Vec<(Option<FunId>, FunId)>,
+    /// V5.1 item 3: the call sites of the instances a property's obligations assume rows of,
+    /// each with one call obligation per row ([`crate::query::call_obligations`]). Empty for
+    /// a definition and a closed expression.
+    pub obligation_calls: Vec<CallSiteId>,
     /// A guarded property's requires guard (V6 A3) over its inputs (V5.1 item 5, R8): the
     /// condition `C` of its body `(if C BODY true)`. A proof of it means nothing when `C` can
     /// never hold. `None` for an unguarded property, a definition and a closed expression.
@@ -341,7 +357,12 @@ pub fn property(
 
 /// [`property`], with `specs` deciding which callees are abstracted (V6 A6): such a callee is
 /// an opaque function ([`MFun::opaque`]) and its interface's props are [`Program::axioms`].
-/// Same stack requirement as [`property`].
+///
+/// V5.1 item 3 (D3): an instance whose body has obligation sites (outside axioms) and whose
+/// member `specs` gives requires rows has them assumed in its own obligations
+/// ([`Program::assumes`]), and every call of it is a call site in
+/// [`Program::obligation_calls`]. A call of such an instance inside an axiom's body declines
+/// the program. Same stack requirement as [`property`].
 pub fn property_with(
     cb: &Codebase,
     prop: MemberRef,
@@ -351,6 +372,7 @@ pub fn property_with(
 ) -> Result<Program, NotAttempted> {
     let mut m = Mono::new(cb, specs)?;
     m.subject = implementation;
+    m.obligation_calls = true;
     let (params, body) = m.prop_body(prop, name, implementation, false)?;
     m.finish(params, MTy::Bool, body)
 }
@@ -759,6 +781,12 @@ struct Mono<'a, 'p> {
     requires: HashMap<MemberRef, Vec<(String, MemberRef)>>,
     calls: Vec<CallSite>,
     assumes: Vec<(Option<FunId>, FunId)>,
+    /// V5.1 item 3: a property program, whose calls of instances with requires rows are call
+    /// sites, and whose instances with obligation sites assume their rows.
+    obligation_calls: bool,
+    /// V5.1 item 3: the instances whose own requires rows are assumed, and those rows'
+    /// instances at the instance's parameters.
+    own_rows: HashMap<FunId, Vec<(String, FunId)>>,
     /// The property's requires guard (V5.1 R8), set by `prop_body` (never for an axiom).
     guard: Option<MExpr>,
 }
@@ -806,6 +834,8 @@ impl<'a, 'p> Mono<'a, 'p> {
             requires: HashMap::new(),
             calls: Vec::new(),
             assumes: Vec::new(),
+            obligation_calls: false,
+            own_rows: HashMap::new(),
             guard: None,
         })
     }
@@ -1092,23 +1122,31 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// cap) declines the whole program, which for a modular program means the attempt falls
     /// back to inlining (V6 A7). That is sound: the inlined attempt rests on no axiom.
     fn finish(mut self, params: Vec<MTy>, ret: MTy, body: MExpr) -> R<Program> {
+        // V5.1 item 3: assuming an instance's rows registers their instances, which may reach
+        // new functions (and sites), so repeat until no new instance is assumed.
         loop {
-            let mut stack: Vec<FunId> = self.fresh.drain(..).rev().collect();
-            while let Some(f) = stack.pop() {
-                self.fill(f)?;
-                stack.extend(self.fresh.drain(..).rev());
+            loop {
+                let mut stack: Vec<FunId> = self.fresh.drain(..).rev().collect();
+                while let Some(f) = stack.pop() {
+                    self.fill(f)?;
+                    stack.extend(self.fresh.drain(..).rev());
+                }
+                let Some((callee, q)) = self.axioms_todo.pop_front() else {
+                    break;
+                };
+                let (aparams, abody) = self.prop_body(q.member, &q.name, Some(callee), true)?;
+                self.axioms.push(Axiom {
+                    prop: q.member,
+                    name: q.name,
+                    params: aparams,
+                    body: abody,
+                });
             }
-            let Some((callee, q)) = self.axioms_todo.pop_front() else {
+            if !self.assume_own_rows()? {
                 break;
-            };
-            let (aparams, abody) = self.prop_body(q.member, &q.name, Some(callee), true)?;
-            self.axioms.push(Axiom {
-                prop: q.member,
-                name: q.name,
-                params: aparams,
-                body: abody,
-            });
+            }
         }
+        let obligation_calls = self.obligation_calls()?;
         // The first pending member with no divergent reached callee is where `div` comes
         // from; there is one while groups are SCCs, but name the first pending one regardless.
         let pending = std::mem::take(&mut self.div_pending);
@@ -1154,8 +1192,73 @@ impl<'a, 'p> Mono<'a, 'p> {
             abstracted,
             calls: self.calls,
             assumes: self.assumes,
+            obligation_calls,
             guard: self.guard,
         })
+    }
+
+    /// V5.1 item 3 (D3): in a property program, assumes the requires rows of each instance not
+    /// yet assumed that has obligation sites outside axioms, has rows, and is neither opaque,
+    /// a lifted lambda nor a specialised copy (whose parameters are not its member's). Returns
+    /// whether it assumed any.
+    fn assume_own_rows(&mut self) -> R<bool> {
+        if !self.obligation_calls {
+            return Ok(false);
+        }
+        let mut todo: Vec<FunId> = self
+            .sites
+            .iter()
+            .filter(|s| !s.in_axiom)
+            .filter_map(|s| s.fun)
+            .filter(|f| {
+                let fun = &self.funs[*f];
+                !fun.opaque && !fun.lambda && fun.fns.is_empty() && !self.own_rows.contains_key(f)
+            })
+            .collect();
+        todo.sort_unstable();
+        todo.dedup();
+        let mut any = false;
+        for f in todo {
+            let m = self.funs[f].member;
+            let rows = self.rows_of(m);
+            if rows.is_empty() {
+                continue;
+            }
+            let who = self.term_name(m)?;
+            let params = self.funs[f].params.clone();
+            let mut own = Vec::with_capacity(rows.len());
+            for (row, rm) in rows {
+                let rf = self.row_instance(rm, &params, &who)?;
+                self.assumes.push((Some(f), rf));
+                own.push((row, rf));
+            }
+            self.own_rows.insert(f, own);
+            any = true;
+        }
+        Ok(any)
+    }
+
+    /// V5.1 item 3 (D3): the call sites of the instances whose rows are assumed, their rows
+    /// filled in. Such a call inside an axiom's body declines the program: its body has no
+    /// obligations of its own (V6 A10), and a call obligation there is not built
+    /// (conservative, and rare).
+    fn obligation_calls(&mut self) -> R<Vec<CallSiteId>> {
+        let mut out = Vec::new();
+        for (s, call) in self.calls.iter_mut().enumerate() {
+            let Some(rows) = self.own_rows.get(&call.target) else {
+                continue;
+            };
+            if call.in_axiom {
+                let row = rows.first().map_or("", |(r, _)| r.as_str());
+                return Err(no(format!(
+                    "a call may break {}/{row} at {} (in an axiom)",
+                    call.callee, call.path
+                )));
+            }
+            call.requires = rows.clone();
+            out.push(s);
+        }
+        Ok(out)
     }
 
     /// Walks function instance `f`'s body.
@@ -2048,8 +2151,18 @@ impl<'a, 'p> Mono<'a, 'p> {
         let ret = self.funs[f].ret.clone();
         let call = MExpr::Call(f, caps.into_iter().chain(es).collect());
         if b.calls
-            && let Some(site) = self.call_site(b, node, m, &ts)?
+            && let Some(site) = self.call_site(b, node, m, f, &ts)?
         {
+            return Ok((MExpr::Site(site, Box::new(call)), ret));
+        }
+        // V5.1 item 3: every call of an instance that may assume its rows is a call site;
+        // `finish` decides which are checked. A copy's or an opaque instance's never are.
+        if self.obligation_calls
+            && !self.funs[f].opaque
+            && self.funs[f].fns.is_empty()
+            && !self.rows_of(m).is_empty()
+        {
+            let site = self.obligation_call(b, node, m, f, &ts)?;
             return Ok((MExpr::Site(site, Box::new(call)), ret));
         }
         Ok((call, ret))
@@ -2542,6 +2655,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         b: &mut Body,
         node: &HCore,
         m: MemberRef,
+        f: FunId,
         args: &[MTy],
     ) -> R<Option<CallSiteId>> {
         let rows = self.rows_of(m);
@@ -2568,12 +2682,45 @@ impl<'a, 'p> Mono<'a, 'p> {
             .unwrap_or_default();
         self.calls.push(CallSite {
             path,
+            fun: None,
+            target: f,
+            in_axiom: false,
             node: at,
             callee,
             requires,
             args: args.to_vec(),
         });
         Ok(Some(self.calls.len() - 1))
+    }
+
+    /// V5.1 item 3: the call `node` of instance `f` of `m` (which has requires rows), with
+    /// arguments of types `args`, in body `b` of a property program, recorded as a call site
+    /// with no rows yet: `finish` gives it `f`'s rows when it assumes them.
+    fn obligation_call(
+        &mut self,
+        b: &mut Body,
+        node: &HCore,
+        m: MemberRef,
+        f: FunId,
+        args: &[MTy],
+    ) -> R<CallSiteId> {
+        let (at, path) = match self.locate(b, node) {
+            Some((at, Some(l))) => (at, format!("{}: {}", l.path, l.text)),
+            Some((at, None)) => (at, b.who.clone()),
+            None => (0, b.who.clone()),
+        };
+        let callee = self.term_name(m)?;
+        self.calls.push(CallSite {
+            path,
+            fun: b.fun,
+            target: f,
+            in_axiom: b.axiom,
+            node: at,
+            callee,
+            requires: Vec::new(),
+            args: args.to_vec(),
+        });
+        Ok(self.calls.len() - 1)
     }
 }
 

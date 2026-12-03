@@ -32,7 +32,8 @@ fn peel(h: &HTy, n: usize) -> Option<(Vec<&HTy>, &HTy)> {
 }
 
 /// Whether a row on function type `t`'s spine has `div` (V5.1 P-1 with LR1): a function
-/// passed for a parameter of that type has its own `div` absorbed there.
+/// passed for a parameter of that type has its own `div` absorbed there. Closed labels only:
+/// a `div` the argument adds to an open tail still shows on the callee's result.
 fn spine_has_div(t: &HTy) -> bool {
     let mut t = t;
     while let HTy::Fun(_, row, r) = t {
@@ -262,8 +263,8 @@ impl<'a, 'p> Mono<'a, 'p> {
                 }))
             }
             HCore::Lam { .. } if arity(a) == n => {
-                let hidden = spine_has_div(want);
-                self.lift(b, a, scope, hidden).map(Some)
+                let absorbed = spine_has_div(want);
+                self.lift(b, a, scope, absorbed).map(Some)
             }
             _ => Ok(None),
         }
@@ -279,14 +280,14 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// instance's parameters. Its division sites are the lambda's (`fun` is the lifted
     /// instance), placed by the enclosing member's source map. Its result type is the one its
     /// body synthesises; `call` checks it against the callee's parameter. Its depth (D1) is
-    /// the enclosing instance's. `hidden`: the parameter it is passed for already has `div`,
-    /// so its own would leave no trace ([`Body::div_hidden`]).
+    /// the enclosing instance's. `absorbed`: the parameter it is passed for already has `div`,
+    /// so its own would leave no trace ([`Body::div_absorbed`]).
     pub(super) fn lift(
         &mut self,
         b: &mut Body,
         lam: &HCore,
         scope: &[Entry],
-        hidden: bool,
+        absorbed: bool,
     ) -> R<FnVal> {
         let keep = self.captured(lam, scope, &b.who)?;
         let captures: Vec<usize> = (0..scope.len())
@@ -345,7 +346,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         let mut lb = Body::new(b.member, Some(f), &b.who, b.subst.clone(), b.root);
         lb.axiom = b.axiom;
         lb.in_lambda = b.calls || b.in_lambda;
-        lb.div_hidden = b.div_hidden || hidden;
+        lb.div_absorbed = b.div_absorbed || absorbed;
         lb.located = b.located.take();
         let r = self.expr(&mut lb, e, &mut syn);
         b.located = lb.located.take();
@@ -354,7 +355,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         self.sort(&ret, &b.who)?;
         self.funs[f].body = body;
         self.funs[f].ret = ret;
-        let f = self.share_lifted(f, key);
+        let f = self.share_lambda(f, key);
         Ok(self.lambda_val(f, captures, depth))
     }
 
@@ -371,13 +372,14 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// Dropping `f` (popping it) is safe when it is the last instance: then nothing refers to
     /// it. A division site in its body would refer to it, but a site also makes the bodies
     /// differ (each has its own `SiteId`), so such a body is never shared. Instances its walk
-    /// registered (nested lambdas, keyed on `Some(f)`; callee copies) would follow it, so it
-    /// would not be the last. The pointer cache entry for `key` is redirected to the shared
-    /// instance. Members are compared because every axiom body shares one `lifted` key
+    /// registered (nested lambdas, keyed on `Some(f)`; callee copies; `letrec` members, LR1)
+    /// would follow it, so it would not be the last; the call sites its walk recorded are
+    /// dropped with it. The pointer cache entry for `key` is redirected to the shared
+    /// instance. Members are compared because every axiom body shares one `lambdas` key
     /// (`(None, true)`) while each is a different prop's.
-    fn share_lifted(&mut self, f: FunId, key: (Option<FunId>, bool, *const HCore)) -> FunId {
+    fn share_lambda(&mut self, f: FunId, key: (Option<FunId>, bool, *const HCore)) -> FunId {
         let mine = (key.0, key.1);
-        let same = self.lifted.get(&mine).and_then(|gs| {
+        let same = self.lambdas.get(&mine).and_then(|gs| {
             let new = &self.funs[f];
             gs.iter().copied().find(|&g| {
                 let old = &self.funs[g];
@@ -399,7 +401,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                 g
             }
             _ => {
-                self.lifted.entry(mine).or_default().push(f);
+                self.lambdas.entry(mine).or_default().push(f);
                 f
             }
         }
@@ -511,7 +513,7 @@ impl<'a, 'p> Mono<'a, 'p> {
 
 /// Whether `a` and `b` are the same code but for their call sites' ids (V5.1 item 3): a call
 /// site is a transparent wrapper, and each walk records its own. Obligation sites' ids
-/// (division and `int->char`) count, so a body with one is never shared (see `share_lifted`).
+/// (division and `int->char`) count, so a body with one is never shared (see `share_lambda`).
 fn same_code(a: &MExpr, b: &MExpr) -> bool {
     let all = |xs: &[MExpr], ys: &[MExpr]| {
         xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_code(x, y))

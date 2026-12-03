@@ -692,6 +692,12 @@ fn a_call_with_requires_in_a_local_function_is_a_call_site_of_the_member() {
         "{:?}",
         p.funs[f].body
     );
+    // Its query assumes no rows: `loc`'s are on other parameters.
+    assert!(
+        p.assumes.iter().all(|(at, _)| *at != Some(f)),
+        "{:?}",
+        p.assumes
+    );
 }
 
 #[test]

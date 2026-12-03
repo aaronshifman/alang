@@ -382,6 +382,8 @@ fn caller_checks(
             let q = query::precondition(&prog, &enc, site, row);
             let b = budget(pv);
             let call = &prog.calls[site];
+            // Only a lifted `letrec` member's calls are sites outside the caller's own body.
+            debug_assert!(call.fun.is_none_or(|f| prog.funs[f].lifted.is_some()));
             let what = format!(
                 "the call of `{}` against `{}/{}`",
                 call.callee, call.callee, call.requires[row].0
@@ -400,8 +402,8 @@ fn caller_checks(
                 // LR1: posed over a local function's parameters, the model is not one of the
                 // caller's inputs, so there is nothing to replay.
                 Answer::Sat if call.fun.is_some() => Some(format!(
-                    "{what} in a local function: some arguments of the local function break \
-                     it, which can't be replayed"
+                    "{what} in a local function: an argument of that function may break the \
+                     row, and it can't be replayed from `{name}`'s inputs"
                 )),
                 Answer::Sat => {
                     let values = reply.values.unwrap_or_default();

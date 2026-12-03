@@ -229,7 +229,8 @@ pub struct CallSite {
     /// [`Site`]'s, or the body's name when it has no source map.
     pub path: String,
     /// The body holding the call: None = the definition's own body, or the property's. In a
-    /// definition's program, `Some` is a `letrec` member lifted from its body (LR1).
+    /// definition's program, `Some` is a `letrec` member lifted from its body or from a
+    /// lambda in it (LR1).
     pub fun: Option<FunId>,
     /// The called instance.
     pub target: FunId,
@@ -573,16 +574,18 @@ struct Body<'d> {
     callees: Vec<MemberRef>,
     /// An axiom's body (V6 A10): its division sites need no obligation.
     axiom: bool,
-    /// A definition's own body (V6 A12), or a `letrec` member lifted from it (LR1): its calls
-    /// of callees with requires rows are sites.
+    /// A definition's own body (V6 A12), or a `letrec` member lifted from it or from a lambda
+    /// in it (LR1): its calls of callees with requires rows are sites. Never set together
+    /// with `in_lambda`: a body is a member's or a lambda's, not both.
     calls: bool,
-    /// V5.1 P-1: a lambda lifted from a definition's own body (or from such a lambda): its calls
-    /// of callees with requires rows would be no sites, so they are not attempted.
+    /// V5.1 P-1: a lambda lifted from a definition's own body, from such a lambda, or from a
+    /// `letrec` member lifted from either: its calls of callees with requires rows would be no
+    /// sites, so they are not attempted.
     in_lambda: bool,
     /// V5.1 P-1 with LR1: a lambda (or one nested in it) passed for a parameter whose row
     /// already has `div`, typically an assumed-total callee's own: a non-structural `letrec`
     /// in it adds no `div` anywhere, so none is lifted.
-    div_hidden: bool,
+    div_absorbed: bool,
 }
 
 impl<'d> Body<'d> {
@@ -604,7 +607,7 @@ impl<'d> Body<'d> {
             axiom: false,
             calls: false,
             in_lambda: false,
-            div_hidden: false,
+            div_absorbed: false,
         }
     }
 
@@ -779,8 +782,9 @@ struct Mono<'a, 'p> {
     /// `term_groups` (or the closed expression) for the whole walk, so the pointers are stable.
     lambda_ix: HashMap<(Option<FunId>, bool, *const HCore), FunId>,
     /// V5.1 P-1: the lambdas lifted from each enclosing body (as `lambda_ix` keys it), in
-    /// order: a later lambda whose lifted code is identical reuses one of them (see `lift`).
-    lifted: HashMap<(Option<FunId>, bool), Vec<FunId>>,
+    /// order: a later lambda whose lifted code is identical reuses one of them
+    /// (`share_lambda`). The `lifted_*` maps above are `letrec` members' (LR1).
+    lambdas: HashMap<(Option<FunId>, bool), Vec<FunId>>,
     /// Instances registered while walking the current body, to fill after it (depth first).
     fresh: Vec<FunId>,
     /// Active (non-stale) assumptions: member → assumption name.
@@ -850,7 +854,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             lifted_group: HashMap::new(),
             spec_fns: HashMap::new(),
             lambda_ix: HashMap::new(),
-            lifted: HashMap::new(),
+            lambdas: HashMap::new(),
             fresh: Vec::new(),
             active,
             assumed: Vec::new(),
@@ -2160,7 +2164,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         }
         // V5.1 P-1: a call of the enclosing member's own group from a div-absorbed body may
         // close a cycle whose `div` the callee's row absorbed.
-        if b.div_hidden && Some(m.hash) == b.group() {
+        if b.div_absorbed && Some(m.hash) == b.group() {
             return Err(recursive_absorbed(&b.who));
         }
         let vars = def.scheme.first_order.len();
@@ -2349,7 +2353,7 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// from a callee's: every group in such an owner declines. A lambda's `div` reaches its
     /// owner through the callee it is passed to (V5.1 P-1), unless that callee's parameter row
     /// already has `div` (an assumed-total callee's own): every group in such a lambda
-    /// declines too ([`Body::div_hidden`]).
+    /// declines too ([`Body::div_absorbed`]).
     fn letrec(
         &mut self,
         b: &mut Body,
@@ -2363,12 +2367,12 @@ impl<'a, 'p> Mono<'a, 'p> {
         };
         // V5.1 P-1: in a function argument whose row already has `div`, the group's own `div`
         // would be absorbed there too, leaving the owner none to show for it.
-        let mut hidden = b.div_hidden;
-        if !hidden && self.active.contains_key(&owner) {
+        let mut may_diverge = b.div_absorbed;
+        if !may_diverge && self.active.contains_key(&owner) {
             let (defs, i) = self.def(owner)?;
-            hidden = labels(&defs[i]).iter().any(|l| l == "div");
+            may_diverge = labels(&defs[i]).iter().any(|l| l == "div");
         }
-        if hidden {
+        if may_diverge {
             return Err(no(format!(
                 "may not terminate: a local function in {} (assume-total covers only \
                  top-level definitions)",
@@ -2463,7 +2467,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         let (es, ts) = self.args(b, args, scope)?;
         // V5.1 P-1: a group in a div-absorbed body declines (`letrec`), so this group is an
         // outer one, and the call may close its cycle with no `div` to show for it.
-        if b.div_hidden {
+        if b.div_absorbed {
             return Err(recursive_absorbed(&b.who));
         }
         let g = self.groups[gid].clone();
@@ -2496,11 +2500,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             if !matches!(scope.get(p), Some(Entry::Val(_))) {
                 return Err(cannot_follow(&b.who));
             }
-            let k = scope[p + 1..]
-                .iter()
-                .filter(|e| matches!(e, Entry::Val(_)))
-                .count();
-            all.push(MExpr::Var(k as u32));
+            all.push(var_at(scope, p));
         }
         let f = self.lifted(gid, j, subst)?;
         if self.funs[f].params[g.caps.len()..] != ts[..] {
@@ -2853,7 +2853,7 @@ fn short_path(name: &str, path: &str) -> String {
     )
 }
 
-/// V5.1 P-1: a call in a div-absorbed body ([`Body::div_hidden`]) that may close a recursive
+/// V5.1 P-1: a call in a div-absorbed body ([`Body::div_absorbed`]) that may close a recursive
 /// cycle: its `div` was absorbed too, so nothing says it terminates.
 fn recursive_absorbed(who: &str) -> NotAttempted {
     no(format!(

@@ -1189,7 +1189,10 @@ fn assume_total_does_not_lift_a_divergent_local_group() {
 /// A local group in a function argument (V5.1 P-1 with LR1). `h` is assumed total, and its own
 /// `div` sits on `g`'s row, which absorbs the lambda's: `r` has no `div`, though `bad`'s group
 /// isn't structural. Lifting `bad` would assert `bad(k) = 1 + bad(k)`, so a group in an argument
-/// whose row already has `div` is not lifted. Passed to `ap`, which has no `div`, a group is.
+/// whose row already has `div` is not lifted, even a structural one (`inc-h`): rows are erased,
+/// so nothing tells one group from another. Passed to `ap`, which has no `div`, a group is.
+/// `r`'s guard (as in `assume_total_does_not_lift_a_divergent_local_group`) keeps a concrete run
+/// from failing it first, so without the decline the solver is asked.
 #[test]
 fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
     if alang_smt::test_solver().is_none() {

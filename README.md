@@ -860,8 +860,9 @@ back/any: passed (proved); warning spec.precondition: `back` calls `pred` at bac
 The caller's own requires rows are assumed (its callers must ensure them). A model the replay
 doesn't confirm is a `check.smt_mismatch` warning instead. Results are cached by the caller and
 its callees' requires rows. Laws and definitions without a spec are not callers. A call in a
-`letrec` member is checked over every argument the member could take; when some break the row,
-there is no caller input to replay, so the caller is unchecked rather than warned. A caller whose
+`letrec` member is checked for every argument the member accepts, not only those the caller
+passes, and without the caller's requires rows. When some argument could break the row, no
+caller input replays it, so the caller is listed as unchecked rather than given a warning. A caller whose
 calls couldn't be checked (outside the fragment, or undecided) is named in one
 `check.preconditions_unchecked` note (info):
 

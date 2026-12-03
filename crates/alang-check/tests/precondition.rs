@@ -706,8 +706,8 @@ fn a_call_with_requires_in_a_local_function_is_checked_over_its_arguments() {
     assert_eq!(unchecked(&r), ["loc"], "{:?}", r.unchecked_callers);
     assert_eq!(
         r.unchecked_callers[0].reason,
-        "the call of `pred` against `pred/pos` in a local function: some arguments of the \
-         local function break it, which can't be replayed"
+        "the call of `pred` against `pred/pos` in a local function: an argument of that \
+         function may break the row, and it can't be replayed from `loc`'s inputs"
     );
     let ws: Vec<&str> = r
         .results

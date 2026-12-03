@@ -104,10 +104,7 @@ pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
         .filter(|&s| !p.sites[s].in_axiom)
         .map(|s| {
             let fun = p.sites[s].fun;
-            let (params, body) = match fun {
-                Some(f) => (&p.funs[f].params, &p.funs[f].body),
-                None => (&p.params, &p.body),
-            };
+            let (params, body) = body_of(p, fun);
             let mut script = e.opaque_decls.clone();
             declare(&mut script, e, fun, params);
             assume(&mut script, p, e, fun);
@@ -165,9 +162,10 @@ fn not_scalar(pr: &mut Printer<'_>, x: &MExpr) -> String {
 ///
 /// A site in a `letrec` member lifted from the definition (LR1, the site's `fun`) is posed over
 /// that member's parameters (its captures, then its own), as [`definedness`] poses the
-/// member's divisions: for every argument, not only those the definition passes. `unsat` still
-/// means every call there meets the row; a `sat` model is of the member's parameters, not the
-/// definition's inputs, so it can't be replayed.
+/// member's divisions: for every argument the member accepts, not only those the definition
+/// passes, and without the definition's requires rows. `unsat` still means every call there
+/// meets the row; a `sat` model is of the member's parameters, not the definition's inputs,
+/// so no caller input replays it.
 ///
 /// Full definitions, not [`Encoded::opaque_decls`]: the definition's division sites are safe
 /// first (every obligation `unsat`), and a model must be one the interpreter can replay.
@@ -176,10 +174,7 @@ pub fn precondition(p: &Program, e: &Encoded, site: CallSiteId, row: usize) -> Q
     let call = &p.calls[site];
     let (_, row_fun) = call.requires[row];
     let fun = call.fun;
-    let (params, body) = match fun {
-        Some(f) => (&p.funs[f].params, &p.funs[f].body),
-        None => (&p.params, &p.body),
-    };
+    let (params, body) = body_of(p, fun);
     let mut script = e.decls.clone();
     declare(&mut script, e, fun, params);
     assume(&mut script, p, e, fun);
@@ -242,10 +237,7 @@ pub fn call_obligations(p: &Program, e: &Encoded) -> Vec<CallObligation> {
         // `mono` declines a program with such a call in an axiom's body.
         debug_assert!(!call.in_axiom, "a call obligation in an axiom");
         let fun = call.fun;
-        let (params, body) = match fun {
-            Some(f) => (&p.funs[f].params, &p.funs[f].body),
-            None => (&p.params, &p.body),
-        };
+        let (params, body) = body_of(p, fun);
         for (row, (_, row_fun)) in call.requires.iter().enumerate() {
             let mut script = e.opaque_decls.clone();
             declare(&mut script, e, fun, params);
@@ -284,6 +276,14 @@ fn call_args(at: &MExpr) -> &[MExpr] {
         unreachable!("a call site wraps a call")
     };
     args
+}
+
+/// Body `fun`'s parameter types and expression: a function instance's, or (None) the entry's.
+fn body_of(p: &Program, fun: Option<FunId>) -> (&[MTy], &MExpr) {
+    match fun {
+        Some(f) => (&p.funs[f].params, &p.funs[f].body),
+        None => (&p.params, &p.body),
+    }
 }
 
 /// Asserts each requires row `p` assumes of body `fun` (V6 A18, A19) on its parameters.

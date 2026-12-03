@@ -1284,6 +1284,39 @@ fn a_user_of_a_name_still_removed_keeps_its_reason() {
 }
 
 #[test]
+fn a_reaffirmed_user_still_naming_a_removed_name_gets_a_fresh_reason() {
+    // `pinned` uses the library's `unbox` and an assumed `down`. `unbox` goes, then `down`
+    // changes: the claim is stale, and `pinned`, re-checked, gets the staleness's
+    // `type.effect_mismatch`, not a `lib.*` reason. A `lib.removed` reason is kept instead
+    // (`a_user_of_a_name_still_removed_keeps_its_reason`).
+    let mut c = installed(&lib_v("(* 2 n)", "", "1"), None);
+    c.define(
+        "(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))\n\
+         (assume-total down)\n\
+         (def apply-pure : (-> (-> Int (! [] Int)) Int Int) (fn (f n) (f n)))\n\
+         (def pinned (fn (n) (+ (apply-pure down n) (unbox (MkBox 1)))))",
+    )
+    .unwrap();
+    c.upgrade("lib.mylib", &lib_without_unbox(), "t", false)
+        .unwrap();
+    c.update("down", "(def down (fn (n) (if (<= n 1) 0 (down (- n 1)))))")
+        .unwrap();
+    let reason = |c: &Codebase| {
+        stored_todo(c)
+            .into_iter()
+            .find(|(n, _)| n == "pinned")
+            .map(|(_, r)| r)
+    };
+    let stale = reason(&c).expect("`pinned` is in todo");
+    assert!(stale.starts_with("type.effect_mismatch: "), "{stale}");
+    // Reaffirming re-checks `pinned`, which still names `unbox`: its reason says so.
+    c.update("down", "(assume-total down)").unwrap();
+    let fresh = reason(&c).expect("it still fails");
+    assert!(fresh.starts_with("resolve.unknown_"), "{fresh}");
+    assert!(fresh.contains("lib.mylib.unbox"), "{fresh}");
+}
+
+#[test]
 fn a_removed_name_that_comes_back_changed_is_propagated() {
     // A different member of the same type: its users move to it and leave todo.
     let mut c = user();

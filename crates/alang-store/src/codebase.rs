@@ -1122,7 +1122,8 @@ pub(crate) fn propagate(
 /// to one group): users of a library name that an upgrade removed and a later one restores.
 /// They leave todo if they check, move if only their dependencies' members changed, and go to
 /// todo with the usual reason otherwise; one that still names something unbound keeps its
-/// todo entry as it is. `renames` map old members to the members that replace them (for the
+/// todo entry as it is if its reason is a `lib.*` one (such as `lib.removed`), and gets the
+/// fresh reason otherwise. `renames` map old members to the members that replace them (for the
 /// type comparison) without re-checking the old members' other dependents.
 pub(crate) fn propagate_reviving(
     conn: &Connection,
@@ -1181,7 +1182,7 @@ pub(crate) fn recheck_dependents(
 /// Re-checks the groups `groups` (each a kind and the names bound to one group), then the
 /// dependents of whatever they move, as `propagate` does. A group that checks with its type
 /// unchanged leaves todo; one that fails, or whose type changes, goes to todo with a fresh
-/// reason, except that one still naming something unbound keeps the reason it has (as in
+/// reason, except that one still naming something unbound keeps a `lib.*` reason it has (as in
 /// `propagate_reviving`: `lib.removed` says more). Names under a mount are never re-checked.
 pub(crate) fn recheck_groups(
     conn: &Connection,
@@ -1354,9 +1355,18 @@ fn propagate_from(
                         return Err(d.clone());
                     }
                     // A revived user that still names something unbound (another removed name)
-                    // keeps the reason it has.
+                    // keeps a `lib.*` reason it has (`lib.removed` says more than the unbound
+                    // name); any other reason may no longer apply, so it gets the fresh one.
+                    let mut group_names = group_names;
                     if reviving && ds.iter().any(|d| d.code.starts_with("resolve.unknown_")) {
-                        continue;
+                        let mut fresh = Vec::new();
+                        for (n, m) in group_names {
+                            let reason = todo_entry_reason(conn, kind, &n)?;
+                            if !reason.is_some_and(|r| r.starts_with("lib.")) {
+                                fresh.push((n, m));
+                            }
+                        }
+                        group_names = fresh;
                     }
                     add_todo(conn, todo, kind, &group_names, &describe(&ds))?;
                 }

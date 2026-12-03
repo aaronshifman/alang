@@ -766,6 +766,21 @@ pub(crate) fn delete_notes(conn: &Connection, kind: Kind, name: &str) -> DbResul
     Ok(())
 }
 
+/// The reason of `name`'s todo entry, if it has one.
+pub(crate) fn todo_entry_reason(
+    conn: &Connection,
+    kind: Kind,
+    name: &str,
+) -> DbResult<Option<String>> {
+    conn.query_row(
+        "SELECT reason FROM todo WHERE kind = ?1 AND name = ?2",
+        params![kind.as_str(), name],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(internal)
+}
+
 pub(crate) fn in_todo(conn: &Connection, kind: Kind, name: &str) -> DbResult<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM todo WHERE kind = ?1 AND name = ?2)",

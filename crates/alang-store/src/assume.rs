@@ -111,8 +111,8 @@ pub(crate) fn define_assumption(
 /// the term's old version, so re-checking the term's current dependents does not reach it. Each
 /// one that checks now, with its type unchanged, leaves todo and its own dependents are
 /// re-checked as an update's are; one that still fails stays in todo with the reason of this
-/// re-check, except that one still naming something unbound keeps the reason it has (such as
-/// `lib.removed`). A todo name that reaches none of them is not touched.
+/// re-check, except that one still naming something unbound keeps a `lib.*` reason it has
+/// (such as `lib.removed`). A todo name that reaches none of them is not touched.
 ///
 /// Callees are re-checked before their callers, so a caller stuck on a callee that has just been
 /// re-checked sees the callee's new version. Names under a mount are left alone, as propagation

@@ -1218,3 +1218,47 @@ fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
     let p = prove_one(&mut c, "inc-ap", cfg());
     assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
 }
+
+/// A recursive call inside a function argument whose `div` an assumed-total callee absorbs
+/// (V5.1 P-1 with LR1): the call may close a cycle that nothing says terminates.
+/// - `r2`: `bad`'s group is outside the lambda; its recursive call is inside it.
+/// - `r3`, `bad2`: the cycle's only non-structural edge is inside the lambda. The type checker
+///   still gives the law and `bad2` `div`, so they are not attempted before mono walks them.
+///   Once `bad2` is assumed total, its call of itself in the lambda is refused all the same.
+/// - `own`: the lambda reaches `h` through `ap2`, whose parameter row carries `h`'s `div`.
+#[test]
+fn a_recursive_call_in_an_absorbed_function_argument_is_not_attempted() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def h (fn (g n) (if (eq n n) (g n) (h g n))))
+(assume-total h)
+(def ap2 (fn (g n) (h g n)))
+(law r2 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777))
+  (letrec ((bad (fn (k) (+ 1 (bad k))))) (eq (h (fn (x) (if (>= (* x x) 0) 0 (bad x))) a) 1))
+  true)))
+(law r3 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777))
+  (letrec ((bad (fn (k) (h (fn (x) (+ 1 (bad x))) k)))) (eq (bad a) 0)) true)))
+(def bad2 (fn (k) (h (fn (x) (+ 1 (bad2 x))) k)))
+(law r4 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (bad2 a) 0) true)))
+(def own (fn (k) (ap2 (fn (x) (own x)) k)))
+(assume-total own)
+(law r6 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (own a) 1) true)))");
+    let absorbed = |who: &str| {
+        format!(
+            "may not terminate: a recursive call in a function argument of an assumed-total \
+             callee in {who}"
+        )
+    };
+    let reason = |c: &mut alang_store::Codebase, l: &str| {
+        let p = prove_one(c, l, cfg());
+        assert_eq!(p.status, ProofStatus::NotAttempted, "{l}: {p:?}");
+        p.reason.unwrap()
+    };
+    assert_eq!(reason(&mut c, "r2"), absorbed("r2"));
+    assert_eq!(reason(&mut c, "r3"), "may not terminate: r3");
+    assert_eq!(reason(&mut c, "r4"), "may not terminate: bad2");
+    assert_eq!(reason(&mut c, "r6"), absorbed("own"));
+    c.define("(assume-total bad2)").unwrap();
+    assert_eq!(reason(&mut c, "r4"), absorbed("bad2"));
+}

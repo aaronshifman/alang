@@ -2158,6 +2158,11 @@ impl<'a, 'p> Mono<'a, 'p> {
                 }
             }
         }
+        // V5.1 P-1: a call of the enclosing member's own group from a div-absorbed body may
+        // close a cycle whose `div` the callee's row absorbed.
+        if b.div_hidden && Some(m.hash) == b.group() {
+            return Err(recursive_absorbed(&b.who));
+        }
         let vars = def.scheme.first_order.len();
         let inst = match inst {
             Inst::Mono(v) => v,
@@ -2456,6 +2461,11 @@ impl<'a, 'p> Mono<'a, 'p> {
         scope: &mut Vec<Entry>,
     ) -> R<(MExpr, MTy)> {
         let (es, ts) = self.args(b, args, scope)?;
+        // V5.1 P-1: a group in a div-absorbed body declines (`letrec`), so this group is an
+        // outer one, and the call may close its cycle with no `div` to show for it.
+        if b.div_hidden {
+            return Err(recursive_absorbed(&b.who));
+        }
         let g = self.groups[gid].clone();
         if g.arities[j] != args.len() {
             return Err(fn_value(&b.who));
@@ -2841,6 +2851,15 @@ fn short_path(name: &str, path: &str) -> String {
         segs[..3].join("/"),
         segs[segs.len() - 3..].join("/")
     )
+}
+
+/// V5.1 P-1: a call in a div-absorbed body ([`Body::div_hidden`]) that may close a recursive
+/// cycle: its `div` was absorbed too, so nothing says it terminates.
+fn recursive_absorbed(who: &str) -> NotAttempted {
+    no(format!(
+        "may not terminate: a recursive call in a function argument of an assumed-total \
+         callee in {who}"
+    ))
 }
 
 /// The free de Bruijn indices of `e` under `depth` binders, as indices outside them.

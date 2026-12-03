@@ -3657,13 +3657,16 @@ const JSON_DOC: &str = "(JArr (map (fn (i) (JObj (Cons (Pair \"id\" (JInt i)) \
 ///   are joined once (the balanced `join`). A quote that cut a piece per char took about 15.2M
 ///   steps for 2,500 objects and runs out of the budget here.
 /// - 60,000 large ints (1.2 MB) print in about 7.9M steps (about 93 an element to print, the
-///   rest building the list), under a 3 s timeout rather than the default 5 s. A string-append
-///   fold over the pieces (copying the output so far once per piece) takes about the same
-///   steps but quadratic time: 1.6 s for 40,000 and about 3.7 s for 60,000, where the balanced
-///   join takes about 0.3 s.
+///   rest building the list). A string-append fold over the pieces (copying the output so far
+///   once per piece) takes about the same steps but quadratic time: 1.6 s for 40,000 and about
+///   3.7 s for 60,000, where the balanced join takes about 0.3-0.6 s. The step budget can't tell
+///   them apart, so this row bounds the eval thread's CPU time (`thread_cpu_time`) at 1.5 s
+///   instead. CPU time, not wall time: a loaded machine stretches wall time (a 3 s wall timeout
+///   failed at load 66) but not the CPU the eval itself spends. The wall timeout is a generous
+///   60 s so load can't trip it.
 ///
 /// Eval results don't report a step count, so the test can't compare 1,000 against 2,000
-/// objects; the budget is the check.
+/// objects; the budget (and for the ints, the CPU bound) is the check.
 #[test]
 fn json_printing_is_linear() {
     let doc = |f: &str| {
@@ -3676,38 +3679,90 @@ fn json_printing_is_linear() {
         (match (json-print (JArr (map (fn (i) (JInt (- 4611686018427387903 i))) (range 0 60000)))) \
           ((Ok t) (string-length t)) ((Err _) -1))"
         .to_string();
-    let quick = Config {
-        timeout: Duration::from_secs(3),
+    let patient = Config {
+        timeout: Duration::from_secs(60),
         ..Config::default()
     };
-    for (what, expr, cfg, want) in [
+    let max_cpu = Duration::from_millis(1500);
+    for (what, expr, cfg, want, cpu_bound) in [
         (
             "JSON_DOC through json-print",
             doc("json-print"),
             Config::default(),
             "218891",
+            None,
         ),
         (
             "JSON_DOC through json-pretty 2",
             doc("json-pretty 2"),
             Config::default(),
             "318892",
+            None,
         ),
         (
             "60,000 large ints through json-print",
             ints,
-            quick,
+            patient,
             "1200001",
+            Some(max_cpu),
         ),
     ] {
-        let t = big_stack(move || {
+        let (t, cpu) = big_stack(move || {
             let c = image();
             let start = std::time::Instant::now();
+            let cpu_start = thread_cpu_time();
             assert_eq!(eval_in(&c, &expr, &cfg), want, "{what}");
-            start.elapsed()
+            let cpu = cpu_start.zip(thread_cpu_time()).map(|(a, b)| b - a);
+            (start.elapsed(), cpu)
         });
-        eprintln!("json: {what} in {t:?} (eval only)");
+        eprintln!("json: {what} in {t:?} wall, {cpu:?} CPU (eval only)");
+        if let (Some(bound), Some(cpu)) = (cpu_bound, cpu) {
+            assert!(
+                cpu < bound,
+                "{what}: {cpu:?} of CPU, over {bound:?}: printing is no longer linear in time \
+                 (the balanced join takes about 0.3-0.6 s, a string-append fold about 3.7 s)"
+            );
+        }
     }
+}
+
+/// CPU time the calling thread has spent (`CLOCK_THREAD_CPUTIME_ID`), which other threads and
+/// processes competing for the cores don't inflate. `None` where the clock isn't wired up.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    target_pointer_width = "64"
+))]
+fn thread_cpu_time() -> Option<Duration> {
+    // `struct timespec` on 64-bit macOS and Linux; declared here rather than taking a libc
+    // dependency for one call.
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+    #[cfg(target_os = "linux")]
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable `timespec` for the call's duration.
+    let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+    Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+}
+
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "linux"),
+    target_pointer_width = "64"
+)))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
 }
 
 /// A JSON array of `n` objects `{"id":i,"name":"item i é","tags":["a","b\n"],"v":i.5}` (9 values

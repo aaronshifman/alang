@@ -2347,7 +2347,7 @@ fn debug_repl_steps_breaks_prints_and_quits() {
     assert_eq!(
         stdout(&o),
         "in expr: (+ 0 (f 5))\n\
-         breakpoint on g\n\
+         breakpoint 1 at g\n\
          in g: (* n 2)\n\
          #0 in g: (* n 2)\n    n = 6\n\
          #1 in f: (g y)\n    x = 5\n    y = 6\n\
@@ -2375,22 +2375,22 @@ fn debug_repl_evaluates_at_the_paused_instance() {
 #[test]
 fn debug_repl_steps_finishes_and_evaluates_in_other_frames() {
     let (_dir, db) = debug_codebase("debug-frames", DEBUG_DEFS);
-    // `b -g` removes the breakpoint; `p@1` evaluates in the caller's frame; `f` reports what
+    // `b -1` removes the breakpoint; `p@1` evaluates in the caller's frame; `f` reports what
     // the frame returned and where it returned to.
     let o = alang_with_stdin(
         &["debug", "--codebase", &db, "(+ 0 (f 5))"],
-        "s\ns\nb g\nb small\nc\np@1 (g y)\nb -g\nf\nc\n",
+        "s\ns\nb g\nb small\nc\np@1 (g y)\nb -1\nf\nc\n",
     );
     assert_eq!(
         stdout(&o),
         "in expr: (+ 0 (f 5))\n\
          in expr: (f 5)\n\
          in f: (let ((y (+ x 1))) (+ 0 (g y)))\n\
-         breakpoint on g\n\
-         breakpoint on small (the program never reaches it)\n\
+         breakpoint 1 at g\n\
+         breakpoint 2 at small\n\
          in g: (* n 2)\n\
          => 12\n\
-         no breakpoint on g\n\
+         removed breakpoint 1\n\
          returned 12\n\
          in f: (g y)\n\
          => 12\n"

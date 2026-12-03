@@ -15,20 +15,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alang_interp::debug::{
-    BreakAt, BreakSpec, DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop,
-    TaskFrames,
+    BreakHit, DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop, TaskFrames,
+    TypeRequest, compile_condition,
 };
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
 };
-use alang_store::{EvalContext, HDef, Hash, Held, NO_NODE, Polymorphic, ProbeAt};
+use alang_store::{EvalContext, HDef, Held, Polymorphic, ProbeAt};
 use alang_syntax::{Diagnostic, Expr, parse_eval};
 use alang_types::{Opacity, Shape};
 use serde_json::{Value, json};
 
+use crate::breaks::Break;
 use crate::tools::{
-    self, ClockParam, DebugBreakParams, DebugEvalParams, DebugSessionParams, DebugStartParams,
-    DebugStepParams, StepMode, bounded, one, run_seed,
+    self, ClockParam, DebugBreakParams, DebugBreaksParams, DebugEvalParams, DebugSessionParams,
+    DebugStartParams, DebugStepParams, DebugUnbreakParams, StepMode, bounded, one, run_seed,
 };
 use crate::worker::{Answer, Done, Reply, State};
 
@@ -197,8 +198,9 @@ struct Open {
     /// The `debug_start` request's halt until the client uses the id; requested later means
     /// the reply was dropped.
     start_halt: Option<Halt>,
-    /// The members with an entry breakpoint (`debug_break`), in the order they were set.
-    entry_breaks: Vec<(Hash, u32)>,
+    /// The breakpoint registry's version the session last got (`Breaks::version`, D2a B9):
+    /// a step re-sends the breakpoints when it has changed.
+    breaks_seen: u64,
 }
 
 impl Open {
@@ -427,6 +429,7 @@ fn location_json(l: &Location) -> Value {
 /// A stop as the tools report it; `ended`: the session can no longer be used at all.
 fn report_json(r: Report, ended: bool) -> Value {
     let interrupted = r.interrupted;
+    let hit = r.breakpoint;
     let mut v = match r.stop {
         Stop::Paused(l) => json!({ "location": location_json(&l) }),
         Stop::Returned { value, location } => {
@@ -478,6 +481,12 @@ fn report_json(r: Report, ended: bool) -> Value {
     }
     if interrupted {
         v["interrupted"] = json!(true);
+    }
+    if let Some(BreakHit { id, error }) = hit {
+        v["breakpoint"] = match error {
+            None => json!({ "id": id }),
+            Some(ds) => json!({ "id": id, "errors": ds }),
+        };
     }
     if !r.notes.is_empty() {
         v["notes"] = json!(r.notes);
@@ -572,6 +581,9 @@ fn prepare_start(
         ));
     }
     let seed = run_seed(&p.seed)?;
+    // The server's breakpoints, as the image now is (D2a B9).
+    st.breaks.refresh(&st.cb, st.generation);
+    let breaks = st.breaks.specs();
     match (&p.expr, &p.replay) {
         (Some(expr), None) => {
             bounded("expr", expr)?;
@@ -604,6 +616,7 @@ fn prepare_start(
                 idle: IDLE,
                 slots: Some(st.pool.slots().clone()),
                 interrupt: interrupt.clone(),
+                breaks,
             };
             Ok((start, Some((expr.clone(), def))))
         }
@@ -628,6 +641,7 @@ fn prepare_start(
                 idle: IDLE,
                 slots: Some(st.pool.slots().clone()),
                 interrupt: interrupt.clone(),
+                breaks,
             };
             Ok((start, None))
         }
@@ -668,7 +682,7 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         config: config.clone(),
         env_read,
         start_halt: Some(halt.clone()),
-        entry_breaks: Vec::new(),
+        breaks_seen: st.breaks.version(),
     });
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
@@ -697,7 +711,9 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
 }
 
 /// Runs the session to its next stop, off the worker. A cancellation interrupts the step: it
-/// pauses at the next stop and reports `"interrupted": true`.
+/// pauses at the next stop and reports `"interrupted": true`. The session gets the server's
+/// breakpoints first if they changed since it last did (D2a B9); a breakpoint condition it
+/// needs typed is typed back on the worker (B5).
 pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     if let Err(d) = st.pool.admit() {
         return Answer::Now(Err(one(d)));
@@ -709,21 +725,35 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
         StepMode::Continue => Mode::Continue,
     };
     let id = p.session;
-    let cell = match st.debug.get(id, st.generation) {
+    st.breaks.refresh(&st.cb, st.generation);
+    let version = st.breaks.version();
+    let (cell, seen, config) = match st.debug.get(id, st.generation) {
         Ok(o) => {
             st.redact = Some(o.env_read.clone());
-            o.cell.clone()
+            (o.cell.clone(), o.breaks_seen, o.config.clone())
         }
         Err(ds) => return Answer::Now(Err(ds)),
     };
     let Some(running) = Running::claim(&cell) else {
         return Answer::Now(Err(busy()));
     };
+    // Claimed: no one else holds the session, so this does not wait on a run.
+    if seen != version {
+        let specs = st.breaks.specs();
+        if with_session(&cell, |s| s.set_breaks(specs)).is_ok()
+            && let Some(o) = st.debug.open.get_mut(&id)
+        {
+            o.breaks_seen = version;
+        }
+        // A session that has ended says so when it steps.
+    }
+    let typer = condition_typer(st, config);
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
+        let mut typer = typer;
         let link = halt.link(&cell.interrupt);
         let (r, done, ended) = running.run(vec![link], |s| match s {
-            Some(s) => s.step(mode),
+            Some(s) => s.step_with(mode, &mut typer),
             None => Err(DebugError::Ended),
         });
         Done::Reply(
@@ -733,53 +763,94 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     }))
 }
 
-pub fn set_break(st: &mut State, p: DebugBreakParams) -> Reply {
-    let cell = st
-        .debug
-        .idle_cell(p.session, st.generation, &mut st.redact)?;
-    let cx = st.cb.eval_context().map_err(one)?;
-    let Some(member) = cx.resolver().term(&p.name) else {
-        // The store's own not-found error, with its suggestions; or a name that is not a
-        // definition's.
-        return Err(match st.cb.view(&p.name) {
-            Err(d) => one(d),
-            Ok(_) => diag(
-                "store.not_found",
-                format!("`{}` is not a definition's current name", p.name),
-                "breakpoints take a definition's current full name, as `view` shows it",
-            ),
-        });
-    };
-    let enable = p.enable.unwrap_or(true);
-    // An entry breakpoint per member, re-sent whole (D2a `set_breaks`).
-    let open = st.debug.get(p.session, st.generation)?;
-    open.entry_breaks.retain(|m| *m != member);
-    if enable {
-        open.entry_breaks.push(member);
-    }
-    // An entry breakpoint stops at its member's own function's body mark; `node` is where a
-    // condition would be typed (none here until the registry, D2a Task 6).
-    let specs = open
-        .entry_breaks
-        .iter()
-        .enumerate()
-        .map(|(i, m)| BreakSpec {
-            id: i as u32 + 1,
-            member: *m,
-            at: BreakAt::Entry,
-            node: st
-                .cb
-                .source_map(&m.0, m.1)
-                .map_or(NO_NODE, |map| map.body()),
-            when: None,
+/// A pooled step's typer of breakpoint conditions (B5): each request is typed on the worker
+/// (`State::back`), at the image the session started at; a session the image changed under
+/// gets `debug.stale` for that stop. It never touches the session's cell, which the step holds.
+fn condition_typer(
+    st: &State,
+    config: Config,
+) -> impl FnMut(&TypeRequest) -> Result<alang_interp::debug::Condition, Vec<Diagnostic>> + Send + 'static
+{
+    let (back, generation) = (st.back.clone(), st.generation);
+    move |req: &TypeRequest| {
+        let (req, config) = (req.clone(), config.clone());
+        back.call(move |st| {
+            if st.generation != generation {
+                return Err(diag(
+                    "debug.stale",
+                    "the codebase changed while the session ran",
+                    "start a new session with `debug_start`",
+                ));
+            }
+            let cx = st.cb.eval_context().map_err(one)?;
+            compile_condition(&st.cb, &cx, &req, &config, &mut st.cache)
         })
-        .collect();
-    let r = with_session(&cell, |s| {
-        let reachable = s.program().members.contains_key(&member);
-        s.set_breaks(specs).map(|()| reachable)
-    });
-    let reachable = st.debug.settle(p.session, r)?;
-    Ok(json!({ "name": p.name, "enabled": enable, "reachable": reachable }))
+        .unwrap_or_else(|| {
+            Err(one(Diagnostic::new(
+                "internal",
+                "the server stopped typing the breakpoint's condition",
+            )))
+        })
+    }
+}
+
+/// A `debug_break` call in the shape before D2a (`{session, name, enable}`): `mcp.bad_params`
+/// naming both shapes (amendment A3).
+pub(crate) fn old_break_shape(input: &Value) -> Option<Vec<Diagnostic>> {
+    let old = ["session", "name", "enable"]
+        .iter()
+        .any(|k| input.get(k).is_some());
+    old.then(|| {
+        diag(
+            "mcp.bad_params",
+            "`debug_break` takes {path, when?} and is server-wide; {session, name, enable} is its old shape",
+            "pass `path` (a bare definition name, as `name` was, still breaks on its entry); remove a breakpoint with `debug_unbreak {id}` instead of `enable: false`",
+        )
+    })
+}
+
+/// Sets a server-wide breakpoint (D2a B9): every session gets it before its next step.
+pub fn set_break(st: &mut State, p: DebugBreakParams) -> Reply {
+    bounded("path", &p.path)?;
+    if let Some(w) = &p.when {
+        bounded("when", w)?;
+    }
+    st.breaks.refresh(&st.cb, st.generation);
+    let b = st.breaks.add(&st.cb, &p.path, p.when)?;
+    Ok(break_json(b))
+}
+
+/// A breakpoint as `debug_break` and `debug_breaks` show it.
+fn break_json(b: &Break) -> Value {
+    let mut v = json!({ "id": b.id, "path": b.path() });
+    if let Some(w) = &b.when {
+        v["when"] = json!(w);
+        v["typing"] = json!(if b.per_hit { "per_hit" } else { "once" });
+    }
+    if let Some(why) = &b.orphaned {
+        v["orphaned"] = json!(why);
+    }
+    v
+}
+
+/// Removes a server-wide breakpoint.
+pub fn unbreak(st: &mut State, p: DebugUnbreakParams) -> Reply {
+    if st.breaks.remove(p.id) {
+        Ok(json!({ "removed": true }))
+    } else {
+        Err(diag(
+            "debug.no_breakpoint",
+            format!("there is no breakpoint {}", p.id),
+            "`debug_breaks` lists the breakpoints and their ids",
+        ))
+    }
+}
+
+/// The server's breakpoints, by id.
+pub fn breaks(st: &mut State, _: DebugBreaksParams) -> Reply {
+    st.breaks.refresh(&st.cb, st.generation);
+    let list: Vec<Value> = st.breaks.list().map(break_json).collect();
+    Ok(json!({ "breakpoints": list }))
 }
 
 /// `f` on an idle cell's session (`Ended` if it never started).
@@ -1168,7 +1239,7 @@ mod tests {
             config: Config::default(),
             env_read: Arc::new(AtomicBool::new(false)),
             start_halt,
-            entry_breaks: Vec::new(),
+            breaks_seen: 0,
         };
         let running = Running::claim(&o.cell).expect("a new cell is idle");
         (s.add(o), running)

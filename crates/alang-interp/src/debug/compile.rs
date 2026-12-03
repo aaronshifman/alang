@@ -45,7 +45,7 @@ pub fn compile_condition(
                     req.when, probe.type_text
                 ),
             )
-            .hint("compare it to something, e.g. `(= x 3)`"),
+            .hint("compare it to something, e.g. `(eq x 3)`"),
         ]);
     }
     let ext = prepare_extension(

@@ -71,11 +71,8 @@ fn a_debug_session_over_mcp() {
     let id = r["session"].as_u64().unwrap();
     assert_eq!(r["location"]["at"], "in expr: (+ 0 (f 5))", "{r}");
     assert_eq!(r["location"]["task"], 0);
-    let b = f.ok("debug_break", json!({ "session": id, "name": "g" }));
-    assert_eq!(
-        b,
-        json!({ "name": "g", "enabled": true, "reachable": true })
-    );
+    let b = f.ok("debug_break", json!({ "path": "g" }));
+    assert_eq!(b, json!({ "id": 1, "path": "g" }));
     let r = f.step(id, "continue").unwrap();
     assert_eq!(r["location"]["at"], "in g: (* n 2)", "{r}");
     let fr = f.ok("debug_frames", json!({ "session": id }));
@@ -339,17 +336,17 @@ fn bad_parameters() {
         "mcp.bad_params"
     );
     assert_eq!(
-        f.err("debug_break", json!({ "session": id, "name": "nope" })),
+        f.err("debug_break", json!({ "path": "nope" })),
         "store.not_found"
     );
     // The session is unharmed.
     assert!(f.step(id, "step").is_ok());
-    // A breakpoint can be turned off.
-    let b = f.ok(
-        "debug_break",
-        json!({ "session": id, "name": "g", "enable": false }),
+    // A breakpoint can be removed.
+    let b = f.ok("debug_break", json!({ "path": "g" }));
+    assert_eq!(
+        f.ok("debug_unbreak", json!({ "id": b["id"] })),
+        json!({ "removed": true })
     );
-    assert_eq!(b["enabled"], false);
 }
 
 #[test]
@@ -375,7 +372,7 @@ fn output_and_faults_are_reported() {
     // `finish` reports the returned value.
     let f = fx(DEFS);
     let id = f.start("(+ 0 (f 5))");
-    f.ok("debug_break", json!({ "session": id, "name": "g" }));
+    f.ok("debug_break", json!({ "path": "g" }));
     f.step(id, "continue").unwrap();
     let r = f.step(id, "finish").unwrap();
     assert_eq!(r["returned"], "12", "{r}");
@@ -463,10 +460,7 @@ fn a_replay_shows_only_the_property_s_frame() {
 #[test]
 fn an_unknown_breakpoint_name_gets_suggestions() {
     let f = fx(DEFS);
-    let id = f.start("(f 1)");
-    let e = f
-        .call("debug_break", json!({ "session": id, "name": "gg" }))
-        .unwrap_err();
+    let e = f.call("debug_break", json!({ "path": "gg" })).unwrap_err();
     assert_eq!(e[0].code, "store.not_found");
     let d = f.call("view", json!({ "name": "gg" })).unwrap_err();
     assert_eq!(e[0].hint, d[0].hint);
@@ -642,9 +636,13 @@ fn a_running_step_leaves_the_worker_free_and_the_session_busy() {
     let t = Instant::now();
     f.call("ls", json!({})).unwrap();
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    // Breakpoints are the server's: setting one does not wait on the session.
+    assert_eq!(
+        f.call("debug_break", json!({ "path": "g" })).unwrap()["id"],
+        1
+    );
     for (tool, input) in [
         ("debug_frames", json!({ "session": id })),
-        ("debug_break", json!({ "session": id, "name": "g" })),
         ("debug_step", json!({ "session": id, "mode": "step" })),
         (
             "debug_eval",
@@ -825,7 +823,7 @@ fn a_cancelled_debug_start_ends_its_session() {
 fn debug_eval_types_a_polymorphic_local_at_its_value() {
     let f = fx("(def id (fn (x) x))");
     let id = f.start("(id 3)");
-    f.ok("debug_break", json!({ "session": id, "name": "id" }));
+    f.ok("debug_break", json!({ "path": "id" }));
     f.step(id, "continue").unwrap();
     let v = f.ok(
         "debug_eval",
@@ -843,7 +841,7 @@ fn debug_eval_types_a_polymorphic_local_at_its_value() {
     // A monomorphic frame's reply is as before.
     let f = fx("(def g (fn (n) (* n 2)))");
     let id = f.start("(g 1)");
-    f.ok("debug_break", json!({ "session": id, "name": "g" }));
+    f.ok("debug_break", json!({ "path": "g" }));
     f.step(id, "continue").unwrap();
     let v = f.ok(
         "debug_eval",
@@ -862,7 +860,7 @@ const ACC: &str = "(data (L a) (N) (C a (L a)))\n(def kk2 (fn (z) (Pair z 0)))\n
 fn debug_eval_falls_back_to_every_instance() {
     let f = fx(ACC);
     let id = f.start("(acc 3)");
-    f.ok("debug_break", json!({ "session": id, "name": "kk2" }));
+    f.ok("debug_break", json!({ "path": "kk2" }));
     f.step(id, "continue").unwrap();
     let mut v = f.ok(
         "debug_eval",
@@ -891,7 +889,7 @@ fn debug_eval_falls_back_to_every_instance() {
 fn an_error_typed_for_every_instance_says_why() {
     let f = fx(ACC);
     let id = f.start("(acc 3)");
-    f.ok("debug_break", json!({ "session": id, "name": "kk2" }));
+    f.ok("debug_break", json!({ "path": "kk2" }));
     f.step(id, "continue").unwrap();
     let why = "at the paused instance this expression conflicts with how `acc` uses its locals, \
                so it is typed for every instance";
@@ -929,7 +927,7 @@ fn a_variable_no_value_shows_says_which_local_and_why() {
     // (Not `(fn (f x) (f x))`: that is std's `ident` by hash, and its frame names its binders.)
     let f = fx("(def ap (fn (x f) (f x)))");
     let id = f.start("(ap 3 (fn (k) (+ k 1)))");
-    f.ok("debug_break", json!({ "session": id, "name": "ap" }));
+    f.ok("debug_break", json!({ "path": "ap" }));
     f.step(id, "continue").unwrap();
     // `x` holds 3, so `a` is Int; `f` is a function, so its result type `b` stays rigid.
     let ds = f
@@ -949,7 +947,7 @@ fn a_variable_no_value_shows_says_which_local_and_why() {
         "(data (L a) (N) (C a (L a)))\n(def len (fn (xs) (match xs ((N) 0) ((C _ t) (+ 1 (len t))))))",
     );
     let id = f.start("(len (N))");
-    f.ok("debug_break", json!({ "session": id, "name": "len" }));
+    f.ok("debug_break", json!({ "path": "len" }));
     f.step(id, "continue").unwrap();
     let ds = f
         .call(
@@ -1000,7 +998,7 @@ fn a_variable_no_value_shows_says_which_local_and_why() {
         "(data (L a) (N) (C a (L a)))\n(def pick (fn (xs ys) (match xs ((N) ys) ((C _ _) xs))))",
     );
     let id = f.start("(pick (N) (N))");
-    f.ok("debug_break", json!({ "session": id, "name": "pick" }));
+    f.ok("debug_break", json!({ "path": "pick" }));
     f.step(id, "continue").unwrap();
     let ds = f
         .call(
@@ -1039,4 +1037,236 @@ fn debug_eval_bounds_the_printed_value() {
         json!({ "session": id, "frame": 0, "expr": "(+ 1 2)" }),
     );
     assert_eq!(small["value"], "3");
+}
+
+// D2a: server-wide breakpoints at any path, with conditions (B1–B5, B9).
+
+#[test]
+fn breakpoints_are_set_before_a_session_and_listed() {
+    let f = fx(DEFS);
+    let b = f.ok(
+        "debug_break",
+        json!({ "path": "f/body/fn-body/let-body/arg[1]" }),
+    );
+    assert_eq!(
+        b,
+        json!({ "id": 1, "path": "f/body/fn-body/let-body/arg[1]" })
+    );
+    let id = f.start("(+ 0 (f 5))");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["location"]["at"], "in f: (g y)", "{r}");
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
+    let l = f.ok("debug_breaks", json!({}));
+    assert_eq!(
+        l,
+        json!({ "breakpoints": [{ "id": 1, "path": "f/body/fn-body/let-body/arg[1]" }] })
+    );
+    assert_eq!(
+        f.ok("debug_unbreak", json!({ "id": 1 })),
+        json!({ "removed": true })
+    );
+    assert_eq!(
+        f.err("debug_unbreak", json!({ "id": 1 })),
+        "debug.no_breakpoint"
+    );
+    assert_eq!(
+        f.ok("debug_breaks", json!({})),
+        json!({ "breakpoints": [] })
+    );
+    // Removed while paused: the next step no longer stops there.
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["value"], "12", "{r}");
+}
+
+#[test]
+fn a_breakpoint_set_while_paused_applies_to_the_next_step() {
+    let f = fx(DEFS);
+    let id = f.start("(+ (g 1) (f 5))");
+    let b = f.ok("debug_break", json!({ "path": "g" }));
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["location"]["at"], "in g: (* n 2)", "{r}");
+    assert_eq!(r["breakpoint"]["id"], b["id"], "{r}");
+    // Another, in f; and g's removed: the next stop is f's.
+    f.ok("debug_break", json!({ "path": "f/body/fn-body/bind[0]" }));
+    f.ok("debug_unbreak", json!({ "id": 1 }));
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["location"]["at"], "in f: (+ x 1)", "{r}");
+    assert_eq!(r["breakpoint"], json!({ "id": 2 }), "{r}");
+    // A second session gets the server's breakpoints too.
+    let id2 = f.start("(f 1)");
+    let r = f.step(id2, "continue").unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 2 }), "{r}");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["value"], "14", "{r}");
+}
+
+/// `x : a` in `id`: `(> x 5)` needs the paused instance, so it is typed at each hit (D1.5).
+#[test]
+fn a_conditional_breakpoint_over_mcp_typed_per_hit() {
+    let f = fx("(def id (fn (x) x))\n(def run (fn (k) (+ (id k) (id (+ k 10)))))");
+    let b = f.ok("debug_break", json!({ "path": "id", "when": "(> x 5)" }));
+    assert_eq!(
+        b,
+        json!({ "id": 1, "path": "id", "when": "(> x 5)", "typing": "per_hit" })
+    );
+    let id = f.start("(run 1)");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "x" }),
+    );
+    assert_eq!(v["value"], "11");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["value"], "12", "{r}");
+    // Typed once for every instance where the frame's types are concrete.
+    f.ok("debug_unbreak", json!({ "id": 1 }));
+    let b = f.ok(
+        "debug_break",
+        json!({ "path": "run/body/fn-body/arg[0]", "when": "(eq k 2)" }),
+    );
+    assert_eq!(b["typing"], "once", "{b}");
+    let id = f.start("(+ (run 1) (run 2))");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 2 }), "{r}");
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "k" }),
+    );
+    assert_eq!(v["value"], "2");
+}
+
+#[test]
+fn a_condition_that_faults_stops_with_its_errors() {
+    let f = fx("(def g (fn (n) (* n 2)))");
+    f.ok(
+        "debug_break",
+        json!({ "path": "g", "when": "(< (/ 10 n) 3)" }),
+    );
+    let id = f.start("(+ (g 5) (g 0))");
+    // n = 5: (/ 10 5) is 2, so it stops.
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
+    // n = 0: the condition faults, and the stop says so.
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["breakpoint"]["id"], 1, "{r}");
+    let code = r["breakpoint"]["errors"][0]["code"].as_str().unwrap();
+    assert_eq!(code, "eval.div_by_zero", "{r}");
+    assert_eq!(r["location"]["at"], "in g: (* n 2)", "{r}");
+}
+
+#[test]
+fn a_bad_condition_is_refused_at_set_time() {
+    let f = fx("(def g (fn (n) (* n 2)))");
+    let code = f.err("debug_break", json!({ "path": "g", "when": "(+ n true)" }));
+    assert!(code.starts_with("type."), "{code}");
+    assert_eq!(
+        f.err("debug_break", json!({ "path": "g", "when": "n" })),
+        "debug.condition_type"
+    );
+    let e = f
+        .call("debug_break", json!({ "path": "g/body/nope" }))
+        .unwrap_err();
+    assert_eq!(e[0].code, "debug.no_path", "{e:?}");
+    assert!(
+        e[0].hint.as_deref().unwrap().contains("g/body/fn-body"),
+        "{e:?}"
+    );
+    // The old shape, with a hint naming both.
+    for old in [
+        json!({ "session": 1, "name": "g" }),
+        json!({ "session": 1, "name": "g", "enable": false }),
+        json!({ "path": "g", "enable": false }),
+    ] {
+        let e = f.call("debug_break", old).unwrap_err();
+        assert_eq!(e[0].code, "mcp.bad_params", "{e:?}");
+        let hint = e[0].hint.as_deref().unwrap();
+        assert!(
+            hint.contains("`path`") && hint.contains("`debug_unbreak"),
+            "{hint}"
+        );
+        assert!(e[0].message.contains("{session, name, enable}"), "{e:?}");
+    }
+    // None of them was set.
+    assert_eq!(
+        f.ok("debug_breaks", json!({})),
+        json!({ "breakpoints": [] })
+    );
+}
+
+#[test]
+fn breakpoints_follow_renames_and_updates() {
+    let f = fx("(def g (fn (n) (* n 2)))");
+    f.ok("debug_break", json!({ "path": "g/body/fn-body/arg[0]" }));
+    f.ok("debug_break", json!({ "path": "g", "when": "(> n 1)" }));
+    f.ok("rename", json!({ "old": "g", "new": "h" }));
+    let l = f.ok("debug_breaks", json!({}));
+    assert_eq!(
+        l,
+        json!({ "breakpoints": [
+            { "id": 1, "path": "h/body/fn-body/arg[0]" },
+            { "id": 2, "path": "h", "when": "(> n 1)", "typing": "once" },
+        ] })
+    );
+    // An update whose body still has the path: the breakpoints move to it.
+    f.ok(
+        "update",
+        json!({ "name": "h", "source": "(def h (fn (n) (+ n 1)))" }),
+    );
+    let l = f.ok("debug_breaks", json!({}));
+    assert!(l["breakpoints"][0].get("orphaned").is_none(), "{l}");
+    let id = f.start("(h 4)");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 2 }), "{r}");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
+    assert_eq!(r["location"]["at"], "in h: n", "{r}");
+    assert_eq!(f.step(id, "continue").unwrap()["value"], "5");
+    // One without it: orphaned, listed, never hit. The entry breakpoint moves; `n` has a
+    // type variable's type there, so its `when` is typed per hit.
+    f.ok(
+        "update",
+        json!({ "name": "h", "source": "(def h (fn (n) n))" }),
+    );
+    let l = f.ok("debug_breaks", json!({}));
+    let why = l["breakpoints"][0]["orphaned"].as_str().unwrap();
+    assert!(why.contains("h/body/fn-body/arg[0]"), "{l}");
+    assert!(l["breakpoints"][1].get("orphaned").is_none(), "{l}");
+    assert_eq!(l["breakpoints"][1]["typing"], "per_hit", "{l}");
+    f.ok("debug_unbreak", json!({ "id": 2 }));
+    let id = f.start("(h 4)");
+    assert_eq!(f.step(id, "continue").unwrap()["value"], "4");
+    f.ok("debug_unbreak", json!({ "id": 1 }));
+    assert_eq!(
+        f.ok("debug_breaks", json!({})),
+        json!({ "breakpoints": [] })
+    );
+}
+
+/// Through `route`, as the server runs it: the pooled step has its condition typed on the
+/// worker (`State::back`), and a conditional breakpoint stops in a step the worker never waits
+/// on.
+#[test]
+fn a_pooled_step_types_its_condition_on_the_worker() {
+    let f = pool_fx(2);
+    f.call(
+        "define",
+        json!({ "source": "(def id (fn (x) x))\n(def run (fn (k) (+ (id k) (id (+ k 10)))))" }),
+    )
+    .unwrap();
+    f.call("debug_break", json!({ "path": "id", "when": "(> x 5)" }))
+        .unwrap();
+    let r = f.call("debug_start", json!({ "expr": "(run 1)" })).unwrap();
+    let id = r["session"].clone();
+    let r = f
+        .call("debug_step", json!({ "session": id, "mode": "continue" }))
+        .unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
+    let v = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "x" }),
+        )
+        .unwrap();
+    assert_eq!(v["value"], "11");
 }

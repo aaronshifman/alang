@@ -11,6 +11,7 @@ use std::time::Duration;
 use alang_check::ProveConfig;
 use alang_interp::Expansions;
 
+use crate::breaks::Breaks;
 use crate::debug::Sessions;
 use crate::pool::Pool;
 use alang_store::Codebase;
@@ -38,6 +39,11 @@ pub struct State {
     pub prove: Option<ProveConfig>,
     /// The open debug sessions.
     pub debug: Sessions,
+    /// The server's breakpoints, applied to every debug session (D2a B9).
+    pub breaks: Breaks,
+    /// Sends work back to this worker from off it (a pooled debug step typing a breakpoint
+    /// condition, D2a B5).
+    pub back: Back,
     /// Bumped by every change to the image ([`State::changed`]); a debug session started at
     /// another generation is stale (A20).
     pub generation: u64,
@@ -117,12 +123,64 @@ pub struct Options {
 
 type Job = Box<dyn FnOnce(&mut State) -> Answer + Send>;
 type ReplyTo = tokio::sync::oneshot::Sender<Reply>;
+/// Work sent back to the worker by [`Back::call`].
+type Run = Box<dyn FnOnce(&mut State) + Send>;
 
 /// What the worker's queue carries.
-enum Msg {
+pub(crate) enum Msg {
     Job(Job, ReplyTo),
-    /// The last `Worker` handle is gone: the worker thread ends.
+    /// Work from [`Back::call`], answered on its own channel.
+    Run(Run),
+    /// The last `Worker` handle is gone: the worker thread ends (in `tools::dispatch`: the
+    /// work it runs has finished).
     Stop,
+}
+
+/// The worker's thread name: [`Back::call`] must never run on it.
+const WORKER_THREAD: &str = "alang-worker";
+
+/// Runs work on the worker from off it, waiting for its value (D2a B5: a pooled debug step
+/// typing a breakpoint condition). Never call it on the worker thread itself: the worker
+/// would wait for work only it can run (a deadlock), so that panics instead.
+/// `tools::dispatch`, which runs pooled work for tests and the CLI from inside a worker job,
+/// runs it on a thread of its own and serves these calls meanwhile.
+#[derive(Clone)]
+pub struct Back {
+    tx: mpsc::Sender<Msg>,
+}
+
+impl Back {
+    /// Sends to `tx`, a queue that serves `Msg::Run`.
+    pub(crate) fn new(tx: mpsc::Sender<Msg>) -> Back {
+        Back { tx }
+    }
+
+    /// `f`'s value, run on the worker; `None` if the worker has stopped (or `f` panicked).
+    pub fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State) -> T + Send + 'static,
+    ) -> Option<T> {
+        assert_ne!(
+            std::thread::current().name(),
+            Some(WORKER_THREAD),
+            "`Back::call` on the worker thread would wait for itself"
+        );
+        let (tx, rx) = mpsc::channel();
+        let run: Run = Box::new(move |st| {
+            let _ = tx.send(f(st));
+        });
+        self.tx.send(Msg::Run(run)).ok()?;
+        rx.recv().ok()
+    }
+}
+
+/// Serves a [`Back::call`] on the worker, under `catch_unwind` as jobs are: a panic drops its
+/// answer (the caller gets `None`) and makes every open debug session stale, as a crashed tool
+/// does.
+pub(crate) fn serve_run(st: &mut State, run: Run) {
+    if catch_unwind(AssertUnwindSafe(|| run(st))).is_err() {
+        st.changed();
+    }
 }
 
 /// The handles' shared sender. The worker (and pooled work sending a last step back) holds
@@ -276,7 +334,7 @@ impl Worker {
         let own = tx.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
         std::thread::Builder::new()
-            .name("alang-worker".into())
+            .name(WORKER_THREAD.into())
             .stack_size(STACK)
             .spawn(move || {
                 let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -293,6 +351,8 @@ impl Worker {
                             check_time: check_time_from_env(),
                             prove: None,
                             debug: Sessions::default(),
+                            breaks: Breaks::default(),
+                            back: Back::new(own.clone()),
                             generation: 0,
                             pool: Pool::new(opts.eval_slots),
                             seq: 0,
@@ -309,6 +369,7 @@ impl Worker {
                 for msg in rx {
                     match msg {
                         Msg::Job(job, reply) => serve(&mut st, &own, job, reply),
+                        Msg::Run(run) => serve_run(&mut st, run),
                         Msg::Stop => break,
                     }
                 }
@@ -430,6 +491,27 @@ mod tests {
             alive.recv_timeout(Duration::from_secs(30)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    /// Pooled work runs work on the worker through `State::back` and gets its value; on the
+    /// worker itself `Back::call` panics (it would wait for itself), and the job's caller gets
+    /// an `internal` reply.
+    #[test]
+    fn pooled_work_calls_back_to_the_worker() {
+        let dir = temp("back");
+        let w = Worker::open(dir.path().join("code.db")).unwrap();
+        let r = w.request_blocking(|st| {
+            st.generation = 3;
+            let back = st.back.clone();
+            Answer::Later(Box::new(move || {
+                Done::Reply(Ok(Value::from(back.call(|st| st.generation))))
+            }))
+        });
+        assert_eq!(r.unwrap(), 3);
+        let r = w.call_blocking(|st| Ok(Value::from(st.back.call(|st| st.generation))));
+        assert!(r.unwrap_err()[0].message.contains("wait for itself"));
+        // The worker carries on.
+        assert_eq!(w.call_blocking(|_| Ok(Value::from(1))).unwrap(), 1);
     }
 
     /// A failed std install leaves no image behind, so the next open is of a new image again

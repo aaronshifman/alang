@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::debug;
-use crate::worker::{Answer, Done, Reply, State, crashed};
+use crate::worker::{Answer, Back, Done, Msg, Reply, State, crashed, serve_run};
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -351,15 +351,25 @@ pub struct DebugStepParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct DebugBreakParams {
-    /// The session id from `debug_start`.
-    pub session: u64,
-    /// The current full name of a definition (`geo.area`, `lib.std.…`): the session stops on
-    /// every entry to it.
-    pub name: String,
-    /// `false` removes the breakpoint (default true).
+    /// A node path in a definition, as locations and errors print paths
+    /// (`f/body/fn-body/then/arg[1]`); a bare definition name (`geo.area`) stops on every entry.
+    pub path: String,
+    /// A pure Bool expression over the frame's locals: the session stops there only when it is
+    /// true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable: Option<bool>,
+    pub when: Option<String>,
 }
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugUnbreakParams {
+    /// The breakpoint's id, from `debug_break` or `debug_breaks`.
+    pub id: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugBreaksParams {}
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -1986,6 +1996,8 @@ pub const TOOLS: &[&str] = &[
     "debug_start",
     "debug_step",
     "debug_break",
+    "debug_unbreak",
+    "debug_breaks",
     "debug_frames",
     "debug_eval",
     "debug_end",
@@ -2125,17 +2137,55 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
     }))
 }
 
-/// `route`, with pooled work and its last step run in place: for tests, the CLI and the debug
-/// REPL, which call it from inside a worker job. An inline eval or check still takes a pool
-/// slot, here on the worker thread, so it waits while pooled runs hold every slot (tests and
-/// the CLI only: the server routes).
+/// `route`, with pooled work and its last step run before it returns: for tests, the CLI and
+/// the debug REPL, which call it from inside a worker job. The pooled work runs on a thread of
+/// its own while this one serves the work it sends back (`State::back`: a debug step typing a
+/// breakpoint condition), then its last step runs here. An eval or check still takes a pool
+/// slot, so it waits while pooled runs hold every slot (tests and the CLI only: the server
+/// routes).
 pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
-    match route(st, tool, input, Halt::new()) {
-        Answer::Now(r) => r,
-        Answer::Later(work) => match work() {
-            Done::Reply(r) => r,
-            Done::OnWorker(last) => last(st),
-        },
+    let (tx, rx) = std::sync::mpsc::channel();
+    let outer = std::mem::replace(&mut st.back, Back::new(tx.clone()));
+    let answer = route(st, tool, input, Halt::new());
+    st.back = outer;
+    let work = match answer {
+        Answer::Now(r) => return r,
+        Answer::Later(work) => work,
+    };
+    let done = std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("alang-run".into())
+            .stack_size(crate::worker::STACK)
+            .spawn_scoped(scope, move || {
+                let done = work();
+                let _ = tx.send(Msg::Stop);
+                done
+            });
+        let thread = match thread {
+            Ok(t) => t,
+            Err(e) => {
+                return Done::Reply(Err(one(Diagnostic::new(
+                    "internal",
+                    format!("cannot start a run: {e}"),
+                ))));
+            }
+        };
+        // Ends with the work: its `Stop`, or every sender gone if it panicked.
+        for msg in rx.iter() {
+            match msg {
+                Msg::Run(run) => serve_run(st, run),
+                Msg::Stop => break,
+                // Only `Back` sends here.
+                Msg::Job(..) => {}
+            }
+        }
+        thread
+            .join()
+            .unwrap_or_else(|p| Done::Reply(Err(crashed(&*p))))
+    });
+    match done {
+        Done::Reply(r) => r,
+        Done::OnWorker(last) => last(st),
     }
 }
 
@@ -2170,7 +2220,12 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
         "unassume" => run(st, tool, &input, unassume),
         "debug_start" => run_answer(st, tool, &input, halt, debug::start),
         "debug_step" => run_answer(st, tool, &input, halt, debug::step),
-        "debug_break" => run(st, tool, &input, debug::set_break),
+        "debug_break" => match debug::old_break_shape(&input) {
+            Some(ds) => Answer::Now(Err(ds)),
+            None => run(st, tool, &input, debug::set_break),
+        },
+        "debug_unbreak" => run(st, tool, &input, debug::unbreak),
+        "debug_breaks" => run(st, tool, &input, debug::breaks),
         "debug_frames" => run(st, tool, &input, debug::frames),
         "debug_eval" => run_answer(st, tool, &input, halt, debug::eval),
         "debug_end" => run(st, tool, &input, debug::end),

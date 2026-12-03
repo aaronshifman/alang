@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::{ERROR, open_existing, print_diagnostics};
 
 /// What the REPL takes, for the hint on a command it does not know.
-const COMMANDS: &str = "commands: s (step), n (next), f (finish), c (continue), b NAME / \
-b -NAME (set / remove a breakpoint), bt (frames), p EXPR / p@K EXPR (evaluate in frame 0 / K), \
+const COMMANDS: &str = "commands: s (step), n (next), f (finish), c (continue), b PATH / \
+b -ID (set / remove a breakpoint), bt (frames), p EXPR / p@K EXPR (evaluate in frame 0 / K), \
 q (quit)";
 
 /// One REPL command.
@@ -23,10 +23,10 @@ pub(crate) enum Cmd<'a> {
     /// `s`, `n`, `f`, `c`: `debug_step` with this mode.
     Step(&'static str),
     Frames,
-    Break {
-        name: &'a str,
-        enable: bool,
-    },
+    /// `b PATH`: a breakpoint at a definition's node path (a bare name: its entry).
+    Break(&'a str),
+    /// `b -ID`: removes breakpoint `ID`.
+    Unbreak(u32),
     Eval {
         frame: usize,
         expr: &'a str,
@@ -71,16 +71,20 @@ pub(crate) fn parse_command(line: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
         "bt" => bare(Cmd::Frames),
         "q" => bare(Cmd::Quit),
         "b" => {
-            let (name, enable) = match rest.strip_prefix('-') {
-                Some(n) => (n.trim(), false),
-                None => (rest, true),
-            };
-            if name.is_empty() || name.contains(char::is_whitespace) {
+            if let Some(id) = rest.strip_prefix('-') {
+                return id.trim().parse().map(Cmd::Unbreak).map_err(|_| {
+                    bad_command(format!(
+                        "`b -{}`: remove a breakpoint by its id, the number `b` printed",
+                        id.trim()
+                    ))
+                });
+            }
+            if rest.is_empty() || rest.contains(char::is_whitespace) {
                 return Err(bad_command(
-                    "`b` takes one name (`b -NAME` removes it)".into(),
+                    "`b` takes one path (`b -ID` removes a breakpoint)".into(),
                 ));
             }
-            Ok(Cmd::Break { name, enable })
+            Ok(Cmd::Break(rest))
         }
         "p" if rest.is_empty() => Err(bad_command("`p` needs an expression".into())),
         "p" => Ok(Cmd::Eval {
@@ -276,18 +280,13 @@ impl Repl {
                 &self.call("debug_frames", json!({ "session": session }))?,
                 out,
             ),
-            Cmd::Break { name, enable } => {
-                let r = self.call(
-                    "debug_break",
-                    json!({ "session": session, "name": name, "enable": enable }),
-                )?;
-                let _ = if !enable {
-                    writeln!(out, "no breakpoint on {name}")
-                } else if r["reachable"].as_bool() == Some(false) {
-                    writeln!(out, "breakpoint on {name} (the program never reaches it)")
-                } else {
-                    writeln!(out, "breakpoint on {name}")
-                };
+            Cmd::Break(path) => {
+                let r = self.call("debug_break", json!({ "path": path }))?;
+                let _ = writeln!(out, "breakpoint {} at {}", r["id"], path);
+            }
+            Cmd::Unbreak(id) => {
+                self.call("debug_unbreak", json!({ "id": id }))?;
+                let _ = writeln!(out, "removed breakpoint {id}");
             }
             Cmd::Eval { frame, expr } => {
                 let v = self.call(
@@ -426,20 +425,12 @@ mod tests {
         assert_eq!(parse_command("c").unwrap(), Cmd::Step("continue"));
         assert_eq!(parse_command("bt").unwrap(), Cmd::Frames);
         assert_eq!(parse_command("q").unwrap(), Cmd::Quit);
+        assert_eq!(parse_command("b geo.area").unwrap(), Cmd::Break("geo.area"));
         assert_eq!(
-            parse_command("b geo.area").unwrap(),
-            Cmd::Break {
-                name: "geo.area",
-                enable: true
-            }
+            parse_command("b f/body/fn-body/then").unwrap(),
+            Cmd::Break("f/body/fn-body/then")
         );
-        assert_eq!(
-            parse_command("b -g").unwrap(),
-            Cmd::Break {
-                name: "g",
-                enable: false
-            }
-        );
+        assert_eq!(parse_command("b -2").unwrap(), Cmd::Unbreak(2));
         assert_eq!(
             parse_command("p (+ n  1)").unwrap(),
             Cmd::Eval {
@@ -462,7 +453,7 @@ mod tests {
             }
         );
         for bad in [
-            "p", "p@", "p@x y", "p@1", "s 1", "b", "b a b", "frob", "bt x",
+            "p", "p@", "p@x y", "p@1", "s 1", "b", "b a b", "b -g", "frob", "bt x",
         ] {
             let e = parse_command(bad).unwrap_err();
             assert_eq!(e[0].code, "cli.debug_command", "{bad}");

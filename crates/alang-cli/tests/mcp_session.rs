@@ -186,11 +186,13 @@ fn an_agent_session_over_stdio() {
         "build",
         "check",
         "debug_break",
+        "debug_breaks",
         "debug_end",
         "debug_eval",
         "debug_frames",
         "debug_start",
         "debug_step",
+        "debug_unbreak",
         "define",
         "dependencies",
         "dependents",
@@ -693,9 +695,14 @@ fn an_effects_session() {
     let r = s.ok("debug_start", json!({ "expr": "(countdown 2)" }));
     assert_eq!(r["location"]["at"], "in expr: (countdown 2)", "{r}");
     let id = r["session"].clone();
-    let b = s.ok("debug_break", json!({ "session": id, "name": "countdown" }));
-    assert_eq!(b["reachable"], true, "{b}");
+    // The session has its condition typed on the server's worker at the first hit.
+    let b = s.ok(
+        "debug_break",
+        json!({ "path": "countdown", "when": "(< n 3)" }),
+    );
+    assert_eq!((&b["id"], &b["typing"]), (&json!(1), &json!("once")), "{b}");
     let r = s.ok("debug_step", json!({ "session": id, "mode": "continue" }));
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
     assert!(
         r["location"]["at"]
             .as_str()
@@ -709,10 +716,7 @@ fn an_effects_session() {
         json!([{"name": "n", "value": "2"}]),
         "{fr}"
     );
-    s.ok(
-        "debug_break",
-        json!({ "session": id, "name": "countdown", "enable": false }),
-    );
+    s.ok("debug_unbreak", json!({ "id": 1 }));
     let r = s.ok("debug_step", json!({ "session": id, "mode": "continue" }));
     assert_eq!(r["value"], "0", "{r}");
     assert_eq!(r["ended"], true, "{r}");

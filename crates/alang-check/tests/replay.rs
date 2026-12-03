@@ -33,6 +33,7 @@ fn start(cb: &Codebase, r: &Replay) -> (Session, Report) {
         idle: IDLE,
         slots: None,
         interrupt: alang_interp::Halt::new(),
+        breaks: Vec::new(),
     })
 }
 

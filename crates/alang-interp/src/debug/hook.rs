@@ -122,6 +122,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
         idle,
         slots,
         interrupt,
+        breaks,
     } = s;
     // Held while the machine runs; `pause` gives it back while waiting for a command.
     let slot = slots.map(|s| {
@@ -144,7 +145,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
         finish_into: None,
         finish_parked: false,
         pending_return: false,
-        breaks: Breaks::default(),
+        breaks: Breaks::new(&prog, breaks, Breaks::default()),
         hit: None,
         top: Point {
             node: NO_NODE,

@@ -175,6 +175,19 @@ mod tests {
     use super::*;
     use crate::srcmap::tests::{map_of, term_map};
 
+    /// A renamed definition's paths take its new name, in locations and breakpoint paths.
+    #[test]
+    fn a_renamed_definition_s_paths_follow_the_rename() {
+        let (mut cb, _) = map_of("(def g (fn (n) (* n 2)))", "g");
+        cb.rename(Kind::Term, "g", "h").unwrap();
+        let m = term_map(&cb, "h");
+        assert_eq!(m.path(m.body()).to_string(), "h/body/fn-body");
+        let cx = cb.eval_context().unwrap();
+        let t = cb.debug_break_at(&cx, "h/body/fn-body/arg[0]").unwrap();
+        assert_eq!(t.member, cx.resolver().term("h").unwrap());
+        assert!(cb.debug_break_at(&cx, "g/body/fn-body/arg[0]").is_err());
+    }
+
     #[test]
     fn a_break_path_resolves_to_its_member_and_nodes() {
         let (cb, _) = map_of("(def f (fn (x) (if (< x 2) x (+ x 1))))", "f");

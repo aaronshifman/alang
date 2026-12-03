@@ -83,7 +83,7 @@ Workflow:
      eval's limits: 10000000 steps and 5 s by default, at most 1000000000 and 60 s (`max_steps`, `timeout_ms`), a heap of about 50000000 words, and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
   3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; the ones that break go to `todo`, and the ones whose effect rows grow move with them.
   4. `build` a program's entry point, a definition of type (-> Unit Unit) such as (def main (fn () (println "hello"))), into a native executable.
-  5. Debug: `debug_start {expr}` (or {replay: {property}} to re-run its failed check) pauses at the first expression; `debug_step` with mode step/next/finish/continue, `debug_break {name}`, `debug_frames` (each task's frames and locals; locals and a finish's returned value show a value's representation, not its canonical-via view; debug_eval results and a finished run's value are shown canonically, as eval shows them),
+  5. Debug: `debug_start {expr}` (or {replay: {property}} to re-run its failed check) pauses at the first expression; `debug_step` with mode step/next/finish/continue, `debug_break {path, when?}` (any node path; server-wide; `debug_breaks`, `debug_unbreak`), `debug_frames` (each task's frames and locals; locals and a finish's returned value show a value's representation, not its canonical-via view; debug_eval results and a finished run's value are shown canonically, as eval shows them),
      `debug_eval {frame, expr}` (pure: io, async and declared effects it doesn't handle refused, `debug.eval_effect`; exn, div, st on its own refs fine; typed at the paused instance: the definition's type variables take what the locals' values show), `debug_end`. Faults, in eval too, name their location and a backtrace. Any change to the codebase makes open sessions stale (`debug.stale`).
   Explore with `ls`, `view`, `find` (by type or name, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (pass `seed` to re-run; `exhaustive: true` re-checks passes on every input by size until time runs out: use it on properties you rely on; `unchecked` = out of time or blocked by `todo`).
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
@@ -332,7 +332,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Start a debug session: run `expr` in the interpreter (as `eval` does), or with `replay: {property, implementation?}` re-run a property's most recent failing check with its counterexample (`debug.no_failure` if it has none), paused where the first source expression begins (for a replay: inside the property, its inputs bound). Then use `debug_step`, `debug_break`, `debug_frames`, `debug_eval` and `debug_end` with the session id. Limits: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000; time spent paused does not count); `seed` picks the interleaving as `eval`'s does, and the clock is always virtual; a session idle for 10 minutes ends; at most 4 are open, and starting a fifth ends the least recently used. Any change to the codebase (define, update, rename, unassume, libraries…), or an `internal` error the server recovered from, makes open sessions stale: their next call fails with `debug.stale`. Result: {\"session\", \"limits\": {\"max_steps\", \"timeout_ms\"}, ...a stop as `debug_step` reports it, \"notes\" included}. File access and the network follow eval's rules.", off_the_queue!()),
+        description = concat!("Start a debug session: run `expr` in the interpreter (as `eval` does), or with `replay: {property, implementation?}` re-run a property's most recent failing check with its counterexample (`debug.no_failure` if it has none), paused where the first source expression begins (for a replay: inside the property, its inputs bound). Then use `debug_step`, `debug_frames`, `debug_eval` and `debug_end` with the session id (breakpoints: `debug_break`). Limits: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000; time spent paused does not count); `seed` picks the interleaving as `eval`'s does, and the clock is always virtual; a session idle for 10 minutes ends; at most 4 are open, and starting a fifth ends the least recently used. Any change to the codebase (define, update, rename, unassume, libraries…), or an `internal` error the server recovered from, makes open sessions stale: their next call fails with `debug.stale`. Result: {\"session\", \"limits\": {\"max_steps\", \"timeout_ms\"}, ...a stop as `debug_step` reports it, \"notes\" included}. File access and the network follow eval's rules.", off_the_queue!()),
         input_schema = schema::<tools::DebugStartParams>()
     )]
     async fn debug_start(
@@ -344,7 +344,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: stepping fails with `debug.ended`, while frames and eval still work unless the reply also says \"ended\": true). Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop, and the report that ends the run has \"notes\" when there are any (e.g. `net.not_allowed`: debug sessions are loopback-only unless `--allow-net`). Cancelling a step pauses the session at the next stop (the reply is dropped: see where with `debug_frames`; in-process replies carry \"interrupted\": true). While the previous command on the session runs, calls on it get `debug.busy`; `debug_end` interrupts and ends a busy session. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", off_the_queue!()),
+        description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: stepping fails with `debug.ended`, while frames and eval still work unless the reply also says \"ended\": true). A breakpoint's stop adds {\"breakpoint\": {\"id\", \"errors\"?}}. Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop, and the report that ends the run has \"notes\" when there are any (e.g. `net.not_allowed`: debug sessions are loopback-only unless `--allow-net`). Cancelling a step pauses the session at the next stop (the reply is dropped: see where with `debug_frames`; in-process replies carry \"interrupted\": true). While the previous command on the session runs, calls on it get `debug.busy`; `debug_end` interrupts and ends a busy session. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", off_the_queue!()),
         input_schema = schema::<tools::DebugStepParams>()
     )]
     async fn debug_step(
@@ -356,11 +356,27 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Set (or with `enable: false` clear) a breakpoint on a definition by its current full name: the session stops on every entry to it, in every step mode. `reachable`: false when the running program never uses it. Result: {\"name\", \"enabled\", \"reachable\"}. `debug.busy` while the previous command on the session runs.", one_at_a_time!()),
+        description = concat!("Set a breakpoint at a node path of a definition, as locations and errors print paths (`f/body/fn-body/then/arg[1]`; a bare name stops on every entry). Server-wide: set before or during sessions; every session stops there, in every step mode, from its next step. `when`: a pure Bool expression over the frame's locals, typed there (`typing: per_hit` when it needs the paused instance's types); the run stops only when it is true, and a condition that fails to type or faults stops with `breakpoint.errors`. A path that never runs is `debug.no_path` (its hint lists nearby paths). Breakpoints stick to the definition: a rename follows it; an `update` moves it when the path still exists, else it is `orphaned` (never hits). Result: {\"id\", \"path\", \"when\"?, \"typing\"?: \"once\"|\"per_hit\"}.", one_at_a_time!()),
         input_schema = schema::<tools::DebugBreakParams>()
     )]
     async fn debug_break(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         self.run("debug_break", args).await
+    }
+
+    #[tool(
+        description = concat!("Remove a breakpoint by its id (`debug.no_breakpoint` if there is none). Result: {\"removed\": true}.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugUnbreakParams>()
+    )]
+    async fn debug_unbreak(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_unbreak", args).await
+    }
+
+    #[tool(
+        description = concat!("List the server's breakpoints. Result: {\"breakpoints\": [{\"id\", \"path\", \"when\"?, \"typing\"?, \"orphaned\"?: why it no longer applies}]}.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugBreaksParams>()
+    )]
+    async fn debug_breaks(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_breaks", args).await
     }
 
     #[tool(

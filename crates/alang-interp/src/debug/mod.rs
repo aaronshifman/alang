@@ -301,6 +301,8 @@ pub struct Start {
     /// that loops) but never takes it, and while it is requested no condition runs; a
     /// conditional breakpoint met then is no hit and no error, the interrupt stops there.
     pub interrupt: Halt,
+    /// The breakpoints the run starts with (`Session::set_breaks` replaces them).
+    pub breaks: Vec<BreakSpec>,
 }
 
 /// A program running paused on its own thread.

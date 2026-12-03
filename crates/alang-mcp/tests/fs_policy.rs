@@ -375,7 +375,7 @@ fn a_debug_session_stays_redacted_once_it_read_an_env_var() {
     );
     let id = r["session"].clone();
     // Paused before the read: nothing to redact yet.
-    f.ok("debug_break", json!({ "session": id, "name": "g" }));
+    f.ok("debug_break", json!({ "path": "g" }));
     let r = f.ok("debug_step", json!({ "session": id, "mode": "continue" }));
     assert!(
         r["location"]["at"].as_str().unwrap().starts_with("in g"),
@@ -391,10 +391,7 @@ fn a_debug_session_stays_redacted_once_it_read_an_env_var() {
         json!({ "session": id, "frame": 1, "expr": "h" }),
     );
     assert_eq!(v["value"], format!("(Some {secret:?})"), "{v}");
-    f.ok(
-        "debug_break",
-        json!({ "session": id, "name": "g", "enable": false }),
-    );
+    f.ok("debug_unbreak", json!({ "id": 1 }));
     f.ok("debug_end", json!({ "session": id }));
     // Another session, and a plain eval, are not redacted.
     let r = f.ok("debug_start", json!({ "expr": "(+ 1 2)" }));
@@ -409,9 +406,17 @@ fn a_debug_session_stays_redacted_once_it_read_an_env_var() {
     assert_eq!(starts.len(), 2, "{log}");
     assert!(starts[0]["result"]["session"].is_u64(), "{log}");
     assert!(starts[1]["result"]["session"].is_u64(), "{log}");
-    let breaks = lines_of(&lines, "debug_break");
-    assert_eq!(breaks[0]["result"]["enabled"], true, "{log}");
-    assert_eq!(breaks[1]["result"], redacted, "{log}");
+    // Breakpoints are the server's, not the session's: nothing of its run to redact.
+    assert_eq!(
+        lines_of(&lines, "debug_break")[0]["result"]["id"],
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        lines_of(&lines, "debug_unbreak")[0]["result"]["removed"],
+        true,
+        "{log}"
+    );
     assert_eq!(
         lines_of(&lines, "debug_step")[0]["result"],
         redacted,

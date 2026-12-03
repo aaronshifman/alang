@@ -1185,8 +1185,16 @@ impl Codebase {
             )
         })?;
         let (root_path, expr, wrapped) = match (row.kind, forms.into_iter().next()) {
+            // A renamed definition's source keeps the name it was defined with: its paths
+            // take its current name, so locations and breakpoint paths follow the rename
+            // (debugger D2a B9). An old version (no current name) keeps its source's.
             (Kind::Term, Some(Form::Top(TopLevel::Def(d)))) => {
-                (AstPath::root(d.name).body(), d.body, false)
+                let root = if name.contains('#') {
+                    d.name
+                } else {
+                    name.clone()
+                };
+                (AstPath::root(root).body(), d.body, false)
             }
             (Kind::Law, Some(Form::Law(l))) => (AstPath::root(l.name).body(), l.body, false),
             (Kind::Law, Some(Form::Refines(r))) => {

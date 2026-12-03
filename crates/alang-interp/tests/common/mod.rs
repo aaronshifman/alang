@@ -107,6 +107,7 @@ pub fn session_in(cb: Codebase, expr: &str, opts: Opts) -> (Codebase, Session, R
         idle,
         slots,
         interrupt,
+        breaks: Vec::new(),
     });
     (cb, s, r, (expr.to_string(), def))
 }

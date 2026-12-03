@@ -70,8 +70,9 @@ pub(crate) fn unify_error(
             // A row inside a type constructor's argument is never opened, so it must be equal
             // whichever side has fewer effects (and either side may be the function passed).
             // Elsewhere, at an argument, a function named or written there has its row opened, so
-            // the mismatch is a function passed with more effects than its parameter allows;
-            // one with fewer (its row fixed elsewhere, e.g. read out of a Ref) gets no hint.
+            // the mismatch is a function passed with more effects than its parameter allows, or
+            // one with fewer whose row was fixed elsewhere (e.g. read out of a Ref). A row deeper
+            // than the argument's result spine (a parameter's own parameter) gets no hint.
             let at_arg = path
                 .to_string()
                 .rsplit('/')
@@ -84,6 +85,12 @@ pub(crate) fn unify_error(
             } else if at_arg && has_more(tvs, &y, &x) {
                 d.hint(format!(
                     "the function passed here may do {ys}, but the parameter's type allows only {xs}"
+                ))
+            } else if at_arg && on_spine(tvs, actual, &y) {
+                d.hint(format!(
+                    "this function's row was fixed where it was made or stored (e.g. read out of \
+                     a Ref), so it must equal the parameter's {xs}; bind it to a name with let \
+                     and pass the name, which is widened to fit a larger row"
                 ))
             } else {
                 d
@@ -107,9 +114,17 @@ pub(crate) fn unify_error(
     }
 }
 
-const INVARIANT: &str = "a function type inside Ref, Array, Chan or a data type keeps its row \
-                         exactly, so these rows must be equal (one with fewer effects does not fit \
-                         either)";
+const INVARIANT: &str = "a row inside Ref, Array, Chan or a data type's argument (a function \
+                         type's row there included) is kept exactly, so these rows must be equal; \
+                         a function read out of a Ref or a data value is widened to fit only once \
+                         bound to a name";
+
+/// Whether `row` (zonked) is the row of an arrow on `t`'s result spine.
+fn on_spine(tvs: &Tvs, t: &Ty, row: &Ty) -> bool {
+    (0..)
+        .map_while(|n| tvs.spine_row(t, n))
+        .any(|r| tvs.zonk(&r) == *row)
+}
 
 /// Whether row `found` has a label (or a tail) that row `allowed` lacks.
 fn has_more(tvs: &Tvs, found: &Ty, allowed: &Ty) -> bool {

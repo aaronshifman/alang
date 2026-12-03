@@ -681,14 +681,15 @@ fn a_function_argument_with_too_many_effects_says_so() {
     );
 }
 
-const INVARIANT: &str = "a function type inside Ref, Array, Chan or a data type keeps its row \
-                         exactly, so these rows must be equal (one with fewer effects does not fit \
-                         either)";
+const INVARIANT: &str = "a row inside Ref, Array, Chan or a data type's argument (a function \
+                         type's row there included) is kept exactly, so these rows must be equal; \
+                         a function read out of a Ref or a data value is widened to fit only once \
+                         bound to a name";
 
-// A function stored in a Ref keeps its row: neither more nor fewer effects fit, whichever side
-// of the call the mismatch is found on.
+// A row inside a type constructor's argument is kept exactly: neither more nor fewer effects
+// fit, whichever side of the call the mismatch is found on.
 #[test]
-fn a_function_type_inside_a_ref_must_have_exactly_its_row() {
+fn a_row_inside_a_type_argument_must_be_exactly_its_row() {
     for (src, at) in [
         // More effects, stored into the cell: found at the cell.
         (
@@ -711,6 +712,22 @@ fn a_function_type_inside_a_ref_must_have_exactly_its_row() {
              (def u (fn () (use c0)))",
             "u/body/fn-body/arg[0]",
         ),
+        // Nested: a Ref of a List of functions.
+        (
+            "(data (List a) (Nil) (Cons a (List a)))\n\
+             (def c1 : (Ref (List (-> Int (! [] Int)))) (ref (Nil)))\n\
+             (def use : (-> (Ref (List (-> Int (! [io] Int)))) Int) (fn (r) 0))\n\
+             (def u (fn () (use c1)))",
+            "u/body/fn-body/arg[0]",
+        ),
+        // A data type's own row parameter: no function type at the mismatch.
+        (
+            "(data (Box e) (MkBox (-> Int (! e Int))))\n\
+             (def b0 : (Box []) (MkBox (fn (x) x)))\n\
+             (def use : (-> (Box [io]) Int) (fn (b) 0))\n\
+             (def u (fn () (use b0)))",
+            "u/body/fn-body/arg[0]",
+        ),
     ] {
         let ds = diagnostics(src);
         assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:?}");
@@ -719,10 +736,35 @@ fn a_function_type_inside_a_ref_must_have_exactly_its_row() {
     }
 }
 
+// A named function, and one read out of a Ref and bound to a name, is widened to fit a cell with
+// more effects (its row is opened where the name is used).
+#[test]
+fn a_named_function_with_fewer_effects_fits_a_ref() {
+    let src = format!(
+        "{LIST}(def cell : (Ref (-> (List Int) (! [st div] Int))) (ref (fn (x) 0)))\n\
+         (def p : (-> (List Int) Int) (fn (x) 0))\n\
+         (def c0 : (Ref (-> (List Int) Int)) (ref p))\n\
+         (def u (fn () (ref-set! p cell)))\n\
+         (def v (fn () (let ((g (ref-get c0))) (ref-set! g cell))))"
+    );
+    let ts = types(&src);
+    assert_eq!(
+        ts[3],
+        ("u".to_string(), "(-> Unit (! [st] Unit))".to_string())
+    );
+    assert_eq!(
+        ts[4],
+        ("v".to_string(), "(-> Unit (! [st div] Unit))".to_string())
+    );
+}
+
+const AP: &str = "(def c0 : (Ref (-> Int (! [] Int))) (ref (fn (x) 0)))\n\
+                  (def ap : (-> (-> Int (! [io] Int)) (! [io] Int)) (fn (f) (f 1)))\n";
+
 // A function with fewer effects passed straight to a parameter fits (its row is opened where it
 // is named), so no hint claims the parameter allows too little.
 #[test]
-fn a_function_argument_with_fewer_effects_fits_or_is_not_told_it_has_too_many() {
+fn a_function_argument_with_fewer_effects_fits_or_is_told_to_be_named() {
     assert_eq!(
         types(
             "(def g : (-> Int (! [] Int)) (fn (x) x))\n\
@@ -731,15 +773,35 @@ fn a_function_argument_with_fewer_effects_fits_or_is_not_told_it_has_too_many() 
         )[2],
         ("u".to_string(), "(-> Unit (! [io] Int))".to_string())
     );
-    // One read out of a Ref keeps its row, and is refused; the hint does not say it does too
-    // much.
-    let ds = diagnostics(
-        "(def c0 : (Ref (-> Int (! [] Int))) (ref (fn (x) 0)))\n\
-         (def ap : (-> (-> Int (! [io] Int)) (! [io] Int)) (fn (f) (f 1)))\n\
-         (def u (fn () (ap (ref-get c0))))",
-    );
+    // One read out of a Ref keeps its row, and is refused; the hint says to name it.
+    let ds = diagnostics(&format!("{AP}(def u (fn () (ap (ref-get c0))))"));
     assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:?}");
     assert_eq!(ds[0].message, "expected effects [io], found []");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some(
+            "this function's row was fixed where it was made or stored (e.g. read out of a Ref), \
+             so it must equal the parameter's [io]; bind it to a name with let and pass the name, \
+             which is widened to fit a larger row"
+        ),
+        "{ds:?}"
+    );
+    // Bound to a name (and so also wrapped in a lambda over that name), it fits. Wrapping the
+    // read itself, (fn (x) ((ref-get c0) x)), would not: the read's [st div] lands in the
+    // lambda's row.
+    let named = types(&format!(
+        "{AP}(def u (fn () (let ((g (ref-get c0))) (ap g))))\n\
+         (def v (fn () (let ((g (ref-get c0))) (ap (fn (x) (g x))))))"
+    ));
+    assert_eq!(named[2].1, "(-> Unit (! [io st div] Int))");
+    assert_eq!(named[3].1, "(-> Unit (! [io st div] Int))");
+    // A row fixed in a parameter's own parameter is not on the argument's result spine: no hint.
+    let ds = diagnostics(
+        "(def h : (-> (-> Int (! [] Int)) Int) (fn (k) (k 1)))\n\
+         (def ap2 : (-> (-> (-> Int (! [io] Int)) Int) Int) (fn (q) 0))\n\
+         (def u (fn () (ap2 h)))",
+    );
+    assert_eq!(ds[0].message, "expected effects [io], found []", "{ds:?}");
     assert_eq!(ds[0].hint, None, "{ds:?}");
 }
 

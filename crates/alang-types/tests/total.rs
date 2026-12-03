@@ -191,8 +191,9 @@ fn landins_knot_diverges() {
     assert_eq!(
         ds[0].hint.as_deref(),
         Some(
-            "a function type inside Ref, Array, Chan or a data type keeps its row exactly, so \
-             these rows must be equal (one with fewer effects does not fit either)"
+            "a row inside Ref, Array, Chan or a data type's argument (a function type's row \
+             there included) is kept exactly, so these rows must be equal; a function read out \
+             of a Ref or a data value is widened to fit only once bound to a name"
         )
     );
     // A cell whose row allows div takes `f`, and tying the knot diverges.

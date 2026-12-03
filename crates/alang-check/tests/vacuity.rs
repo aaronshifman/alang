@@ -195,3 +195,31 @@ fn a_failed_conditional_property_carries_its_discards() {
         rs[0].discarded
     );
 }
+
+/// Through a letrec (LR1): the members shift the subject's index, so a property whose body
+/// only calls a local function still ignores its subject, and one whose member calls the
+/// subject does not.
+#[test]
+fn a_property_that_ignores_its_subject_through_a_letrec_warns() {
+    let mut c = cb("(spec id : (forall (a) (-> (List a) (List a)))
+        (prop vac (fn (xs) (letrec ((f (fn (x) (eq x x)))) (f 1))))
+        (prop vac2 (fn (xs) (letrec ((f (fn (ys) (g ys))) (g (fn (ys) (eq ys ys)))) (f xs))))
+        (prop real (fn (xs) (letrec ((f (fn (ys) (eq (id ys) ys)))) (f xs))))
+        (prop real2 (fn (xs) (letrec ((f (fn (ys) (eq ys xs)))) (f (id xs))))))");
+    let rs = check(&mut c, &Scope::Named("id".into()), &generous()).unwrap();
+    for (p, vacuous) in [
+        ("id/vac", true),
+        ("id/vac2", true),
+        ("id/real", false),
+        ("id/real2", false),
+    ] {
+        let r = rs.iter().find(|r| r.property == p).unwrap();
+        assert_eq!(r.status, Status::Passed, "{r:?}");
+        let codes: Vec<&str> = r.warnings.iter().map(|w| w.code.as_str()).collect();
+        if vacuous {
+            assert_eq!(codes, ["check.vacuous"], "{r:?}");
+        } else {
+            assert!(codes.is_empty(), "{r:?}");
+        }
+    }
+}

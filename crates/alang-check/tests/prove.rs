@@ -1081,3 +1081,76 @@ fn a_sabotaged_encoding_never_stores_a_proof() {
     let r = named(&mut c, "max-comm", &Default::default());
     assert_eq!(r.evidence, Some(Evidence::Sampled), "{r:?}");
 }
+
+/// Captures read at the right indices (LR1): `go` captures a parameter, a `let` binder and a
+/// match binder, and the letrec's body calls it under a `let` and a match binder of its own.
+/// Each capture has its own weight, so a capture read at a wrong index changes the sum: each
+/// true law is proved and its off-by-one twin refuted (with a replayed counterexample).
+#[test]
+fn letrec_captures_are_read_at_their_own_indices() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let cap = "(def cap (fn (k xs) (let ((a (+ k 1))) (match xs ((Nil) 0) ((Cons y r)
+  (letrec ((go (fn (zs n) (match zs ((Nil) (+ n (+ k (+ (* 100 a) (* 10000 y))))) ((Cons z q) (go q (+ n z)))))))
+    (let ((b 7)) (match r ((Nil) (go r b)) ((Cons w _) (+ (go r (* 1000000 w)) (+ b (* 100000 a))))))))))))";
+    let mut c = cb(&format!(
+        "{cap}
+(law cap-two (eq (cap 3 (Cons 5 (Cons 7 (Nil)))) 7450417))
+(law cap-two-off (eq (cap 3 (Cons 5 (Cons 7 (Nil)))) 7450418))
+(law cap-one (eq (cap 3 (Cons 5 (Nil))) 50410))
+(law cap-one-off (eq (cap 3 (Cons 5 (Nil))) 50411))
+(law cap-k (fn (k) (eq (cap k (Cons 5 (Nil))) (+ 50107 (* 101 k)))))
+(law cap-k-off (fn (k) (eq (cap k (Cons 5 (Nil))) (+ 50107 (* 100 k)))))"
+    ));
+    // The interpreter agrees with the expected sums.
+    for (e, v) in [
+        ("(cap 3 (Cons 5 (Cons 7 (Nil))))", "7450417"),
+        ("(cap 3 (Cons 5 (Nil)))", "50410"),
+    ] {
+        let r = alang_interp::eval(&c, e, &Default::default()).unwrap();
+        assert_eq!(r.outcome, alang_interp::EvalOutcome::Value(v.into()), "{e}");
+    }
+    for (l, want) in [
+        ("cap-two", ProofStatus::Proved),
+        ("cap-two-off", ProofStatus::Refuted),
+        ("cap-one", ProofStatus::Proved),
+        ("cap-one-off", ProofStatus::Refuted),
+        ("cap-k", ProofStatus::Proved),
+        ("cap-k-off", ProofStatus::Refuted),
+    ] {
+        let p = prove_one(&mut c, l, cfg());
+        assert_eq!(p.status, want, "{l}: {p:?}");
+    }
+}
+
+/// An inner member calling an outer one (LR1): `inner` lives in `outer`'s body and calls it
+/// back. The recursion is on Int, so `walk` may diverge: it is proved only once assumed total.
+#[test]
+fn an_inner_member_calling_an_outer_one_is_proved_assuming_total() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(
+        "(def walk (fn (k n) (letrec ((outer (fn (m) (if (<= m 0) k (letrec ((inner (fn (j) (outer (- j 1))))) (inner m)))))) (outer n))))
+(law walk-3 (fn (k) (eq (walk k 3) k)))
+(law walk-3-off (fn (k) (eq (walk k 3) (+ k 1))))",
+    );
+    let p = prove_one(&mut c, "walk-3", cfg());
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    assert!(
+        p.reason
+            .as_deref()
+            .is_some_and(|r| r.contains("may not terminate")),
+        "{p:?}"
+    );
+    c.define("(assume-total walk)").unwrap();
+    let r = named(&mut c, "walk-3", &prove_cfg(Duration::from_secs(20)));
+    assert_eq!(
+        r.status_text(),
+        "passed (proved, assuming total: walk)",
+        "{r:?}"
+    );
+    let p = prove_one(&mut c, "walk-3-off", cfg());
+    assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
+}

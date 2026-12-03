@@ -701,3 +701,24 @@ fn a_new_claim_on_a_caller_misses_the_cache() {
     let a = adequacy(&mut c, "sort", None, &cfg).unwrap();
     assert!(a.unrun > 0, "served from the cache: {a:#?}");
 }
+
+/// A subject with a letrec (LR1): its stored source is mutated inside the member, each mutant
+/// printed and applied with `update`, and a spec that pins the sum kills what it runs.
+#[test]
+fn a_letrec_subject_is_mutated_inside_its_members() {
+    let mut c = cb("(def total (fn (xs) (letrec ((go (fn (ys acc) (match ys ((Nil) acc) ((Cons y r) (go r (+ acc y))))))) (go xs 0))))
+(spec total : (-> (List Int) Int)
+  (prop one (fn (x) (eq (total (Cons x (Nil))) x)))
+  (prop cons (fn (x xs) (eq (total (Cons x xs)) (+ x (total xs))))))");
+    let a = adequacy(&mut c, "total", None, &AdequacyConfig::default()).unwrap();
+    accounted(&c, &a);
+    assert!(a.warning.is_none(), "{a:#?}");
+    // Mutants inside the member ran (applied through `update`) and were killed.
+    assert!(
+        a.killed_mutants
+            .iter()
+            .any(|k| k.path.starts_with("total/body/fn-body/bind[0]/fn-body/")),
+        "{a:#?}"
+    );
+    assert!(a.survived.is_empty(), "{a:#?}");
+}

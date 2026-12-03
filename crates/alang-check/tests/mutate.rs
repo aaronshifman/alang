@@ -270,8 +270,8 @@ fn every_mutant_prints_and_parses_back() {
 }
 
 /// `children` and `child_mut` agree over a `letrec`: each mutant lands at the member value or
-/// body its path names, with every member in scope there. Built without a codebase (letrec
-/// does not type-check yet); none of these operators consult the environment.
+/// body its path names, with every member in scope there. Built without a codebase: none of
+/// these operators consult the environment.
 #[test]
 fn letrec_mutants_land_where_their_paths_say() {
     let src = "(def r (fn (a) (letrec ((f (fn (x) (if x 1 2))) (g (fn (y) (f y)))) (g true))))";
@@ -313,4 +313,51 @@ fn letrec_mutants_land_where_their_paths_say() {
         !ms.iter()
             .any(|m| m.path.starts_with(&format!("{at}/let-body")) && (m.to == "x" || m.to == "y"))
     );
+}
+
+/// A defined (type-checked) letrec: mutants reach inside member bodies, at `bind[i]/fn-body`
+/// paths; `var.replace` there may pick a group name or a captured outer local, never a
+/// sibling's own parameter; and every mutant prints and parses back.
+#[test]
+fn a_defined_letrec_is_mutated_inside_its_members() {
+    let src = "(data (List a) (Nil) (Cons a (List a)))\n\
+               (def sumk (fn (k xs) (letrec ((go (fn (ys) (match ys ((Nil) k) ((Cons y r) (+ y (go r))))))\n\
+                                             (top (fn (zs) (if (eq k 0) 0 (go zs)))))\n\
+                                      (top xs))))";
+    let (env, d) = setup(src);
+    let ms = mutants(&env, &d);
+    let ls = lines(&ms);
+    let at = "sumk/body/fn-body";
+    for want in [
+        format!("var.replace {at}/bind[0]/fn-body/arm[0]/rhs ys"),
+        format!("arith.swap {at}/bind[0]/fn-body/arm[1]/rhs (- y (go r))"),
+        format!("lit.int {at}/bind[1]/fn-body/cond/arg[1] 1"),
+        format!("if.swap {at}/bind[1]/fn-body (if (eq k 0) (go zs) 0)"),
+        // A captured outer local and the group's names, as replacements inside a member.
+        format!("var.replace {at}/bind[0]/fn-body/arm[1]/rhs/arg[0] k"),
+        format!("var.replace {at}/bind[1]/fn-body/else/head top"),
+        format!("var.replace {at}/bind[0]/fn-body/arm[1]/rhs/arg[1]/arg[0] go"),
+        format!("var.replace {at}/let-body/head go"),
+    ] {
+        assert!(ls.contains(&want), "no {want} in {ls:#?}");
+    }
+    // One member's parameter is never offered in the other, nor in the body; a match binder
+    // only in its own arm.
+    assert!(
+        !ms.iter().any(
+            |m| (m.path.contains("/bind[1]/") || m.path.contains("/let-body"))
+                && ["ys", "y", "r"].contains(&m.to.as_str())
+        ),
+        "{ls:#?}"
+    );
+    assert!(
+        !ms.iter()
+            .any(|m| m.path.contains("/arm[0]/") && ["y", "r"].contains(&m.to.as_str())),
+        "{ls:#?}"
+    );
+    for m in ms {
+        let printed = TopLevel::Def(m.def.clone()).to_sexpr().to_string();
+        let back = parse_program(&printed).unwrap();
+        assert_eq!(back, [TopLevel::Def(m.def)], "{printed}");
+    }
 }

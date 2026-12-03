@@ -937,3 +937,29 @@ fn under_prove_callees_are_proved_before_their_callers() {
     assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
     assert_eq!(r.proof.unwrap().callees, ["z-dbl"]);
 }
+
+/// Letrec on the modular path (LR1): `f`'s interface prop reaches `f` through a local
+/// function, so its proof covers `f`'s body (itself with a letrec), and it is an axiom for a
+/// law about `f`, and for one whose own local function calls `f`.
+#[test]
+fn a_letrec_in_an_interface_prop_is_an_axiom() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(
+        "(def f (fn (x) (letrec ((g (fn (y) (if (> y 0) y 1)))) (g x))))
+(spec f : (-> Int Int) (prop pos (fn (x) (letrec ((h (fn (y) (> (f y) 0)))) (h x)))))
+(def user (fn (x) (letrec ((k (fn (y) (f y)))) (k x))))
+(law uses (fn (x) (>= (f x) 1)))
+(law uses-local (fn (x) (>= (user x) 1)))",
+    );
+    assert_eq!(
+        prove_one(&mut c, "f/pos", cfg()).status,
+        ProofStatus::Proved
+    );
+    for n in ["uses", "uses-local"] {
+        let p = prove_one(&mut c, n, generous());
+        assert_eq!(p.status, ProofStatus::Proved, "{n}: {p:?}");
+        assert_eq!(p.callees, ["f"], "{n}: {p:?}");
+    }
+}

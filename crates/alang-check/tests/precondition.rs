@@ -626,3 +626,76 @@ fn a_cached_caller_is_shown_past_the_deadline() {
     );
     assert!(r.unchecked_callers.is_empty(), "{:?}", r.unchecked_callers);
 }
+
+#[test]
+fn a_call_in_a_letrec_body_is_checked_at_its_node() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // The call to `pred` is the letrec's body, after both members' nodes in preorder: the
+    // harness guards it by its NodeId, so a replay that does not confirm (a mismatch) would
+    // mean `rebuild` and `preorder` disagree.
+    let mut c = cb(&format!(
+        "{LIB}
+(def loc (fn (n) (letrec ((f (fn (m) (+ m 1))) (g (fn (m) (f (f m))))) (pred (g n)))))
+(spec loc : (-> Int Int) (prop any (fn (n) (eq (loc n) (loc n)))))"
+    ));
+    let rs = prove_all(&mut c, "loc");
+    assert!(warnings(&rs, "check.smt_mismatch").is_empty(), "{rs:?}");
+    let ws = warnings(&rs, "spec.precondition");
+    assert_eq!(ws.len(), 1, "{rs:?}");
+    assert!(ws[0].contains("`loc` calls `pred`"), "{}", ws[0]);
+    assert!(
+        ws[0].contains(" at loc/body/fn-body/let-body with ("),
+        "{}",
+        ws[0]
+    );
+    // The replayed argument, (g n) = n + 2: one the row rejects.
+    let arg = ws[0]
+        .split(" with (")
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .unwrap_or_else(|| panic!("no argument values: {}", ws[0]));
+    let x: i64 = arg
+        .parse()
+        .unwrap_or_else(|_| panic!("not an Int: {arg} in {}", ws[0]));
+    assert!(x <= 0, "{}", ws[0]);
+    // Guarded inside the body, the call is safe.
+    let mut c = cb(&format!(
+        "{LIB}
+(def loc (fn (n) (letrec ((f (fn (m) (+ m 1))) (g (fn (m) (f (f m))))) (let ((k (g n))) (if (> k 0) (pred k) 0)))))
+(spec loc : (-> Int Int) (prop any (fn (n) (eq (loc n) (loc n)))))"
+    ));
+    let rs = prove_all(&mut c, "loc");
+    assert!(warnings(&rs, "spec.precondition").is_empty(), "{rs:?}");
+    assert!(warnings(&rs, "check.smt_mismatch").is_empty(), "{rs:?}");
+}
+
+#[test]
+fn a_call_with_requires_in_a_local_function_is_unchecked() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // A call inside a letrec member is not posed as a query (LR1): the whole caller declines,
+    // and says why, rather than passing it over in silence.
+    let mut c = cb(&format!(
+        "{LIB}
+(def loc (fn (n) (letrec ((f (fn (m) (pred m)))) (f n))))
+(spec loc : (-> Int Int) (prop any (fn (n) (eq (loc n) (loc n)))))"
+    ));
+    let r = report(&mut c, Scope::Named("loc".into()), cfg());
+    assert_eq!(unchecked(&r), ["loc"], "{:?}", r.unchecked_callers);
+    assert_eq!(
+        r.unchecked_callers[0].reason,
+        "calls pred, which has requires rows, in a local function of loc"
+    );
+    assert!(
+        r.results
+            .iter()
+            .flat_map(|r| &r.warnings)
+            .all(|w| w.code != "spec.precondition"),
+        "{:?}",
+        r.results
+    );
+    assert!(c.cache_rows().unwrap().preconditions.is_empty());
+}

@@ -767,3 +767,87 @@ fn data_groups(v: &Val, out: &mut Vec<Hash>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_leaf(e: &HCore) -> bool {
+        matches!(
+            e,
+            HCore::Lit(_)
+                | HCore::Var { .. }
+                | HCore::Ref { .. }
+                | HCore::Builtin { .. }
+                | HCore::Op { .. }
+        )
+    }
+
+    /// `rebuild` counts nodes through a letrec as `preorder` does: the node of a preorder index
+    /// inside the second member is the one replaced, and nothing else changes. The members are
+    /// alike, so a walk that counted them out of order would replace the first one's literal.
+    #[test]
+    fn rebuild_replaces_a_node_in_a_second_letrec_member_by_its_preorder_index() {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        cb.define(
+            "(def r (fn (a) (letrec ((f (fn (x) (+ x 1))) (g (fn (y) (+ y 2)))) (+ (f a) (g 3)))))",
+        )
+        .unwrap();
+        let m = cb
+            .current_member(alang_store::Kind::Term, "r")
+            .unwrap()
+            .unwrap();
+        let body = cb.term_group(&m.hash).unwrap()[m.idx as usize].body.clone();
+        let HCore::Lam { body: lr, .. } = &body else {
+            panic!("{body:?}")
+        };
+        let HCore::LetRec { binds, .. } = &**lr else {
+            panic!("{lr:?}")
+        };
+        let two = binds[1]
+            .value
+            .preorder()
+            .into_iter()
+            .find(|n| matches!(n, HCore::Lit(Lit::Int(2))))
+            .unwrap();
+        let before = body.preorder();
+        let target = before.iter().position(|n| std::ptr::eq(*n, two)).unwrap() as u32;
+        let mut at = 0;
+        let out = rebuild(&body, &mut at, target, m.hash, &|_| {
+            HCore::Lit(Lit::Int(99))
+        });
+        assert_eq!(at as usize, before.len());
+        let after = out.preorder();
+        assert_eq!(after.len(), before.len());
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            if i == target as usize {
+                assert_eq!(**a, HCore::Lit(Lit::Int(99)));
+            } else if is_leaf(b) {
+                assert_eq!(b, a, "node {i}");
+            }
+        }
+        // The replacement sits in `g`'s value; `f`'s and the body are as they were.
+        let HCore::Lam { body: lr2, .. } = &out else {
+            panic!("{out:?}")
+        };
+        let HCore::LetRec {
+            binds: binds2,
+            body: body2,
+        } = &**lr2
+        else {
+            panic!("{lr2:?}")
+        };
+        let HCore::LetRec { body: body1, .. } = &**lr else {
+            unreachable!()
+        };
+        assert_eq!(binds2[0].value, binds[0].value);
+        assert_eq!(body2, body1);
+        assert!(
+            binds2[1]
+                .value
+                .preorder()
+                .iter()
+                .any(|n| matches!(n, HCore::Lit(Lit::Int(99))))
+        );
+    }
+}

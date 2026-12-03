@@ -409,6 +409,17 @@ fn induction_over_mutually_recursive_data() {
 }
 
 #[test]
+fn a_property_using_a_local_helper_is_proved() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def len2 (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0) ((Cons _ r) (+ 1 (go r))))))) (go xs))))
+(law len2-is-length (fn (xs) (eq (len2 xs) (length xs))))");
+    let p = prove_one(&mut c, "len2-is-length", induction());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+}
+
+#[test]
 fn induction_over_a_gadt_uses_only_its_possible_constructors() {
     if alang_smt::test_solver().is_none() {
         return;

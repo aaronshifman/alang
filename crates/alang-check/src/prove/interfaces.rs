@@ -56,9 +56,13 @@ impl Memo {
 /// refined after the final review). A prop that ignores its subject never reaches it.
 fn reaches(cb: &Codebase, q: &PropInfo, callee: MemberRef) -> bool {
     mono::property(cb, q.member, &q.name, Some(callee)).is_ok_and(|prog| {
-        prog.funs
-            .iter()
-            .any(|f| f.member == callee && !f.opaque && f.inst.iter().all(|t| *t == mono::MTy::Int))
+        prog.funs.iter().any(|f| {
+            // A member lifted from `callee`'s body (LR1) is not its body.
+            f.member == callee
+                && f.lifted.is_none()
+                && !f.opaque
+                && f.inst.iter().all(|t| *t == mono::MTy::Int)
+        })
     })
 }
 

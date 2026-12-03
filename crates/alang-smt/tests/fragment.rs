@@ -255,6 +255,82 @@ fn more_shapes() {
     assert_eq!(why, "uses an existential constructor Ex in wrap");
 }
 
+#[test]
+fn a_letrec_helper_is_lifted_per_instance() {
+    let c = cb(
+        "(def len2 (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0) ((Cons _ r) (+ 1 (go r))))))) (go xs))))
+(law len2-nonneg (fn (xs) (>= (len2 xs) 0)))",
+    );
+    let p = attempt(&c, "len2-nonneg").unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<&str> = p.funs.iter().map(|f| f.display.as_str()).collect();
+    assert_eq!(names, ["len2<Int>", "len2<Int>/0<Int>"]);
+    let go = &p.funs[1];
+    assert_eq!(go.member, p.funs[0].member);
+    assert!(go.lifted.is_some_and(|(_, j)| j == 0));
+    assert_eq!(go.ret, MTy::Int);
+}
+
+#[test]
+fn a_letrec_capturing_an_outer_variable_passes_it() {
+    let c = cb(
+        "(def addk (fn (k xs) (letrec ((go (fn (ys) (match ys ((Nil) k) ((Cons y r) (+ y (go r))))))) (go xs))))
+(law addk-nil (fn (k) (eq (addk k (Nil)) k)))",
+    );
+    let p = attempt(&c, "addk-nil").unwrap_or_else(|e| panic!("{e:?}"));
+    let go = p.funs.iter().find(|f| f.lifted.is_some()).unwrap();
+    // The captured `k` first, then the member's own parameter.
+    assert_eq!(go.params.len(), 2);
+    assert_eq!(go.params[0], MTy::Int);
+}
+
+#[test]
+fn a_letrec_member_used_as_a_value_is_not_attempted() {
+    let c = cb(
+        "(def esc (fn (n) (letrec ((f (fn (x) (+ x 1)))) (let ((g f)) (g n)))))
+(law esc-id (fn (n) (eq (esc n) (+ n 1))))",
+    );
+    let why = attempt(&c, "esc-id").unwrap_err().0;
+    assert!(why.contains("function value"), "{why}");
+}
+
+#[test]
+fn a_letrec_group_shares_its_type_parameters() {
+    // `ev` and `od` generalise one element type together. `f`'s value mentions `g`'s element
+    // type, which `f`'s own type lacks: the body's call of `f` leaves it to the group, at Unit.
+    let c = cb(
+        "(def evod (fn (xs) (letrec ((ev (fn (ys) (match ys ((Nil) true) ((Cons _ r) (od r)))))
+                          (od (fn (ys) (match ys ((Nil) false) ((Cons _ r) (ev r))))))
+                   (ev xs))))
+(def fg (fn (k) (letrec ((f (fn (n) (g n (Nil))))
+                       (g (fn (n ys) (match ys ((Nil) n) ((Cons _ r) (g n r))))))
+                 (f k))))
+(law evod-self (fn (xs) (eq (evod xs) (evod xs))))
+(law fg-id (fn (k) (eq (fg k) k)))",
+    );
+    let p = attempt(&c, "evod-self").unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<&str> = p.funs.iter().map(|f| f.display.as_str()).collect();
+    assert_eq!(names, ["evod<Int>", "evod<Int>/0<Int>", "evod<Int>/1<Int>"]);
+    let p = attempt(&c, "fg-id").unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<&str> = p.funs.iter().map(|f| f.display.as_str()).collect();
+    assert_eq!(names, ["fg<Int>", "fg<Int>/0<Int>", "fg<Int>/1<Int,Unit>"]);
+}
+
+#[test]
+fn a_polymorphic_letrec_member_is_lifted_at_each_type() {
+    let c = cb("(def two (fn (xs ys) (letrec ((go (fn (zs) (match zs ((Nil) 0) ((Cons _ r) (+ 1 (go r))))))) (+ (go xs) (go ys)))))
+(law two-nonneg (fn (xs) (>= (two xs (Cons true (Nil))) 0)))");
+    let p = attempt(&c, "two-nonneg").unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<&str> = p.funs.iter().map(|f| f.display.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "two<Int,Bool>",
+            "two<Int,Bool>/0<Int>",
+            "two<Int,Bool>/0<Bool>"
+        ]
+    );
+}
+
 /// The largest `n` for which `make(n)` defines (it is near the parser's nesting limit).
 fn deepest(make: impl Fn(usize) -> String) -> (Codebase, usize) {
     let mut n = alang_syntax::MAX_DEPTH;
@@ -580,4 +656,59 @@ fn a_definition_has_a_call_site_per_call_in_its_own_body() {
     }
     assert_eq!(sites(&p.body), 1);
     assert!(p.funs.iter().all(|f| sites(&f.body) == 0));
+}
+
+#[test]
+fn a_call_with_requires_in_a_local_function_declines_the_definition() {
+    // The precondition query walks only the definition's own body, so a site inside a lifted
+    // member would go unchecked: the definition declines instead (LR1).
+    let c = cb("(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))
+(def loc (fn (n) (letrec ((f (fn (m) (pred m)))) (f n))))");
+    let loc = c
+        .current_member(alang_store::Kind::Term, "loc")
+        .unwrap()
+        .unwrap();
+    let why = mono::definition(&c, loc, "loc", &mut Rows(&c))
+        .unwrap_err()
+        .0;
+    assert_eq!(
+        why,
+        "calls pred, which has requires rows, in a local function of loc"
+    );
+    // Without requires rows in reach, a definition with a letrec is attempted.
+    let p = mono::definition(&c, loc, "loc", &mut mono::NoSpecs).unwrap();
+    assert!(p.funs.iter().any(|f| f.lifted.is_some()));
+}
+
+#[test]
+fn a_nested_letrec_captures_through_its_enclosing_member() {
+    let c = cb("(def nest (fn (k xs) (letrec ((outer (fn (ys) (match ys ((Nil) k)
+        ((Cons y r) (letrec ((inner (fn (zs) (match zs ((Nil) k) ((Cons _ q) (+ y (inner q))))))) (+ (inner r) (outer r)))))))) (outer xs))))
+(def halfsum (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0) ((Cons y r) (+ (/ y 2) (go r))))))) (go xs))))
+(law nest-nil (fn (k) (eq (nest k (Nil)) k)))
+(law halfsum-self (fn (xs) (>= (halfsum xs) (halfsum xs))))");
+    let p = attempt(&c, "nest-nil").unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<&str> = p.funs.iter().map(|f| f.display.as_str()).collect();
+    assert_eq!(names, ["nest", "nest/0", "nest/0/0<Int>"]);
+    // `inner` captures `k` (which `outer` captured) and `y`, outermost first.
+    assert_eq!(p.funs[2].params.len(), 3);
+    let MExpr::Match(_, _, arms) = &p.funs[1].body else {
+        panic!("{:?}", p.funs[1].body)
+    };
+    let MExpr::Prim(_, calls) = &arms[1].1 else {
+        panic!("{:?}", arms[1].1)
+    };
+    assert!(
+        matches!(&calls[0], MExpr::Call(2, a) if matches!(a[..], [MExpr::Var(3), MExpr::Var(1), MExpr::Var(0)])),
+        "{calls:?}"
+    );
+    // A division in a member is a site of its lifted instance, at its path in the definition.
+    let p = attempt(&c, "halfsum-self").unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(p.sites.len(), 1);
+    assert_eq!(p.sites[0].fun, Some(1));
+    assert_eq!(
+        p.sites[0].path,
+        "halfsum/body/fn-body/bind[0]/fn-body/arm[1]/rhs/arg[0]: (/ y 2)"
+    );
 }

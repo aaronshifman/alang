@@ -2,12 +2,12 @@
 //! pure, total and first-order, and rewritten into a small typed first-order IR with one copy of
 //! each function and data type per instance. The IR is what the encoder (`encode.rs`) works from.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use alang_store::{
-    Codebase, HCore, HCtor, HData, HDef, HPat, HTy, Hash, MemberRef, NodeId, PropInfo, SourceMap,
-    TermRef, TyRef,
+    Codebase, HCore, HCtor, HData, HDef, HPat, HRecBind, HTy, Hash, MemberRef, NodeId, PropInfo,
+    SourceMap, TermRef, TyRef, pattern_binders,
 };
 use alang_syntax::{Diagnostic, Lit};
 
@@ -148,6 +148,12 @@ pub struct MFun {
     pub body: MExpr,
     /// An abstracted callee (V6 A10): declared, never defined; its props are axioms.
     pub opaque: bool,
+    /// A lifted `letrec` member (LR1): the `LetRec`'s node in `member`'s stored body and the
+    /// member's position in it. `member` is then the enclosing definition (or property), whose
+    /// body holds the member's division and call sites; `inst` is the whole substitution the
+    /// member's value is walked under (the enclosing instance's, plus the group's type
+    /// parameters), and the leading `params` are the captured outer variables.
+    pub lifted: Option<(NodeId, u32)>,
 }
 
 /// A callee's proved prop as an axiom (V6 A10): its inputs, and its body with `self` bound to
@@ -366,6 +372,44 @@ fn ints(n: usize) -> Vec<MTy> {
 enum Entry {
     Val(MTy),
     Alias(MemberRef, Vec<MTy>),
+    /// Member `j` of the `letrec` group `group` (an index into `Mono::groups`), only ever called
+    /// (LR1): a call is a call of its lifted instance. `at` is the substitution of a body inside
+    /// the group's own values, where uses are monomorphic (`inst: []`); None in its body.
+    Rec {
+        group: usize,
+        j: usize,
+        at: Option<Rc<Vec<MTy>>>,
+    },
+    /// An outer value a lifted member's body does not capture (LR1): never used.
+    Hidden,
+}
+
+/// One walk of a `letrec` (LR1): what lifting its members needs. A `letrec` is walked once per
+/// instance of the body holding it, so its lifted instances are keyed by the walk.
+#[derive(Debug)]
+struct RecGroup {
+    /// The enclosing definition (or property), and the `LetRec`'s node in its stored body.
+    owner: MemberRef,
+    node: NodeId,
+    /// Each member's type parameters, type and arity (leading `Lam`s).
+    tparams: Vec<Vec<u32>>,
+    tys: Vec<HTy>,
+    arities: Vec<usize>,
+    /// Every member's type parameters, deduplicated: members may share them, and a member's
+    /// value may mention one only a sibling's type has.
+    union: Vec<u32>,
+    /// The scope at the `LetRec`, with each outer value no member uses hidden.
+    scope: Vec<Entry>,
+    /// The scope positions of the captured values, outermost first: each lifted instance's
+    /// leading parameters.
+    caps: Vec<usize>,
+    /// The enclosing body's name in reasons, and its display (the start of the lifted ones').
+    who: String,
+    display: String,
+    /// The enclosing body is an axiom's (its sites need no obligation).
+    axiom: bool,
+    /// The enclosing body is a definition's own (V6 A12), or a member lifted from one.
+    checked: bool,
 }
 
 /// The body being walked: the member it belongs to (None for a closed expression), the function
@@ -385,6 +429,10 @@ struct Body<'d> {
     axiom: bool,
     /// A definition's own body (V6 A12): its calls of callees with requires rows are sites.
     calls: bool,
+    /// A `letrec` member lifted from a definition's own body (LR1): a call there of a callee
+    /// with requires rows is not a site the precondition query reaches, so it declines the
+    /// program rather than go unchecked.
+    local_calls: bool,
 }
 
 impl<'d> Body<'d> {
@@ -405,6 +453,7 @@ impl<'d> Body<'d> {
             callees: Vec::new(),
             axiom: false,
             calls: false,
+            local_calls: false,
         }
     }
 
@@ -536,6 +585,11 @@ struct Mono<'a, 'p> {
     reach: HashMap<(DataId, bool), Option<DataId>>,
     funs: Vec<MFun>,
     fun_ix: HashMap<(MemberRef, Vec<MTy>), FunId>,
+    /// Every `letrec` walk (LR1).
+    groups: Vec<Rc<RecGroup>>,
+    /// Lifted instances by (group walk, member, substitution), and each one's group walk.
+    lifted_ix: HashMap<(usize, usize, Vec<MTy>), FunId>,
+    lifted_group: HashMap<FunId, usize>,
     /// Instances registered while walking the current body, to fill after it (depth first).
     fresh: Vec<FunId>,
     /// Active (non-stale) assumptions: member → assumption name.
@@ -585,6 +639,9 @@ impl<'a, 'p> Mono<'a, 'p> {
             reach: HashMap::new(),
             funs: Vec::new(),
             fun_ix: HashMap::new(),
+            groups: Vec::new(),
+            lifted_ix: HashMap::new(),
+            lifted_group: HashMap::new(),
             fresh: Vec::new(),
             active,
             assumed: Vec::new(),
@@ -859,6 +916,9 @@ impl<'a, 'p> Mono<'a, 'p> {
 
     /// Walks function instance `f`'s body.
     fn fill(&mut self, f: FunId) -> R<()> {
+        if self.funs[f].lifted.is_some() {
+            return self.fill_lifted(f);
+        }
         let m = self.funs[f].member;
         let who = self.term_name(m)?;
         let (g, i) = self.def(m)?;
@@ -1244,7 +1304,8 @@ impl<'a, 'p> Mono<'a, 'p> {
             HCore::Lit(l) => self.lit(l, &b.who),
             HCore::Var { index, .. } => match self.lookup(scope, *index, &b.who)? {
                 (Entry::Val(t), k) => Ok((MExpr::Var(k), t.clone())),
-                (Entry::Alias(..), _) => Err(fn_value(&b.who)),
+                (Entry::Alias(..) | Entry::Rec { .. }, _) => Err(fn_value(&b.who)),
+                (Entry::Hidden, _) => Err(cannot_follow(&b.who)),
             },
             HCore::Ref { .. } | HCore::Builtin { .. } => self.apply(b, e, e, &[], scope),
             HCore::App(..) => {
@@ -1287,6 +1348,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                 let (body, bt) = r?;
                 Ok((MExpr::Let(t, Box::new(v), Box::new(body)), bt))
             }
+            HCore::LetRec { binds, body } => self.letrec(b, e, binds, body, scope),
             HCore::If(c, t, f) => {
                 let (c, ct) = self.expr(b, c, scope)?;
                 let (t, tt) = self.expr(b, t, scope)?;
@@ -1528,12 +1590,17 @@ impl<'a, 'p> Mono<'a, 'p> {
                 };
                 self.call(b, node, m, Inst::Stored(inst), args, scope)
             }
-            HCore::Var { index, .. } => match self.lookup(scope, *index, &b.who)? {
+            HCore::Var { index, inst: vinst } => match self.lookup(scope, *index, &b.who)? {
                 (Entry::Alias(m, inst), _) => {
                     let (m, inst) = (*m, inst.clone());
                     self.call(b, node, m, Inst::Mono(inst), args, scope)
                 }
+                (Entry::Rec { group, j, at }, _) => {
+                    let (group, j, at) = (*group, *j, at.clone());
+                    self.call_local(b, group, j, at, vinst, args, scope)
+                }
                 (Entry::Val(_), _) => Err(fn_value(&b.who)),
+                (Entry::Hidden, _) => Err(cannot_follow(&b.who)),
             },
             // Performing an operation, or applying a handler's result.
             HCore::Op { .. } | HCore::Handle { .. } => self.expr(b, head, scope),
@@ -1615,6 +1682,13 @@ impl<'a, 'p> Mono<'a, 'p> {
         if Some(m.hash) != b.group() {
             b.callees.push(m);
         }
+        if b.local_calls && !self.rows_of(m).is_empty() {
+            let callee = self.term_name(m)?;
+            return Err(no(format!(
+                "calls {callee}, which has requires rows, in a local function of {}",
+                b.who
+            )));
+        }
         let ret = self.funs[f].ret.clone();
         let call = MExpr::Call(f, es);
         if b.calls
@@ -1692,12 +1766,258 @@ impl<'a, 'p> Mono<'a, 'p> {
             ret,
             body: MExpr::Unit,
             opaque,
+            lifted: None,
         });
         self.fun_ix.insert((m, inst), f);
         if !opaque {
             self.fresh.push(f);
         }
         Ok(f)
+    }
+
+    /// A `letrec` (LR1) at `node` of body `b`: its members become scope entries for its body,
+    /// a saturated call of one is a call of its lifted instance ([`Self::lifted`], filled later
+    /// like any function instance), and the value is its body's. A closed expression has no
+    /// stored body to lift from, so it declines.
+    fn letrec(
+        &mut self,
+        b: &mut Body,
+        node: &HCore,
+        binds: &[HRecBind],
+        body: &HCore,
+        scope: &mut Vec<Entry>,
+    ) -> R<(MExpr, MTy)> {
+        let Some(owner) = b.member else {
+            return Err(unsupported(&b.who));
+        };
+        let Some((at, _)) = self.locate(b, node) else {
+            return Err(cannot_follow(&b.who));
+        };
+        // The outer values the members use, and those an outer group's member they call
+        // captures: calling it passes them.
+        let mut free = BTreeSet::new();
+        for r in binds {
+            free_vars(&r.value, binds.len() as u32, &mut free);
+        }
+        let mut caps = BTreeSet::new();
+        for k in free {
+            let Some(pos) = scope.len().checked_sub(1 + k as usize) else {
+                continue;
+            };
+            match &scope[pos] {
+                Entry::Val(_) => {
+                    caps.insert(pos);
+                }
+                Entry::Rec { group, .. } => caps.extend(self.groups[*group].caps.iter().copied()),
+                // An alias is copied; a hidden value is not this body's to pass (a use of it
+                // fails the walk).
+                Entry::Alias(..) | Entry::Hidden => {}
+            }
+        }
+        let snapshot = scope
+            .iter()
+            .enumerate()
+            .map(|(i, e)| match e {
+                Entry::Val(_) if !caps.contains(&i) => Entry::Hidden,
+                e => e.clone(),
+            })
+            .collect();
+        let mut union: Vec<u32> = binds.iter().flat_map(|r| r.tparams.clone()).collect();
+        union.sort_unstable();
+        union.dedup();
+        let display = match b.fun {
+            Some(f) => self.funs[f].display.clone(),
+            None => b.who.clone(),
+        };
+        let gid = self.groups.len();
+        self.groups.push(Rc::new(RecGroup {
+            owner,
+            node: at,
+            tparams: binds.iter().map(|r| r.tparams.clone()).collect(),
+            tys: binds.iter().map(|r| r.ty.clone()).collect(),
+            arities: binds.iter().map(|r| arity(&r.value)).collect(),
+            union,
+            scope: snapshot,
+            caps: caps.into_iter().collect(),
+            who: b.who.clone(),
+            display,
+            axiom: b.axiom,
+            checked: b.calls || b.local_calls,
+        }));
+        let mark = scope.len();
+        scope.extend((0..binds.len()).map(|j| Entry::Rec {
+            group: gid,
+            j,
+            at: None,
+        }));
+        let r = self.expr(b, body, scope);
+        scope.truncate(mark);
+        r
+    }
+
+    /// A call of member `j` of the `letrec` walk `gid` with `args` (exactly its arity; any other
+    /// use is a function value): a call of its lifted instance, the captured values first.
+    /// Inside the group's own values (`at`) a use is monomorphic, at their substitution. In the
+    /// group's body, `inst` instantiates the member's own type parameters; the group's other
+    /// type parameters (a variable only a sibling's type has) are fixed by nothing this call
+    /// can see, and any type will do for them, so they are `Unit`.
+    #[allow(clippy::too_many_arguments)]
+    fn call_local(
+        &mut self,
+        b: &mut Body,
+        gid: usize,
+        j: usize,
+        at: Option<Rc<Vec<MTy>>>,
+        inst: &[HTy],
+        args: &[&HCore],
+        scope: &mut Vec<Entry>,
+    ) -> R<(MExpr, MTy)> {
+        let (es, ts) = self.args(b, args, scope)?;
+        let g = self.groups[gid].clone();
+        if g.arities[j] != args.len() {
+            return Err(fn_value(&b.who));
+        }
+        let subst = match at {
+            Some(s) if inst.is_empty() => s.to_vec(),
+            Some(_) => return Err(cannot_follow(&b.who)),
+            None => {
+                if inst.len() != g.tparams[j].len() {
+                    return Err(cannot_follow(&b.who));
+                }
+                let mut s = b.subst.clone();
+                for &i in &g.union {
+                    let i = i as usize;
+                    if s.len() <= i {
+                        s.resize(i + 1, MTy::Unit);
+                    }
+                    s[i] = MTy::Unit;
+                }
+                for (&i, h) in g.tparams[j].iter().zip(inst) {
+                    s[i as usize] = self.ty(h, &b.subst, None, &b.who)?;
+                }
+                s
+            }
+        };
+        let mut all = Vec::with_capacity(g.caps.len() + es.len());
+        for &p in &g.caps {
+            if !matches!(scope.get(p), Some(Entry::Val(_))) {
+                return Err(cannot_follow(&b.who));
+            }
+            let k = scope[p + 1..]
+                .iter()
+                .filter(|e| matches!(e, Entry::Val(_)))
+                .count();
+            all.push(MExpr::Var(k as u32));
+        }
+        let f = self.lifted(gid, j, subst)?;
+        if self.funs[f].params[g.caps.len()..] != ts[..] {
+            return Err(cannot_follow(&b.who));
+        }
+        all.extend(es);
+        Ok((MExpr::Call(f, all), self.funs[f].ret.clone()))
+    }
+
+    /// Member `j` of the `letrec` walk `gid`, lifted at substitution `subst` (LR1), registered
+    /// on first sight: the captured values' types, then the member's parameters, as its
+    /// parameters; displayed as the enclosing body's display, `/j`, and the member's own type
+    /// arguments.
+    fn lifted(&mut self, gid: usize, j: usize, subst: Vec<MTy>) -> R<FunId> {
+        let key = (gid, j, subst);
+        if let Some(f) = self.lifted_ix.get(&key) {
+            return Ok(*f);
+        }
+        if self.funs.len() >= MAX_FUNS {
+            return Err(no("needs too many instances"));
+        }
+        let (_, _, subst) = key;
+        let g = self.groups[gid].clone();
+        let mut params = Vec::new();
+        for &p in &g.caps {
+            let Entry::Val(t) = &g.scope[p] else {
+                return Err(cannot_follow(&g.who));
+            };
+            params.push(t.clone());
+        }
+        let mut t = &g.tys[j];
+        for _ in 0..g.arities[j] {
+            let HTy::Fun(p, _, r) = t else {
+                return Err(cannot_follow(&g.who));
+            };
+            let pt = self.ty(p, &subst, None, &g.who)?;
+            self.sort(&pt, &g.who)?;
+            params.push(pt);
+            t = r;
+        }
+        let ret = self.ty(t, &subst, None, &g.who)?;
+        self.sort(&ret, &g.who)?;
+        let own: Vec<MTy> = g.tparams[j]
+            .iter()
+            .map(|&i| subst.get(i as usize).cloned().unwrap_or(MTy::Unit))
+            .collect();
+        let display = self.with_args(&format!("{}/{j}", g.display), &own);
+        let f = self.funs.len();
+        self.funs.push(MFun {
+            member: g.owner,
+            inst: subst.clone(),
+            display,
+            params,
+            ret,
+            body: MExpr::Unit,
+            opaque: false,
+            lifted: Some((g.node, j as u32)),
+        });
+        self.lifted_ix.insert((gid, j, subst), f);
+        self.lifted_group.insert(f, gid);
+        self.fresh.push(f);
+        Ok(f)
+    }
+
+    /// Walks lifted instance `f`'s member value (LR1), in the scope its `letrec` had (the
+    /// captured values as its leading parameters) with its group's members called at its own
+    /// substitution. Its root is the enclosing body, so its sites' `NodeId`s and paths are the
+    /// enclosing member's. It assumes no requires: those are the enclosing member's, on other
+    /// parameters.
+    fn fill_lifted(&mut self, f: FunId) -> R<()> {
+        let gid = self.lifted_group[&f];
+        let g = self.groups[gid].clone();
+        let Some((_, j)) = self.funs[f].lifted else {
+            return Err(cannot_follow(&g.who));
+        };
+        let (defs, i) = self.def(g.owner)?;
+        let root = &defs[i].body;
+        let Some(HCore::LetRec { binds, .. }) = root.preorder().get(g.node as usize).copied()
+        else {
+            return Err(cannot_follow(&g.who));
+        };
+        let subst = self.funs[f].inst.clone();
+        let mut b = Body::new(Some(g.owner), Some(f), &g.who, subst.clone(), root);
+        b.axiom = g.axiom;
+        b.local_calls = g.checked;
+        let at = Rc::new(subst);
+        let mut scope = g.scope.clone();
+        scope.extend((0..binds.len()).map(|k| Entry::Rec {
+            group: gid,
+            j: k,
+            at: Some(at.clone()),
+        }));
+        let mut k = g.caps.len();
+        let mut e = &binds[j as usize].value;
+        while let HCore::Lam { param_ty, body } = e {
+            let t = self.ty(param_ty, &b.subst, None, &g.who)?;
+            if self.funs[f].params.get(k) != Some(&t) {
+                return Err(cannot_follow(&g.who));
+            }
+            scope.push(Entry::Val(t));
+            k += 1;
+            e = body;
+        }
+        let (body, t) = self.expr(&mut b, e, &mut scope)?;
+        if t != self.funs[f].ret {
+            return Err(cannot_follow(&g.who));
+        }
+        self.funs[f].body = body;
+        self.reached.entry(g.owner).or_default().extend(b.callees);
+        Ok(())
     }
 
     /// `node`'s `NodeId` in the body being walked, and its short AST path, its source text and
@@ -1867,4 +2187,54 @@ fn short_path(name: &str, path: &str) -> String {
         segs[..3].join("/"),
         segs[segs.len() - 3..].join("/")
     )
+}
+
+/// The free de Bruijn indices of `e` under `depth` binders, as indices outside them.
+fn free_vars(e: &HCore, depth: u32, out: &mut BTreeSet<u32>) {
+    match e {
+        HCore::Var { index, .. } => {
+            if *index >= depth {
+                out.insert(index - depth);
+            }
+        }
+        HCore::Lit(_) | HCore::Ref { .. } | HCore::Builtin { .. } | HCore::Op { .. } => {}
+        HCore::Ctor { args, .. } => args.iter().for_each(|a| free_vars(a, depth, out)),
+        HCore::App(f, a) => {
+            free_vars(f, depth, out);
+            free_vars(a, depth, out);
+        }
+        HCore::Lam { body, .. } => free_vars(body, depth + 1, out),
+        HCore::Let { value, body, .. } => {
+            free_vars(value, depth, out);
+            free_vars(body, depth + 1, out);
+        }
+        HCore::LetRec { binds, body } => {
+            let d = depth + binds.len() as u32;
+            for r in binds {
+                free_vars(&r.value, d, out);
+            }
+            free_vars(body, d, out);
+        }
+        HCore::If(c, t, f) => {
+            free_vars(c, depth, out);
+            free_vars(t, depth, out);
+            free_vars(f, depth, out);
+        }
+        HCore::Match { scrut, arms, .. } => {
+            free_vars(scrut, depth, out);
+            for (p, body) in arms {
+                free_vars(body, depth + pattern_binders(p), out);
+            }
+        }
+        HCore::Quote(x) | HCore::Splice(x) => free_vars(x, depth, out),
+        HCore::Handle {
+            body, clauses, ret, ..
+        } => {
+            free_vars(body, depth, out);
+            clauses.iter().for_each(|c| free_vars(c, depth, out));
+            if let Some(r) = ret {
+                free_vars(r, depth, out);
+            }
+        }
+    }
 }

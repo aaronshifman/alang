@@ -88,6 +88,9 @@ fn results_are_cached_per_handler_and_law() {
             .collect::<Vec<_>>()
     };
     assert_eq!(key(&a), key(&b));
+    // Nothing is left to run.
+    let stale = check(&mut cb, &Scope::Stale, &generous()).unwrap();
+    assert!(stale.is_empty(), "{stale:?}");
 }
 
 #[test]
@@ -188,4 +191,17 @@ fn mutating_the_handler_kills_mutants_of_a_conformance() {
     .unwrap();
     assert_eq!(a.subject, "with-memory-store", "{a:#?}");
     assert!(a.killed > 0, "{a:#?}");
+}
+
+#[test]
+fn checking_an_effect_with_laws_but_no_conformance_says_how_to_add_one() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(STORE).unwrap();
+    let e = check(&mut cb, &Scope::Named("Store".into()), &generous()).unwrap_err();
+    assert_eq!(e.code, "store.not_found", "{e:?}");
+    let hint = e.hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains("(conforms HANDLER Store) adds rows that check Store's laws"),
+        "{hint}"
+    );
 }

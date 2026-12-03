@@ -795,3 +795,34 @@ fn an_effect_update_that_drops_a_pending_law_does_not_bind_its_row() {
     );
     assert!(todo_names(&cb).is_empty(), "{:?}", cb.todo().unwrap());
 }
+
+#[test]
+fn an_effect_update_reports_no_row_of_a_dropped_law() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    cb.update(
+        "Store",
+        &store_plus("(law put-put (fn (k v w) (do (put k v) (put k w) (eq (get k) (Some w)))))"),
+    )
+    .unwrap();
+    assert!(laws(&cb).contains(&"with-memory-store/put-put".to_string()));
+    // New key types move every row (propagation rebinds them), and `put-put` is dropped.
+    let u = cb
+        .update(
+            "Store",
+            "(effect Store (put : (-> String Int Unit)) (get : (-> String (Option Int)))\n\
+             (law put-get (fn (k v) (do (put k v) (eq (get k) (Some v)))))\n\
+             (law get-get (fn (k) (eq (get k) (get k)))))",
+        )
+        .unwrap();
+    for gone in ["Store/put-put", "with-memory-store/put-put"] {
+        assert!(!u.moved.iter().any(|m| m.name == gone), "{:?}", u.moved);
+        assert!(!u.todo.iter().any(|t| t.name == gone), "{:?}", u.todo);
+    }
+    assert!(
+        u.moved.iter().any(|m| m.name == "Store/put-get"),
+        "{:?}",
+        u.moved
+    );
+}

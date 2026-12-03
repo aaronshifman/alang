@@ -1935,6 +1935,14 @@ impl Codebase {
             .collect())
     }
 
+    /// The law rows (`E/L`) of effect `effect`, in name order.
+    pub fn effect_laws(&self, effect: &str) -> Result<Vec<String>, Diagnostic> {
+        Ok(laws_of(&self.conn, effect)?
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect())
+    }
+
     /// The current requires rows of `target`'s spec (V6), in name order.
     pub fn requires(&self, target: &str) -> Result<Vec<PropInfo>, Diagnostic> {
         Ok(self.spec_rows(target)?.0)

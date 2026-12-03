@@ -2135,6 +2135,33 @@ fn sync_conformances(
     Ok(moved)
 }
 
+/// Forgets the law rows an effect update left unbound: propagation rebinds a dropped law's row
+/// (`E/L`, or a conformance's `H/L`) before the update's sync unbinds it, so neither its move nor
+/// its todo entry stands. A pending conformance row is unbound by design and keeps its entry.
+fn drop_unbound_laws(tx: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>) -> Res<()> {
+    let pending: HashSet<String> = pending_conformances(tx)
+        .map_err(one)?
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let mut unbound: HashSet<String> = HashSet::new();
+    let names = moved
+        .iter()
+        .map(|m| (m.kind, &m.name))
+        .chain(todo.iter().map(|t| (t.kind, &t.name)));
+    for (kind, n) in names {
+        if kind == Kind::Law
+            && !pending.contains(n)
+            && get_name(tx, Kind::Law, n).map_err(one)?.is_none()
+        {
+            unbound.insert(n.clone());
+        }
+    }
+    moved.retain(|m| !(m.kind == Kind::Law && unbound.contains(&m.name)));
+    todo.retain(|t| !(t.kind == Kind::Law && unbound.contains(&t.name)));
+    Ok(())
+}
+
 /// Records the row `handler/law`, never bound, as pending its conformance to `effect`: a todo
 /// entry (`reason`, and how it gets a row) and a `pending_conforms` row.
 fn set_pending_todo(
@@ -2790,6 +2817,7 @@ impl Codebase {
             moved.extend(replace_law_rows(&tx, name, &laws)?);
             todo.retain(|t| !(t.kind == Kind::Law && spec_target(&t.name) == name));
             moved.extend(sync_conformances(&tx, name, false, &mut todo)?);
+            drop_unbound_laws(&tx, &mut moved, &mut todo)?;
         }
         tx.commit().map_err(|e| one(internal(e)))?;
         let moved = merge_moves(moved);

@@ -484,7 +484,18 @@ fn select(cb: &Codebase, scope: &Scope, laws: Vec<RoundTrip>) -> Result<Selected
         .chain(ok)
         .collect();
     if chosen.is_empty() && broken.is_empty() {
+        // An effect's laws never run on their own (V8 §3): a conformance runs them.
+        let has_laws = !cb.effect_laws(n)?.is_empty();
         return Err(not_a_property(cb, n)?.unwrap_or_else(|| {
+            if has_laws {
+                return Diagnostic::new(
+                    "store.not_found",
+                    format!("`{n}` has no spec and is not a law or a property"),
+                )
+                .hint(format!(
+                    "`{n}`'s laws never run on their own: (conforms HANDLER {n}) adds rows that check {n}'s laws"
+                ));
+            }
             let d = Diagnostic::new(
                 "store.not_found",
                 format!("`{n}` has no spec and is not a law or a property"),

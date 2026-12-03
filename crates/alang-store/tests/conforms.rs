@@ -855,3 +855,22 @@ fn a_handler_whose_conformance_waits_in_todo_is_no_model() {
     let hint = e[0].hint.as_deref().unwrap();
     assert!(!hint.contains("with-memory-store"), "{hint}");
 }
+
+#[test]
+fn each_unhandled_effect_gets_its_own_hint() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!(
+        "{STORE}\n(conforms with-memory-store Store)\n(effect Log (note : (-> Int Unit)))"
+    ))
+    .unwrap();
+    let e = cb
+        .define("(law both (fn (k) (do (note k) (eq (get k) (get k)))))")
+        .unwrap_err();
+    assert_eq!(e[0].code, "type.unhandled_effect");
+    assert!(e[0].message.contains("performs Log, Store"), "{e:?}");
+    assert_eq!(
+        e[0].hint.as_deref().unwrap(),
+        "handle `Log` inside the property with (handle …); run it under `with-memory-store`, a \
+         model handler that conforms to `Store`: (with-memory-store (fn () …))"
+    );
+}

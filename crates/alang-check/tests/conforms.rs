@@ -204,6 +204,10 @@ fn checking_an_effect_with_laws_but_no_conformance_says_how_to_add_one() {
         hint.contains("(conforms HANDLER Store) adds rows that check Store's laws"),
         "{hint}"
     );
+    // Once a handler conforms, `check Store` runs its rows.
+    cb.define("(conforms with-memory-store Store)").unwrap();
+    let r = check(&mut cb, &Scope::Named("Store".into()), &generous()).unwrap();
+    assert_eq!(r.len(), 2, "{r:?}");
 }
 
 #[test]
@@ -239,4 +243,21 @@ fn a_subject_with_io_still_makes_its_prop_effectful() {
     let fault = r[0].fault.as_deref().unwrap_or_default();
     assert!(fault.starts_with("spec.effectful_property"), "{fault}");
     assert!(!fault.contains("Store"), "{fault}");
+}
+
+#[test]
+fn an_implementation_whose_effect_the_prop_leaves_unhandled_hints_at_a_model_handler() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    // The spec leaves effects open; the implementation's Store reaches the property unhandled.
+    cb.define(&format!(
+        "{STORE}\n(conforms with-memory-store Store)\n\
+         (spec save : (-> Int Unit) (prop p (fn (d) (eq (save d) unit))))\n\
+         (def save (fn (d) (put 0 d)))"
+    ))
+    .unwrap();
+    let r = check(&mut cb, &Scope::Named("save".into()), &generous()).unwrap();
+    assert_eq!(r[0].status, Status::Effectful, "{r:?}");
+    let fault = r[0].fault.as_deref().unwrap_or_default();
+    assert!(fault.starts_with("type.unhandled_effect"), "{fault}");
+    assert!(fault.contains("(with-memory-store (fn () …))"), "{fault}");
 }

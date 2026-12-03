@@ -696,21 +696,23 @@ fn finish(
     )?;
     let (effects, user) = property_effects(&view.env, &checked.scheme, checked.effects, None);
     let user: Vec<String> = user.into_iter().map(|u| u.name).collect();
-    let models = models.for_hint(&user).map_err(|d| vec![d])?;
-    let effectful = effect_rule(
-        &view.env, name, None, effects, &user, models, &params, &path,
-    )
-    .err()
-    .map(|d| {
-        if d.code == "spec.effectful_property"
-            && effects.contains(Labels::IO)
-            && calls_builtin(&checked.body, "random-seed")
-        {
-            d.hint(SEED_HINT)
-        } else {
-            d
-        }
-    });
+    let site = RuleSite {
+        name,
+        implementation: None,
+        path: &path,
+    };
+    let effectful = effect_rule(&view.env, &site, effects, &user, models, &params)
+        .err()
+        .map(|d| {
+            if d.code == "spec.effectful_property"
+                && effects.contains(Labels::IO)
+                && calls_builtin(&checked.body, "random-seed")
+            {
+                d.hint(SEED_HINT)
+            } else {
+                d
+            }
+        });
     let group = hash_prop(view, name, &checked, tag)?;
     Ok(PreparedProp {
         kind,
@@ -1156,8 +1158,6 @@ fn shared_state_refusal(
 pub(crate) struct Models<'a> {
     conn: &'a Connection,
     map: OnceCell<HashMap<String, String>>,
-    /// What a property with no user effect is given: it names none.
-    none: HashMap<String, String>,
 }
 
 impl<'a> Models<'a> {
@@ -1165,26 +1165,24 @@ impl<'a> Models<'a> {
         Models {
             conn,
             map: OnceCell::new(),
-            none: HashMap::new(),
         }
     }
 
-    /// The effect name to model handler map, or an empty one when `user` (the labels a hint
-    /// would name) is empty.
-    fn for_hint(&self, user: &[String]) -> DbResult<&HashMap<String, String>> {
-        if user.is_empty() {
-            return Ok(&self.none);
-        }
-        if self.map.get().is_none() {
-            let _ = self.map.set(model_handlers(self.conn)?);
-        }
-        Ok(self.map.get().expect("set above"))
+    /// The model handler of `effect`, if it has one. A store error reads as none: the map only
+    /// shapes a hint, which never fails its caller.
+    fn of(&self, effect: &str) -> Option<&str> {
+        let map = self
+            .map
+            .get_or_init(|| model_handlers(self.conn).unwrap_or_default());
+        map.get(effect).map(String::as_str)
     }
 }
 
-/// Each effect with a model handler (V8 §4): a handler that conforms to it, none of whose
-/// conformance rows waits in todo (pending, effectful or stale), so its rows are pure and
-/// checked. The first such handler in name order.
+/// Each effect with a model handler (V8 §4): a handler declared with `conforms` to it, which
+/// here means none of its conformance rows for the effect is pending or waits in todo
+/// (effectful or stale), so its rows are pure and current. The first such handler in name
+/// order. Check results are not consulted (a row whose check fails still counts), and neither
+/// is how much the handler conforms to: a single-law `(conforms H E L)` counts as well.
 fn model_handlers(conn: &Connection) -> DbResult<HashMap<String, String>> {
     let rows = conformance_rows(conn)?;
     let mut waiting: HashSet<(String, String)> = pending_conformances(conn)?
@@ -1209,30 +1207,45 @@ fn model_handlers(conn: &Connection) -> DbResult<HashMap<String, String>> {
     Ok(out)
 }
 
+/// Which property the effect rule judges, and where its diagnostic points.
+#[derive(Clone, Copy)]
+pub(crate) struct RuleSite<'a> {
+    pub name: &'a str,
+    /// A spec's implementation, when its rows are part of the labels judged.
+    pub implementation: Option<&'a str>,
+    pub path: &'a AstPath,
+}
+
 /// `spec.effectful_property` unless running a property with effects `labels` and generated
 /// inputs `params` is safe during checks (spec §5): no `io`, and `st` only when no input can
 /// hold a `Ref` or `Array`. `implementation` names a spec's implementation when its rows are
 /// included in `labels` (the property alone passed the rule when it was defined). A property
 /// that performs user effects (`user`, their names) is `type.unhandled_effect` (H8); its hint
-/// names the model handler (`models`, effect to handler) of the first of them that has one.
-#[allow(clippy::too_many_arguments)]
+/// has a clause per effect, naming its model handler (`models`) when it has one.
 pub(crate) fn effect_rule(
     env: &Env,
-    name: &str,
-    implementation: Option<&str>,
+    site: &RuleSite,
     labels: Labels,
     user: &[String],
-    models: &HashMap<String, String>,
+    models: &Models,
     params: &[Ty],
-    path: &AstPath,
 ) -> Result<(), Diagnostic> {
+    let RuleSite {
+        name,
+        implementation,
+        path,
+    } = *site;
     if !user.is_empty() {
-        let hint = match user.iter().find_map(|e| Some((models.get(e)?, e))) {
-            Some((h, e)) => format!(
-                "run it under `{h}`, a model handler that conforms to `{e}`: ({h} (fn () …))"
-            ),
-            None => "handle the effect inside the property with (handle …)".to_string(),
-        };
+        let hint = user
+            .iter()
+            .map(|e| match models.of(e) {
+                Some(h) => format!(
+                    "run it under `{h}`, a model handler that conforms to `{e}`: ({h} (fn () …))"
+                ),
+                None => format!("handle `{e}` inside the property with (handle …)"),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         return Err(Diagnostic::new(
             "type.unhandled_effect",
             format!(
@@ -1935,16 +1948,12 @@ fn with_effects(
     let user: Vec<String> = user.into_iter().map(|u| u.name).collect();
     let params = property_params(&ints(&prop.ty), true).unwrap_or_default();
     let path = AstPath::root(body_root(&p.name));
-    let mut verdict = effect_rule(
-        &view.env,
-        &p.name,
-        Some(target),
-        effects,
-        &user,
-        models.for_hint(&user)?,
-        &params,
-        &path,
-    );
+    let site = RuleSite {
+        name: &p.name,
+        implementation: Some(target),
+        path: &path,
+    };
+    let mut verdict = effect_rule(&view.env, &site, effects, &user, models, &params);
     if verdict.is_ok() && touches_state(effects) {
         let mut starts = term_refs(def, p.member.hash);
         starts.remove(&p.member);

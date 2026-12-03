@@ -15,14 +15,20 @@
 # codebase it creates, so `alang lib install builtin` there would only fail with lib.mount_taken.
 #
 #   scripts/sanitize-linux.sh [PROGRAM.alang ...]
+#   scripts/sanitize-linux.sh --print-volume
 #
 # A sanitizer test that would skip fails instead (ALANG_REQUIRE_SANITIZERS=1). The image
 # (alang-san) is built from scripts/sanitize.Dockerfile on first use (`docker rmi alang-san` after
-# editing it); build output is cached in the Docker volume alang-san-target (ALANG_SAN_VOLUME).
+# editing it); build output is cached in a Docker volume per checkout,
+# alang-san-target-<cksum of the checkout path> (ALANG_SAN_VOLUME overrides; `--print-volume`
+# prints it).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 image=${ALANG_SAN_IMAGE:-alang-san}
-volume=${ALANG_SAN_VOLUME:-alang-san-target}
+# Build output is cached per checkout (ALANG_SAN_VOLUME overrides): checkouts sharing one
+# target directory would block on its lock and rebuild for each other's sources.
+volume=${ALANG_SAN_VOLUME:-alang-san-target-$(printf '%s' "$root" | cksum | cut -d' ' -f1)}
+if [ "${1:-}" = "--print-volume" ]; then echo "$volume"; exit 0; fi
 docker image inspect "$image" >/dev/null 2>&1 \
     || docker build -t "$image" -f "$root/scripts/sanitize.Dockerfile" "$root/scripts"
 # The image has no crates: the host's registry is mounted read-only as the container's, and every

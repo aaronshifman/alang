@@ -3,6 +3,7 @@
 //! `target/prop`, `Kind::Law` rows by the law's name. A spec's property takes the implementation
 //! under test as its first parameter, so its hash never depends on the implementation.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alang_syntax::{
@@ -337,6 +338,7 @@ pub(crate) enum Row {
 /// (their members guard the properties, A3), then properties. A property that meets the
 /// calling convention (A4) is hashed with the guard of every requires row, in name order.
 fn prepare_spec(conn: &Connection, view: &View, s: &SpecDecl) -> Vec<(String, Row)> {
+    let models = Models::new(conn);
     let mut out = Vec::new();
     let mut reqs: Vec<(String, MemberRef, usize)> = Vec::new();
     let mut failed: Option<(String, Vec<Diagnostic>)> = None;
@@ -360,7 +362,7 @@ fn prepare_spec(conn: &Connection, view: &View, s: &SpecDecl) -> Vec<(String, Ro
     let arity = requires_shape(&s.ty).map_or(0, |sh| sh.arity);
     for p in &s.props {
         let name = prop_name(&s.name, &p.name);
-        let row = match prepare_spec_prop(view, s, p) {
+        let row = match prepare_spec_prop(view, &models, s, p) {
             Err(ds) => Row::Failed(ds),
             Ok(pp) if s.requires.is_empty() => Row::Ok(Box::new(pp)),
             Ok(pp) if !calls_subject_on_inputs(&pp.group.members[0], arity) => {
@@ -403,15 +405,16 @@ pub(crate) fn prepare_spec_rows(
 /// Prepares a law (a spec goes through `prepare_spec_rows`). A conformance reads its effect's
 /// laws from their rows in `conn`.
 fn prepare_all(conn: &Connection, view: &View, form: &Form) -> Res<Vec<PreparedProp>> {
+    let models = Models::new(conn);
     match form {
-        Form::Law(l) => Ok(vec![prepare_law(view, l)?]),
-        Form::Refines(r) => Ok(vec![prepare_refines(view, r)?]),
+        Form::Law(l) => Ok(vec![prepare_law(view, &models, l)?]),
+        Form::Refines(r) => Ok(vec![prepare_refines(view, &models, r)?]),
         Form::EffectLaw(d) => Ok(vec![prepare_effect_law(view, d)?]),
         Form::Conforms(c) => {
             let mut out = Vec::new();
             let mut errs = Vec::new();
             for d in conformed_laws(conn, c)? {
-                match prepare_conformance(view, c, &d) {
+                match prepare_conformance(view, &models, c, &d) {
                     Ok(p) => out.push(p),
                     Err(ds) => errs.extend(ds),
                 }
@@ -430,12 +433,13 @@ fn body_root(name: &str) -> String {
     format!("{name}/body")
 }
 
-fn prepare_law(view: &View, l: &LawDecl) -> Res<PreparedProp> {
+fn prepare_law(view: &View, models: &Models, l: &LawDecl) -> Res<PreparedProp> {
     let root = body_root(&l.name);
     let checked =
         check_expr_at(&view.env, &l.body, &root).map_err(|ds| with_std_hints(&view.env, ds))?;
     finish(
         view,
+        models,
         Kind::Law,
         &l.name,
         Form::Law(l.clone()),
@@ -578,7 +582,12 @@ fn elaborate_conformance(
 
 /// The conformance row `H/L` of handler `c.handler` to the stored law `d` of `c.effect`: an
 /// ordinary law once elaborated, so `finish` applies the effect rule to it.
-fn prepare_conformance(view: &View, c: &ConformsDecl, d: &EffectLawDecl) -> Res<PreparedProp> {
+fn prepare_conformance(
+    view: &View,
+    models: &Models,
+    c: &ConformsDecl,
+    d: &EffectLawDecl,
+) -> Res<PreparedProp> {
     let conformed = elaborate_conformance(&view.env, c, d)?;
     let name = prop_name(&c.handler, &d.law.name);
     let form = Form::Conforms(ConformsDecl {
@@ -588,6 +597,7 @@ fn prepare_conformance(view: &View, c: &ConformsDecl, d: &EffectLawDecl) -> Res<
     });
     finish(
         view,
+        models,
         Kind::Law,
         &name,
         form,
@@ -597,10 +607,11 @@ fn prepare_conformance(view: &View, c: &ConformsDecl, d: &EffectLawDecl) -> Res<
     )
 }
 
-fn prepare_refines(view: &View, r: &RefinesDecl) -> Res<PreparedProp> {
+fn prepare_refines(view: &View, models: &Models, r: &RefinesDecl) -> Res<PreparedProp> {
     let refined = elaborate_refines(&view.env, r).map_err(|ds| with_std_hints(&view.env, ds))?;
     let mut p = finish(
         view,
+        models,
         Kind::Law,
         &r.name,
         Form::Refines(r.clone()),
@@ -612,7 +623,12 @@ fn prepare_refines(view: &View, r: &RefinesDecl) -> Res<PreparedProp> {
     Ok(p)
 }
 
-fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedProp> {
+fn prepare_spec_prop(
+    view: &View,
+    models: &Models,
+    s: &SpecDecl,
+    p: &PropDecl,
+) -> Res<PreparedProp> {
     let name = prop_name(&s.name, &p.name);
     let root = body_root(&name);
     let wrapped = with_self(&view.env, &s.name, &s.ty, &p.body);
@@ -632,6 +648,7 @@ fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedPro
     });
     finish(
         view,
+        models,
         Kind::Spec,
         &name,
         single,
@@ -641,8 +658,10 @@ fn prepare_spec_prop(view: &View, s: &SpecDecl, p: &PropDecl) -> Res<PreparedPro
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     view: &View,
+    models: &Models,
     kind: Kind,
     name: &str,
     form: Form,
@@ -677,18 +696,21 @@ fn finish(
     )?;
     let (effects, user) = property_effects(&view.env, &checked.scheme, checked.effects, None);
     let user: Vec<String> = user.into_iter().map(|u| u.name).collect();
-    let effectful = effect_rule(&view.env, name, None, effects, &user, &params, &path)
-        .err()
-        .map(|d| {
-            if d.code == "spec.effectful_property"
-                && effects.contains(Labels::IO)
-                && calls_builtin(&checked.body, "random-seed")
-            {
-                d.hint(SEED_HINT)
-            } else {
-                d
-            }
-        });
+    let models = models.for_hint(&user).map_err(|d| vec![d])?;
+    let effectful = effect_rule(
+        &view.env, name, None, effects, &user, models, &params, &path,
+    )
+    .err()
+    .map(|d| {
+        if d.code == "spec.effectful_property"
+            && effects.contains(Labels::IO)
+            && calls_builtin(&checked.body, "random-seed")
+        {
+            d.hint(SEED_HINT)
+        } else {
+            d
+        }
+    });
     let group = hash_prop(view, name, &checked, tag)?;
     Ok(PreparedProp {
         kind,
@@ -1129,21 +1151,88 @@ fn shared_state_refusal(
     .hint(hint)
 }
 
+/// The model handler of each effect (V8 §4), read from the store once, and only when a hint
+/// first asks for it.
+pub(crate) struct Models<'a> {
+    conn: &'a Connection,
+    map: OnceCell<HashMap<String, String>>,
+    /// What a property with no user effect is given: it names none.
+    none: HashMap<String, String>,
+}
+
+impl<'a> Models<'a> {
+    pub(crate) fn new(conn: &'a Connection) -> Models<'a> {
+        Models {
+            conn,
+            map: OnceCell::new(),
+            none: HashMap::new(),
+        }
+    }
+
+    /// The effect name to model handler map, or an empty one when `user` (the labels a hint
+    /// would name) is empty.
+    fn for_hint(&self, user: &[String]) -> DbResult<&HashMap<String, String>> {
+        if user.is_empty() {
+            return Ok(&self.none);
+        }
+        if self.map.get().is_none() {
+            let _ = self.map.set(model_handlers(self.conn)?);
+        }
+        Ok(self.map.get().expect("set above"))
+    }
+}
+
+/// Each effect with a model handler (V8 §4): a handler that conforms to it, none of whose
+/// conformance rows waits in todo (pending, effectful or stale), so its rows are pure and
+/// checked. The first such handler in name order.
+fn model_handlers(conn: &Connection) -> DbResult<HashMap<String, String>> {
+    let rows = conformance_rows(conn)?;
+    let mut waiting: HashSet<(String, String)> = pending_conformances(conn)?
+        .into_iter()
+        .map(|(row, e)| (spec_target(&row).to_string(), e))
+        .collect();
+    for (n, _, c) in &rows {
+        if in_todo(conn, Kind::Law, n)? {
+            waiting.insert((c.handler.clone(), c.effect.clone()));
+        }
+    }
+    let mut pairs: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|(_, _, c)| (c.handler, c.effect))
+        .filter(|p| !waiting.contains(p))
+        .collect();
+    pairs.sort();
+    let mut out = HashMap::new();
+    for (h, e) in pairs {
+        out.entry(e).or_insert(h);
+    }
+    Ok(out)
+}
+
 /// `spec.effectful_property` unless running a property with effects `labels` and generated
 /// inputs `params` is safe during checks (spec §5): no `io`, and `st` only when no input can
 /// hold a `Ref` or `Array`. `implementation` names a spec's implementation when its rows are
 /// included in `labels` (the property alone passed the rule when it was defined). A property
-/// that performs user effects (`user`, their names) is `type.unhandled_effect` (H8).
+/// that performs user effects (`user`, their names) is `type.unhandled_effect` (H8); its hint
+/// names the model handler (`models`, effect to handler) of the first of them that has one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn effect_rule(
     env: &Env,
     name: &str,
     implementation: Option<&str>,
     labels: Labels,
     user: &[String],
+    models: &HashMap<String, String>,
     params: &[Ty],
     path: &AstPath,
 ) -> Result<(), Diagnostic> {
     if !user.is_empty() {
+        let hint = match user.iter().find_map(|e| Some((models.get(e)?, e))) {
+            Some((h, e)) => format!(
+                "run it under `{h}`, a model handler that conforms to `{e}`: ({h} (fn () …))"
+            ),
+            None => "handle the effect inside the property with (handle …)".to_string(),
+        };
         return Err(Diagnostic::new(
             "type.unhandled_effect",
             format!(
@@ -1152,7 +1241,7 @@ pub(crate) fn effect_rule(
             ),
         )
         .at_path(path)
-        .hint("handle the effect inside the property with (handle …)"));
+        .hint(hint));
     }
     let io = labels.contains(Labels::IO);
     let why = if io {
@@ -1773,7 +1862,14 @@ fn implementation_in(conn: &Connection, view: &View, p: &PropInfo) -> DbResult<I
         return Ok(Implementation::Law);
     };
     let base = target_implementation(conn, view, target)?;
-    with_effects(conn, view, &mut StateIndex::new(conn), p, base)
+    with_effects(
+        conn,
+        view,
+        &mut StateIndex::new(conn),
+        &Models::new(conn),
+        p,
+        base,
+    )
 }
 
 /// What the properties of `target`'s spec are checked against, before the effect rule (which
@@ -1806,6 +1902,7 @@ fn with_effects(
     conn: &Connection,
     view: &View,
     state: &mut StateIndex,
+    models: &Models,
     p: &PropInfo,
     base: Implementation,
 ) -> DbResult<Implementation> {
@@ -1844,6 +1941,7 @@ fn with_effects(
         Some(target),
         effects,
         &user,
+        models.for_hint(&user)?,
         &params,
         &path,
     );
@@ -1992,6 +2090,7 @@ impl Codebase {
         let view = load_view(&self.conn, &[])?;
         let mut known: HashMap<&str, Implementation> = HashMap::new();
         let mut state = StateIndex::new(&self.conn);
+        let models = Models::new(&self.conn);
         props
             .iter()
             .map(|p| match &p.target {
@@ -2005,7 +2104,7 @@ impl Codebase {
                             imp
                         }
                     };
-                    with_effects(&self.conn, &view, &mut state, p, base)
+                    with_effects(&self.conn, &view, &mut state, &models, p, base)
                 }
             })
             .collect()
@@ -2063,6 +2162,7 @@ impl Codebase {
         let mut known: HashMap<String, Implementation> = HashMap::new();
         let mut effectful: HashSet<String> = HashSet::new();
         let mut state = StateIndex::new(&self.conn);
+        let models = Models::new(&self.conn);
         for p in &props {
             let (owner, implementation) = match &p.target {
                 None => {
@@ -2083,7 +2183,8 @@ impl Codebase {
                         out.extend(target_todo(t, &imp));
                         known.insert(t.clone(), imp);
                     }
-                    match with_effects(&self.conn, &view, &mut state, p, known[t].clone())? {
+                    match with_effects(&self.conn, &view, &mut state, &models, p, known[t].clone())?
+                    {
                         // Reported once, above.
                         Implementation::Missing | Implementation::Mismatch { .. } => continue,
                         // One entry per definition, naming the first such property.

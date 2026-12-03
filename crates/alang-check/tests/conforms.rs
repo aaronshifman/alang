@@ -205,3 +205,38 @@ fn checking_an_effect_with_laws_but_no_conformance_says_how_to_add_one() {
         "{hint}"
     );
 }
+
+#[test]
+fn a_prop_that_handles_its_subjects_effect_is_pure() {
+    // V8 §4: the subject's Store is handled inside the property, so it is no property effect.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!(
+        "{STORE}\n\
+         (spec save : (-> Int (! [Store] Unit))\n\
+           (prop roundtrip (fn (d) (eq (with-memory-store (fn () (do (save d) (get 0)))) (Some d)))))\n\
+         (def save (fn (d) (put 0 d)))"
+    ))
+    .unwrap();
+    let r = check(&mut cb, &Scope::Named("save".into()), &generous()).unwrap();
+    assert_eq!(r[0].status, Status::Passed, "{r:?}");
+}
+
+#[test]
+fn a_subject_with_io_still_makes_its_prop_effectful() {
+    // Handling Store does not launder io: the implementation's io still counts. (A spec naming
+    // io is refused outright, `spec.effectful_property`; here the spec leaves effects open.)
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!(
+        "{STORE}\n\
+         (spec save : (-> Int Unit)\n\
+           (prop roundtrip (fn (d) (eq (with-memory-store (fn () (do (save d) (get 0)))) (Some d)))))\n\
+         (def save (fn (d) (do (println \"s\") (put 0 d))))"
+    ))
+    .unwrap();
+    // As `alang-check/tests/effects.rs` `an_effectful_implementation_is_reported_not_run`.
+    let r = check(&mut cb, &Scope::Named("save".into()), &generous()).unwrap();
+    assert_eq!(r[0].status, Status::Effectful, "{r:?}");
+    let fault = r[0].fault.as_deref().unwrap_or_default();
+    assert!(fault.starts_with("spec.effectful_property"), "{fault}");
+    assert!(!fault.contains("Store"), "{fault}");
+}

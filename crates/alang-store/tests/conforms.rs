@@ -826,3 +826,32 @@ fn an_effect_update_reports_no_row_of_a_dropped_law() {
         u.moved
     );
 }
+
+#[test]
+fn an_unhandled_effect_hints_at_a_conforming_handler() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    let e = cb
+        .define("(law bare (fn (k) (eq (get k) (get k))))")
+        .unwrap_err();
+    assert_eq!(e[0].code, "type.unhandled_effect");
+    let hint = e[0].hint.as_deref().unwrap();
+    assert!(hint.contains("with-memory-store"), "{hint}");
+    assert!(hint.contains("(with-memory-store (fn () …))"), "{hint}");
+}
+
+#[test]
+fn a_handler_whose_conformance_waits_in_todo_is_no_model() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    cb.update("Store", &store_plus(SHADOWING)).unwrap();
+    assert_eq!(todo_names(&cb), ["with-memory-store/put-put"]);
+    let e = cb
+        .define("(law bare (fn (k) (eq (get k) (get k))))")
+        .unwrap_err();
+    assert_eq!(e[0].code, "type.unhandled_effect");
+    let hint = e[0].hint.as_deref().unwrap();
+    assert!(!hint.contains("with-memory-store"), "{hint}");
+}

@@ -36,7 +36,7 @@ Top-level forms (for `define` and `update`):
   (def ev : (forall (t) (-> (Expr t) t)) (fn (e) (match e ((Lit n) n) ((IsZero x) (eq (ev x) 0)))))   ; a GADT match needs an annotation
 Expressions:
   literals: 42  -7  1.5  #nan  #inf  #-inf  "text"  #x"00ff" (Bytes)  #\a  true  false  unit  #f"n = {(show n)}" (each {EXPR} is a String; {{ }} are braces; calls string-append)
-  (let ((x 1) (y x)) y)  (letrec ((f (fn (n) (g n))) (g (fn (n) (f n)))) f)  (if (< 1 2) 1 0)  (the Int 5)  (do (println "a") 1)  (cond ((< x 0) "neg") (else "pos"))  (->> xs (filter even?) (map inc)) = (map inc (filter even? xs)); sugar: error paths name the expansion (do = (let ((_ e) …) last), cond = nested if, else required)
+  (let ((x 1) (y x)) y)  (letrec ((f (fn (n) (if (< n 1) 0 (f (- n 1)))))) (f 3))  (if (< 1 2) 1 0)  (the Int 5)  (do (println "a") 1)  (cond ((< x 0) -1) (else 1))  (->> xs (filter even?) (map inc)) = (map inc (filter even? xs)); sugar: error paths name the expansion (do = (let ((_ e) …) last), cond = nested if, else required)
   (match (Cons 1 (Nil)) ((Cons h _) h) ((Nil) 0))   ; patterns: _, a variable, a literal, (Ctor PAT ...)
   Constructors are always applied in parentheses: (Nil), (Cons 1 (Nil)). A bare Nil is an error.
   Functions are curried: (-> A B C) is (-> A (-> B C)), so ((fn (x y) (+ x y)) 1) is a function.
@@ -551,7 +551,7 @@ mod tests {
             "{{ }} are braces",
             "calls string-append",
             "(do (println \"a\") 1)",
-            "(else \"pos\")",
+            "(cond ((< x 0) -1) (else 1))",
             "(->> xs (filter even?) (map inc)) = (map inc (filter even? xs))",
             "error paths name the expansion",
             "else required",

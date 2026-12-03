@@ -175,6 +175,11 @@ async fn the_instructions_examples_work() {
         ("(the Int 5)", "5", "Int"),
         ("(do (println \"a\") 1)", "1", "Int"),
         (
+            "(letrec ((f (fn (n) (if (< n 1) 0 (f (- n 1)))))) (f 3))",
+            "0",
+            "Int",
+        ),
+        (
             "(match (Cons 1 (Nil)) ((Cons h _) h) ((Nil) 0))",
             "1",
             "Int",
@@ -194,10 +199,6 @@ async fn the_instructions_examples_work() {
         ("(Nil)", "(forall (a) (List a))"),
         ("(Cons 1 (Nil))", "(List Int)"),
         ("(quote 2)", "(Code Int)"),
-        (
-            "(letrec ((f (fn (n) (g n))) (g (fn (n) (f n)))) f)",
-            "(forall (a b) (-> a (! [div] b)))",
-        ),
         (
             "(fn (f x) (f x))",
             "(forall (a b e) (-> (-> a (! e b)) a (! e b)))",

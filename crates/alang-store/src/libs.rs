@@ -1476,6 +1476,7 @@ fn isolated_forms_reserving(
 
 /// What `install_report` did: the rows added (outermost first), and for the users a forced
 /// `lib remove` of the mount put in todo, which ones check again and which still need work.
+/// Dependents that only move to the reinstalled members are not listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub rows: Vec<Lib>,
@@ -1503,7 +1504,8 @@ impl Codebase {
     /// `install`, and then, as `upgrade` does, re-checks the users that a forced `lib remove`
     /// of this mount put in todo (`lib.removed: …`) against the names the install brings back
     /// (F2). Those that check again leave todo (`cleared`); the rest stay, with reason
-    /// `lib.installed: …`.
+    /// `lib.installed: …`. The bundle installed may be a different library or version from the
+    /// one removed: the revived users are re-checked against what is now installed.
     pub fn install_report(
         &mut self,
         b: &Bundle,

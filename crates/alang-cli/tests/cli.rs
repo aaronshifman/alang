@@ -1840,6 +1840,15 @@ fn lib_pack_install_upgrade_remove() {
     );
     assert_eq!(stdout(&o).lines().count(), 1, "{}", stdout(&o));
 
+    // Reinstalling the mount brings `twice` back: `four` checks again and leaves todo.
+    let o = alang(&["lib", "install", "--codebase", &user, &p("v2")]);
+    status(&o, 0);
+    let out = stdout(&o);
+    assert!(out.starts_with("lib.mylib mylib 2.0.0\n"), "{out}");
+    assert!(out.contains("cleared term four"), "{out}");
+    let o = alang(&["eval", "--codebase", &user, "four"]);
+    assert_eq!(stdout(&o), "4 : Int\n");
+
     // Unmount keeps a fresh install's names, as editable code.
     status(
         &alang(&[

@@ -1681,8 +1681,8 @@ pub fn unassume(st: &mut State, p: UnassumeParams) -> Reply {
 }
 
 pub fn notes(st: &mut State, p: NotesParams) -> Reply {
-    let ns = st.cb.notes(&p.name).map_err(one)?;
-    Ok(json!({ "notes": ns.iter().map(note_json).collect::<Vec<_>>() }))
+    let (name, ns) = st.cb.notes_named(&p.name).map_err(one)?;
+    Ok(json!({ "name": name, "notes": ns.iter().map(note_json).collect::<Vec<_>>() }))
 }
 
 pub fn note_add(st: &mut State, p: NoteAddParams) -> Reply {

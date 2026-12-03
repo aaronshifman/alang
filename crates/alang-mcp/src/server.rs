@@ -69,7 +69,7 @@ Handlers: (effect (State s) (get : (-> s)) (put : (-> s Unit))) declares operati
 Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define, eval or typeof source with (namespace geo)
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
-  is private to geo. Tools that take a name (view, update, rename, dependents, notes, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float).
+  is private to geo. Tools that take a name (view, update, rename, dependents, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float) (`notes` also takes a unique short name).
 Libraries: `libs` lists them; `lib_install`/`lib_upgrade`/`lib_remove` manage them (bundle `builtin` = the std this server embeds; every new image has it). Names under lib.NAME are read-only (`lib.read_only`); lib.NAME.lib.… are hidden from short names. After `lib_upgrade` or a reinstall, fix `todo` (`lib.upgraded`, `lib.installed`, `lib.removed`).
   std (lib.std): list option result string char int map set array path fs json random queue heap float bytes task net http. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get, json-parse, random-int…; argument order, builtins and std alike: an operation on a value takes that value last; functions and configuration come first; math and comparison operators and symmetric combiners keep their natural order: (take n xs) (map-put k v m) (split sep s) (send v ch) (spawn f s) (substring start end s), but (- a b) (string-append a b) (append xs ys); an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
 
@@ -392,7 +392,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Read the notes on a current name, oldest first. A note is stale when the name has moved to a new version since the note was written or last edited, either because it was updated or because something it depends on was (dependents move with their dependencies); re-check it, then `note_edit` it. Result: {\"notes\": [{\"id\", \"created\", \"at\", \"stale\", \"text\"}]}.", one_at_a_time!()),
+        description = concat!("Read the notes on a current name, oldest first. `name` may be a unique short name, such as `http.http-serve` for `lib.std.http.http-serve`; the reply's `name` is the full one (several matches: `store.ambiguous`, naming them). A note is stale when the name has moved to a new version since the note was written or last edited, either because it was updated or because something it depends on was (dependents move with their dependencies); re-check it, then `note_edit` it. Result: {\"name\", \"notes\": [{\"id\", \"created\", \"at\", \"stale\", \"text\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::NotesParams>()
     )]
     async fn notes(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

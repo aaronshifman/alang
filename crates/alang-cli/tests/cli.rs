@@ -1097,6 +1097,16 @@ fn notes_on_a_namespaced_name_survive_export_and_import() {
         "{}",
         stdout(&o)
     );
+    assert!(!stdout(&o).starts_with("geo.area"), "{}", stdout(&o));
+    // A unique short name resolves; the full name comes first.
+    let o = alang(&["notes", "--codebase", &db2, "area"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).starts_with("geo.area\n"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("\nthe area of a square\n"),
+        "{}",
+        stdout(&o)
+    );
 }
 
 #[test]

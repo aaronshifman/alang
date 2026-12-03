@@ -721,8 +721,13 @@ fn parse_id(s: &str) -> Result<u32, ExitCode> {
 fn notes(codebase: PathBuf, name: String) -> Result<ExitCode, ExitCode> {
     let w = open_existing(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
-        let ns = st.cb.notes(&name).map_err(|d| vec![d])?;
-        Ok(json!(tree::render_notes(&ns)))
+        let (full, ns) = st.cb.notes_named(&name).map_err(|d| vec![d])?;
+        let body = tree::render_notes(&ns);
+        Ok(json!(if full == name {
+            body
+        } else {
+            format!("{full}\n{body}")
+        }))
     });
     let v = r.map_err(|ds| fail(&ds))?;
     print!("{}", v.as_str().unwrap_or_default());

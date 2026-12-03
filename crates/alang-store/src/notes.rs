@@ -5,7 +5,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alang_syntax::Diagnostic;
+use alang_syntax::{AstPath, Diagnostic};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::codebase::{Codebase, not_found};
@@ -289,10 +289,50 @@ pub(crate) fn matching(conn: &Connection, text: &str) -> DbResult<Vec<(Kind, Str
 }
 
 impl Codebase {
-    /// The notes on a current name, oldest first.
+    /// The notes on a current name, oldest first. `name` may be a unique short name, as for
+    /// `notes_named`.
     pub fn notes(&self, name: &str) -> Result<Vec<Note>, Diagnostic> {
-        let (kind, cur) = current(&self.conn, name)?;
-        load(&self.conn, kind, name, cur)
+        self.notes_named(name).map(|(_, ns)| ns)
+    }
+
+    /// The full name `name` resolves to and its notes, oldest first. An exact current name
+    /// comes first; otherwise `name` may be a short name that exactly one current data, effect
+    /// or term name ends with (`.{name}`), library names included (`http.http-serve` for
+    /// `lib.std.http.http-serve`). Several such names are `store.ambiguous`; none is the exact
+    /// lookup's `store.not_found`. A spec or law name is `notes.unsupported`.
+    pub fn notes_named(&self, name: &str) -> Result<(String, Vec<Note>), Diagnostic> {
+        let not_found = match current(&self.conn, name) {
+            Ok((kind, cur)) => return Ok((name.to_string(), load(&self.conn, kind, name, cur)?)),
+            Err(d) if d.code == "store.not_found" => d,
+            Err(d) => return Err(d),
+        };
+        let suffix = format!(".{name}");
+        let mut hits: Vec<String> = Vec::new();
+        for kind in [Kind::Data, Kind::Effect, Kind::Term] {
+            for (n, _) in crate::db::names(&self.conn, kind)? {
+                if n.ends_with(&suffix) {
+                    hits.push(n);
+                }
+            }
+        }
+        hits.sort();
+        hits.dedup();
+        match hits.as_slice() {
+            [] => Err(not_found),
+            [full] => {
+                let (kind, cur) = current(&self.conn, full)?;
+                Ok((full.clone(), load(&self.conn, kind, full, cur)?))
+            }
+            _ => {
+                let list: Vec<String> = hits.iter().map(|n| format!("`{n}`")).collect();
+                Err(Diagnostic::new(
+                    "store.ambiguous",
+                    format!("`{name}` could be {}", list.join(", ")),
+                )
+                .at_path(&AstPath::root(name))
+                .hint("pass the full name"))
+            }
+        }
     }
 
     /// Every current name that has notes, data types first, then effects, then terms, each sorted by name

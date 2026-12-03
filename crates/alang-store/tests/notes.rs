@@ -288,3 +288,88 @@ fn repoint_note_marks_one_note_fresh_and_keeps_its_text() {
     );
     assert_eq!(code(c.repoint_note(Kind::Term, "g", a)), "store.not_found");
 }
+
+#[test]
+fn notes_named_resolves_a_unique_short_name() {
+    let mut c = cb();
+    c.define("(namespace geo)\n(def area (fn (n) (* n n)))\n(def tall 1)")
+        .unwrap();
+    c.define("(namespace geo.internal)\n(def h 2)").unwrap();
+    c.note_add("geo.area", "squares").unwrap();
+    let (name, ns) = c.notes_named("area").unwrap();
+    assert_eq!(name, "geo.area");
+    assert_eq!(ns.len(), 1);
+    assert_eq!(ns[0].text, "squares");
+    let (name, ns) = c.notes_named("geo.area").unwrap();
+    assert_eq!((name.as_str(), ns.len()), ("geo.area", 1), "the exact name");
+    assert_eq!(c.notes_named("internal.h").unwrap().0, "geo.internal.h");
+    assert_eq!(
+        c.notes("area").unwrap().len(),
+        1,
+        "notes resolves the same way"
+    );
+    let d = c.notes_named("nothing").unwrap_err();
+    assert_eq!(d.code, "store.not_found");
+    let d = c.notes_named("ar").unwrap_err();
+    assert_eq!(d.code, "store.not_found", "a suffix match is per segment");
+}
+
+#[test]
+fn an_exact_name_wins_over_a_suffix_match() {
+    let mut c = cb();
+    c.define("(def area 1)").unwrap();
+    c.define("(namespace geo)\n(def area 2)").unwrap();
+    c.note_add("geo.area", "the namespaced one").unwrap();
+    let (name, ns) = c.notes_named("area").unwrap();
+    assert_eq!(name, "area");
+    assert!(ns.is_empty());
+}
+
+#[test]
+fn several_suffix_matches_are_ambiguous() {
+    let mut c = cb();
+    c.define("(namespace geo)\n(def area 1)").unwrap();
+    c.define("(namespace shop)\n(def area 2)").unwrap();
+    let d = c.notes_named("area").unwrap_err();
+    assert_eq!(d.code, "store.ambiguous");
+    assert!(
+        d.message.contains("`geo.area`") && d.message.contains("`shop.area`"),
+        "{}",
+        d.message
+    );
+    assert_eq!(d.hint.as_deref(), Some("pass the full name"));
+    assert_eq!(code(c.notes("area")), "store.ambiguous");
+}
+
+#[test]
+fn a_spec_or_law_name_still_takes_no_notes() {
+    let mut c = cb();
+    c.define(
+        "(namespace geo)\n(def area (fn (n) (* n n)))\n(law sq (fn (n) (eq (area n) (* n n))))",
+    )
+    .unwrap();
+    assert_eq!(code(c.notes_named("geo.sq")), "notes.unsupported");
+}
+
+#[test]
+fn library_names_count_as_suffix_matches() {
+    let mut l = cb();
+    l.define("(namespace mylib)\n(def unbox 1)\n(def twice 2)")
+        .unwrap();
+    l.note_add("mylib.twice", "doubles").unwrap();
+    let b = l.pack("mylib", None, Some("1.0.0")).unwrap();
+    let mut c = cb();
+    c.install(&b, None, "test").unwrap();
+    let (name, ns) = c.notes_named("twice").unwrap();
+    assert_eq!(name, "lib.mylib.twice");
+    assert_eq!(ns[0].text, "doubles");
+    assert_eq!(c.notes_named("mylib.twice").unwrap().0, "lib.mylib.twice");
+    c.define("(namespace shop)\n(def unbox 3)").unwrap();
+    let d = c.notes_named("unbox").unwrap_err();
+    assert_eq!(d.code, "store.ambiguous", "a user name and a library name");
+    assert!(
+        d.message.contains("`lib.mylib.unbox`") && d.message.contains("`shop.unbox`"),
+        "{}",
+        d.message
+    );
+}

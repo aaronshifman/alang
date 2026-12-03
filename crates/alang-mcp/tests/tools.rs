@@ -824,6 +824,7 @@ fn notes_are_hidden_until_asked_for() {
     assert_eq!(f.ok("ls", json!({}))["items"][1]["notes"], 2);
 
     let ns = f.ok("notes", json!({"name": "length"}));
+    assert_eq!(ns["name"], "length");
     assert_eq!(ns["notes"][0]["id"], 1);
     assert_eq!(ns["notes"][0]["text"], "O(n); walks the list");
     assert_eq!(ns["notes"][0]["stale"], false);
@@ -865,6 +866,14 @@ fn notes_are_hidden_until_asked_for() {
         "notes.empty"
     );
     assert_eq!(f.err("notes", json!({"name": "lenght"})), "store.not_found");
+
+    // A unique short name resolves, here to a std definition; the reply names it in full.
+    let ns = f.ok("notes", json!({"name": "http.http-serve"}));
+    assert_eq!(ns["name"], "lib.std.http.http-serve");
+    assert!(ns["notes"].is_array(), "{ns}");
+    f.ok("define", json!({"source": "(namespace a)\n(def twin 1)"}));
+    f.ok("define", json!({"source": "(namespace b)\n(def twin 2)"}));
+    assert_eq!(f.err("notes", json!({"name": "twin"})), "store.ambiguous");
 }
 
 const SORT: &str = "(def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))

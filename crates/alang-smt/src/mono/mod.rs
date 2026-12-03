@@ -216,11 +216,11 @@ pub struct Axiom {
     pub body: MExpr,
 }
 
-/// A call in a definition's own body to a callee with requires rows (V6 A12): what one
-/// precondition query per row asks about. In a property program (V5.1 item 3), a call of a
-/// function instance (not a copy or a lambda) whose member has requires rows, anywhere in the
-/// program: [`Program::obligation_calls`] are those whose rows are assumed, or whose callee is
-/// abstracted.
+/// A call in a definition's own body (or a `letrec` member lifted from it, LR1) to a callee
+/// with requires rows (V6 A12): what one precondition query per row asks about. In a property
+/// program (V5.1 item 3), a call of a function instance (not a copy or a lambda) whose member
+/// has requires rows, anywhere in the program: [`Program::obligation_calls`] are those whose
+/// rows are assumed, or whose callee is abstracted.
 #[derive(Debug, Clone)]
 pub struct CallSite {
     /// In a definition's program, the call's AST path below the definition's name
@@ -228,7 +228,8 @@ pub struct CallSite {
     /// member has; empty when it has no source map. In a property program, `PATH: TEXT` as a
     /// [`Site`]'s, or the body's name when it has no source map.
     pub path: String,
-    /// The body holding the call: None = the definition's own body, or the property's.
+    /// The body holding the call: None = the definition's own body, or the property's. In a
+    /// definition's program, `Some` is a `letrec` member lifted from its body (LR1).
     pub fun: Option<FunId>,
     /// The called instance.
     pub target: FunId,
@@ -263,8 +264,9 @@ pub struct Program {
     pub axioms: Vec<Axiom>,
     /// The abstracted callees (V6 A6): `(term_name, member)`, sorted, deduplicated.
     pub abstracted: Vec<(String, MemberRef)>,
-    /// The checked call sites of a [`definition`]'s own body (V6 A12), in walk order. For a
-    /// property, every call of an instance with requires rows (V5.1 item 3), in walk order.
+    /// The checked call sites of a [`definition`]'s own body and of the `letrec` members lifted
+    /// from it (V6 A12, LR1), in walk order. For a property, every call of an instance with
+    /// requires rows (V5.1 item 3), in walk order.
     pub calls: Vec<CallSite>,
     /// Requires rows a [`definition`]'s obligations and queries assume (V6 A18, A19): `(body,
     /// row instance)`, the row applied to that body's parameters; `None` is the definition's own
@@ -536,7 +538,8 @@ struct RecGroup {
     display: String,
     /// The enclosing body is an axiom's (its sites need no obligation).
     axiom: bool,
-    /// The enclosing body is a definition's own (V6 A12), or a member lifted from one.
+    /// The enclosing body's calls are sites (V6 A12): a definition's own, or a member lifted
+    /// from one; or it is a lambda in one (V5.1 P-1). So are the members' calls.
     checked: bool,
     /// V5.1 P-1 (D1): the enclosing instance's specialisation depth, which its lifted
     /// instances carry.
@@ -570,12 +573,9 @@ struct Body<'d> {
     callees: Vec<MemberRef>,
     /// An axiom's body (V6 A10): its division sites need no obligation.
     axiom: bool,
-    /// A definition's own body (V6 A12): its calls of callees with requires rows are sites.
+    /// A definition's own body (V6 A12), or a `letrec` member lifted from it (LR1): its calls
+    /// of callees with requires rows are sites.
     calls: bool,
-    /// A `letrec` member lifted from a definition's own body (LR1): a call there of a callee
-    /// with requires rows is not a site the precondition query reaches, so it declines the
-    /// program rather than go unchecked.
-    local_calls: bool,
     /// V5.1 P-1: a lambda lifted from a definition's own body (or from such a lambda): its calls
     /// of callees with requires rows would be no sites, so they are not attempted.
     in_lambda: bool,
@@ -603,7 +603,6 @@ impl<'d> Body<'d> {
             callees: Vec::new(),
             axiom: false,
             calls: false,
-            local_calls: false,
             in_lambda: false,
             div_hidden: false,
         }
@@ -2225,13 +2224,6 @@ impl<'a, 'p> Mono<'a, 'p> {
         if Some(m.hash) != b.group() {
             b.callees.push(m);
         }
-        if b.local_calls && !self.rows_of(m).is_empty() {
-            let callee = self.term_name(m)?;
-            return Err(no(format!(
-                "calls {callee}, which has requires rows, in a local function of {}",
-                b.who
-            )));
-        }
         // V5.1 P-1: a lambda's calls are no call sites (A12), so nothing would check the rows.
         if b.in_lambda {
             self.unchecked_rows(m, |c| {
@@ -2432,7 +2424,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             who: b.who.clone(),
             display,
             axiom: b.axiom,
-            checked: b.calls || b.local_calls || b.in_lambda,
+            checked: b.calls || b.in_lambda,
             depth: b.fun.map_or(0, |f| self.funs[f].depth),
         }));
         let mark = scope.len();
@@ -2586,7 +2578,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         let subst = self.funs[f].inst.clone();
         let mut b = Body::new(Some(g.owner), Some(f), &g.who, subst.clone(), root);
         b.axiom = g.axiom;
-        b.local_calls = g.checked;
+        b.calls = g.checked;
         let at = Rc::new(subst);
         let mut scope = g.scope.clone();
         scope.extend((0..binds.len()).map(|k| Entry::Rec {
@@ -2743,8 +2735,8 @@ impl<'a, 'p> Mono<'a, 'p> {
     }
 
     /// The call site (V6 A12) of the call `node` of `m`, with arguments of types `args`, in a
-    /// definition's own body: recorded when `m` has requires rows (each row's instance
-    /// registered at the arguments' types).
+    /// definition's own body or a `letrec` member lifted from it (LR1): recorded when `m` has
+    /// requires rows (each row's instance registered at the arguments' types).
     fn call_site(
         &mut self,
         b: &mut Body,
@@ -2777,7 +2769,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             .unwrap_or_default();
         self.calls.push(CallSite {
             path,
-            fun: None,
+            fun: b.fun,
             target: f,
             in_axiom: false,
             node: at,

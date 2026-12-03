@@ -671,9 +671,9 @@ fn a_definition_has_a_call_site_per_call_in_its_own_body() {
 }
 
 #[test]
-fn a_call_with_requires_in_a_local_function_declines_the_definition() {
-    // The precondition query walks only the definition's own body, so a site inside a lifted
-    // member would go unchecked: the definition declines instead (LR1).
+fn a_call_with_requires_in_a_local_function_is_a_call_site_of_the_member() {
+    // The precondition query poses a site inside a lifted member over the member's own
+    // parameters (LR1): the site's body is the lifted instance, its path the definition's.
     let c = cb("(def pred (fn (n) (- n 1)))
 (spec pred : (-> Int Int) (requires pos (fn (n) (> n 0))))
 (def loc (fn (n) (letrec ((f (fn (m) (pred m)))) (f n))))");
@@ -681,16 +681,17 @@ fn a_call_with_requires_in_a_local_function_declines_the_definition() {
         .current_member(alang_store::Kind::Term, "loc")
         .unwrap()
         .unwrap();
-    let why = mono::definition(&c, loc, "loc", &mut Rows(&c))
-        .unwrap_err()
-        .0;
-    assert_eq!(
-        why,
-        "calls pred, which has requires rows, in a local function of loc"
+    let p = mono::definition(&c, loc, "loc", &mut Rows(&c)).unwrap();
+    assert_eq!(p.calls.len(), 1, "{:?}", p.calls);
+    let f = p.calls[0].fun.expect("in the lifted member");
+    assert!(p.funs[f].lifted.is_some(), "{:?}", p.funs[f]);
+    assert_eq!(p.calls[0].callee, "pred");
+    assert_eq!(p.calls[0].path, "body/fn-body/bind[0]/fn-body");
+    assert!(
+        matches!(p.funs[f].body, MExpr::Site(0, _)),
+        "{:?}",
+        p.funs[f].body
     );
-    // Without requires rows in reach, a definition with a letrec is attempted.
-    let p = mono::definition(&c, loc, "loc", &mut mono::NoSpecs).unwrap();
-    assert!(p.funs.iter().any(|f| f.lifted.is_some()));
 }
 
 #[test]

@@ -344,7 +344,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         self.lambda_ix.insert(key, f);
         let mut lb = Body::new(b.member, Some(f), &b.who, b.subst.clone(), b.root);
         lb.axiom = b.axiom;
-        lb.in_lambda = b.calls || b.in_lambda || b.local_calls;
+        lb.in_lambda = b.calls || b.in_lambda;
         lb.div_hidden = b.div_hidden || hidden;
         lb.located = b.located.take();
         let r = self.expr(&mut lb, e, &mut syn);

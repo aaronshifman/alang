@@ -672,23 +672,19 @@ fn a_call_in_a_letrec_body_is_checked_at_its_node() {
 }
 
 #[test]
-fn a_call_with_requires_in_a_local_function_is_unchecked() {
+fn a_call_with_requires_in_a_local_function_is_checked_over_its_arguments() {
     if alang_smt::test_solver().is_none() {
         return;
     }
-    // A call inside a letrec member is not posed as a query (LR1): the whole caller declines,
-    // and says why, rather than passing it over in silence.
+    // A call inside a letrec member is posed over the member's own parameters (LR1): guarded
+    // there, it is checked, and the caller's row is cached.
     let mut c = cb(&format!(
         "{LIB}
-(def loc (fn (n) (letrec ((f (fn (m) (pred m)))) (f n))))
+(def loc (fn (n) (letrec ((f (fn (m) (if (> m 0) (pred m) 0)))) (f n))))
 (spec loc : (-> Int Int) (prop any (fn (n) (eq (loc n) (loc n)))))"
     ));
     let r = report(&mut c, Scope::Named("loc".into()), cfg());
-    assert_eq!(unchecked(&r), ["loc"], "{:?}", r.unchecked_callers);
-    assert_eq!(
-        r.unchecked_callers[0].reason,
-        "calls pred, which has requires rows, in a local function of loc"
-    );
+    assert!(r.unchecked_callers.is_empty(), "{:?}", r.unchecked_callers);
     assert!(
         r.results
             .iter()
@@ -696,6 +692,35 @@ fn a_call_with_requires_in_a_local_function_is_unchecked() {
             .all(|w| w.code != "spec.precondition"),
         "{:?}",
         r.results
+    );
+    assert_eq!(c.cache_rows().unwrap().preconditions.len(), 1);
+    // Unguarded, some argument of `f` breaks `pred/pos`. That model is not one of `loc`'s
+    // inputs, so it can't be replayed: the caller is unchecked, and says why, never passed
+    // over in silence. Its own body's call is still checked, and warned.
+    let mut c = cb(&format!(
+        "{LIB}
+(def loc (fn (n) (+ (pred (- 0 (* n n))) (letrec ((f (fn (m) (pred m)))) (f n)))))
+(spec loc : (-> Int Int) (prop any (fn (n) (eq (loc n) (loc n)))))"
+    ));
+    let r = report(&mut c, Scope::Named("loc".into()), cfg());
+    assert_eq!(unchecked(&r), ["loc"], "{:?}", r.unchecked_callers);
+    assert_eq!(
+        r.unchecked_callers[0].reason,
+        "the call of `pred` against `pred/pos` in a local function: some arguments of the \
+         local function break it, which can't be replayed"
+    );
+    let ws: Vec<&str> = r
+        .results
+        .iter()
+        .flat_map(|r| &r.warnings)
+        .filter(|w| w.code == "spec.precondition")
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(ws.len(), 1, "{:?}", r.results);
+    assert!(
+        ws[0].contains(" at loc/body/fn-body/arg[0] with ("),
+        "{}",
+        ws[0]
     );
     assert!(c.cache_rows().unwrap().preconditions.is_empty());
 }

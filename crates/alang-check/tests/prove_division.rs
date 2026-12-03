@@ -450,6 +450,35 @@ fn calls_in_lambdas_and_specialised_copies_are_checked_against_the_requires() {
     assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
 }
 
+#[test]
+fn calls_in_letrec_members_are_checked_against_the_requires() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // LR1: a letrec member is lifted to its own instance, and its call of `per` is checked
+    // over that instance's parameters, as a lambda's is.
+    let mut c = cb(&format!(
+        "{PER}
+(def walk (fn (k) (letrec ((go (fn (j) (per (- j 1))))) (go k))))
+(law bad (fn (k) (if (eq k 1) (eq (walk k) (walk k)) true)))
+(def step (fn (xs) (letrec ((go (fn (ys) (match ys ((Nil) 0)
+  ((Cons y r) (+ (if (eq y 0) 0 (per y)) (go r))))))) (go xs))))
+(law good (fn (xs) (eq (step xs) (step xs))))
+(law local (fn (k) (<= (letrec ((f (fn (m) (if (eq m 0) 0 (per m))))) (f k)) 100)))"
+    ));
+    // (walk 1) calls (per 0).
+    let why = declined(&mut c, "bad", cfg());
+    assert!(
+        why.starts_with("a call may break per/nonzero at walk/"),
+        "{why}"
+    );
+    assert!(faults(&c, "(walk 1)"));
+    for l in ["good", "local"] {
+        let p = prove_one(&mut c, l, cfg());
+        assert_eq!(p.status, ProofStatus::Proved, "{l}: {p:?}");
+    }
+}
+
 /// Whether evaluating `src` faults with an invalid `int->char`.
 fn bad_char(c: &Codebase, src: &str) -> bool {
     match alang_interp::eval(c, src, &Default::default()) {

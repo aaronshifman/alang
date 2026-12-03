@@ -397,6 +397,12 @@ fn caller_checks(
             };
             let undecided = match reply.answer {
                 Answer::Unsat => None,
+                // LR1: posed over a local function's parameters, the model is not one of the
+                // caller's inputs, so there is nothing to replay.
+                Answer::Sat if call.fun.is_some() => Some(format!(
+                    "{what} in a local function: some arguments of the local function break \
+                     it, which can't be replayed"
+                )),
                 Answer::Sat => {
                     let values = reply.values.unwrap_or_default();
                     match job.replay(pv, site, row, &q, &values) {

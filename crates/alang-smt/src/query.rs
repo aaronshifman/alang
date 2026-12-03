@@ -163,15 +163,26 @@ fn not_scalar(pr: &mut Printer<'_>, x: &MExpr) -> String {
 /// then the `w`s. `sat` is a candidate violation, to be replayed; `unsat` means every call
 /// there meets the row.
 ///
+/// A site in a `letrec` member lifted from the definition (LR1, the site's `fun`) is posed over
+/// that member's parameters (its captures, then its own), as [`definedness`] poses the
+/// member's divisions: for every argument, not only those the definition passes. `unsat` still
+/// means every call there meets the row; a `sat` model is of the member's parameters, not the
+/// definition's inputs, so it can't be replayed.
+///
 /// Full definitions, not [`Encoded::opaque_decls`]: the definition's division sites are safe
 /// first (every obligation `unsat`), and a model must be one the interpreter can replay.
 /// Recursive over the body: run it on a [`crate::STACK`]-sized stack.
 pub fn precondition(p: &Program, e: &Encoded, site: CallSiteId, row: usize) -> Query {
     let call = &p.calls[site];
     let (_, row_fun) = call.requires[row];
+    let fun = call.fun;
+    let (params, body) = match fun {
+        Some(f) => (&p.funs[f].params, &p.funs[f].body),
+        None => (&p.params, &p.body),
+    };
     let mut script = e.decls.clone();
-    declare(&mut script, e, None, &p.params);
-    assume(&mut script, p, e, None);
+    declare(&mut script, e, fun, params);
+    assume(&mut script, p, e, fun);
     let ws: Vec<String> = (0..call.args.len())
         .map(|i| symbol(&format!("w{i}")))
         .collect();
@@ -180,8 +191,8 @@ pub fn precondition(p: &Program, e: &Encoded, site: CallSiteId, row: usize) -> Q
     }
     let v = reaches(
         e,
-        None,
-        &p.body,
+        fun,
+        body,
         Target::Call(site),
         &call.path,
         &mut |pr, at| {
@@ -197,7 +208,7 @@ pub fn precondition(p: &Program, e: &Encoded, site: CallSiteId, row: usize) -> Q
         },
     );
     let _ = writeln!(script, "(assert {v})");
-    let mut values = inputs(e);
+    let mut values = e.param_names(fun);
     values.extend(ws);
     Query { script, values }
 }

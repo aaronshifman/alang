@@ -2825,6 +2825,8 @@ impl Codebase {
                 // It binds every row it prepares or fails whole: nothing goes to todo.
                 todo: Vec::new(),
                 refines: Vec::new(),
+                effects_inferred: Vec::new(),
+                warnings: Vec::new(),
             });
         }
         let old: Vec<(String, MemberRef)> = match kind {

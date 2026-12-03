@@ -977,10 +977,20 @@ impl<'a, 'p> Mono<'a, 'p> {
         let guarded = !axiom
             && match e {
                 HCore::If(c, _, t) if matches!(**t, HCore::Lit(Lit::Bool(true))) => {
+                    // A failed lookup declines the program: taken as `false`, it would skip
+                    // R8's check.
                     let cb = self.cb;
-                    alang_store::is_guard_condition(c, &|h| {
-                        cb.is_requires_group(h).unwrap_or(false)
-                    })
+                    let failed = std::cell::Cell::new(None);
+                    let is = alang_store::is_guard_condition(c, &|h| {
+                        cb.is_requires_group(h).unwrap_or_else(|d| {
+                            failed.set(Some(d));
+                            false
+                        })
+                    });
+                    if let Some(d) = failed.take() {
+                        return Err(internal(d));
+                    }
+                    is
                 }
                 _ => false,
             };

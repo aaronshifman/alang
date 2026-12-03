@@ -5,7 +5,7 @@ mod common;
 use std::time::Duration;
 
 use alang_check::prove::{attempt_one, prove_one};
-use alang_check::{CheckConfig, CheckResult, ProofStatus, Scope, Status, check};
+use alang_check::{CheckConfig, CheckResult, Evidence, ProofStatus, Scope, Status, check};
 use alang_interp::Config;
 use alang_store::Codebase;
 use common::{cb, cfg};
@@ -184,4 +184,67 @@ fn a_requires_that_can_hold_still_proves() {
     let p = prove_one(&mut c, "pred/smaller", cfg());
     assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
     assert_eq!(p.reason, None);
+}
+
+/// V5.1 R8: through `check` with `prove`, a vacuous proof keeps sampling's evidence, and
+/// forgets another solver's proof row (A15) rather than keeping it.
+#[test]
+fn a_vacuous_proof_keeps_sampled_evidence_and_forgets_another_solvers_row() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let src = "(def f (fn (n) n))
+(spec f : (-> Int Int)
+  (requires neg (fn (n) (< n 0)))
+  (requires pos (fn (n) (> n 0)))
+  (prop up (fn (n) (> (f n) n))))";
+    let proving = CheckConfig {
+        prove: Some(cfg()),
+        ..generous()
+    };
+    let mut c = cb(src);
+    let r = check(&mut c, &Scope::Named("f/up".into()), &proving)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.property == "f/up")
+        .unwrap();
+    assert_eq!(
+        r.proof.as_ref().unwrap().status,
+        ProofStatus::Vacuous,
+        "{r:?}"
+    );
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.evidence, Some(Evidence::Sampled), "{r:?}");
+
+    // Another solver's row (forged, as an older alang would have stored it) is proved again,
+    // found vacuous, and forgotten.
+    let mut c = cb(src);
+    let f = c.current_member(alang_store::Kind::Term, "f").unwrap();
+    let up = c
+        .props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "f/up")
+        .unwrap()
+        .member;
+    c.record_proof(&alang_store::ProofRecord {
+        prop: up,
+        implementation: f,
+        method: "smt".into(),
+        solver: "z3 0".into(),
+        encoding: alang_smt::ENCODING_VERSION,
+        assumptions: "[]".into(),
+    })
+    .unwrap();
+    let r = check(&mut c, &Scope::Named("f/up".into()), &proving)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.property == "f/up")
+        .unwrap();
+    assert_eq!(
+        r.proof.as_ref().unwrap().status,
+        ProofStatus::Vacuous,
+        "{r:?}"
+    );
+    assert_eq!(c.proof_record(up, f).unwrap(), None, "forgotten");
 }

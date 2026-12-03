@@ -5,7 +5,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use alang_check::prove::{ProveConfig, prove_one};
+use alang_check::prove::{ProveConfig, attempt_one, prove_one};
 use alang_check::val::args_json;
 use alang_check::{
     CheckConfig, CheckResult, Evidence, ProofStatus, Scope, Seed, Status, Val, absorb, check,
@@ -83,27 +83,68 @@ fn a_modular_proof_reads_as_one() {
     );
 }
 
+/// `twice` under requires `rows`, with a property that `append/len-sum`, as an axiom, proves
+/// without induction. Inlined, it would need induction on `xs` with a lemma about `append`
+/// (both of its arguments are `xs`), so a proof of it here comes from the modular attempt.
+fn twice(rows: &str) -> String {
+    format!(
+        "{SPECS}
+(def twice (fn (xs) (append xs xs)))
+(spec twice : (-> (List Int) (List Int))
+  {rows}
+  (prop len (fn (xs) (eq (length (twice xs)) (+ (length xs) (length xs))))))"
+    )
+}
+
+const EMPTY: &str = "(requires empty (fn (xs) (match xs ((Nil) true) ((Cons _ _) false))))";
+const FULL: &str = "(requires full (fn (xs) (match xs ((Nil) false) ((Cons _ _) true))))";
+
 /// V5.1 R8: a modular proof is checked for a requires that never holds, as an inlined one is.
 #[test]
 fn a_modular_proof_under_a_requires_that_never_holds_is_vacuous() {
     if alang_smt::test_solver().is_none() {
         return;
     }
-    let mut c = cb(&format!(
-        "{SPECS}
-(def rev2 (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev2 r) (Cons x (Nil)))))))
-(spec rev2 : (-> (List Int) (List Int))
-  (requires empty (fn (xs) (match xs ((Nil) true) ((Cons _ _) false))))
-  (requires full (fn (xs) (match xs ((Nil) false) ((Cons _ _) true))))
-  (prop len (fn (xs) (eq (length (rev2 xs)) (length xs)))))"
-    ));
+    // With one row it proves modularly, so the vacuous verdict below is the modular path's.
+    let mut c = cb(&twice(FULL));
     assert_eq!(
         prove_one(&mut c, "append/len-sum", cfg()).status,
         ProofStatus::Proved
     );
-    let p = prove_one(&mut c, "rev2/len", generous());
+    let p = prove_one(&mut c, "twice/len", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.callees, ["append"], "{p:?}");
+    let mut c = cb(&twice(&format!("{EMPTY}\n  {FULL}")));
+    assert_eq!(
+        prove_one(&mut c, "append/len-sum", cfg()).status,
+        ProofStatus::Proved
+    );
+    let p = prove_one(&mut c, "twice/len", cfg());
     assert_eq!(p.status, ProofStatus::Vacuous, "{p:?}");
     assert_eq!(p.reason.as_deref(), Some("requires never holds"));
+}
+
+/// V5.1 R8: a modular proof's satisfiable guard is decided quickly, on the inlined program
+/// (the modular one's quantified axioms leave z3 unable to answer `sat`), so the proof has no
+/// note and doesn't wait out its budget.
+#[test]
+fn a_modular_proof_under_a_requires_that_can_hold_is_quick_and_has_no_note() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&twice(FULL));
+    assert_eq!(
+        prove_one(&mut c, "append/len-sum", cfg()).status,
+        ProofStatus::Proved
+    );
+    let start = Instant::now();
+    let p = attempt_one(&mut c, "twice/len", cfg());
+    let took = start.elapsed();
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.callees, ["append"], "{p:?}");
+    assert_eq!(p.reason, None, "{p:?}");
+    // A generous margin on a loaded machine: the budget is 20 s, the proof about 50 ms.
+    assert!(took < Duration::from_millis(1500), "took {took:?}");
 }
 
 #[test]

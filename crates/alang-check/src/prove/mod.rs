@@ -422,7 +422,16 @@ impl Prover {
                         callees: prog.abstracted.iter().map(|(n, _)| n.clone()).collect(),
                         note,
                     };
-                    return self.vacuity(&prog, a, until);
+                    // R8 decides the guard on the inlined program: the modular one's axioms
+                    // are quantified, and z3 rarely answers `sat` under them. When mono
+                    // declines the inlined program, the proof stays, with no note.
+                    if prog.guard.is_none() {
+                        return a;
+                    }
+                    return match mono::property(cb, p.member, &p.name, implementation) {
+                        Ok(inl) => self.vacuity(&inl, a, until),
+                        Err(_) => a,
+                    };
                 }
                 // `attempt_program` never gives `Vacuous` (`vacuity` does); it would stand.
                 a @ (Attempt::Refuted { .. }
@@ -473,11 +482,15 @@ impl Prover {
         }
     }
 
-    /// V5.1 R8: `a`, unless it is a proof of the guarded program `prog` whose requires guard
-    /// never holds: then [`Attempt::Vacuous`]. The guard's query gets what remains by `until`,
-    /// but at least [`GUARD_MIN`]: a proof is not lost for lack of a last slice. An undecided
-    /// guard leaves the proof as it is, with a note (D4); a halt cancels it.
-    fn vacuity(&mut self, prog: &mono::Program, a: Attempt, until: Instant) -> Attempt {
+    /// V5.1 R8: `a`, unless it is a proof whose requires guard never holds: then
+    /// [`Attempt::Vacuous`]. `prog` is the property's *inlined* program (no quantified axioms,
+    /// no abstracted helpers), whichever way `a` was proved. The guard's query gets what
+    /// remains by `until`, between [`GUARD_MIN`] (a proof is not lost for lack of a last slice)
+    /// and [`GUARD_CAP`]. An undecided guard leaves the proof as it is, with a note (D4); a
+    /// halt cancels it.
+    ///
+    /// The inlined path encodes its program again here; encoding is cheap next to a query.
+    fn vacuity(&mut self, prog: &mono::Program, mut a: Attempt, until: Instant) -> Attempt {
         if prog.guard.is_none() || !matches!(a, Attempt::Proved { .. }) {
             return a;
         }
@@ -487,6 +500,7 @@ impl Prover {
         };
         let budget = until
             .saturating_duration_since(Instant::now())
+            .min(GUARD_CAP)
             .max(GUARD_MIN);
         let why = match self.ask(&q, budget) {
             Ok(Reply { answer, .. }) => match answer {
@@ -500,26 +514,12 @@ impl Prover {
             },
             Err(why) => why,
         };
-        match a {
-            Attempt::Proved {
-                method,
-                solver,
-                assumed,
-                query,
-                callees,
-                ..
-            } => Attempt::Proved {
-                method,
-                solver,
-                assumed,
-                query,
-                callees,
-                note: Some(format!(
-                    "could not check that the requires can hold ({why})"
-                )),
-            },
-            a => a,
+        if let Attempt::Proved { note, .. } = &mut a {
+            *note = Some(format!(
+                "could not check that the requires can hold ({why})"
+            ));
         }
+        a
     }
 
     /// V5.1 R9 (D8): whether the inlined program `inline`'s encoding, pinned to a modular
@@ -718,6 +718,10 @@ const PINNED_CAP: Duration = Duration::from_millis(500);
 /// The least R8's guard query (V5.1) gets, even past the property's deadline: a proof should
 /// not be lost (or carry a note) for lack of a last slice.
 const GUARD_MIN: Duration = Duration::from_millis(200);
+
+/// The most R8's guard query (V5.1) gets: on the inlined program a satisfiable guard is quick,
+/// so a long wait would only delay the proof and end in a note.
+const GUARD_CAP: Duration = Duration::from_millis(500);
 
 /// The most the plain query gets when there is an induction candidate.
 const PLAIN_CAP: Duration = Duration::from_millis(500);

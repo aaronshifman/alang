@@ -816,9 +816,8 @@ and is refused (`spec.locked`) when one of them is locked. With `--prove`, a pro
 requires rows can never hold all at once is `vacuous`: the solver checks the guard before it
 reports `proved`, and a vacuous proof is never cached. When that check is undecided the proof
 stands, and the CLI adds `; proof note: could not check that the requires can hold (…)`. A
-requires row is not a property
-itself: `check pred/pos` is `check.not_a_property` (as are `--adequacy` and `debug --replay` on
-it), and MCP `ls` shows its `check` as `precondition`.
+requires row is not a property itself: `check pred/pos` is `check.not_a_property` (as are
+`--adequacy` and `debug --replay` on it), and MCP `ls` shows its `check` as `precondition`.
 
 **Modular proofs.** A property's callees are normally inlined into its query. When a callee has
 spec props that are currently proved, they are tried first instead of its body: the callee becomes

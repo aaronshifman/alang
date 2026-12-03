@@ -5,7 +5,7 @@ use alang_lower::Program;
 use alang_syntax::Diagnostic;
 
 use super::hook::{DebugHook, Point, RETURNED_BYTES, show_budget};
-use super::{DebugError, FrameSite, Stop, WatchInfo, WatchTarget};
+use super::{Change, DebugError, FrameSite, Mode, Stop, WatchInfo, WatchTarget};
 use crate::budget::Fault;
 use crate::control::Halt;
 use crate::heap::{Heap, Obj};
@@ -32,37 +32,25 @@ fn shown(h: &Heap, prog: &Program, w: Word) -> String {
     show_raw(h, prog, w, RETURNED_BYTES, &mut show_budget()).unwrap_or_else(|_| "…".into())
 }
 
-/// What comparing a watched value before and after a write found (A4).
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Change {
-    /// Equal by `eq`: no stop.
-    Same,
-    /// Different by `eq`.
-    Changed,
-    /// The values have no `eq` (functions, say): counted as changed.
-    Uncomparable,
-    /// Too large to compare within the show budget: counted as changed.
-    TooLarge,
-}
-
 /// Compares the value before a write, `old`, with the value after it, `new`, by the
-/// language's `eq` within the show budget.
-fn changed(h: &Heap, prog: &Program, old: Word, new: Word) -> Change {
+/// language's `eq` within the show budget: `None` when they are equal (no stop), else why the
+/// write counts as a change (A4).
+fn changed(h: &Heap, prog: &Program, old: Word, new: Word) -> Option<Change> {
     let mut budget = show_budget();
     // `comparable` decides whether the values have `eq` (A4).
     match comparable(h, old, &mut budget) {
         Ok(true) => {}
-        Ok(false) => return Change::Uncomparable,
-        Err(_) => return Change::TooLarge,
+        Ok(false) => return Some(Change::NoEq),
+        Err(_) => return Some(Change::TooLarge),
     }
     match eq(h, prog, old, new, &mut budget) {
-        Ok(true) => Change::Same,
-        Ok(false) => Change::Changed,
+        Ok(true) => None,
+        Ok(false) => Some(Change::Changed),
         // `compare` refuses what it cannot compare as an internal fault (`new` may hold what
-        // `old` did not); any such fault is treated as uncomparable, a fallback.
-        Err(f) if f.code == "internal" => Change::Uncomparable,
+        // `old` did not); any such fault is treated as having no `eq`, a fallback.
+        Err(f) if f.code == "internal" => Some(Change::NoEq),
         // Anything else is the budget running out.
-        Err(_) => Change::TooLarge,
+        Err(_) => Some(Change::TooLarge),
     }
 }
 
@@ -188,16 +176,14 @@ impl DebugHook {
                 return Err(Fault::internal("a watched write left no value"));
             }
         };
-        let (change, compared) = match w.old {
+        let change = match w.old {
             // A push always changes the Array; there is nothing to compare.
-            None => (true, false),
-            Some(old) => {
-                let c = changed(&m.heap, m.prog, old, new);
-                (c != Change::Same, c == Change::Changed)
-            }
+            None => Some(Change::Pushed),
+            Some(old) => changed(&m.heap, m.prog, old, new),
         };
-        let values = change.then(|| {
+        let values = change.map(|change| {
             (
+                change,
                 w.old.map(|o| shown(&m.heap, m.prog, o)),
                 shown(&m.heap, m.prog, new),
             )
@@ -205,7 +191,7 @@ impl DebugHook {
         if let Some(o) = w.old {
             m.heap.dec(o)?;
         }
-        let Some((old, new)) = values else {
+        let Some((change, old, new)) = values else {
             return Ok(());
         };
         let prog = m.prog;
@@ -225,16 +211,17 @@ impl DebugHook {
             index: w.index,
             old,
             new,
-            compared,
+            change,
             location,
         };
         // A watch stop is a stop: it takes a pending interrupt (as `before`'s stops do).
         self.interrupted = self.interrupt.is_requested() && self.interrupt.take();
-        // A `finish` still to be reported (`pending_return`) is not this stop's: the step
-        // resumed from here reports it at its first mark stop.
+        // A `finish` still to be reported (`pending_return`) is not this stop's: a `step`
+        // resumed from here reports it at its first mark stop. Any other mode goes on to a stop
+        // of its own (a breakpoint, a fault, the end), which is no `finish`'s, so it is dropped.
         let returning = self.pending_return;
         self.pause(m, stop, false)?;
-        self.pending_return |= returning;
+        self.pending_return |= returning && self.mode == Mode::Step;
         Ok(())
     }
 

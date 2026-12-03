@@ -230,7 +230,7 @@ pub(crate) struct DebugHook {
     /// Where the next stop goes: the reply of the step command that resumed the run.
     reply: Option<Reply<Progress>>,
     idle: Duration,
-    mode: Mode,
+    pub(super) mode: Mode,
     /// Where the current step started: task, frame count, top frame serial.
     from: (TaskId, usize, u64),
     /// `finish`: the caller's variable the finishing frame returns into, if it returns into one.

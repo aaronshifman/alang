@@ -103,13 +103,25 @@ pub enum Stop {
         index: Option<usize>,
         old: Option<String>,
         new: String,
-        /// Whether `eq` compared `old` and `new` (and found them different). `false` when it
-        /// could not: the values have no `eq` (functions, say), so every write stops (A4);
-        /// they are too large to compare within the show budget; or the write is a push (no
-        /// old value). Each of these counts as a change.
-        compared: bool,
+        /// Why the write counts as a change: `eq` found `old` and `new` different, or it
+        /// could not compare them (a push, no `eq`, too large).
+        change: Change,
         location: Location,
     },
+}
+
+/// Why a watched write stopped (`Stop::Watched`, D2a B7, A4): every case but `Changed` is a
+/// write `eq` did not compare, which counts as a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// `eq` compared the old and new values and found them different.
+    Changed,
+    /// An `array-push!`: there is no old value, and the Array always changes.
+    Pushed,
+    /// The values have no `eq` (functions, say), so every write stops.
+    NoEq,
+    /// The values are too large to compare within the show budget.
+    TooLarge,
 }
 
 /// A breakpoint as a session holds it (D2a B1–B3): where in its member it stops.

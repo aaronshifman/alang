@@ -1361,6 +1361,7 @@ impl<'p> Machine<'p, '_, '_> {
     /// write still here (its primitive faulted and no hook released it) is released first. So
     /// writes inside canonical functions (`call_nested` runs without hooks) coalesce: the
     /// outer step's `after` sees only the last one, with that write's old value.
+    #[cold]
     fn note_write(&mut self, prim: Prim, args: &[Var]) -> Result<(), Fault> {
         if let Some(Noted { old: Some(w), .. }) = self.watches.pending.take() {
             self.heap.dec(w)?;

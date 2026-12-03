@@ -40,7 +40,7 @@ fn a_watch_on_a_ref_stops_after_each_change() {
         index,
         old,
         new,
-        compared,
+        change,
         location,
     } = &r.stop
     else {
@@ -56,7 +56,7 @@ fn a_watch_on_a_ref_stops_after_each_change() {
         ),
         (1, "r", None, Some("0"), "1")
     );
-    assert!(*compared);
+    assert_eq!(*change, Change::Changed);
     assert!(location.render().starts_with("in bump:"), "{location:?}");
     assert_eq!(r.breakpoint, None);
     // Paused in the writing frame, just after the write.
@@ -124,13 +124,13 @@ fn a_ref_of_functions_stops_on_every_write_and_says_so() {
     watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
     let r = s.step(Mode::Continue).unwrap();
     let Stop::Watched {
-        compared, old, new, ..
+        change, old, new, ..
     } = &r.stop
     else {
         panic!("{r:?}")
     };
     // The same closure written back: no `eq` to tell, so it stops.
-    assert!(!compared, "{r:?}");
+    assert_eq!(*change, Change::NoEq, "{r:?}");
     assert_eq!(old.as_deref(), Some(new.as_str()));
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 3"]);
 }
@@ -171,6 +171,19 @@ fn an_array_watch_sees_every_set_and_push() {
             "value 4"
         ]
     );
+    // The sets were compared; the push had nothing to compare.
+    let (cb, mut s, _, e) = session_opts(FILL, "(run 0)", leak_checked());
+    s.set_breaks(vec![brk(&cb, 1, "fill")]).unwrap();
+    s.step(Mode::Continue).unwrap();
+    s.set_breaks(vec![]).unwrap();
+    watch_at(&cb, &e, &mut s, 0, "a", None).unwrap();
+    let changes: Vec<Change> = (0..3)
+        .map(|_| match s.step(Mode::Continue).unwrap().stop {
+            Stop::Watched { change, .. } => change,
+            stop => panic!("{stop:?}"),
+        })
+        .collect();
+    assert_eq!(changes, [Change::Changed, Change::Changed, Change::Pushed]);
 }
 
 #[test]
@@ -373,4 +386,35 @@ fn a_watch_stop_keeps_a_finish_s_returned_for_the_next_stop() {
         steps(&mut s, &[Mode::Step, Mode::Step]),
         ["returned - in put: (ref-get r)", "value 7"]
     );
+}
+
+/// The deferred `Returned` a watch stop keeps is a `step`'s only: a `continue` from the watch
+/// stop to a breakpoint reports a plain pause there.
+#[test]
+fn a_continue_from_a_watch_stop_drops_a_finish_s_returned() {
+    let (cb, mut s, _, e) = session_opts(
+        "(def put (fn (r) (let ((u (ref-set! (scope (fn (s) 7)) r))) (ref-get r))))\n\
+         (def run (fn (k) (let ((r (ref k))) (put r))))",
+        "(run 1)",
+        leak_checked(),
+    );
+    s.set_breaks(vec![brk(&cb, 1, "put")]).unwrap();
+    s.step(Mode::Continue).unwrap();
+    s.set_breaks(vec![]).unwrap();
+    watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
+    assert_eq!(
+        steps(&mut s, &[Mode::Step, Mode::Step, Mode::Step, Mode::Finish]),
+        [
+            "in put: (ref-set! (scope (fn (s) 7)) r)",
+            "in put: (scope (fn (s) 7))",
+            "in put: 7",
+            "watch 1 1 -> 7 in put: (ref-set! (scope (fn (s) 7)) r)",
+        ]
+    );
+    s.set_breaks(vec![brk(&cb, 2, "put/body/fn-body/let-body/arg[0]")])
+        .unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert!(matches!(r.stop, Stop::Paused(_)), "{r:?}");
+    assert_eq!(at(&r), "in put: r");
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 7"]);
 }

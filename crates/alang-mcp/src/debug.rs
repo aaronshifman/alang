@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alang_interp::debug::{
-    BreakHit, DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop, TaskFrames,
-    TypeRequest, compile_condition,
+    BreakHit, Change, DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop,
+    TaskFrames, TypeRequest, compile_condition,
 };
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
@@ -455,7 +455,7 @@ fn report_json(r: Report, ended: bool) -> Value {
             index,
             old,
             new,
-            compared,
+            change,
             location,
         } => {
             let mut w = json!({ "id": watch, "target": target, "new": new });
@@ -466,9 +466,16 @@ fn report_json(r: Report, ended: bool) -> Value {
             if let Some(o) = old {
                 w["old"] = json!(o);
             }
-            // Only when the values have no `eq` (A4).
-            if !compared {
+            // Only for a write `eq` did not compare: why (A4). A push has nothing to compare
+            // (its `old` is omitted).
+            let why = match change {
+                Change::Changed | Change::Pushed => None,
+                Change::NoEq => Some("no eq"),
+                Change::TooLarge => Some("too large to compare"),
+            };
+            if let Some(why) = why {
                 w["compared"] = json!(false);
+                w["why"] = json!(why);
             }
             json!({ "watch": w, "location": location_json(&location) })
         }
@@ -1122,6 +1129,46 @@ pub fn end(st: &mut State, p: DebugSessionParams) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_stop_says_why_a_write_was_not_compared() {
+        let report = |change, old: Option<&str>| Report {
+            stop: Stop::Watched {
+                watch: 1,
+                target: "r".into(),
+                index: None,
+                old: old.map(str::to_string),
+                new: "1".into(),
+                change,
+                location: Location {
+                    task: 0,
+                    spawned_in: None,
+                    name: "f".into(),
+                    path: None,
+                    text: None,
+                },
+            },
+            stdout: String::new(),
+            stderr: String::new(),
+            last: false,
+            interrupted: false,
+            notes: vec![],
+            breakpoint: None,
+        };
+        let watch = |change, old| report_json(report(change, old), false)["watch"].clone();
+        for (change, old) in [(Change::Changed, Some("0")), (Change::Pushed, None)] {
+            let w = watch(change, old);
+            assert!(w.get("compared").is_none() && w.get("why").is_none(), "{w}");
+        }
+        assert!(watch(Change::Pushed, None).get("old").is_none());
+        for (change, why) in [
+            (Change::NoEq, "no eq"),
+            (Change::TooLarge, "too large to compare"),
+        ] {
+            let w = watch(change, Some("0"));
+            assert_eq!((&w["compared"], &w["why"]), (&json!(false), &json!(why)));
+        }
+    }
 
     /// A frame of `def` whose locals `locals` have the variables `vars`.
     fn poly(vars: &[&str], locals: &[&str]) -> Polymorphic {

@@ -863,9 +863,3 @@ fn letrec_round_trips_under_tag_14() {
     assert_eq!(bytes, def_bytes(&le(0), &gen0(), &letrec_bytes()));
     assert_eq!(decode_term_group(&bytes).unwrap(), vec![def]);
 }
-
-#[test]
-fn legacy_groups_have_no_letrec() {
-    assert!(decode_term_group(&def_bytes(&le(0), &gen0(), &letrec_bytes())).is_ok());
-    assert!(decode_term_group(&legacy_def_bytes(&gen0(), &letrec_bytes())).is_err());
-}

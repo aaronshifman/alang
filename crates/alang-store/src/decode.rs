@@ -265,7 +265,7 @@ impl<'a> Dec<'a> {
                     t => return Err(bad_tag("return clause", t)),
                 },
             },
-            14 if !self.legacy => HCore::LetRec {
+            14 => HCore::LetRec {
                 binds: self.many(|d| {
                     Ok(HRecBind {
                         tparams: d.many(Self::u32)?,

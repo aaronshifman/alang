@@ -64,6 +64,22 @@ pub fn mutation_check_lines(checks: &MutationChecks) -> Vec<String> {
     }
 }
 
+/// `line`, marked when it is for a Term whose effect row was inferred (Q1).
+fn inferred_mark(line: String, kind: Kind, name: &str, inferred: &[String]) -> String {
+    if kind == Kind::Term && inferred.iter().any(|n| n == name) {
+        format!("{line}  ; effects inferred: an arrow written without ! constrains nothing")
+    } else {
+        line
+    }
+}
+
+/// A mutation's warning lines.
+fn warning_lines(warnings: &[alang_syntax::Diagnostic]) -> impl Iterator<Item = String> + '_ {
+    warnings
+        .iter()
+        .map(|w| format!("warning {}: {}", w.code, w.message))
+}
+
 /// `define`'s lines: each item (a Term whose effect row was inferred marked, Q1), then the
 /// warnings, then the checks.
 pub fn define_lines(r: &DefineReport) -> Vec<String> {
@@ -71,42 +87,34 @@ pub fn define_lines(r: &DefineReport) -> Vec<String> {
     let mut out: Vec<String> = d
         .items
         .iter()
-        .map(|i| {
-            let line = item_line(i);
-            if i.kind == Kind::Term && d.effects_inferred.contains(&i.name) {
-                format!("{line}  ; effects inferred: an arrow written without ! constrains nothing")
-            } else {
-                line
-            }
-        })
+        .map(|i| inferred_mark(item_line(i), i.kind, &i.name, &d.effects_inferred))
         .collect();
-    out.extend(
-        d.warnings
-            .iter()
-            .map(|w| format!("warning {}: {}", w.code, w.message)),
-    );
+    out.extend(warning_lines(&d.warnings));
     out.extend(mutation_check_lines(&r.checks));
     out
 }
 
 /// `update`'s lines (C6 spec §5.1): `moved KIND NAME OLD -> NEW` (`(new)` when there is no
-/// old hash), `todo KIND NAME: REASON`, the check lines, and `refines LAW: mapped M1, M2`.
+/// old hash; marked as `define` marks an item whose effect row was inferred), `todo KIND NAME:
+/// REASON`, the warnings, the check lines, and `refines LAW: mapped M1, M2`.
 pub fn update_lines(r: &UpdateReport) -> Vec<String> {
     let short = |m: &MemberRef| m.hash.short();
     let u = &r.updated;
     let mut out = Vec::new();
     for m in &u.moved {
         let old = m.old.as_ref().map_or_else(|| "(new)".to_string(), short);
-        out.push(format!(
+        let line = format!(
             "moved {} {} {old} -> {}",
             m.kind.as_str(),
             m.name,
             short(&m.new)
-        ));
+        );
+        out.push(inferred_mark(line, m.kind, &m.name, &u.effects_inferred));
     }
     for t in &u.todo {
         out.push(format!("todo {} {}: {}", t.kind.as_str(), t.name, t.reason));
     }
+    out.extend(warning_lines(&u.warnings));
     out.extend(mutation_check_lines(&r.checks));
     for f in &u.refines {
         out.push(format!("refines {}: mapped {}", f.law, f.mapped.join(", ")));
@@ -249,15 +257,21 @@ mod tests {
                     law: "geo.l".into(),
                     mapped: vec!["a".into(), "b".into()],
                 }],
+                effects_inferred: vec!["k".into()],
+                warnings: vec![alang_syntax::Diagnostic::new(
+                    "effect.main_unhandled",
+                    "`main` performs Walk",
+                )],
             },
             checks: Err("store.broken: boom".into()),
         };
         assert_eq!(
             update_lines(&r),
             [
-                "moved term k abababab -> cdcdcdcd",
+                "moved term k abababab -> cdcdcdcd  ; effects inferred: an arrow written without ! constrains nothing",
                 "moved law l (new) -> 01010101",
                 "todo term use-k: type changed",
+                "warning effect.main_unhandled: `main` performs Walk",
                 "checks: unchecked (store.broken: boom)",
                 "refines geo.l: mapped a, b",
             ]

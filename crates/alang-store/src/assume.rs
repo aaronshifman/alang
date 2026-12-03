@@ -283,6 +283,8 @@ impl Codebase {
             moved: merge_moves(moved),
             todo,
             refines: Vec::new(),
+            effects_inferred: Vec::new(),
+            warnings: Vec::new(),
         })
     }
 
@@ -320,6 +322,8 @@ impl Codebase {
             moved: merge_moves(moved),
             todo,
             refines: Vec::new(),
+            effects_inferred: Vec::new(),
+            warnings: Vec::new(),
         })
     }
 }

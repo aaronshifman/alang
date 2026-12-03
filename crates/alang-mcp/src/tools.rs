@@ -692,28 +692,39 @@ pub fn define_report(st: &mut State, p: DefineParams) -> Result<DefineReport, Ve
     Ok(DefineReport { defined, checks })
 }
 
-/// The `define` tool's reply for a report.
-pub fn define_json(r: &DefineReport) -> Value {
-    let d = &r.defined;
-    let mut out = items_json(&d.items);
-    for (v, i) in out["items"]
-        .as_array_mut()
-        .into_iter()
-        .flatten()
-        .zip(&d.items)
-    {
-        if i.kind == Kind::Term && d.effects_inferred.contains(&i.name) {
+/// Marks each of `entries` (JSON objects for the `(kind, name)`s beside them) whose term is in
+/// `inferred` with `effects_inferred: true` (Q1).
+fn mark_inferred<'a>(
+    entries: &mut Value,
+    names: impl IntoIterator<Item = (Kind, &'a str)>,
+    inferred: &[String],
+) {
+    for (v, (kind, name)) in entries.as_array_mut().into_iter().flatten().zip(names) {
+        if kind == Kind::Term && inferred.iter().any(|n| n == name) {
             v["effects_inferred"] = json!(true);
         }
     }
-    if !d.warnings.is_empty() {
+}
+
+/// A mutation's warnings, if any, as `out["warnings"]`, each with severity `warning`.
+fn put_warnings(out: &mut Value, warnings: &[Diagnostic]) {
+    if !warnings.is_empty() {
         out["warnings"] = json!(
-            d.warnings
+            warnings
                 .iter()
                 .map(|w| with_severity(w, "warning"))
                 .collect::<Vec<_>>()
         );
     }
+}
+
+/// The `define` tool's reply for a report.
+pub fn define_json(r: &DefineReport) -> Value {
+    let d = &r.defined;
+    let mut out = items_json(&d.items);
+    let names = d.items.iter().map(|i| (i.kind, i.name.as_str()));
+    mark_inferred(&mut out["items"], names, &d.effects_inferred);
+    put_warnings(&mut out, &d.warnings);
     out["checks"] = checks_value(&r.checks);
     if !d.refines.is_empty() {
         out["refines"] = refines_json(&d.refines);
@@ -758,6 +769,9 @@ pub fn update_json(r: &UpdateReport) -> Value {
         "todo": u.todo.iter().map(todo_json).collect::<Vec<_>>(),
         "checks": checks_value(&r.checks),
     });
+    let names = u.moved.iter().map(|m| (m.kind, m.name.as_str()));
+    mark_inferred(&mut out["moved"], names, &u.effects_inferred);
+    put_warnings(&mut out, &u.warnings);
     if !u.refines.is_empty() {
         out["refines"] = refines_json(&u.refines);
     }

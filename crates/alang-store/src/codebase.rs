@@ -95,6 +95,32 @@ pub struct Defined {
 /// effect. Shapes that differ compare false (the stored type may print an arrow another way):
 /// no mark. A known miss: a curried annotation like `(-> Int (-> Int Int))` stored uncurried
 /// as `(-> Int Int (! [exn] Int))` differs in shape, so it isn't marked.
+/// The definitions in `code` with an annotation, and the annotation as written: what
+/// `effects_inferred` compares with the stored types once checked.
+fn annotations(code: &[TopLevel]) -> Vec<(String, SType)> {
+    code.iter()
+        .filter_map(|f| match f {
+            TopLevel::Def(d) => d.ann.clone().map(|a| (d.name.clone(), a)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The names of `anns` (from `annotations`) that `row_widened` says got a row from inference,
+/// in the type `items` (the stored versions) give them: `Defined::effects_inferred`.
+fn effects_inferred(anns: Vec<(String, SType)>, items: &[Item]) -> Vec<String> {
+    anns.into_iter()
+        .filter(|(name, ann)| {
+            items
+                .iter()
+                .find(|i| i.kind == Kind::Term && &i.name == name)
+                .and_then(|i| parse_type(&i.type_text).ok())
+                .is_some_and(|t| row_widened(ann, &t))
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
 fn row_widened(ann: &SType, actual: &SType) -> bool {
     use SType::*;
     fn strip(t: &SType) -> &SType {
@@ -155,6 +181,11 @@ pub struct Updated {
     pub todo: Vec<TodoItem>,
     /// The `refines` law this bound, if the update replaced one.
     pub refines: Vec<Refinement>,
+    /// As `Defined::effects_inferred`, for the updated form.
+    pub effects_inferred: Vec<String>,
+    /// As `Defined::warnings`: `effect.main_unhandled` for the updated `main`, or a `main` the
+    /// update moved.
+    pub warnings: Vec<Diagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1960,19 +1991,23 @@ impl Codebase {
     pub fn define_batches(&mut self, sources: &[&str]) -> Res<Defined> {
         let forms = self.resolve_writable(sources)?;
         let mut out = self.define_forms(forms)?;
-        out.warnings.extend(self.main_warnings(&out.items));
+        let terms = out.items.iter().filter(|i| i.kind == Kind::Term);
+        out.warnings
+            .extend(self.main_warnings(terms.map(|i| i.name.as_str())));
         Ok(out)
     }
 
-    /// `effect.main_unhandled` for each term in `items` named `main` (last segment) whose
-    /// result spine performs a user effect: what `build` refuses as `type.unhandled_effect`, and
-    /// `eval` of a call to it too (H8). Runs after the define committed; any error here is
-    /// ignored, since a warning must never fail a define.
-    fn main_warnings(&self, items: &[Item]) -> Vec<Diagnostic> {
-        let mains: Vec<&Item> = items
-            .iter()
-            .filter(|i| i.kind == Kind::Term && last_segment(&i.name) == "main")
+    /// `effect.main_unhandled` for each of the term names `terms` named `main` (last segment)
+    /// whose result spine performs a user effect: what `build` refuses as
+    /// `type.unhandled_effect`, and `eval` of a call to it too (H8). Runs after the define or
+    /// update committed; any error here is ignored, since a warning must never fail either.
+    fn main_warnings<'a>(&self, terms: impl IntoIterator<Item = &'a str>) -> Vec<Diagnostic> {
+        let mut mains: Vec<&str> = terms
+            .into_iter()
+            .filter(|n| last_segment(n) == "main")
             .collect();
+        mains.sort_unstable();
+        mains.dedup();
         if mains.is_empty() {
             return Vec::new();
         }
@@ -1980,8 +2015,8 @@ impl Codebase {
             return Vec::new();
         };
         let mut warnings = Vec::new();
-        for item in mains {
-            let Ok(m) = alang_types::check_expr(cx.env(), &Expr::Var(item.name.clone())) else {
+        for name in mains {
+            let Ok(m) = alang_types::check_expr(cx.env(), &Expr::Var(name.to_string())) else {
                 continue;
             };
             let user = alang_types::user_spine_labels(&m.scheme);
@@ -1992,11 +2027,11 @@ impl Codebase {
                         format!(
                             "`{}` performs {}, which no handler handles, so build and eval of it \
                              will refuse it",
-                            item.name,
+                            name,
                             user.join(", ")
                         ),
                     )
-                    .at_path(&AstPath::root(&item.name))
+                    .at_path(&AstPath::root(name))
                     .hint("wrap main's body in (handle …), with a clause for each operation"),
                 );
             }
@@ -2167,13 +2202,7 @@ impl Codebase {
             return Err(errs);
         }
         // The annotations as written, to compare with the stored types once checked.
-        let anns: Vec<(String, SType)> = code
-            .iter()
-            .filter_map(|f| match f {
-                TopLevel::Def(d) => d.ann.clone().map(|a| (d.name.clone(), a)),
-                _ => None,
-            })
-            .collect();
+        let anns = annotations(&code);
         let tx = self.conn.savepoint().map_err(|e| one(internal(e)))?;
         let mut items = Vec::new();
         let mut refines = Vec::new();
@@ -2185,17 +2214,7 @@ impl Codebase {
             bind_watched(&tx, &p, "define", self.lib_watch.as_ref()).map_err(one)?;
             items = p.items();
         }
-        let effects_inferred = anns
-            .into_iter()
-            .filter(|(name, ann)| {
-                items
-                    .iter()
-                    .find(|i| i.kind == Kind::Term && &i.name == name)
-                    .and_then(|i| parse_type(&i.type_text).ok())
-                    .is_some_and(|t| row_widened(ann, &t))
-            })
-            .map(|(name, _)| name)
-            .collect();
+        let effects_inferred = effects_inferred(anns, &items);
         // After the code they are about, before the properties that may rely on them. A todo
         // the re-check makes stays stored, as in `update`.
         let (mut moved, mut todo) = (Vec::new(), Vec::new());
@@ -2365,6 +2384,8 @@ impl Codebase {
                 absorbed_names.push(n);
             }
         };
+        // The new form's annotation as written, against its stored type (as `define`).
+        let effects_inferred = effects_inferred(annotations(&forms[..1]), &p.items());
         store(&tx, &p).map_err(one)?;
         let mut moved = bind(&tx, &p, "update").map_err(one)?;
         let mut todo = Vec::new();
@@ -2380,10 +2401,19 @@ impl Codebase {
         // Propagation re-validates the options of every data type that moved, this one too.
         propagate(&tx, &mut moved, &mut todo, cap, &frozen).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
+        let moved = merge_moves(moved);
+        let terms = moved.iter().filter(|m| m.kind == Kind::Term);
+        let warnings = self.main_warnings(
+            terms
+                .map(|m| m.name.as_str())
+                .chain((kind == Kind::Term).then_some(name)),
+        );
         Ok(Updated {
-            moved: merge_moves(moved),
+            moved,
             todo,
             refines: Vec::new(),
+            effects_inferred,
+            warnings,
         })
     }
 
@@ -2448,6 +2478,8 @@ impl Codebase {
             moved,
             todo: Vec::new(),
             refines,
+            effects_inferred: Vec::new(),
+            warnings: Vec::new(),
         })
     }
 

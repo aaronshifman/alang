@@ -20,6 +20,49 @@ fn a_main_that_leaves_a_user_effect_unhandled_warns() {
     assert!(d.warnings.is_empty(), "{:?}", d.warnings);
 }
 
+/// `update` warns about a `main` as `define` does: the updated main, and a main that moved
+/// because what it calls now performs a user effect (F2 Task 17).
+#[test]
+fn updating_a_main_to_leave_a_user_effect_unhandled_warns() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let d = cb
+        .define("(effect Walk (step : (-> Unit)))\n(def helper (fn () unit))\n(def main (fn () (helper)))")
+        .unwrap();
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+    let u = cb.update("main", "(def main (fn () (step)))").unwrap();
+    assert_eq!(u.warnings.len(), 1, "{:?}", u.warnings);
+    assert_eq!(u.warnings[0].code, "effect.main_unhandled");
+    assert!(u.warnings[0].message.contains("`main` performs Walk"));
+    assert!(u.warnings[0].hint.as_deref().unwrap().contains("(handle"));
+    let u = cb.update("main", "(def main (fn () (helper)))").unwrap();
+    assert!(u.warnings.is_empty(), "{:?}", u.warnings);
+    // A dependent main that moves because its callee now performs Walk is warned about too.
+    let u = cb.update("helper", "(def helper (fn () (step)))").unwrap();
+    assert_eq!(u.warnings.len(), 1, "{:?}", u.warnings);
+    assert!(u.warnings[0].message.contains("`main` performs Walk"));
+}
+
+/// `update` marks an annotated arrow without `!` whose row came from inference, as `define`
+/// does for the same source (F2 Task 17).
+#[test]
+fn update_reports_an_inferred_effect_row() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let src = "(def fizz : (-> Int String) (fn (n) (if (eq (% n 3) 0) \"Fizz\" (show n))))";
+    let d = cb.define(src).unwrap();
+    assert_eq!(d.effects_inferred, ["fizz"]);
+    let u = cb
+        .update(
+            "fizz",
+            "(def fizz : (-> Int String) (fn (n) (if (eq (% n 5) 0) \"Buzz\" (show n))))",
+        )
+        .unwrap();
+    assert_eq!(u.effects_inferred, ["fizz"]);
+    let u = cb
+        .update("fizz", "(def fizz : (-> Int String) (fn (n) (show n)))")
+        .unwrap();
+    assert!(u.effects_inferred.is_empty(), "{:?}", u.effects_inferred);
+}
+
 #[test]
 fn a_property_that_performs_a_user_effect_is_refused() {
     let mut cb = Codebase::open_in_memory().unwrap();

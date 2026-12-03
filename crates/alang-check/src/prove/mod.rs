@@ -424,13 +424,13 @@ impl Prover {
                     };
                     // R8 decides the guard on the inlined program: the modular one's axioms
                     // are quantified, and z3 rarely answers `sat` under them. When mono
-                    // declines the inlined program, the proof stays, with no note.
+                    // declines the inlined program, the modular program decides the guard instead.
                     if prog.guard.is_none() {
                         return a;
                     }
                     return match mono::property(cb, p.member, &p.name, implementation) {
                         Ok(inl) => self.vacuity(&inl, a, until),
-                        Err(_) => a,
+                        Err(_) => self.vacuity(&prog, a, until),
                     };
                 }
                 // `attempt_program` never gives `Vacuous` (`vacuity` does); it would stand.

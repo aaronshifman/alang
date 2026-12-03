@@ -852,23 +852,73 @@ fn debug_eval_types_a_polymorphic_local_at_its_value() {
     assert_eq!(v, json!({ "value": "1", "type": "Int", "effects": [] }));
 }
 
+/// A frame where refining `a` to Int clashes with the definition: an expression binding `r`'s
+/// element type to Int conflicts with the later `(C x …)` at the rigid `a`.
+const ACC: &str = "(data (L a) (N) (C a (L a)))\n(def kk2 (fn (z) (Pair z 0)))\n(def acc (fn (x) (let ((r (ref (N)))) (let ((u (kk2 r))) (let ((v (ref-set! (C x (N)) r))) (ref-get r))))))";
+
 /// An expression the instance would make conflict with the definition is typed for every
-/// instance instead, as before D1.5 (no `instance` in the reply).
+/// instance instead, as before D1.5 (no `instance` in the reply), and a note says so.
 #[test]
 fn debug_eval_falls_back_to_every_instance() {
-    let f = fx(
-        "(data (L a) (N) (C a (L a)))\n(def kk2 (fn (z) (Pair z 0)))\n(def acc (fn (x) (let ((r (ref (N)))) (let ((u (kk2 r))) (let ((v (ref-set! (C x (N)) r))) (ref-get r))))))",
-    );
+    let f = fx(ACC);
     let id = f.start("(acc 3)");
     f.ok("debug_break", json!({ "session": id, "name": "kk2" }));
     f.step(id, "continue").unwrap();
-    let v = f.ok(
+    let mut v = f.ok(
         "debug_eval",
         json!({ "session": id, "frame": 1, "expr": "(C x (ref-get r))" }),
     );
+    let notes = v["notes"].clone();
+    assert_eq!(notes.as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(notes[0]["code"], "debug.every_instance", "{v}");
+    assert_eq!(
+        notes[0]["message"],
+        "typed for every instance: at the paused instance, the expression conflicts with how \
+         `acc` uses its locals",
+        "{v}"
+    );
+    v.as_object_mut().unwrap().remove("notes");
     assert_eq!(
         v,
         json!({ "value": "(C 3 (N))", "type": "(L a)", "effects": ["st", "div"] })
+    );
+}
+
+/// When the expression fails both at the paused instance and for every instance, the error
+/// typed for every instance says why it was typed so, and no hint calls a variable the
+/// instance shows rigid.
+#[test]
+fn an_error_typed_for_every_instance_says_why() {
+    let f = fx(ACC);
+    let id = f.start("(acc 3)");
+    f.ok("debug_break", json!({ "session": id, "name": "kk2" }));
+    f.step(id, "continue").unwrap();
+    let why = "at the paused instance this expression conflicts with how `acc` uses its locals, \
+               so it is typed for every instance";
+    for expr in ["(C (+ x 1) (ref-get r))", "(C 1 (ref-get r))"] {
+        let ds = f
+            .call(
+                "debug_eval",
+                json!({ "session": id, "frame": 1, "expr": expr }),
+            )
+            .unwrap_err();
+        assert_eq!(ds[0].code, "type.mismatch", "{expr}: {ds:#?}");
+        let hint = ds[0].hint.as_deref().unwrap_or_default();
+        assert!(hint.starts_with(why), "{expr}: {hint}");
+        assert!(!hint.contains("type variable"), "{expr}: {hint}");
+        assert!(!hint.contains("polymorphic"), "{expr}: {hint}");
+    }
+    // The conflict keeps its own hint after it.
+    let ds = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 1, "expr": "(C 1 (ref-get r))" }),
+        )
+        .unwrap_err();
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains("conflicts with how this frame's definition uses its locals"),
+        "{hint}"
     );
 }
 

@@ -23,7 +23,7 @@ fn probe_def(
         .collect();
     check_program_watching(&Env::new(), &forms, &at, &held)
         .map(|(_, w)| w.expect("the thunk is watched"))
-        .map_err(|ds| ds.into_iter().map(|d| d.code).collect())
+        .map_err(|r| r.diagnostics.into_iter().map(|d| d.code).collect())
 }
 
 /// `(def id : (forall (a) (-> a a)) (fn (x) ((fn (d) x) (fn () EXPR))))`, watching the thunk.
@@ -151,4 +151,23 @@ fn a_splice_in_the_refined_thunk_is_refused() {
     );
     // Without values nothing is assumed, and the splice is fine.
     assert_eq!(probe_def(def, at(), &[]).err(), None);
+}
+
+/// A refused check says whether the instance was assumed: when it was not, checking without
+/// the values would fail the same way.
+#[test]
+fn a_refused_check_says_whether_the_instance_was_assumed() {
+    let refused = |held: &[(&str, Shape<String>)]| {
+        let def = "(def id : (forall (a) (-> a a)) (fn (x) ((fn (d) x) (fn () (+ x true)))))";
+        let forms = parse_program(def).unwrap();
+        let at = AstPath::root("id").body().fn_body().arg(0);
+        let held: Vec<(String, Shape<String>)> = held
+            .iter()
+            .map(|(n, s)| (n.to_string(), s.clone()))
+            .collect();
+        check_program_watching(&Env::new(), &forms, &at, &held).unwrap_err()
+    };
+    assert!(refused(&held(Shape::Scalar("Int"))).assumed);
+    assert!(!refused(&held(Shape::Opaque(Opacity::Function))).assumed);
+    assert!(!refused(&[]).assumed);
 }

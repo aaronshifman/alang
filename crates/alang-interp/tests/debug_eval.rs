@@ -284,6 +284,8 @@ fn an_expression_the_instance_breaks_is_typed_for_every_instance() {
     let p = probe_in(&cb, &mut s, 1, "(C x (ref-get r))").unwrap();
     assert_eq!(p.type_text, "(L a)");
     assert!(p.instance.is_empty(), "{:?}", p.instance);
+    let notes: Vec<_> = p.notes.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(notes, ["debug.every_instance"]);
     assert_eq!(
         eval_at(&cb, &e, &mut s, 1, "(C x (ref-get r))").unwrap(),
         "(C 3 (N))"
@@ -298,6 +300,7 @@ fn a_probe_s_type_is_at_the_instance() {
     let p = probe_in(&cb, &mut s, 1, "(ref-get r)").unwrap();
     assert_eq!(p.instance, vec![("a".to_string(), "Int".to_string())]);
     assert_eq!(p.type_text, "(L Int)");
+    assert!(p.notes.is_empty(), "{:?}", p.notes);
 }
 
 #[test]

@@ -7,8 +7,8 @@ use alang_syntax::{
     AstPath, DefDecl, Diagnostic, Expr, Form, Lit, TopLevel, parse_eval, parse_forms, prop_name,
 };
 use alang_types::{
-    CheckedDef, Env, Labels, Scheme, Shape, Ty, Watched, check_expr_at, check_expr_watching,
-    check_program, check_program_watching, type_text,
+    CheckedDef, Env, Labels, Refused, Scheme, Shape, Ty, Watched, check_expr_at,
+    check_expr_watching, check_program, check_program_watching, type_text,
 };
 
 use crate::codebase::Codebase;
@@ -51,7 +51,9 @@ pub struct Probe {
     /// The frame definition's type variables the locals' values showed, with their types
     /// here, in scheme order: EXPR was typed with them (D1.5).
     pub instance: Vec<(String, String)>,
-    /// Notes for the reply: `debug.internal` when two locals' values disagreed on a variable.
+    /// Notes for the reply: `debug.internal` when two locals' values disagreed on a variable,
+    /// `debug.every_instance` when EXPR conflicted with the definition at the instance and
+    /// was typed for every instance instead.
     pub notes: Vec<Diagnostic>,
 }
 
@@ -431,27 +433,46 @@ impl Codebase {
             let stale = check(cx, &original, None, &[]).is_err();
             explain(ds, &expr_path, &original.reroots(), stale)
         };
-        let (checked, thunk_info) = match check(cx, &code, Some(&thunk_path), held) {
-            Ok(r) => r,
-            Err(ds) if held.is_empty() => return Err(explained(ds)),
+        // `every`: EXPR was typed for every instance, though the frame's values showed some of
+        // its definition's type variables.
+        let ((checked, thunk_info), every) = match check(cx, &code, Some(&thunk_path), held) {
+            Ok(r) => (r, false),
+            // Nothing assumed (no values, or none that shows a variable): the check without
+            // the values is this one.
+            Err(r) if !r.assumed => return Err(explained(r.diagnostics)),
             // At the instance, EXPR can fix an outer unification variable to a concrete type
             // that the definition's later use, still at the rigid variable, then clashes
             // with (N1). Typed for every instance, as before D1.5, EXPR is still sound here,
             // so that typing is used instead.
-            Err(refined) => match check(cx, &code, Some(&thunk_path), &[]) {
-                Ok(r) => r,
+            Err(Refused {
+                diagnostics: refined,
+                ..
+            }) => match check(cx, &code, Some(&thunk_path), &[]) {
+                Ok(r) => (r, true),
                 // Both fail. An error inside EXPR at the instance is EXPR's own, and the one
                 // to report: the instance only made EXPR's types more concrete, and the
                 // reply's hint (`debug_polymorphic`) explains the variables left rigid at it.
                 // An error outside EXPR at the instance is a conflict the instance caused,
-                // which says nothing about EXPR, so the error without it is reported.
-                Err(plain) => {
+                // which says nothing about EXPR, so the error without it is reported, saying
+                // why.
+                Err(Refused {
+                    diagnostics: plain, ..
+                }) => {
                     let inside = refined.iter().any(|d| {
                         d.path
                             .as_deref()
                             .is_some_and(|p| reprefix(p, &expr_path, "").is_some())
                     });
-                    return Err(explained(if inside { refined } else { plain }));
+                    if inside {
+                        return Err(explained(refined));
+                    }
+                    let why = format!(
+                        "at the paused instance this expression conflicts with how `{}` uses \
+                         its locals, so it is typed for every instance",
+                        map.name()
+                    );
+                    let ds = explained(plain);
+                    return Err(ds.into_iter().map(|d| with_hint(d, &why)).collect());
                 }
             },
         };
@@ -460,7 +481,7 @@ impl Codebase {
         let effects = thunk_info.labels;
         refuse_effects(effects)?;
         refuse_user_effects(&thunk_info.user)?;
-        let notes = thunk_info
+        let mut notes: Vec<Diagnostic> = thunk_info
             .clashes
             .iter()
             .map(|v| {
@@ -472,6 +493,16 @@ impl Codebase {
                 )
             })
             .collect();
+        if every {
+            notes.push(Diagnostic::new(
+                "debug.every_instance",
+                format!(
+                    "typed for every instance: at the paused instance, the expression conflicts \
+                     with how `{}` uses its locals",
+                    map.name()
+                ),
+            ));
+        }
         let instance = thunk_info.instance;
         let type_text = expr_type_text(&checked, thunk_info.ty);
         let hdef = cx.convert(&checked).map_err(one)?;
@@ -524,7 +555,8 @@ impl Codebase {
     /// local's value showed (a skolem in the probe, D1.5), though at run time the frame has a
     /// concrete instance of it.
     /// The variables, and the locals in scope whose type, typed at `held`, still mentions them.
-    /// `None` when it mentions none, or the frame is not in a definition.
+    /// `None` when it mentions none (or only ones the values showed), or the frame is not in a
+    /// definition.
     pub fn debug_polymorphic(
         &self,
         cx: &EvalContext,
@@ -565,6 +597,20 @@ impl Codebase {
         let vars: Vec<String> = quantified
             .into_iter()
             .filter(|v| v == x || v == y)
+            .collect();
+        if vars.is_empty() {
+            return None;
+        }
+        // Not those the values showed: an error typed for every instance (`debug_probe_held`
+        // falling back) has them rigid, though the frame's values show what they are. The
+        // instance does not depend on EXPR, so `unit`'s is EXPR's.
+        let instance = self
+            .debug_probe_held(cx, at, node, "unit", held)
+            .map(|p| p.instance)
+            .unwrap_or_default();
+        let vars: Vec<String> = vars
+            .into_iter()
+            .filter(|v| instance.iter().all(|(a, _)| a != v))
             .collect();
         if vars.is_empty() {
             return None;
@@ -662,6 +708,14 @@ impl Codebase {
     }
 }
 
+/// A check's failure where no instance was assumed.
+fn unassumed(diagnostics: Vec<Diagnostic>) -> Refused {
+    Refused {
+        diagnostics,
+        assumed: false,
+    }
+}
+
 /// Checks the probe (or the unchanged member), with what was found about the lambda at `at`
 /// when it is given and there is one; the lambda's body is typed at `held` (D1.5).
 fn check(
@@ -669,9 +723,12 @@ fn check(
     code: &Checkable,
     at: Option<&AstPath>,
     held: &Held,
-) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
+) -> Result<(CheckedDef, Option<Watched>), Refused> {
     let env = cx.env();
-    check_unhinted(env, code, at, held).map_err(|ds| crate::resolve::with_std_hints(env, ds))
+    check_unhinted(env, code, at, held).map_err(|r| Refused {
+        diagnostics: crate::resolve::with_std_hints(env, r.diagnostics),
+        ..r
+    })
 }
 
 fn check_unhinted(
@@ -679,7 +736,7 @@ fn check_unhinted(
     code: &Checkable,
     at: Option<&AstPath>,
     held: &Held,
-) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
+) -> Result<(CheckedDef, Option<Watched>), Refused> {
     match code {
         Checkable::Def(d) => {
             let forms = [TopLevel::Def(DefDecl {
@@ -688,17 +745,17 @@ fn check_unhinted(
             })];
             let (mut c, watched) = match at {
                 Some(at) => check_program_watching(env, &forms, at, held)?,
-                None => (check_program(env, &forms)?, None),
+                None => (check_program(env, &forms).map_err(unassumed)?, None),
             };
             let def = c
                 .defs
                 .pop()
-                .ok_or_else(|| one(internal("checking a definition gave none")))?;
+                .ok_or_else(|| unassumed(one(internal("checking a definition gave none"))))?;
             Ok((def, watched))
         }
         Checkable::Expr { expr, root, .. } => match at {
             Some(at) => check_expr_watching(env, expr, root, at, held),
-            None => Ok((check_expr_at(env, expr, root)?, None)),
+            None => Ok((check_expr_at(env, expr, root).map_err(unassumed)?, None)),
         },
     }
 }

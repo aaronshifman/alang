@@ -28,7 +28,9 @@ pub fn check_expr(env: &Env, e: &Expr) -> Result<CheckedDef, Vec<Diagnostic>> {
 /// `check_expr`, with diagnostic paths rooted at `root` (a spec's property is rooted at
 /// `target/prop/body`).
 pub fn check_expr_at(env: &Env, e: &Expr, root: &str) -> Result<CheckedDef, Vec<Diagnostic>> {
-    check_expr_watch(env, e, root, None, &[]).map(|(c, _)| c)
+    check_expr_watch(env, e, root, None, &[])
+        .map(|(c, _)| c)
+        .map_err(|r| r.diagnostics)
 }
 
 /// What checking found out about a watched lambda (`check_expr_watching`,
@@ -55,6 +57,24 @@ pub struct Watched {
     pub clashes: Vec<String>,
 }
 
+/// Why a watched check (`check_expr_watching`, `check_program_watching`) failed: its
+/// diagnostics, and whether the paused instance was assumed at the watched lambda (D1.5).
+/// When it was not, the same check without `held` fails the same way.
+#[derive(Debug, Clone)]
+pub struct Refused {
+    pub diagnostics: Vec<Diagnostic>,
+    pub assumed: bool,
+}
+
+/// `diagnostics` as `ck`'s check fails with them.
+fn refused(ck: &Checker, diagnostics: Vec<Diagnostic>) -> Refused {
+    let assumed = ck.watch.as_ref().is_some_and(|w| !w.instance.is_empty());
+    Refused {
+        diagnostics,
+        assumed,
+    }
+}
+
 /// `check_expr_at`, also returning what was found about the lambda at `at`. None when no
 /// lambda is at `at`. `held`: the paused frame's visible locals, whose values the lambda's
 /// body is typed at (D1.5); empty for none.
@@ -64,7 +84,7 @@ pub fn check_expr_watching(
     root: &str,
     at: &AstPath,
     held: &[(String, Shape<String>)],
-) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
+) -> Result<(CheckedDef, Option<Watched>), Refused> {
     check_expr_watch(env, e, root, Some(at), held)
 }
 
@@ -143,7 +163,7 @@ fn check_expr_watch(
     root: &str,
     at: Option<&AstPath>,
     held: &[(String, Shape<String>)],
-) -> Result<(CheckedDef, Option<Watched>), Vec<Diagnostic>> {
+) -> Result<(CheckedDef, Option<Watched>), Refused> {
     let mut ck = Checker::new(env);
     watch(&mut ck, at, held);
     ck.current_def = root.to_string();
@@ -151,7 +171,7 @@ fn check_expr_watch(
     ck.eff = ck.tvs.fresh_row(1);
     let (core, ty) = ck
         .synth(e, None, &AstPath::root(root))
-        .map_err(|d| vec![d])?;
+        .map_err(|d| refused(&ck, vec![d]))?;
     ck.level = 0;
     let mut errs = Vec::new();
     task_row_fixpoint(
@@ -162,7 +182,7 @@ fn check_expr_watch(
     );
     errs.extend(ck.decide_heap_reads(None));
     if !errs.is_empty() {
-        return Err(errs);
+        return Err(refused(&ck, errs));
     }
     let rpath = AstPath::root(root);
     let errs: Vec<Diagnostic> = ck
@@ -171,21 +191,22 @@ fn check_expr_watch(
         .map(|(_, d)| d)
         .collect();
     if !errs.is_empty() {
-        return Err(errs);
+        return Err(refused(&ck, errs));
     }
     ck.tvs
         .merge_nested(env, &ty)
-        .map_err(|e| vec![duplicate_labels(&ck.tvs, &ty, e, &rpath)])?;
+        .map_err(|e| refused(&ck, vec![duplicate_labels(&ck.tvs, &ty, e, &rpath)]))?;
     ck.tvs
         .collapse_links(env, 0, &[ty.clone(), ck.eff.clone()])
-        .map_err(|(e, task, call, at)| vec![unify_error(&ck.tvs, &task, &call, e, &at)])?;
+        .map_err(|(e, task, call, at)| {
+            refused(&ck, vec![unify_error(&ck.tvs, &task, &call, e, &at)])
+        })?;
     // What evaluating the expression does; the rest of its row is closed before generalizing.
     let (effects, user, tail) = ck.tvs.row_parts(&ck.eff);
     if !user.is_empty() {
-        return Err(vec![
-            unhandled_effect("this expression", &user, &rpath)
-                .hint("wrap the expression in (handle …), with a clause for each operation"),
-        ]);
+        let d = unhandled_effect("this expression", &user, &rpath)
+            .hint("wrap the expression in (handle …), with a clause for each operation");
+        return Err(refused(&ck, vec![d]));
     }
     if let Some(t) = tail {
         let _ = ck.tvs.unify(env, &t, &Ty::pure_row());
@@ -255,7 +276,9 @@ struct Pending {
 /// Checks a batch of top-level forms against `env`. All or nothing: on any error, every
 /// diagnostic is returned and nothing is added.
 pub fn check_program(env: &Env, forms: &[TopLevel]) -> Result<Checked, Vec<Diagnostic>> {
-    check_batch(env, forms, None, &[], ViaChecks::Declared(&[])).map(|(c, _)| c)
+    check_batch(env, forms, None, &[], ViaChecks::Declared(&[]))
+        .map(|(c, _)| c)
+        .map_err(|r| r.diagnostics)
 }
 
 /// How a batch's check treats the data options' functions (A1).
@@ -276,7 +299,9 @@ pub fn check_program_with(
     forms: &[TopLevel],
     via: ViaChecks,
 ) -> Result<Checked, Vec<Diagnostic>> {
-    check_batch(env, forms, None, &[], via).map(|(c, _)| c)
+    check_batch(env, forms, None, &[], via)
+        .map(|(c, _)| c)
+        .map_err(|r| r.diagnostics)
 }
 
 /// `check_program`, also returning what was found about the lambda at `at`, as
@@ -287,7 +312,7 @@ pub fn check_program_watching(
     forms: &[TopLevel],
     at: &AstPath,
     held: &[(String, Shape<String>)],
-) -> Result<(Checked, Option<Watched>), Vec<Diagnostic>> {
+) -> Result<(Checked, Option<Watched>), Refused> {
     check_batch(env, forms, Some(at), held, ViaChecks::Declared(&[]))
 }
 
@@ -297,7 +322,7 @@ fn check_batch(
     at: Option<&AstPath>,
     held: &[(String, Shape<String>)],
     via: ViaChecks,
-) -> Result<(Checked, Option<Watched>), Vec<Diagnostic>> {
+) -> Result<(Checked, Option<Watched>), Refused> {
     let mut env = env.clone();
     // Assumptions about definitions outside the batch apply from the start.
     for n in env.assumed.clone() {
@@ -578,7 +603,7 @@ fn check_batch(
     }
 
     if !errs.is_empty() {
-        return Err(errs);
+        return Err(refused(&ck, errs));
     }
 
     // Finalize, in source order.
@@ -617,7 +642,7 @@ fn check_batch(
     }
     check_options(&mut out_env, forms, &defs, via, &mut errs);
     if !errs.is_empty() {
-        return Err(errs);
+        return Err(refused(&ck, errs));
     }
     Ok((
         Checked {

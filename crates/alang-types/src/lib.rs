@@ -43,8 +43,8 @@ pub use instance::{Opacity, SHAPE_NODES, Shape};
 pub use prelude::{PRELUDE, PRELUDE_NET, PRELUDE_TLS};
 pub use print::{Namer, type_text};
 pub use program::{
-    Checked, CheckedDef, ViaChecks, Watched, check_expr, check_expr_at, check_expr_watching,
-    check_program, check_program_watching, check_program_with,
+    Checked, CheckedDef, Refused, ViaChecks, Watched, check_expr, check_expr_at,
+    check_expr_watching, check_program, check_program_watching, check_program_with,
 };
 pub use property::{Sizes, ctor_fields, generatable, ints, no_generate_via_hint, property_params};
 pub use refines::{Position, Refined, elaborate_refines};

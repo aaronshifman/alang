@@ -191,8 +191,8 @@ fn landins_knot_diverges() {
     assert_eq!(
         ds[0].hint.as_deref(),
         Some(
-            "a row inside Ref, Array, Chan or a data type's argument (a function type's row \
-             there included) is kept exactly, so these rows must be equal; a function read out \
+            "a row inside a type constructor's argument (Ref, Array, Chan, a data type…; a \
+             function type's row there included) is kept exactly, so these rows must be equal; a function read out \
              of a Ref or a data value is widened to fit only once bound to a name"
         )
     );

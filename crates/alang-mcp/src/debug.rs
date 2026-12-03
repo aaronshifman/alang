@@ -64,7 +64,8 @@ pub struct Cell {
     /// The session was ended (e.g. `debug_end` or eviction) while busy: the in-flight call ends
     /// it.
     ending: AtomicBool,
-    /// Pauses a running step at its next stop: `debug_end`, eviction, or a cancelled request.
+    /// Pauses a running step at its next stop: the session was ended (e.g. `debug_end` or
+    /// eviction) or the request was cancelled.
     interrupt: Halt,
 }
 

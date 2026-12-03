@@ -1484,7 +1484,8 @@ pub struct Installed {
     /// after the install (typically because it brought the name back and they check again),
     /// sorted.
     pub cleared: Vec<(Kind, String)>,
-    /// Revived dependents that still need work: `lib.installed: …`.
+    /// Revived dependents that still fail: `lib.installed: …`. Users of a name the install
+    /// doesn't bring back are in neither list; they keep their `lib.removed: …` entry.
     pub todo: Vec<TodoItem>,
 }
 
@@ -1503,8 +1504,8 @@ impl Codebase {
 
     /// `install`, and then, as `upgrade` does, re-checks the users that a forced `lib remove`
     /// of this mount put in todo (`lib.removed: …`) against the names the install brings back
-    /// (F2). Those that check again leave todo (`cleared`); the rest stay, with reason
-    /// `lib.installed: …`. The bundle installed may be a different library or version from the
+    /// (F2). Those that check again leave todo (`cleared`); those that still fail stay, with
+    /// reason `lib.installed: …`; users of a name it doesn't bring back keep `lib.removed: …`. The bundle installed may be a different library or version from the
     /// one removed: the revived users are re-checked against what is now installed.
     pub fn install_report(
         &mut self,

@@ -172,6 +172,9 @@ pub(crate) enum Attempt {
         query: Query,
         /// The abstracted callees' names (V6 A8), sorted: empty unless the proof is modular.
         callees: Vec<String>,
+        /// The axioms the modular query used, `(callee, prop)` (V5.1 item 4): empty unless the
+        /// proof is modular.
+        axioms: Vec<(MemberRef, MemberRef)>,
         /// V5.1 R8 (D4): why the requires guard could not be checked (undecided), if so. Shown
         /// as the proof's reason; never cached.
         note: Option<String>,
@@ -420,6 +423,7 @@ impl Prover {
                         assumed,
                         query,
                         callees: prog.abstracted.iter().map(|(n, _)| n.clone()).collect(),
+                        axioms: prog.axioms.iter().map(|a| (a.callee, a.prop)).collect(),
                         note,
                     };
                     // R8 decides the guard on the inlined program: the modular one's axioms
@@ -683,6 +687,7 @@ impl Prover {
                 assumed: rests_on(prog),
                 query: job.query.clone(),
                 callees: Vec::new(),
+                axioms: Vec::new(),
                 note: None,
             },
             Induction::Unknown(why) => Attempt::Unknown(why),
@@ -834,6 +839,7 @@ impl Job<'_> {
                 assumed: rests_on(self.prog),
                 query: self.query.clone(),
                 callees: Vec::new(),
+                axioms: Vec::new(),
                 note: None,
             },
             Answer::Sat => self.replay(cfg, &reply.values.unwrap_or_default()),

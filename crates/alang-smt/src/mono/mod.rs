@@ -207,6 +207,8 @@ pub enum FnKey {
 /// the (opaque) callee, of type Bool.
 #[derive(Debug, Clone)]
 pub struct Axiom {
+    /// The abstracted callee whose interface gave it (V5.1 item 4).
+    pub callee: MemberRef,
     pub prop: MemberRef,
     /// `target/prop`.
     pub name: String,
@@ -1162,6 +1164,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                 };
                 let (aparams, abody) = self.prop_body(q.member, &q.name, Some(callee), true)?;
                 self.axioms.push(Axiom {
+                    callee,
                     prop: q.member,
                     name: q.name,
                     params: aparams,

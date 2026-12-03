@@ -302,6 +302,7 @@ fn modular(k: u8, solver: &str) -> ModularRecord {
         encoding: 1,
         assumptions: "[]".into(),
         callees: "[\"append\"]".into(),
+        axioms: format!("[[\"{k}\"]]"),
     }
 }
 
@@ -349,6 +350,31 @@ fn recorded_replaced_and_forgotten_modular_proofs_are_in_the_delta() {
         cb.modular_proof(Hash([4; 32])).unwrap(),
         Some(modular(4, "z3 2"))
     );
+}
+
+/// V5.1 item 4: a row's axioms read back as written, and a property's rows come newest first.
+#[test]
+fn modular_proofs_keep_their_axioms_and_list_by_name() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    for k in 1..=3 {
+        cb.record_modular_proof(&modular(k, "z3 1")).unwrap();
+    }
+    let other = ModularRecord {
+        prop_name: "p1".into(),
+        axioms: String::new(),
+        ..modular(4, "z3 1")
+    };
+    cb.record_modular_proof(&other).unwrap();
+    assert_eq!(
+        cb.modular_proof(Hash([2; 32])).unwrap(),
+        Some(modular(2, "z3 1"))
+    );
+    assert_eq!(
+        cb.modular_proofs_for("p1", 8).unwrap(),
+        vec![other.clone(), modular(1, "z3 1")]
+    );
+    assert_eq!(cb.modular_proofs_for("p1", 1).unwrap(), vec![other]);
+    assert_eq!(cb.modular_proofs_for("p9", 8).unwrap(), vec![]);
 }
 
 #[test]

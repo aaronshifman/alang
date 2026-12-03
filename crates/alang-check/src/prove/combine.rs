@@ -202,6 +202,7 @@ impl Attempting<'_> {
                 assumed,
                 query,
                 callees,
+                axioms,
                 ..
             } => {
                 if refutable {
@@ -228,6 +229,7 @@ impl Attempting<'_> {
                             solver: &solver,
                             assumed: &assumed,
                             callees: &callees,
+                            axioms: &axioms,
                             script: &query.script,
                         };
                         cache.store(cb, p, implementation, &proved)?;

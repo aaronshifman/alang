@@ -25,9 +25,12 @@ pub struct ModularRecord {
     pub assumptions: String,
     /// JSON array of the callees' names.
     pub callees: String,
+    /// The axioms the proof used (V5.1 item 4), opaque to the store (alang-check writes JSON
+    /// pairs of callee and prop members): `''` on a row from before V5.1.
+    pub axioms: String,
 }
 
-const FIELDS: &str = "key, prop_name, method, solver, encoding, assumptions, callees";
+const FIELDS: &str = "key, prop_name, method, solver, encoding, assumptions, callees, axioms";
 
 fn record_at(r: &Row) -> rusqlite::Result<ModularRecord> {
     Ok(ModularRecord {
@@ -38,6 +41,7 @@ fn record_at(r: &Row) -> rusqlite::Result<ModularRecord> {
         encoding: r.get(4)?,
         assumptions: r.get(5)?,
         callees: r.get(6)?,
+        axioms: r.get(7)?,
     })
 }
 
@@ -54,7 +58,7 @@ pub(crate) fn get_modular(conn: &Connection, key: Hash) -> DbResult<Option<Modul
 pub(crate) fn put_modular(conn: &Connection, r: &ModularRecord) -> DbResult<()> {
     conn.execute(
         &format!(
-            "INSERT OR REPLACE INTO modular_proofs ({FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+            "INSERT OR REPLACE INTO modular_proofs ({FIELDS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
         ),
         params![
             &r.key.0[..],
@@ -63,7 +67,8 @@ pub(crate) fn put_modular(conn: &Connection, r: &ModularRecord) -> DbResult<()> 
             r.solver,
             r.encoding,
             r.assumptions,
-            r.callees
+            r.callees,
+            r.axioms
         ],
     )
     .map_err(internal)?;
@@ -106,6 +111,25 @@ impl Codebase {
                 params![prop_name],
                 |r| r.get(0),
             )
+            .map_err(internal)
+    }
+
+    /// The modular proofs of the property or law `prop_name`, newest first, at most `limit`:
+    /// the rows its validity may rebuild from their axioms (V5.1 item 4).
+    pub fn modular_proofs_for(
+        &self,
+        prop_name: &str,
+        limit: usize,
+    ) -> Result<Vec<ModularRecord>, Diagnostic> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {FIELDS} FROM modular_proofs WHERE prop_name = ?1 ORDER BY rowid DESC LIMIT ?2"
+            ))
+            .map_err(internal)?;
+        stmt.query_map(params![prop_name, limit], record_at)
+            .and_then(|rows| rows.collect())
             .map_err(internal)
     }
 
@@ -154,6 +178,7 @@ mod tests {
             encoding: 1,
             assumptions: "[]".into(),
             callees: "[\"append\"]".into(),
+            axioms: String::new(),
         }
     }
 

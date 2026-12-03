@@ -3,7 +3,8 @@
 //!
 //! A V5 row is keyed by the property and implementation members, whose hashes cover all the
 //! code and data they reach. A modular row is keyed by the hash of its query's text, so it
-//! holds while the callees' interfaces still give that exact query. Either is valid while its
+//! holds while the callees' interfaces still give that exact query, or (V5.1 item 4) while every
+//! axiom it used is still usable and those axioms alone give it. Either is valid while its
 //! encoding is the current one and every assumption it rests on is still made, non-stale, for
 //! the same member, and (V5.1 item 3) every requires row its obligations assumed is still a
 //! current row of its callee. Validity needs no solver.
@@ -32,6 +33,9 @@ pub(crate) struct Proved<'a> {
     pub(crate) assumed: &'a [(String, MemberRef)],
     /// The abstracted callees (V6): empty unless it is modular.
     pub(crate) callees: &'a [String],
+    /// The axioms the modular query used, `(callee, prop)` (V5.1 item 4): empty unless it is
+    /// modular.
+    pub(crate) axioms: &'a [(MemberRef, MemberRef)],
     /// Its plain query's script, whose hash keys a modular proof (A9).
     pub(crate) script: &'a str,
 }
@@ -126,6 +130,7 @@ impl Cache {
             solver,
             assumed,
             callees,
+            axioms,
             script,
         } = *proved;
         self.changed();
@@ -147,6 +152,7 @@ impl Cache {
             encoding: alang_smt::ENCODING_VERSION,
             assumptions: render(assumed),
             callees: serde_json::to_string(callees).expect("strings always serialise"),
+            axioms: render_axioms(axioms),
         })
     }
 
@@ -258,11 +264,66 @@ fn parse(s: &str) -> Option<Vec<(String, MemberRef)>> {
         .collect()
 }
 
+/// `[["<callee hex>",idx,"<prop hex>",idx],…]`, sorted and without duplicates (V5.1 item 4).
+fn render_axioms(axioms: &[(MemberRef, MemberRef)]) -> String {
+    let mut rows: Vec<(String, u32, String, u32)> = axioms
+        .iter()
+        .map(|(c, p)| (c.hash.to_string(), c.idx, p.hash.to_string(), p.idx))
+        .collect();
+    rows.sort();
+    rows.dedup();
+    serde_json::to_string(&rows).expect("strings and integers always serialise")
+}
+
+/// The axioms [`render_axioms`] wrote, or `None` for a row it did not write (`''` on a row
+/// from before V5.1).
+pub(crate) fn parse_axioms(s: &str) -> Option<Vec<(MemberRef, MemberRef)>> {
+    let rows: Vec<(String, u32, String, u32)> = serde_json::from_str(s).ok()?;
+    rows.into_iter()
+        .map(|(c, ci, p, pi)| {
+            Some((
+                MemberRef {
+                    hash: Hash::from_hex(&c)?,
+                    idx: ci,
+                },
+                MemberRef {
+                    hash: Hash::from_hex(&p)?,
+                    idx: pi,
+                },
+            ))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::prove::requires_named;
     use alang_store::Kind;
+
+    #[test]
+    fn axioms_round_trip_sorted_and_junk_is_not_trusted() {
+        let m = |b: u8, idx: u32| MemberRef {
+            hash: Hash([b; 32]),
+            idx,
+        };
+        let a = vec![(m(2, 0), m(5, 1)), (m(1, 3), m(4, 0)), (m(2, 0), m(5, 1))];
+        assert_eq!(
+            parse_axioms(&render_axioms(&a)),
+            Some(vec![(m(1, 3), m(4, 0)), (m(2, 0), m(5, 1))])
+        );
+        assert_eq!(parse_axioms(&render_axioms(&[])), Some(Vec::new()));
+        let h = Hash([1; 32]).to_string();
+        for junk in [
+            "".to_string(),
+            "{}".into(),
+            r#"[["zz",0,"zz",0]]"#.into(),
+            format!(r#"[["{h}",0]]"#),
+            format!(r#"[["{h}",0,"{h}","x"]]"#),
+        ] {
+            assert_eq!(parse_axioms(&junk), None, "{junk}");
+        }
+    }
 
     #[test]
     fn assumptions_round_trip_and_junk_is_not_trusted() {

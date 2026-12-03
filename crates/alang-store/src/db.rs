@@ -164,7 +164,8 @@ CREATE TABLE IF NOT EXISTS proofs (
   PRIMARY KEY (prop_hash, prop_idx, impl_hash, impl_idx));
 CREATE TABLE IF NOT EXISTS modular_proofs (
   key BLOB PRIMARY KEY, prop_name TEXT NOT NULL, method TEXT NOT NULL, solver TEXT NOT NULL,
-  encoding INTEGER NOT NULL, assumptions TEXT NOT NULL, callees TEXT NOT NULL);
+  encoding INTEGER NOT NULL, assumptions TEXT NOT NULL, callees TEXT NOT NULL,
+  axioms TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS modular_proofs_by_name ON modular_proofs (prop_name);
 CREATE TABLE IF NOT EXISTS precondition_checks (caller_hash BLOB NOT NULL, caller_idx INTEGER NOT NULL, key BLOB NOT NULL, solver TEXT NOT NULL, encoding INTEGER NOT NULL, warnings TEXT NOT NULL, PRIMARY KEY (caller_hash, caller_idx, key));
 CREATE TABLE IF NOT EXISTS counterexamples (
@@ -408,11 +409,12 @@ pub(crate) fn init(conn: &Connection) -> DbResult<()> {
     if !has_column(conn, "checks", "discarded")?
         || !has_column(conn, "checks", "evidence")?
         || !has_column(conn, "checks", "generator")?
+        || !has_column(conn, "modular_proofs", "axioms")?
     {
         // An old image: migrate under a write lock, checking again inside it, so two processes
         // opening the same image at once cannot both add a column. All or nothing.
         conn.execute_batch("BEGIN IMMEDIATE").map_err(internal)?;
-        let migrated = migrate_checks(conn);
+        let migrated = migrate_columns(conn);
         let end = if migrated.is_ok() {
             "COMMIT"
         } else {
@@ -429,8 +431,8 @@ pub(crate) fn init(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
-/// Adds the columns that older images' `checks` table lacks.
-fn migrate_checks(conn: &Connection) -> DbResult<()> {
+/// Adds the columns that older images' `checks` and `modular_proofs` tables lack.
+fn migrate_columns(conn: &Connection) -> DbResult<()> {
     // Images made before V1 have a `checks` table without `discarded`.
     if !has_column(conn, "checks", "discarded")? {
         conn.execute_batch("ALTER TABLE checks ADD COLUMN discarded INTEGER")
@@ -452,6 +454,12 @@ fn migrate_checks(conn: &Connection) -> DbResult<()> {
     // so their sampled passes re-run under the current sampler.
     if !has_column(conn, "checks", "generator")? {
         conn.execute_batch("ALTER TABLE checks ADD COLUMN generator INTEGER NOT NULL DEFAULT 0")
+            .map_err(internal)?;
+    }
+    // Images made before V5.1 have no `axioms` on their modular proofs: those rows read as ''
+    // and are valid only for their exact query, as before.
+    if !has_column(conn, "modular_proofs", "axioms")? {
+        conn.execute_batch("ALTER TABLE modular_proofs ADD COLUMN axioms TEXT NOT NULL DEFAULT ''")
             .map_err(internal)?;
     }
     Ok(())
@@ -1293,5 +1301,39 @@ mod tests {
         // Opening again changes nothing.
         init(&c).unwrap();
         assert_eq!(get_check(&c, m(1, 0), None).unwrap(), Some(r));
+    }
+
+    /// An image made before V5.1 has no `axioms` on its modular proofs: opening it adds the
+    /// column without a format bump, and its rows read as '' (valid for their exact query only).
+    #[test]
+    fn an_image_without_the_axioms_column_gets_it() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE groups (hash BLOB PRIMARY KEY, kind TEXT NOT NULL, bytes BLOB NOT NULL);
+             CREATE TABLE modular_proofs (
+               key BLOB PRIMARY KEY, prop_name TEXT NOT NULL, method TEXT NOT NULL, solver TEXT NOT NULL,
+               encoding INTEGER NOT NULL, assumptions TEXT NOT NULL, callees TEXT NOT NULL);",
+        )
+        .unwrap();
+        let key = Hash([3; 32]);
+        c.execute(
+            "INSERT INTO modular_proofs VALUES (?1, 'rev/len', 'smt', 'z3 1', 1, '[]', '[\"append\"]')",
+            params![&key.0[..]],
+        )
+        .unwrap();
+        c.execute_batch(&format!("PRAGMA user_version = {IMAGE_VERSION}"))
+            .unwrap();
+        assert!(!has_column(&c, "modular_proofs", "axioms").unwrap());
+        init(&c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), IMAGE_VERSION);
+        assert!(has_column(&c, "modular_proofs", "axioms").unwrap());
+        let r = crate::modular::get_modular(&c, key).unwrap().unwrap();
+        assert_eq!(
+            (r.prop_name.as_str(), r.callees.as_str(), r.axioms.as_str()),
+            ("rev/len", "[\"append\"]", "")
+        );
+        // Opening again changes nothing.
+        init(&c).unwrap();
+        assert_eq!(crate::modular::get_modular(&c, key).unwrap(), Some(r));
     }
 }

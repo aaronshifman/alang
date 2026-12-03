@@ -6,11 +6,13 @@
 //! rests on itself. A V5 row is valid through [`proofcache::plain_valid`]; a modular row is
 //! valid when mono, with this provider at the chain one longer, gives the very query it was
 //! proved by (its key), which decides the callees' validity in turn, down to [`MAX_DEPTH`].
+//! Since V5.1 (item 4) it is also valid when mono, offered only the axioms it was proved with
+//! (all still usable), gives that query: proving more of a callee's props keeps it.
 
 use std::collections::HashMap;
 
 use alang_smt::{encode, mono};
-use alang_store::{Assumption, Codebase, Kind, MemberRef, PropInfo};
+use alang_store::{Assumption, Codebase, Hash, Kind, MemberRef, ModularRecord, PropInfo};
 use alang_syntax::Diagnostic;
 
 use super::combine::false_failure;
@@ -123,37 +125,42 @@ impl<'a> Interfaces<'a> {
         if self.ancestors.len() >= MAX_DEPTH || !self.cb.has_modular_proofs_for(&q.name)? {
             return Ok(None);
         }
+        let (cb, active) = (self.cb, self.active);
         let mut chain = self.ancestors.clone();
         chain.push((q.member, imp));
-        let mut below = Interfaces::new(self.cb, self.active, chain, self.memo);
-        let Ok(prog) = mono::property_with(self.cb, q.member, &q.name, imp, &mut below) else {
-            return Ok(None);
-        };
-        if prog.abstracted.is_empty() {
-            return Ok(None);
+        let mut below = Interfaces::new(cb, active, chain, self.memo);
+        // The query mono gives now, with every usable interface: valid when its row is.
+        if let Some((prog, key)) = keyed(cb, q, imp, &mut below)
+            && let Some(row) = cb.modular_proof(key)?
+            && let Some(v) = valid_row(cb, active, row, prog)
+        {
+            return Ok(Some(v));
         }
-        let enc = encode::encode(&prog, encode::Options { sabotage: false });
-        let key = modular_key(&enc);
-        let Some(row) = self.cb.modular_proof(key)? else {
-            return Ok(None);
-        };
-        let Some(assumptions) =
-            proofcache::valid_assumptions(self.cb, row.encoding, &row.assumptions, self.active)
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Valid {
-            proof: Proof {
-                status: ProofStatus::Proved,
-                method: Some(row.method),
-                solver: Some(row.solver),
-                assumptions,
-                reason: None,
-                // The query is the row's, so these are the callees it was proved with.
-                callees: prog.abstracted.into_iter().map(|(n, _)| n).collect(),
-            },
-            row: Row::Modular(key),
-        }))
+        // V5.1 item 4: a row proved with fewer axioms than the callees have now (a prop proved
+        // since). The restricted program is the query the row proved (its key), and each of its
+        // axioms is a prop that is valid now: so the query's `unsat` still proves the property.
+        // A row from before V5.1 has no axiom set: it is valid for its exact query alone.
+        for row in cb.modular_proofs_for(&q.name, MONOTONE_ROWS)? {
+            let Some(allowed) = proofcache::parse_axioms(&row.axioms) else {
+                continue;
+            };
+            if allowed.is_empty() {
+                continue;
+            }
+            let mut restricted = Restricted {
+                inner: &mut below,
+                allowed: &allowed,
+            };
+            let Some((prog, key)) = keyed(cb, q, imp, &mut restricted) else {
+                continue;
+            };
+            if key == row.key
+                && let Some(v) = valid_row(cb, active, row, prog)
+            {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether `q`'s checks row against `callee` is a `false` failure (A16); a store error
@@ -169,15 +176,12 @@ impl<'a> Interfaces<'a> {
     fn current_name(&self, callee: MemberRef) -> Option<String> {
         current_name(self.cb, callee)
     }
-}
 
-impl mono::Specs for Interfaces<'_> {
     /// `callee`'s spec props whose proof against it is valid, minus any on the ancestor chain
-    /// (`None` unless one of them reaches `callee`, see [`reaches`])
     /// and any a concrete input refutes (a `false` failure in its checks row: a proof merged
-    /// next to that refutation is not yet forgotten, but is no axiom); `None` when none are
-    /// left, or `callee` has no current name.
-    fn interface(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
+    /// next to that refutation is not yet forgotten, but is no axiom), in spec order; `None`
+    /// when `callee` has no current name.
+    fn usable(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
         let name = self.current_name(callee)?;
         let props = self.cb.spec_props(&name).ok()?;
         let mut usable = Vec::new();
@@ -187,21 +191,112 @@ impl mono::Specs for Interfaces<'_> {
                 usable.push(q);
             }
         }
-        // Abstracted only when some usable prop's proof covered the body (see [`reaches`]);
-        // the others are true, so they come along as axioms.
+        Some(usable)
+    }
+
+    /// Whether some prop of `props` (usable props of `callee`) covered its body (see
+    /// [`reaches`]): then `callee` may be abstracted with them, the others being true, so they
+    /// come along as axioms.
+    fn covered(&mut self, callee: MemberRef, props: &[PropInfo]) -> bool {
         let cb = self.cb;
-        let covered = usable.iter().any(|q| {
+        props.iter().any(|q| {
             *self
                 .memo
                 .reaches
                 .entry((q.member, callee))
                 .or_insert_with(|| reaches(cb, q, callee))
-        });
-        covered.then_some(usable)
+        })
+    }
+}
+
+/// How many of a property's newest modular rows its validity rebuilds from their axioms
+/// (V5.1 item 4), when the query mono gives now has no valid row.
+const MONOTONE_ROWS: usize = 8;
+
+/// `q`'s program against `imp` under `specs`, and its modular key, when mono gives one that
+/// abstracts some callee.
+fn keyed(
+    cb: &Codebase,
+    q: &PropInfo,
+    imp: Option<MemberRef>,
+    specs: &mut dyn mono::Specs,
+) -> Option<(mono::Program, Hash)> {
+    let prog = mono::property_with(cb, q.member, &q.name, imp, specs).ok()?;
+    if prog.abstracted.is_empty() {
+        return None;
+    }
+    let key = modular_key(&encode::encode(&prog, encode::Options { sabotage: false }));
+    Some((prog, key))
+}
+
+/// `row`'s proof, when its assumptions (assume-totals and assumed requires rows) are valid
+/// now; `prog` is the program whose key is `row`'s.
+fn valid_row(
+    cb: &Codebase,
+    active: &[Assumption],
+    row: ModularRecord,
+    prog: mono::Program,
+) -> Option<Valid> {
+    let assumptions = proofcache::valid_assumptions(cb, row.encoding, &row.assumptions, active)?;
+    Some(Valid {
+        proof: Proof {
+            status: ProofStatus::Proved,
+            method: Some(row.method),
+            solver: Some(row.solver),
+            assumptions,
+            reason: None,
+            // The query is the row's, so these are the callees it was proved with.
+            callees: prog.abstracted.into_iter().map(|(n, _)| n).collect(),
+        },
+        row: Row::Modular(row.key),
+    })
+}
+
+impl mono::Specs for Interfaces<'_> {
+    /// `callee`'s usable props (see [`Interfaces::usable`]); `None` unless one of them reaches
+    /// `callee` (see [`reaches`]), or when none are left, or `callee` has no current name.
+    fn interface(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
+        let usable = self.usable(callee)?;
+        self.covered(callee, &usable).then_some(usable)
     }
 
     fn requires(&mut self, callee: MemberRef) -> Vec<(String, MemberRef)> {
         requires_of(self.cb, callee)
+    }
+}
+
+/// The interfaces as `inner` gives them, cut down to the axioms `allowed`: a callee is
+/// abstracted only when every allowed prop of it is still usable, with exactly those props, in
+/// `inner`'s order (V5.1 item 4). Mono then gives the query a modular row was proved with,
+/// when its axioms are all still proved. Requires rows are `inner`'s, unchanged (V5.1 item 3):
+/// the rows the proof assumed are checked with its assumptions.
+struct Restricted<'r, 'a> {
+    inner: &'r mut Interfaces<'a>,
+    allowed: &'r [(MemberRef, MemberRef)],
+}
+
+impl mono::Specs for Restricted<'_, '_> {
+    fn interface(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
+        let want: Vec<MemberRef> = self
+            .allowed
+            .iter()
+            .filter(|(c, _)| *c == callee)
+            .map(|(_, p)| *p)
+            .collect();
+        if want.is_empty() {
+            return None;
+        }
+        let kept: Vec<PropInfo> = self
+            .inner
+            .usable(callee)?
+            .into_iter()
+            .filter(|q| want.contains(&q.member))
+            .collect();
+        (kept.len() == want.len() && self.inner.covered(callee, &kept)).then_some(kept)
+    }
+
+    fn requires(&mut self, callee: MemberRef) -> Vec<(String, MemberRef)> {
+        self.inner.requires(callee)
     }
 }
 
@@ -239,7 +334,7 @@ pub(crate) fn requires_named(cb: &Codebase, name: &str) -> Vec<(String, MemberRe
 mod tests {
     use super::*;
     use alang_smt::mono::Specs;
-    use alang_store::{Hash, ProofRecord};
+    use alang_store::ProofRecord;
 
     /// A V5 proof row of `prop` against `imp`, as if proved.
     fn proved(cb: &mut Codebase, prop: MemberRef, imp: MemberRef) {
@@ -329,6 +424,7 @@ mod tests {
             encoding: alang_smt::ENCODING_VERSION,
             assumptions: "[]".into(),
             callees: "[]".into(),
+            axioms: String::new(),
         })
         .unwrap();
         key

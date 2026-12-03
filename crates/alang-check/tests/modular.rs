@@ -1005,20 +1005,14 @@ fn a_refuted_callee_prop_is_no_axiom_even_before_its_proof_is_forgotten() {
 }
 
 #[test]
-fn a_modular_proof_is_decided_again_after_a_callee_prop_is_proved_in_the_same_call() {
+fn a_modular_proof_stays_valid_after_a_callee_prop_is_proved_in_the_same_call() {
     if alang_smt::test_solver().is_none() {
         return;
     }
     // rev/len's row rests on len-sum alone. In one call, append/nil-right is proved first,
-    // which adds an axiom: rev/len's query changes, its row is no longer valid, and it must be
-    // proved again (under the new key), not shown proved by the row planned before.
-    let mut c = cb(
-        "(spec append : (forall (a) (-> (List a) (List a) (List a)))
-  (prop len-sum (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys)))))
-  (prop nil-right (fn (xs) (eq (append xs (Nil)) xs))))
-(def rev (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev r) (Cons x (Nil)))))))
-(spec rev : (forall (a) (-> (List a) (List a))) (prop len (fn (xs) (eq (length (rev xs)) (length xs)))))",
-    );
+    // which adds an axiom: rev/len's query, built now, changes, but its row's axioms are all
+    // still proved (V5.1 item 4), so the row stays valid and rev/len is not proved again.
+    let mut c = cb(SPECS2);
     rev_proved_modularly(&mut c);
     let old = the_modular_row(&c);
     let all = CheckConfig {
@@ -1037,12 +1031,8 @@ fn a_modular_proof_is_decided_again_after_a_callee_prop_is_proved_in_the_same_ca
         assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
     }
     assert_eq!(rs[2].proof.as_ref().unwrap().callees, ["append"], "{rs:#?}");
-    let rows = c.cache_rows().unwrap().modular_proofs;
-    assert_eq!(rows.len(), 2, "the old row and the new one: {rows:#?}");
-    assert!(rows.contains(&old));
-    let new = rows.iter().find(|r| r.key != old.key).unwrap();
-    assert_eq!(new.prop_name, "rev/len");
-    // The new row is the valid one: shown by a plain check.
+    assert_eq!(the_modular_row(&c), old, "no new row");
+    // The old row is the valid one: shown by a plain check.
     let r = plain(&mut c, "rev/len");
     assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
 }
@@ -1256,4 +1246,143 @@ fn a_row_outside_the_fragment_leaves_an_abstracted_callees_other_rows_checked() 
         why.starts_with("possible division by zero at per/"),
         "{why}"
     );
+}
+
+// V5.1 item 4: the monotone modular key.
+
+/// [`SPECS`] with a second prop of append's, `nil-right`, which rev/len's proof doesn't need.
+const SPECS2: &str = "(spec append : (forall (a) (-> (List a) (List a) (List a)))
+  (prop len-sum (fn (xs ys) (eq (length (append xs ys)) (+ (length xs) (length ys)))))
+  (prop nil-right (fn (xs) (eq (append xs (Nil)) xs))))
+(def rev (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev r) (Cons x (Nil)))))))
+(spec rev : (forall (a) (-> (List a) (List a))) (prop len (fn (xs) (eq (length (rev xs)) (length xs)))))";
+
+#[test]
+fn proving_one_more_callee_prop_keeps_the_callers_modular_proof() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // std's drop/with-take had this shape: a callee prop proved after its caller.
+    let mut c = cb(SPECS2);
+    rev_proved_modularly(&mut c);
+    let row = the_modular_row(&c);
+    // A new axiom for append: rev/len's query, built now, has one more axiom.
+    assert_eq!(
+        prove_one(&mut c, "append/nil-right", cfg()).status,
+        ProofStatus::Proved
+    );
+    let r = plain(&mut c, "rev/len");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof.unwrap().callees, ["append"]);
+    // From the very row proved before, which the plain check shows.
+    assert_eq!(the_modular_row(&c), row);
+    assert_cached(&mut c, "rev/len");
+}
+
+#[test]
+fn a_modular_proof_is_not_kept_when_an_axiom_it_used_is_no_longer_proved() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // rev/len is proved with both of append's props as axioms.
+    let mut c = cb(SPECS2);
+    assert_eq!(
+        prove_one(&mut c, "append/nil-right", cfg()).status,
+        ProofStatus::Proved
+    );
+    rev_proved_modularly(&mut c);
+    the_modular_row(&c);
+    assert_eq!(
+        plain(&mut c, "rev/len").evidence,
+        Some(Evidence::Proved),
+        "rev/len's row is valid while both are proved"
+    );
+    // nil-right's proof forgotten: len-sum alone is still proved, but the row used nil-right.
+    let append = c.current_member(alang_store::Kind::Term, "append").unwrap();
+    c.forget_proof(member(&c, "append/nil-right"), append)
+        .unwrap();
+    let r = plain(&mut c, "rev/len");
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof, None, "{r:?}");
+    let r = &alang_check::cached(&c, "rev/len").unwrap()[0];
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+}
+
+#[test]
+fn a_kept_modular_proof_still_needs_the_requires_rows_it_assumed() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // l's modular proof abstracts g (through g/up) and inlines per, whose division it proves
+    // assuming `nonzero` (V5.1 item 3). Proving g/more changes l's query, built now, but the
+    // row stays valid through its axioms (item 4); its assumed row must still be checked.
+    let mut c = cb("(def per (fn (n) (/ 100 n)))
+(spec per : (-> Int Int) (requires nonzero (fn (n) (not (eq n 0)))))
+(def g (fn (x) (max x 101)))
+(spec g : (-> Int Int)
+  (prop up (fn (x) (>= (g x) 101)))
+  (prop more (fn (x) (>= (g x) x))))
+(law l (fn (n) (if (> n 0) (<= (per n) (g 100)) true)))");
+    assert_eq!(prove_one(&mut c, "g/up", cfg()).status, ProofStatus::Proved);
+    let p = prove_one(&mut c, "l", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.callees, ["g"], "{p:?}");
+    let row = the_modular_row(&c);
+    assert!(row.assumptions.contains("per/nonzero"), "{row:?}");
+    assert_eq!(
+        prove_one(&mut c, "g/more", cfg()).status,
+        ProofStatus::Proved
+    );
+    let r = plain(&mut c, "l");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(the_modular_row(&c), row);
+    // `nonzero` replaced: the row assumed it, so it is no longer valid.
+    c.update(
+        "per",
+        "(spec per : (-> Int Int) (requires any (fn (n) true)))",
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    let r = plain(&mut c, "l");
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof, None, "{r:?}");
+}
+
+#[test]
+fn a_kept_modular_proof_still_needs_the_assumptions_it_rests_on() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // l's modular proof abstracts g (through g/up) and rests on gcd's assume-total. Proving
+    // g/more keeps the row (V5.1 item 4) only while that assumption is still made.
+    let mut c = cb("(def gcd (fn (a b) (if (eq b 0) (abs a) (gcd b (% a b)))))
+(assume-total gcd)
+(def g (fn (x) (max x 101)))
+(spec g : (-> Int Int)
+  (prop up (fn (x) (>= (g x) 101)))
+  (prop more (fn (x) (>= (g x) x))))
+(law l (fn (a) (>= (g (gcd a 1)) 101)))");
+    assert_eq!(prove_one(&mut c, "g/up", cfg()).status, ProofStatus::Proved);
+    let p = prove_one(&mut c, "l", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(
+        (p.callees, p.assumptions),
+        (vec!["g".to_string()], vec!["gcd".to_string()])
+    );
+    let row = the_modular_row(&c);
+    assert_eq!(
+        prove_one(&mut c, "g/more", cfg()).status,
+        ProofStatus::Proved
+    );
+    // Valid through its axioms (V5.1 item 4) while gcd is assumed total.
+    let r = plain(&mut c, "l");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(the_modular_row(&c), row);
+    c.unassume("gcd").unwrap();
+    let r = plain(&mut c, "l");
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    assert_eq!(r.proof, None, "{r:?}");
+    // The same claim made again revalidates it.
+    c.define("(assume-total gcd)").unwrap();
+    let r = plain(&mut c, "l");
+    assert_eq!(r.evidence, Some(Evidence::Proved), "{r:?}");
 }

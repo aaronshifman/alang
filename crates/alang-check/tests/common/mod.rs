@@ -39,5 +39,6 @@ pub fn modular_row(k: u8, name: &str) -> alang_store::ModularRecord {
         encoding: alang_smt::ENCODING_VERSION,
         assumptions: "[]".into(),
         callees: "[\"f\"]".into(),
+        axioms: String::new(),
     }
 }

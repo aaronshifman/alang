@@ -1416,7 +1416,7 @@ fn value_restriction_annotated(name: &str, path: &AstPath) -> Diagnostic {
 /// Names referenced by `e` that are not bound inside it.
 pub(crate) fn free_globals(e: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
     match e {
-        Expr::Lit(_) => {}
+        Expr::Lit(_) | Expr::Hole(_) => {}
         Expr::Var(n) => {
             if !bound.contains(n) {
                 out.insert(n.clone());

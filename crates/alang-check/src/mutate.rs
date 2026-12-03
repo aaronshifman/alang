@@ -77,7 +77,9 @@ fn children<'a>(
 ) -> Vec<(&'a Expr, AstPath, Vec<String>)> {
     let same = || scope.to_vec();
     match e {
-        Expr::Lit(_) | Expr::Var(_) | Expr::Quote(_) | Expr::Splice(_) => vec![],
+        Expr::Lit(_) | Expr::Var(_) | Expr::Hole(_) | Expr::Quote(_) | Expr::Splice(_) => {
+            vec![]
+        }
         Expr::Ctor(_, args) => args
             .iter()
             .enumerate()
@@ -215,7 +217,7 @@ fn child_mut(e: &mut Expr, i: usize) -> &mut Expr {
                 &mut lr.body
             }
         }
-        Expr::Lit(_) | Expr::Var(_) | Expr::Quote(_) | Expr::Splice(_) => {
+        Expr::Lit(_) | Expr::Var(_) | Expr::Hole(_) | Expr::Quote(_) | Expr::Splice(_) => {
             unreachable!("`children` gives these no children")
         }
     }

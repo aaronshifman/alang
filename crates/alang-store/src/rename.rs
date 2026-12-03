@@ -44,7 +44,7 @@ fn var_expr(e: &Expr, old: &str, new: &str, bound: &mut Vec<String>, captured: &
             }
             Expr::Var(new.to_string())
         }
-        Expr::Lit(_) | Expr::Var(_) => e.clone(),
+        Expr::Lit(_) | Expr::Var(_) | Expr::Hole(_) => e.clone(),
         Expr::Ctor(c, args) => Expr::Ctor(c.clone(), args.iter().map(|a| go(a, bound)).collect()),
         Expr::App(f, args) => {
             let f = go(f, bound);
@@ -239,7 +239,7 @@ fn row(r: &EffRow, old: &str, new: &str) -> EffRow {
 fn type_expr(e: &Expr, old: &str, new: &str) -> Expr {
     let go = |e: &Expr| type_expr(e, old, new);
     match e {
-        Expr::Lit(_) | Expr::Var(_) => e.clone(),
+        Expr::Lit(_) | Expr::Var(_) | Expr::Hole(_) => e.clone(),
         Expr::Ctor(c, args) => Expr::Ctor(c.clone(), args.iter().map(go).collect()),
         Expr::App(f, args) => Expr::App(Box::new(go(f)), args.iter().map(go).collect()),
         Expr::Fn(ps, b) => Expr::Fn(ps.clone(), Box::new(go(b))),

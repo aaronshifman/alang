@@ -154,6 +154,9 @@ pub enum Expr {
     /// `(letrec ((NAME [: TYPE] (fn …)) …) BODY)` (LR1): mutually recursive local functions,
     /// each in scope in every binding and in the body (boxed: keeps `Expr` small).
     LetRec(Box<LetRec>),
+    /// `?` or `?name`: code not written yet (TH1). It type-checks as a fresh type variable and
+    /// faults `eval.hole` if it is reached.
+    Hole(Hole),
 }
 
 /// `(letrec ((NAME [: TYPE] (fn …)) …) BODY)`.
@@ -199,6 +202,25 @@ pub struct RetClause {
 pub struct Arm {
     pub pat: Pattern,
     pub rhs: Expr,
+}
+
+/// A typed hole. `index` is 1-based, in pre-order of the expression `expr_from` converted
+/// (`number_holes`): the order `view` prints the holes in. Holes with the same `name` in one
+/// definition are one hole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hole {
+    pub name: Option<Name>,
+    pub index: u32,
+}
+
+impl Hole {
+    /// `?acc` for a named hole, `?3` for an anonymous one.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(n) => format!("?{n}"),
+            None => format!("?{}", self.index),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

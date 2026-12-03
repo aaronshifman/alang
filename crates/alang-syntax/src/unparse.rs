@@ -156,6 +156,10 @@ impl Expr {
                 ),
                 lr.body.to_sexpr(),
             ]),
+            Expr::Hole(h) => Sexpr::Symbol(match &h.name {
+                Some(n) => format!("?{n}"),
+                None => "?".to_string(),
+            }),
         }
     }
 }

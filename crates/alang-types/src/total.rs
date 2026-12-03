@@ -78,7 +78,7 @@ impl Walk<'_> {
 
     fn expr(&mut self, e: &Expr, path: &AstPath) {
         match e {
-            Expr::Lit(_) => {}
+            Expr::Lit(_) | Expr::Hole(_) => {}
             Expr::Var(n) => {
                 if self.member(n).is_some() {
                     self.sites.push(path.to_string());

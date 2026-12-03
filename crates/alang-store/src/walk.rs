@@ -133,7 +133,7 @@ impl Walk<'_, '_> {
 
     fn expr(&mut self, e: &Expr) -> Expr {
         match e {
-            Expr::Lit(_) => e.clone(),
+            Expr::Lit(_) | Expr::Hole(_) => e.clone(),
             Expr::Var(n) if self.locals.iter().any(|l| l == n) => e.clone(),
             Expr::Var(n) => Expr::Var(self.name(Site::Term, n)),
             Expr::Ctor(c, args) => {

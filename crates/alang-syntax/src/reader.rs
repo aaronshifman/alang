@@ -24,6 +24,7 @@ fn read_forms(src: &str, numbered: bool) -> Result<Vec<Sexpr>, Diagnostic> {
         pos: 0,
         depth: 0,
         holes: 0,
+        spans: None,
     };
     let mut out = Vec::new();
     loop {
@@ -42,6 +43,51 @@ fn read_forms(src: &str, numbered: bool) -> Result<Vec<Sexpr>, Diagnostic> {
         })?;
         out.push(form);
     }
+}
+
+/// Where a hole token sits in a source (TH1): byte range and 1-based line/column (in chars).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoleSpan {
+    pub start: usize,
+    pub end: usize,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// The hole tokens of `src` (symbols starting with `?`, outside strings and comments), in text
+/// order.
+pub fn hole_spans(src: &str) -> Result<Vec<HoleSpan>, Diagnostic> {
+    let mut r = Reader {
+        src,
+        pos: 0,
+        depth: 0,
+        holes: 0,
+        spans: Some(Vec::new()),
+    };
+    loop {
+        r.skip_ws();
+        if r.peek().is_none() {
+            break;
+        }
+        r.read().map_err(|d| {
+            let stray = d.code == "parse.unbalanced" && r.depth == 0;
+            locate(src, d, None, stray)
+        })?;
+    }
+    Ok(r.spans
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(start, end)| {
+            let before = &src[..start];
+            HoleSpan {
+                start,
+                end,
+                line: before.matches('\n').count() as u32 + 1,
+                column: before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1,
+            }
+        })
+        .collect())
 }
 
 /// `d` with the line and column (1-based, in chars) of its offset, and, given `forms_done`
@@ -119,6 +165,9 @@ struct Reader<'a> {
     /// token (a symbol, a `#` literal or a char body), at any list depth, and a stray one is
     /// `parse.unbalanced`. The hole's own closing `}` is consumed by `read_interpolated`.
     holes: usize,
+    /// The byte ranges of the hole tokens read so far (symbols starting with `?`, TH1), when
+    /// they are being collected (`hole_spans`).
+    spans: Option<Vec<(usize, usize)>>,
 }
 
 impl Reader<'_> {
@@ -508,6 +557,11 @@ impl Reader<'_> {
         }
         let tok = &self.src[start..self.pos];
         if !starts_numeric(tok) {
+            if let Some(spans) = &mut self.spans
+                && tok.starts_with('?')
+            {
+                spans.push((start, self.pos));
+            }
             return Ok(Sexpr::Symbol(tok.to_string()));
         }
         let digits = tok.strip_prefix('-').unwrap_or(tok);

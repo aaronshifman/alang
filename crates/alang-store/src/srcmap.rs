@@ -211,6 +211,7 @@ fn surface_kind(item: &Item) -> &'static str {
             Expr::Splice(_) => "a splice",
             Expr::Handle(_) => "a handle",
             Expr::LetRec(_) => "a letrec",
+            Expr::Hole(_) => "a hole",
         },
         Item::Spine { .. } => "an application",
         Item::Unit => "the unit argument of an application",

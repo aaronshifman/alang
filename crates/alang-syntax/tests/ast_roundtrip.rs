@@ -92,8 +92,19 @@ fn pattern() -> impl Strategy<Value = Pattern> {
     })
 }
 
+/// A typed hole (TH1), `?` or `?name`; `expr` numbers them.
+fn hole() -> impl Strategy<Value = Hole> {
+    proptest::option::of("[a-z][a-z0-9_]{0,4}".prop_filter("hole name", |s| is_var_name(s)))
+        .prop_map(|name| Hole { name, index: 0 })
+}
+
+/// Expressions, holes numbered in pre-order as `expr_from` numbers them.
 fn expr() -> impl Strategy<Value = Expr> {
-    let leaf = prop_oneof![lit().prop_map(Expr::Lit), var_name().prop_map(Expr::Var)];
+    let leaf = prop_oneof![
+        4 => lit().prop_map(Expr::Lit),
+        4 => var_name().prop_map(Expr::Var),
+        1 => hole().prop_map(Expr::Hole),
+    ];
     leaf.prop_recursive(4, 48, 3, |inner| {
         let bx = |e: Expr| Box::new(e);
         prop_oneof![
@@ -125,6 +136,10 @@ fn expr() -> impl Strategy<Value = Expr> {
             inner.clone().prop_map(|e| Expr::Quote(Box::new(e))),
             inner.prop_map(|e| Expr::Splice(Box::new(e))),
         ]
+    })
+    .prop_map(|mut e| {
+        number_holes(&mut e);
+        e
     })
 }
 

@@ -19,10 +19,11 @@ mod floattext;
 pub use floattext::parse_float_text;
 mod reader;
 
-pub use reader::{MAX_DEPTH, is_valid_symbol, read_all};
+pub use reader::{HoleSpan, MAX_DEPTH, hole_spans, is_valid_symbol, read_all};
 
 mod ast;
 mod convert;
+mod holes;
 mod names;
 
 pub use names::{last_segment, namespace_of, qualify, segments};
@@ -33,6 +34,7 @@ pub use convert::{
     is_var_name, parse_batch, parse_eval, parse_expr, parse_forms, parse_program, parse_type,
     pattern_from, refines_from, toplevel_from, type_from,
 };
+pub use holes::{holes_in, is_hole_token, number_holes};
 mod unparse;
 
 pub use unparse::print_program;

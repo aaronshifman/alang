@@ -696,6 +696,10 @@ impl<'e> Checker<'e> {
         let top_splice = std::mem::take(&mut self.top_splice);
         match e {
             Expr::Lit(l) => self.done(Core::Lit(l.clone()), lit_ty(l), expected, path),
+            // TH1, temporary: holes parse but are not checked yet.
+            Expr::Hole(_) => {
+                Err(Diagnostic::new("type.hole", "typed holes are not checked yet").at_path(path))
+            }
             Expr::Var(n) => {
                 let (c, t) = self.lookup(n, path)?;
                 self.done(c, t, expected, path)

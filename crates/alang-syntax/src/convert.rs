@@ -41,8 +41,10 @@ pub fn is_ctor_name(s: &str) -> bool {
     crate::names::last_segment(s).starts_with(|c: char| c.is_ascii_uppercase())
 }
 
+/// A variable name: not a constructor, not a keyword and not a hole token (TH1: names starting
+/// with `?` are holes).
 pub fn is_var_name(s: &str) -> bool {
-    !is_ctor_name(s) && !KEYWORDS.contains(&s)
+    !is_ctor_name(s) && !KEYWORDS.contains(&s) && !crate::holes::is_hole_token(s)
 }
 
 /// Type variables are plain lowercase names with no `.`.
@@ -287,8 +289,12 @@ fn too_large(what: String, path: &AstPath) -> Diagnostic {
 /// Converts an expression. Its desugared nesting depth is bounded by [`MAX_DEPTH`]: a `let`
 /// with N bindings, a `fn` with N parameters and an application to N arguments each desugar to N
 /// nested nodes, so they count N levels, not one.
+///
+/// Its holes are numbered 1.. in pre-order once it is converted (TH1, `number_holes`).
 pub fn expr_from(s: &Sexpr, path: &AstPath) -> Result<Expr, Diagnostic> {
-    expr_at(s, path, 0)
+    let mut e = expr_at(s, path, 0)?;
+    crate::holes::number_holes(&mut e);
+    Ok(e)
 }
 
 // `expr_at` is on the recursion path for every nested expression. Debug-build frames are large
@@ -323,6 +329,7 @@ fn symbol_expr(n: &str, path: &AstPath) -> Result<Expr, Diagnostic> {
         "true" => Ok(Expr::Lit(Lit::Bool(true))),
         "false" => Ok(Expr::Lit(Lit::Bool(false))),
         "unit" => Ok(Expr::Lit(Lit::Unit)),
+        _ if crate::holes::is_hole_token(n) => hole_expr(n, path),
         _ if is_ctor_name(n) => Err(bare_ctor(n, path)),
         _ if is_var_name(n) => Ok(Expr::Var(n.to_string())),
         _ => Err(Diagnostic::new(
@@ -331,6 +338,52 @@ fn symbol_expr(n: &str, path: &AstPath) -> Result<Expr, Diagnostic> {
         )
         .at_path(path)),
     }
+}
+
+/// `?` or `?name`. Its index is set by `number_holes` once the whole expression is converted.
+#[inline(never)]
+fn hole_expr(n: &str, path: &AstPath) -> Result<Expr, Diagnostic> {
+    match &n[1..] {
+        "" => Ok(Expr::Hole(Hole {
+            name: None,
+            index: 0,
+        })),
+        name if crate::holes::hole_name_ok(name) => Ok(Expr::Hole(Hole {
+            name: Some(name.to_string()),
+            index: 0,
+        })),
+        _ => Err(
+            Diagnostic::new("parse.bad_hole", format!("`{n}` is not a hole"))
+                .at_path(path)
+                .expected("? or ?name, name a lowercase variable name")
+                .hint(
+                    "write ? for an anonymous hole or ?name for a named one; fill refers to anonymous holes by number",
+                ),
+        ),
+    }
+}
+
+/// `parse.misplaced_hole`: a hole outside a definition body (TH1).
+#[inline(never)]
+fn misplaced_hole(h: &Hole, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "parse.misplaced_hole",
+        format!(
+            "hole `{}` is not allowed here: holes go in definition bodies",
+            h.label()
+        ),
+    )
+    .at_path(path)
+    .hint("write the property in full; put holes only in (def …) bodies")
+}
+
+/// A spec row's or law's body: an expression with no holes (TH1).
+fn hole_free_body(s: &Sexpr, path: &AstPath) -> Result<Expr, Diagnostic> {
+    let body = expr_from(s, path)?;
+    if let Some(h) = crate::holes::holes_in(&body).first() {
+        return Err(misplaced_hole(h, path));
+    }
+    Ok(body)
 }
 
 fn list_expr(items: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
@@ -766,7 +819,11 @@ fn letrec_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
         if !is_var_name(n) {
             return Err(bad_letrec(
                 &format!("its name `{n}` must be a variable name (lowercase)"),
-                "name each letrec function with a lowercase name: (NAME (fn …))",
+                if crate::holes::is_hole_token(n) {
+                    "names starting with ? are holes; name each letrec function with a plain lowercase name"
+                } else {
+                    "name each letrec function with a lowercase name: (NAME (fn …))"
+                },
                 &bpath,
             ));
         }
@@ -1039,7 +1096,7 @@ fn bad_name(name: &str, what: &str, hint: &str, path: &AstPath) -> Diagnostic {
     .hint(hint)
 }
 
-const VAR_HINT: &str = "these names may not start with an uppercase letter or be keywords";
+const VAR_HINT: &str = "these names may not start with an uppercase letter or be keywords; names starting with ? are holes";
 
 const EFFECT_HINT: &str = "the effect is an effect name, as in (effect NAME ...)";
 
@@ -1125,7 +1182,7 @@ fn spec_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
             )
             .at_path(&rpath));
         }
-        let body = expr_from(body, &AstPath::root(prop_name(name, rname)).body())?;
+        let body = hole_free_body(body, &AstPath::root(prop_name(name, rname)).body())?;
         let rname = rname.clone();
         if form == "requires" {
             requires.push(RequiresDecl { name: rname, body });
@@ -1229,7 +1286,7 @@ fn law_from(rest: &[Sexpr], index: usize) -> Result<Form, Diagnostic> {
     if !is_var_name(name) {
         return Err(bad_name(name, "law", VAR_HINT, &form_path));
     }
-    let body = expr_from(body, &AstPath::root(name.clone()).body())?;
+    let body = hole_free_body(body, &AstPath::root(name.clone()).body())?;
     Ok(Form::Law(LawDecl {
         name: name.clone(),
         body,
@@ -1281,7 +1338,7 @@ pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
                     format!("`{name}` is not a valid definition name"),
                 )
                 .at_path(&form_path)
-                .hint("definition names may not start with an uppercase letter or be keywords"));
+                .hint("definition names may not start with an uppercase letter or be keywords; names starting with ? are holes"));
             }
             let path = AstPath::root(name.clone());
             match rest {

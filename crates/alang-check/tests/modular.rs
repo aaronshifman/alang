@@ -1148,3 +1148,28 @@ fn a_letrec_in_an_interface_prop_is_an_axiom() {
         assert_eq!(p.callees, ["f"], "{n}: {p:?}");
     }
 }
+
+#[test]
+fn a_call_of_an_abstracted_callee_must_meet_its_requires() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // V5.1 item 3: per/bounded's proof covers per's division only under `nonzero`, so l's
+    // call (per 0) must not be proved through it: (l 1234567) divides by zero.
+    let mut c = cb("(def per (fn (n) (/ 100 n)))
+(spec per : (-> Int Int)
+  (requires nonzero (fn (n) (not (eq n 0))))
+  (prop bounded (fn (n) (<= (per n) 100))))
+(law l (fn (n) (if (eq n 1234567) (eq (per 0) (per 0)) true)))");
+    assert_eq!(
+        prove_one(&mut c, "per/bounded", cfg()).status,
+        ProofStatus::Proved
+    );
+    let p = prove_one(&mut c, "l", cfg());
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    let why = p.reason.unwrap();
+    assert!(
+        why.starts_with("a call may break per/nonzero at l/"),
+        "{why}"
+    );
+}

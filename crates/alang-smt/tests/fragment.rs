@@ -1118,3 +1118,20 @@ fn a_call_of_an_assumed_instance_in_an_axiom_declines() {
         "{why}"
     );
 }
+
+#[test]
+fn identical_lambdas_share_one_instance_and_its_call_site() {
+    // V5.1 item 3 with P-1's sharing: the second literal's call site goes with its dropped
+    // copy, and the shared lambda's call is the one obligation call inside a lambda.
+    let c = cb(&format!(
+        "{PER}
+(def app (fn (f x) (f x)))
+(law twice (fn (n) (eq (app (fn (k) (if (eq k 0) 0 (per k))) n) (app (fn (k) (if (eq k 0) 0 (per k))) n))))"
+    ));
+    let p = property_with(&c, "twice").unwrap_or_else(|n| panic!("{n:?}"));
+    let lambdas: Vec<usize> = (0..p.funs.len()).filter(|&f| p.funs[f].lambda).collect();
+    assert_eq!(lambdas.len(), 1, "{:?}", p.funs);
+    assert_eq!(p.calls.len(), 1, "{:?}", p.calls);
+    assert_eq!(p.obligation_calls, [0]);
+    assert_eq!(p.calls[0].fun, Some(lambdas[0]));
+}

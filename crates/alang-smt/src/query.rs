@@ -160,15 +160,10 @@ pub fn precondition(p: &Program, e: &Encoded, site: CallSiteId, row: usize) -> Q
         Target::Call(site),
         &call.path,
         &mut |pr, at| {
-            let MExpr::Site(_, inner) = at else {
-                unreachable!("a call site is a site")
-            };
-            let MExpr::Call(_, args) = &**inner else {
-                unreachable!("a call site wraps a call")
-            };
+            let args = call_args(at);
             let mut parts = vec![format!(
                 "(not {})",
-                pr.expr(&MExpr::Call(row_fun, args.clone()))
+                pr.expr(&MExpr::Call(row_fun, args.to_vec()))
             )];
             for (w, a) in ws.iter().zip(args) {
                 parts.push(format!("(= {w} {})", pr.expr(a)));
@@ -226,13 +221,8 @@ pub fn call_obligations(p: &Program, e: &Encoded) -> Vec<CallObligation> {
                 Target::Call(site),
                 &call.path,
                 &mut |pr, at| {
-                    let MExpr::Site(_, inner) = at else {
-                        unreachable!("a call site is a site")
-                    };
-                    let MExpr::Call(_, args) = &**inner else {
-                        unreachable!("a call site wraps a call")
-                    };
-                    format!("(not {})", pr.expr(&MExpr::Call(*row_fun, args.clone())))
+                    let args = call_args(at).to_vec();
+                    format!("(not {})", pr.expr(&MExpr::Call(*row_fun, args)))
                 },
             );
             let _ = writeln!(script, "(assert {v})");
@@ -247,6 +237,17 @@ pub fn call_obligations(p: &Program, e: &Encoded) -> Vec<CallObligation> {
         }
     }
     out
+}
+
+/// The arguments of the call a call site (V6 A12) wraps.
+fn call_args(at: &MExpr) -> &[MExpr] {
+    let MExpr::Site(_, inner) = at else {
+        unreachable!("a call site is a site")
+    };
+    let MExpr::Call(_, args) = &**inner else {
+        unreachable!("a call site wraps a call")
+    };
+    args
 }
 
 /// Asserts each requires row `p` assumes of body `fun` (V6 A18, A19) on its parameters.

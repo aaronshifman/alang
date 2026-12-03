@@ -829,8 +829,9 @@ induction on xs, modular via append)` (MCP: `proof.method: "modular"`, `callees:
 `by: "induction on xs"`). A callee is abstracted only when it is not the property's own subject,
 not mutually recursive, called at the Int instance (props are proved at Int, so they say nothing
 about `(List Bool)`), and has at least one proved prop that uses it (calls it, so that its proof
-covered the callee's body, a possible division by zero included); its other proved props come
-along as axioms. Requires rows are always inlined. The modular attempt gets half the property's
+covered the callee's body, a possible division by zero included, under the callee's `requires`
+rows); its other proved props come along as axioms. Every call of an abstracted callee with
+`requires` rows must meet them, as for an inlined one. Requires rows are always inlined. The modular attempt gets half the property's
 time, at most 4 s; when it can't decide, isn't attempted, or the solver's counterexample passes
 in the interpreter (the interface is too weak), the property falls back to the inlined attempt
 with the rest of its time. If the inlined encoding, asked about that same input, also says the

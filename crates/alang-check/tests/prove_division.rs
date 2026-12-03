@@ -386,15 +386,46 @@ fn a_recursive_call_that_breaks_the_requires_is_caught() {
 (assume-total safe)
 (spec safe : (-> Int Int)
   (requires pos (fn (n) (> n 0)))
-  (prop nonneg (fn (n) (>= (safe n) 0))))",
+  (prop base (fn (n) (if (< n 2) (eq (safe n) 0) true))))",
     );
     // down's division is safe under `pos`, but its recursive call (down 0), at n = 1, breaks
     // `pos`.
     let why = declined(&mut c, "down/nonneg", cfg());
     assert!(why.starts_with("a call may break down/pos at"), "{why}");
-    // safe calls (safe (- n 1)) only when n >= 2, so `pos` holds at every call.
-    let p = attempt_one(&mut c, "safe/nonneg", cfg());
-    assert_ne!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    // safe calls (safe (- n 1)) only when n >= 2, so `pos` holds at every call. (A prop
+    // needing no induction: z3 times out on `nonneg` over this Int recursion.)
+    let p = prove_one(&mut c, "safe/base", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+}
+
+#[test]
+fn a_requires_row_outside_the_fragment_is_not_assumed() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // V5.1 item 3: `short` uses a String builtin, so `per`'s obligations are posed without
+    // it, as before item 3; its own guard keeps the division safe.
+    let mut c = cb("(def per (fn (n) (if (eq n 0) 0 (/ 100 n))))
+(spec per : (-> Int Int)
+  (requires short (fn (n) (eq (string-length \"ab\") 2))))
+(law l (fn (n) (<= (per n) 100)))");
+    let p = prove_one(&mut c, "l", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+}
+
+#[test]
+fn identical_lambdas_calling_a_function_with_requires_are_still_checked() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // The two literals lift to one shared lambda (V5.1 P-1), whose call is still checked.
+    let mut c = cb(&format!(
+        "{PER}
+(def app (fn (f x) (f x)))
+(law twice (fn (n) (eq (app (fn (k) (per (- k k))) n) (app (fn (k) (per (- k k))) n))))"
+    ));
+    let why = declined(&mut c, "twice", cfg());
+    assert!(why.starts_with("a call may break per/nonzero at"), "{why}");
 }
 
 #[test]

@@ -626,7 +626,8 @@ impl Prover {
                 Answer::Cancelled => return Attempt::Cancelled,
             };
             return Attempt::NotAttempted(format!(
-                "possible division by zero at {}{cause}",
+                "{} at {}{cause}",
+                prog.sites[o.site].kind.reason(),
                 prog.sites[o.site].path
             ));
         }

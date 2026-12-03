@@ -84,9 +84,30 @@ pub enum DivOp {
     Rem,
 }
 
-/// A division site (A1): which function body holds it (None = the property body) and where.
+/// What an obligation site (A1, V5.1 item 1) checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteKind {
+    /// `/` or `%`: the divisor is not zero.
+    Div,
+    /// `int->char`: the Int is a Unicode scalar value.
+    IntToChar, // built by int->char sites (V5.1 item 1)
+}
+
+impl SiteKind {
+    /// Why a failed obligation of this kind keeps the program not attempted.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            SiteKind::Div => "possible division by zero",
+            SiteKind::IntToChar => "possible invalid int->char",
+        }
+    }
+}
+
+/// An obligation site (A1): which function body holds it (None = the property body) and where.
 #[derive(Debug, Clone)]
 pub struct Site {
+    /// What the site checks.
+    pub kind: SiteKind,
     pub fun: Option<FunId>,
     /// `PATH: TEXT` from the member's source map (`halve/body/fn-body: (/ n 2)`), or the
     /// member's name when it has none.
@@ -1827,7 +1848,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         let e = match op {
             Builtin::Prim(p, _) => MExpr::Prim(p, es),
             Builtin::Div(d) => {
-                let site = self.site(b, node);
+                let site = self.site(b, node, SiteKind::Div);
                 let [x, y]: [MExpr; 2] = es.try_into().expect("two arguments");
                 MExpr::Div(d, site, Box::new(x), Box::new(y))
             }
@@ -2445,13 +2466,14 @@ impl<'a, 'p> Mono<'a, 'p> {
         Some((n, at))
     }
 
-    /// Records a division site at `node` of the body being walked (A1).
-    fn site(&mut self, b: &mut Body, node: &HCore) -> SiteId {
+    /// Records an obligation site of `kind` at `node` of the body being walked (A1).
+    fn site(&mut self, b: &mut Body, node: &HCore, kind: SiteKind) -> SiteId {
         let path = match self.locate(b, node) {
             Some((_, Some(l))) => format!("{}: {}", l.path, l.text),
             _ => b.who.clone(),
         };
         self.sites.push(Site {
+            kind,
             fun: b.fun,
             path,
             in_axiom: b.axiom,

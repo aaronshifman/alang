@@ -10,7 +10,7 @@ pub mod sexp;
 pub mod solver;
 
 pub use decode::SVal;
-pub use mono::{NotAttempted, Program};
+pub use mono::{NotAttempted, Program, SiteKind};
 pub use sexp::Sexp;
 pub use solver::{Answer, Flavour, Query, Reply, Solver, SolverSpec, Stop};
 

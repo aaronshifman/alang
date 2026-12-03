@@ -109,13 +109,12 @@ pub fn definedness(p: &Program, e: &Encoded) -> Vec<Obligation> {
                 e,
                 fun,
                 body,
-                Target::Div(s),
+                Target::Site(s),
                 &p.sites[s].path,
-                &mut |pr, at| {
-                    let MExpr::Div(_, _, _, b) = at else {
-                        unreachable!("a division site is a division")
-                    };
-                    format!("(= {} {ZERO})", pr.expr(b))
+                &mut |pr, at| match at {
+                    // `SiteKind::Div`: the divisor is zero.
+                    MExpr::Div(_, _, _, b) => format!("(= {} {ZERO})", pr.expr(b)),
+                    _ => unreachable!("an obligation site is a division"),
                 },
             );
             let _ = writeln!(script, "(assert {z})");
@@ -209,10 +208,10 @@ fn declare(script: &mut String, e: &Encoded, fun: Option<FunId>, params: &[MTy])
     }
 }
 
-/// What a path walk looks for: a division site (A1) or a checked call site (V6 A12).
+/// What a path walk looks for: an obligation site (A1) or a checked call site (V6 A12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
-    Div(SiteId),
+    Site(SiteId),
     Call(CallSiteId),
 }
 
@@ -258,7 +257,7 @@ fn contains(e: &MExpr, t: Target, inside: &mut HashSet<*const MExpr>) -> bool {
         MExpr::Call(_, args) | MExpr::Prim(_, args) | MExpr::Ctor(_, _, args) => {
             any(&mut args.iter())
         }
-        MExpr::Div(_, s2, a, b) => any(&mut [&**a, &**b].into_iter()) | (t == Target::Div(*s2)),
+        MExpr::Div(_, s2, a, b) => any(&mut [&**a, &**b].into_iter()) | (t == Target::Site(*s2)),
         MExpr::Site(c, call) => any(&mut std::iter::once(&**call)) | (t == Target::Call(*c)),
         MExpr::Eq(_, a, b) | MExpr::Compare(_, a, b) | MExpr::Let(_, a, b) => {
             any(&mut [&**a, &**b].into_iter())
@@ -329,7 +328,7 @@ fn reach<'a>(pr: &mut Printer<'a>, e: &MExpr, w: &mut Walk<'_, '_, 'a>, out: &mu
         }
         MExpr::Div(_, s2, a, b) => {
             let mut parts = operands(pr, &mut [&**a, &**b].into_iter(), w);
-            if w.t == Target::Div(*s2) {
+            if w.t == Target::Site(*s2) {
                 parts.push((w.leaf)(pr, e));
             }
             or(parts)

@@ -2242,9 +2242,10 @@ W rt_p_recv(int32_t fid, W c) {
  * So a caller that is not a task which retires after this returns (the timer thread) must be
  * waited for before the leak check (timer_main: expiring).
  *
- * Leaving passes a value's wake on (wake_one): `t` may have been woken for a value it will never
- * take, here possibly on the timer thread for an expired `within`. (It passes it on again when it
- * runs, which covers a send that pops it, still queued, after this.) The room `t` gave only
+ * Leaving passes a value's wake on early (wake_one): `t` may have been woken for a value it will
+ * never take, here possibly on the timer thread for an expired `within`. Liveness doesn't need
+ * this one: `t` is woken right after and passes the wake on itself when it runs, which also
+ * covers a send that pops it, still queued, after this. The room `t` gave only
  * shrinks, which lets no sender proceed.
  *
  * `pause_ms` is test-only: the timer thread passes ALANG_TEST_EXPIRE_PAUSE_MS (unsupported), a

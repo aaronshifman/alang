@@ -58,7 +58,8 @@ fn a_million_channel_messages() {
 }
 
 /// N receivers parked on one channel and N sends cost O(N) wakeups, not O(N²) (F2): 8x the
-/// receivers takes well under 64x the time. Best of 3, one worker. Each send waits for its
+/// receivers takes well under 64x the time (the bound is 32x: linear measured 9-13x, quadratic
+/// 275x; load stretches the large run more than the small one). Best of 3, one worker. Each send waits for its
 /// receiver's ack, and with one worker tasks run FIFO (A10), so the sender runs again only after
 /// every task its send woke has run: under wake_all, all the receivers still parked, which re-park.
 #[test]
@@ -96,7 +97,7 @@ fn parked_receivers_wake_in_linear_time() {
         large.as_secs_f64() / small.as_secs_f64()
     );
     assert!(
-        large < small * 24,
+        large < small * 32,
         "8x the receivers took {:.1}x the time ({small:?} vs {large:?})",
         large.as_secs_f64() / small.as_secs_f64()
     );

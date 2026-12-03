@@ -133,3 +133,52 @@ fn conformance_forms(
     }
     Ok(out)
 }
+
+/// Every pending conformance row (`pending_conforms`), `(row, effect)`, in name order: one whose
+/// row was never bound, so it has only a todo entry.
+pub(crate) fn pending_conformances(conn: &Connection) -> DbResult<Vec<(String, String)>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT row, effect FROM pending_conforms ORDER BY row")
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(internal)?;
+    rows.collect::<Result<_, _>>().map_err(internal)
+}
+
+/// Records `row` as pending its conformance to `effect`.
+pub(crate) fn set_pending(conn: &Connection, row: &str, effect: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO pending_conforms (row, effect) VALUES (?1, ?2)",
+        params![row, effect],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// Forgets that `row` is pending (it was bound, or its law is gone).
+pub(crate) fn clear_pending(conn: &Connection, row: &str) -> DbResult<()> {
+    conn.execute("DELETE FROM pending_conforms WHERE row = ?1", params![row])
+        .map_err(internal)?;
+    Ok(())
+}
+
+/// Moves the pending row `old` to `new` (its handler was renamed).
+pub(crate) fn rename_pending(conn: &Connection, old: &str, new: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE pending_conforms SET row = ?2 WHERE row = ?1",
+        params![old, new],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// Points the pending rows of effect `old` at `new` (the effect was renamed).
+pub(crate) fn rename_pending_effect(conn: &Connection, old: &str, new: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE pending_conforms SET effect = ?2 WHERE effect = ?1",
+        params![old, new],
+    )
+    .map_err(internal)?;
+    Ok(())
+}

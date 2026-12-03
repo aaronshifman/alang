@@ -624,3 +624,134 @@ fn a_conformance_twice_in_one_batch_says_so() {
     assert_eq!(e[0].code, "store.name_exists", "{e:?}");
     assert!(e[0].message.contains("in the batch"), "{e:?}");
 }
+
+#[test]
+fn another_effects_law_of_the_same_name_leaves_a_pending_conformance_alone() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    cb.update("Store", &store_plus(SHADOWING)).unwrap();
+    assert_eq!(todo_names(&cb), ["with-memory-store/put-put"]);
+    // `Ask` gains, then drops, a law `put-put`: `with-memory-store` never conformed to it.
+    cb.define("(effect Ask (ask : (-> Int)) (law same (fn () (eq (ask) (ask)))))")
+        .unwrap();
+    cb.update(
+        "Ask",
+        "(effect Ask (ask : (-> Int)) (law same (fn () (eq (ask) (ask))))\n\
+         (law put-put (fn () (eq (ask) (ask)))))",
+    )
+    .unwrap();
+    assert_eq!(todo_names(&cb), ["with-memory-store/put-put"]);
+    cb.update(
+        "Ask",
+        "(effect Ask (ask : (-> Int)) (law same (fn () (eq (ask) (ask)))))",
+    )
+    .unwrap();
+    assert_eq!(todo_names(&cb), ["with-memory-store/put-put"]);
+    assert!(
+        cb.conformances()
+            .unwrap()
+            .iter()
+            .all(|(_, c)| c.effect == "Store")
+    );
+    // Still Store's: fixing Store's law binds it.
+    let fixed = SHADOWING.replace("with-memory-store", "v");
+    cb.update("Store", &store_plus(&fixed)).unwrap();
+    assert!(todo_names(&cb).is_empty(), "{:?}", cb.todo().unwrap());
+    assert_eq!(
+        cb.conformance("with-memory-store/put-put")
+            .unwrap()
+            .unwrap()
+            .effect,
+        "Store"
+    );
+}
+
+/// `STORE` with `with-memory-store` doing IO in `put` (so none of its conformance rows
+/// prepares), then a new law `put-put`, whose row is left pending.
+fn noisy_with_pending(cb: &mut Codebase) -> String {
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    let handler = format!(
+        "(def with-memory-store{}",
+        STORE.split("\n(def with-memory-store").nth(1).unwrap()
+    );
+    let noisy = handler.replace(
+        "(fn (s) ((resume unit) (Cons (Pair k v) s)))",
+        "(fn (s) (do (println \"put\") ((resume unit) (Cons (Pair k v) s))))",
+    );
+    cb.update("with-memory-store", &noisy).unwrap();
+    cb.update(
+        "Store",
+        &store_plus("(law put-put (fn (k v w) (do (put k v) (put k w) (eq (get k) (Some w)))))"),
+    )
+    .unwrap();
+    assert!(todo_names(cb).contains(&"with-memory-store/put-put".to_string()));
+    handler
+}
+
+#[test]
+fn a_retried_conformance_whose_name_is_taken_stays_pending() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let handler = noisy_with_pending(&mut cb);
+    cb.define("(spec with-memory-store : (-> (-> Unit Int) Int) (prop put-put (fn () true)))")
+        .unwrap();
+    cb.update("with-memory-store", &handler).unwrap();
+    let t = cb
+        .todo()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.kind == Kind::Law && t.name == "with-memory-store/put-put")
+        .expect("still pending");
+    assert!(
+        t.reason
+            .contains("a spec property named `with-memory-store/put-put` exists"),
+        "{t:?}"
+    );
+    assert!(
+        cb.conformance("with-memory-store/put-put")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_handler_moved_through_a_dependency_retries_its_pending_conformance() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    // `touch` reaches `cell`, state a top-level definition holds: every conformance row of a
+    // handler calling it is refused, and the new law's row is left pending.
+    cb.define("(def cell : (Ref Int) (ref 0))\n(def touch (fn (x) (do (ref-get cell) x)))")
+        .unwrap();
+    let handler = format!(
+        "(def with-memory-store{}",
+        STORE.split("\n(def with-memory-store").nth(1).unwrap()
+    );
+    let touching = handler.replace("(Cons (Pair k v) s)", "(Cons (Pair k (touch v)) s)");
+    cb.update("with-memory-store", &touching).unwrap();
+    cb.update(
+        "Store",
+        &store_plus("(law put-put (fn (k v w) (do (put k v) (put k w) (eq (get k) (Some w)))))"),
+    )
+    .unwrap();
+    assert!(todo_names(&cb).contains(&"with-memory-store/put-put".to_string()));
+    // Same type, its own state: `with-memory-store` moves through it and now conforms.
+    cb.update("touch", "(def touch (fn (x) (do (ref-get (ref 0)) x)))")
+        .unwrap();
+    assert_eq!(
+        laws(&cb),
+        [
+            "with-memory-store/get-get",
+            "with-memory-store/put-get",
+            "with-memory-store/put-put"
+        ]
+    );
+    // (The two old rows still wait in todo on the member they were stale at, as any property
+    // that failed a re-check does.)
+    assert!(
+        !todo_names(&cb).contains(&"with-memory-store/put-put".to_string()),
+        "{:?}",
+        cb.todo().unwrap()
+    );
+}

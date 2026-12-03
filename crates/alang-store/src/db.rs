@@ -149,6 +149,9 @@ CREATE TABLE IF NOT EXISTS deps (
 CREATE INDEX IF NOT EXISTS deps_to ON deps(to_hash, to_idx);
 CREATE INDEX IF NOT EXISTS names_target ON names(kind, hash, idx);
 CREATE TABLE IF NOT EXISTS todo (kind TEXT NOT NULL, name TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (kind, name));
+-- V8: a pending conformance row `HANDLER/LAW`, never bound because it failed to prepare when its
+-- law was new: it has only a todo entry, and this row records the effect it conforms to.
+CREATE TABLE IF NOT EXISTS pending_conforms (row TEXT PRIMARY KEY, effect TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checks (
   prop_hash BLOB NOT NULL, prop_idx INTEGER NOT NULL, impl_hash BLOB NOT NULL, impl_idx INTEGER NOT NULL,
   status TEXT NOT NULL, trials INTEGER NOT NULL, seed INTEGER NOT NULL, counterexample TEXT, fault TEXT, discarded INTEGER,

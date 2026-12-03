@@ -23,7 +23,10 @@ use crate::decode::{decode_data_group, decode_effect, decode_term_group};
 use crate::effect::load_effect;
 use crate::hash::Hash;
 use crate::hir::{HData, HDef};
-use crate::laws::{conformance_rows, conformances_of, effect_law_rows, effect_with_laws, laws_of};
+use crate::laws::{
+    clear_pending, conformance_rows, conformances_of, effect_law_rows, effect_with_laws, laws_of,
+    pending_conformances, rename_pending, rename_pending_effect, set_pending,
+};
 use crate::libs::{all_libs, refuse_mount_overlap, refuse_read_only, refuse_read_only_in};
 use crate::locks::{
     lock_source, refuse_locked_changes, refuse_locked_drops, refuse_locked_rename,
@@ -2008,30 +2011,18 @@ fn update_conforms(tx: &Connection, c: &ConformsDecl) -> Res<Vec<Moved>> {
     Ok(moved)
 }
 
-/// The todo entries of conformance rows that were never bound (`HANDLER/LAW`, whose law's row
-/// failed to prepare when its law was new): stored law entries whose name is unbound.
-fn pending_conformances(tx: &Connection) -> DbResult<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    for (k, n, reason) in todos(tx)? {
-        if k == Kind::Law && n.contains('/') && get_name(tx, Kind::Law, &n)?.is_none() {
-            out.push((n, reason));
-        }
-    }
-    Ok(out)
-}
-
-/// Keeps every conformance to `effect` in step with its current laws (just replaced or added;
-/// `old_laws` names its laws before): each handler with a conformance row for `effect`, or a
-/// pending one (`pending_conformances`) for one of its laws before or after, gets a row per
-/// law, rebound when it changed, and loses the rows of dropped laws (AM3: all of them when no
-/// law is left). A new row that another conformance or law already has fails the change
+/// Keeps every conformance to `effect` in step with its current laws (just replaced or added):
+/// each handler with a conformance row for `effect`, or a
+/// row pending its conformance to `effect` (`pending_conformances`), gets a row per law,
+/// rebound when it changed, and loses the rows of dropped laws (AM3: all of them when no law is
+/// left). A new row that another conformance or law already has fails the change
 /// (`conforms.law_clash`, `store.name_exists`), and locked rows are refused as `update` refuses
 /// them. A row that doesn't prepare goes to todo with its diagnostic, even a new law's row that
-/// was never bound: it never fails the effect's change. `lenient` is import's (`define`).
+/// was never bound (then pending): it never fails the effect's change. `lenient` is import's
+/// (`define`).
 fn sync_conformances(
     tx: &Connection,
     effect: &str,
-    old_laws: &[String],
     lenient: bool,
     todo: &mut Vec<TodoItem>,
 ) -> Res<Vec<Moved>> {
@@ -2041,17 +2032,12 @@ fn sync_conformances(
         .filter(|(_, _, c)| c.effect == effect)
         .collect();
     let laws = laws_of(tx, effect).map_err(one)?;
-    // The laws, before or after, whose rows are this effect's.
-    let law_names: HashSet<&str> = old_laws
-        .iter()
-        .map(String::as_str)
-        .chain(laws.iter().map(|(_, _, d)| d.law.name.as_str()))
-        .collect();
+    // Only this effect's pending rows: another effect's stay as they are.
     let pending: Vec<String> = pending_conformances(tx)
         .map_err(one)?
         .into_iter()
+        .filter(|(_, e)| e == effect)
         .map(|(n, _)| n)
-        .filter(|n| law_names.contains(prop_part(n)))
         .collect();
     let mut handlers: Vec<&str> = rows.iter().map(|(_, _, c)| c.handler.as_str()).collect();
     for n in &pending {
@@ -2126,77 +2112,94 @@ fn sync_conformances(
         }
         for (law, ds) in failed {
             let row = prop_name(h, &law);
-            let mut reason = todo_reason(tx, Kind::Law, &row, &ds).map_err(one)?;
+            let reason = todo_reason(tx, Kind::Law, &row, &ds).map_err(one)?;
             if get_name(tx, Kind::Law, &row).map_err(one)?.is_none() {
-                reason.push_str(&pending_note(h, effect, &law));
+                set_pending_todo(tx, todo, h, effect, &law, &reason)?;
+            } else {
+                set_todo(tx, Kind::Law, &row, &reason).map_err(one)?;
+                todo.retain(|t| !(t.kind == Kind::Law && t.name == row));
+                todo.push(TodoItem {
+                    kind: Kind::Law,
+                    name: row,
+                    reason,
+                });
             }
-            set_todo(tx, Kind::Law, &row, &reason).map_err(one)?;
-            todo.retain(|t| !(t.kind == Kind::Law && t.name == row));
-            todo.push(TodoItem {
-                kind: Kind::Law,
-                name: row,
-                reason,
-            });
         }
-        // A pending entry of `h` for a law of this effect that is gone; another effect's stay.
+        // A row of `h` pending a law of this effect that is gone.
         for n in &pending {
             if spec_target(n) == h && !kept.contains(n) {
-                clear_todo(tx, Kind::Law, n).map_err(one)?;
-                todo.retain(|t| !(t.kind == Kind::Law && &t.name == n));
+                clear_pending_todo(tx, todo, n)?;
             }
         }
     }
     Ok(moved)
 }
 
-/// What a pending conformance row's todo reason adds: it has no row yet, and how it gets one.
-fn pending_note(handler: &str, effect: &str, law: &str) -> String {
-    format!(
-        "; `{handler}/{law}` has no row yet: it is added when `{handler}` meets `{effect}`'s law \
+/// Records the row `handler/law`, never bound, as pending its conformance to `effect`: a todo
+/// entry (`reason`, and how it gets a row) and a `pending_conforms` row.
+fn set_pending_todo(
+    tx: &Connection,
+    todo: &mut Vec<TodoItem>,
+    handler: &str,
+    effect: &str,
+    law: &str,
+    reason: &str,
+) -> Res<()> {
+    let row = prop_name(handler, law);
+    let reason = format!(
+        "{reason}; `{row}` has no row yet: it is added when `{handler}` meets `{effect}`'s law \
          `{law}` (update `{handler}` or `{effect}`, or define (conforms {handler} {effect} {law}))"
-    )
+    );
+    set_todo(tx, Kind::Law, &row, &reason).map_err(one)?;
+    set_pending(tx, &row, effect).map_err(one)?;
+    todo.retain(|t| !(t.kind == Kind::Law && t.name == row));
+    todo.push(TodoItem {
+        kind: Kind::Law,
+        name: row,
+        reason,
+    });
+    Ok(())
 }
 
-/// Retries the pending conformance rows of `handler` (just updated): each is prepared against
-/// the one effect with a law of its name, and bound when it now prepares; otherwise its todo
-/// reason is refreshed. With no such effect, or several, it waits for an update of the effect.
+/// Forgets the pending row `row`: its todo entry and its `pending_conforms` row.
+fn clear_pending_todo(tx: &Connection, todo: &mut Vec<TodoItem>, row: &str) -> Res<()> {
+    clear_todo(tx, Kind::Law, row).map_err(one)?;
+    clear_pending(tx, row).map_err(one)?;
+    todo.retain(|t| !(t.kind == Kind::Law && t.name == row));
+    Ok(())
+}
+
+/// Retries the pending conformance rows of `handlers` (terms whose members just moved): each
+/// is prepared against the effect it is pending for, and bound when it now prepares and its
+/// name is free; otherwise its todo reason is refreshed. It never fails the update.
 fn retry_pending_conformances(
     tx: &Connection,
-    handler: &str,
+    handlers: &HashSet<&str>,
     moved: &mut Vec<Moved>,
     todo: &mut Vec<TodoItem>,
 ) -> Res<()> {
-    let pending: Vec<String> = pending_conformances(tx)
+    let pending: Vec<(String, String)> = pending_conformances(tx)
         .map_err(one)?
         .into_iter()
-        .map(|(n, _)| n)
-        .filter(|n| spec_target(n) == handler)
+        .filter(|(n, _)| handlers.contains(spec_target(n)))
         .collect();
     if pending.is_empty() {
         return Ok(());
     }
-    let mut effect_laws: Vec<(String, Vec<String>)> = Vec::new();
-    for (e, _) in names(tx, Kind::Effect).map_err(one)? {
-        let laws = laws_of(tx, &e).map_err(one)?;
-        effect_laws.push((e, laws.into_iter().map(|(_, _, d)| d.law.name).collect()));
-    }
     let view = load_view(tx, &[]).map_err(one)?;
-    for row in pending {
-        let law = prop_part(&row);
-        let effects: Vec<&str> = effect_laws
-            .iter()
-            .filter(|(_, ls)| ls.iter().any(|l| l == law))
-            .map(|(e, _)| e.as_str())
-            .collect();
-        let [effect] = effects.as_slice() else {
-            continue;
-        };
-        let c = Form::Conforms(ConformsDecl {
+    for (row, effect) in pending {
+        let (handler, law) = (spec_target(&row), prop_part(&row));
+        let c = ConformsDecl {
             handler: handler.to_string(),
-            effect: effect.to_string(),
+            effect: effect.clone(),
             law: Some(law.to_string()),
-        });
-        match prepare_props(tx, &view, &c, false) {
+        };
+        let clash = conformance_clash(tx, &c, &row, &[]).map_err(one)?;
+        let prepared = match clash {
+            Some(d) => Err(vec![d]),
+            None => prepare_props(tx, &view, &Form::Conforms(c), false),
+        };
+        match prepared {
             Ok(ps) => {
                 for p in &ps {
                     store_prop(tx, p).map_err(one)?;
@@ -2205,15 +2208,8 @@ fn retry_pending_conformances(
                 }
             }
             Err(ds) => {
-                let reason = todo_reason(tx, Kind::Law, &row, &ds).map_err(one)?
-                    + &pending_note(handler, effect, law);
-                set_todo(tx, Kind::Law, &row, &reason).map_err(one)?;
-                todo.retain(|t| !(t.kind == Kind::Law && t.name == row));
-                todo.push(TodoItem {
-                    kind: Kind::Law,
-                    name: row,
-                    reason,
-                });
+                let reason = todo_reason(tx, Kind::Law, &row, &ds).map_err(one)?;
+                set_pending_todo(tx, todo, handler, &effect, law, &reason)?;
             }
         }
     }
@@ -2613,20 +2609,10 @@ impl Codebase {
             .collect();
         extended.sort();
         extended.dedup();
-        // Their laws before the batch's are bound.
-        let mut old_laws = Vec::new();
-        for e in &extended {
-            let names: Vec<String> = laws_of(&tx, e)
-                .map_err(one)?
-                .into_iter()
-                .map(|(_, _, d)| d.law.name)
-                .collect();
-            old_laws.push(names);
-        }
         for (phase, props) in [laws, props].into_iter().enumerate() {
             if phase == 1 {
-                for (e, old) in extended.iter().zip(&old_laws) {
-                    sync_conformances(&tx, e, old, self.lenient, &mut prop_todo)?;
+                for e in &extended {
+                    sync_conformances(&tx, e, self.lenient, &mut prop_todo)?;
                 }
             }
             if props.is_empty() {
@@ -2778,21 +2764,20 @@ impl Codebase {
             .map(|l| l.mount)
             .collect();
         // Propagation re-validates the options of every data type that moved, this one too.
-        // The effect's laws before the update, whose conformance rows `sync_conformances` keeps.
-        let old_laws: Vec<String> = if kind == Kind::Effect {
-            laws_of(&tx, name)
-                .map_err(one)?
-                .into_iter()
-                .map(|(_, _, d)| d.law.name)
-                .collect()
-        } else {
-            Vec::new()
-        };
         propagate(&tx, &mut moved, &mut todo, cap, &frozen).map_err(one)?;
-        // An updated handler may now meet a law its pending conformance rows wait for.
+        // A handler that moved (updated, or through a dependency) may now meet a law its pending
+        // conformance rows wait for.
+        let mut terms: HashSet<&str> = moved
+            .iter()
+            .filter(|m| m.kind == Kind::Term)
+            .map(|m| m.name.as_str())
+            .collect();
         if kind == Kind::Term {
-            retry_pending_conformances(&tx, name, &mut moved, &mut todo)?;
+            terms.insert(name);
         }
+        let mut retried = Vec::new();
+        retry_pending_conformances(&tx, &terms, &mut retried, &mut todo)?;
+        moved.extend(retried);
         // Even when the operations (and so the hash) stay: each of the effect's rows is now
         // rebound or unbound, so propagation's todo entries for them are settled. Locked rows
         // are compared as propagation left them, so an operation change drifts a locked law
@@ -2800,7 +2785,7 @@ impl Codebase {
         if kind == Kind::Effect {
             moved.extend(replace_law_rows(&tx, name, &laws)?);
             todo.retain(|t| !(t.kind == Kind::Law && spec_target(&t.name) == name));
-            moved.extend(sync_conformances(&tx, name, &old_laws, false, &mut todo)?);
+            moved.extend(sync_conformances(&tx, name, false, &mut todo)?);
         }
         tx.commit().map_err(|e| one(internal(e)))?;
         let moved = merge_moves(moved);
@@ -3104,8 +3089,9 @@ impl Codebase {
             // And its pending ones, which have only a todo entry.
             for (row, _) in pending_conformances(&tx).map_err(one)? {
                 if spec_target(&row) == old {
-                    rename_todo(&tx, Kind::Law, &row, &prop_name(new, prop_part(&row)))
-                        .map_err(one)?;
+                    let to = prop_name(new, prop_part(&row));
+                    rename_todo(&tx, Kind::Law, &row, &to).map_err(one)?;
+                    rename_pending(&tx, &row, &to).map_err(one)?;
                 }
             }
             // So does its assumption: the group names the member, so its hash stays.
@@ -3140,6 +3126,8 @@ impl Codebase {
         // The renamed effect's law rows move with it, as a definition's spec does (none is
         // locked: refused above).
         if kind == Kind::Effect {
+            // Rows pending a conformance to it follow it.
+            rename_pending_effect(&tx, old, new).map_err(one)?;
             for (row, lm, d) in laws_of(&tx, old).map_err(one)? {
                 let form =
                     renamed_prop(&Form::EffectLaw(d), kind, old, new, &row, &ops).map_err(one)?;
@@ -3432,10 +3420,15 @@ impl Codebase {
                 sources.insert((kind, n), (src, new_src));
             }
         }
-        // A pending conformance row (only a todo entry) moves with its handler, as in `rename`.
-        for (row, _) in pending_conformances(&tx).map_err(one)? {
+        // A pending conformance row (only a todo entry) moves with its handler, and follows its
+        // effect, as in `rename`.
+        for (row, effect) in pending_conformances(&tx).map_err(one)? {
             if let Some(to) = moved(Kind::Law, &row) {
                 rename_todo(&tx, Kind::Law, &row, &to).map_err(one)?;
+                rename_pending(&tx, &row, &to).map_err(one)?;
+            }
+            if let Some(to) = moved_name(&effect) {
+                rename_pending_effect(&tx, &effect, &to).map_err(one)?;
             }
         }
         for (kind, from, to, m) in &moves {

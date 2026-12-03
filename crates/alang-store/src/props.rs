@@ -23,7 +23,9 @@ use crate::decode::decode_term_group;
 use crate::group::{HashedGroup, hash_term_group};
 use crate::hash::Hash;
 use crate::hir::HDef;
-use crate::laws::{CONFORMS_TAG, EFFECT_LAW_TAG, conformance_rows, effect_law_rows, laws_of};
+use crate::laws::{
+    CONFORMS_TAG, EFFECT_LAW_TAG, conformance_rows, effect_law_rows, laws_of, pending_conformances,
+};
 use crate::refs::{effect_member, term_effect_refs, term_refs};
 use crate::requires::{
     REQUIRES_TAG, RequiresShape, calls_subject_on_inputs, checked_name, guard, requires_def,
@@ -1241,6 +1243,10 @@ pub(crate) fn bind_prop(
     let new = p.member();
     let old = get_name(conn, p.kind, &p.name)?;
     clear_todo(conn, p.kind, &p.name)?;
+    if p.kind == Kind::Law {
+        // A pending conformance row (V8) is pending no more.
+        crate::laws::clear_pending(conn, &p.name)?;
+    }
     if old == Some(new) && name_source(conn, p.kind, &p.name)?.as_deref() == Some(p.source.as_str())
     {
         return Ok(None);
@@ -1622,9 +1628,14 @@ pub(crate) fn conformance_clash(
             .hint("remove one of the (conforms …) forms"),
         ));
     }
-    // `Some(effect)` for a conformance, `None` for another law.
+    // `Some(effect)` for a conformance (pending ones included), `None` for another law.
+    let pending = pending_conformances(conn)?
+        .into_iter()
+        .find(|(r, _)| r == row)
+        .map(|(_, e)| e);
     let bound = match seen.iter().find(|(r, _)| r == row) {
         Some((_, e)) => Some(Some(e.clone())),
+        None if pending.as_ref().is_some_and(|e| *e != c.effect) => Some(pending),
         None if get_name(conn, Kind::Law, row)?.is_some() => {
             match stored_prop_form(conn, Kind::Law, row)? {
                 Form::Conforms(o) => Some(Some(o.effect)),

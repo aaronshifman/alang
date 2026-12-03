@@ -43,11 +43,20 @@ pub fn check_line(r: &CheckResult) -> String {
         s.push_str(" [drifted: re-approve with `alang lock`]");
     }
     // `--prove` on a property it didn't prove: say why, after the evidence it kept.
-    if let Some(p) = r.proof.as_ref().filter(|p| p.status != ProofStatus::Proved) {
-        s.push_str(&format!("; proof: {}", p.status.as_str()));
-        if let Some(why) = &p.reason {
-            s.push_str(&format!(" ({why})"));
+    match r.proof.as_ref() {
+        // V5.1 R8 (D4): a proof whose requires guard went undecided says so.
+        Some(p) if p.status == ProofStatus::Proved => {
+            if let Some(note) = &p.reason {
+                s.push_str(&format!("; proof note: {note}"));
+            }
         }
+        Some(p) => {
+            s.push_str(&format!("; proof: {}", p.status.as_str()));
+            if let Some(why) = &p.reason {
+                s.push_str(&format!(" ({why})"));
+            }
+        }
+        None => {}
     }
     for w in &r.warnings {
         s.push_str(&format!("; warning {}: {}", w.code, w.message));
@@ -240,6 +249,52 @@ mod tests {
             vec!["checks: unchecked (store.broken: boom)".to_string()]
         );
         assert!(mutation_check_lines(&Ok(vec![])).is_empty());
+    }
+
+    /// V5.1 R8: a vacuous proof says why after the sampled evidence; a proved proof's reason
+    /// is a note.
+    #[test]
+    fn check_lines_show_a_vacuous_proof_and_a_proof_note() {
+        use alang_check::{Evidence, Proof, ProofStatus, Status};
+        let result = |evidence, status, reason: &str| CheckResult {
+            property: "f/up".into(),
+            status: Status::Passed,
+            counterexample: None,
+            fault: None,
+            seed: 7,
+            trials: 100,
+            discarded: Some(100),
+            warnings: vec![],
+            drifted: false,
+            evidence: Some(evidence),
+            proof: Some(Proof {
+                status,
+                method: (status == ProofStatus::Proved).then(|| "smt".into()),
+                solver: Some("z3 5.4.1".into()),
+                assumptions: vec![],
+                reason: Some(reason.into()),
+                callees: vec![],
+            }),
+        };
+        let vacuous = result(
+            Evidence::Sampled,
+            ProofStatus::Vacuous,
+            "requires never holds",
+        );
+        assert!(
+            check_line(&vacuous).ends_with("; proof: vacuous (requires never holds)"),
+            "{}",
+            check_line(&vacuous)
+        );
+        let noted = result(
+            Evidence::Proved,
+            ProofStatus::Proved,
+            "could not check that the requires can hold (the solver ran out of time (200 ms))",
+        );
+        assert_eq!(
+            check_line(&noted),
+            "f/up: passed (proved); proof note: could not check that the requires can hold (the solver ran out of time (200 ms))"
+        );
     }
 
     #[test]

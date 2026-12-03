@@ -21,7 +21,9 @@ pub use solver::{Answer, Flavour, Query, Reply, Solver, SolverSpec, Stop};
 pub const STACK: usize = 256 << 20;
 
 /// Bump when the encoding changes meaning: every cached proof is then re-proved (spec §6).
-pub const ENCODING_VERSION: u32 = 1;
+///
+/// 2: V5.1 (R8: a proof resting on a requires that never holds was stored as proved).
+pub const ENCODING_VERSION: u32 = 2;
 
 /// The solver tests use (A21): `None` only for `ALANG_SMT=none`; panics if none resolves.
 #[doc(hidden)]

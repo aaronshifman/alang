@@ -202,6 +202,7 @@ impl Attempting<'_> {
                 assumed,
                 query,
                 callees,
+                ..
             } => {
                 if refutable {
                     // A16/A18: a proof of a property that a concrete input fails.
@@ -271,7 +272,11 @@ impl Attempting<'_> {
         let fails = match proof.status {
             ProofStatus::Proved | ProofStatus::NoSolver => false,
             ProofStatus::Timeout => !cut_short,
-            ProofStatus::Unknown | ProofStatus::Refuted | ProofStatus::NotAttempted => true,
+            // V5.1 R8: a vacuous proof proves nothing, so another solver's row goes too.
+            ProofStatus::Unknown
+            | ProofStatus::Refuted
+            | ProofStatus::NotAttempted
+            | ProofStatus::Vacuous => true,
         };
         if let Some(row) = self.relabel.filter(|_| fails) {
             cache.forget(cb, self.p, self.implementation, row)?;

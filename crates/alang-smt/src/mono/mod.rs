@@ -233,6 +233,10 @@ pub struct Program {
     /// row instance)`, the row applied to that body's parameters; `None` is the definition's own
     /// body (its own requires), `Some(f)` a callee's (the callee's). Empty for a property.
     pub assumes: Vec<(Option<FunId>, FunId)>,
+    /// A guarded property's requires guard (V6 A3) over its inputs (V5.1 item 5, R8): the
+    /// condition `C` of its body `(if C BODY true)`. A proof of it means nothing when `C` can
+    /// never hold. `None` for an unguarded property, a definition and a closed expression.
+    pub guard: Option<MExpr>,
 }
 
 /// Why a property is not attempted: the reason text, e.g. `uses String in lib.std.string.split`.
@@ -734,6 +738,8 @@ struct Mono<'a, 'p> {
     requires: HashMap<MemberRef, Vec<(String, MemberRef)>>,
     calls: Vec<CallSite>,
     assumes: Vec<(Option<FunId>, FunId)>,
+    /// The property's requires guard (V5.1 R8), set by `prop_body` (never for an axiom).
+    guard: Option<MExpr>,
 }
 
 impl<'a, 'p> Mono<'a, 'p> {
@@ -779,6 +785,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             requires: HashMap::new(),
             calls: Vec::new(),
             assumes: Vec::new(),
+            guard: None,
         })
     }
 
@@ -965,9 +972,24 @@ impl<'a, 'p> Mono<'a, 'p> {
                 _ => break,
             }
         }
+        // V5.1 R8: a guarded property's body is `(if C BODY true)` (V6 A3), `C` calls of its
+        // requires rows. An axiom's guard is its own proof's business, never this program's.
+        let guarded = !axiom
+            && match e {
+                HCore::If(c, _, t) if matches!(**t, HCore::Lit(Lit::Bool(true))) => {
+                    let cb = self.cb;
+                    alang_store::is_guard_condition(c, &|h| {
+                        cb.is_requires_group(h).unwrap_or(false)
+                    })
+                }
+                _ => false,
+            };
         let (body, ret) = self.expr(&mut b, e, &mut scope)?;
         if ret != MTy::Bool {
             return Err(cannot_follow(name));
+        }
+        if guarded && let MExpr::If(c, _, _) = &body {
+            self.guard = Some((**c).clone());
         }
         self.reached.entry(prop).or_default().extend(b.callees);
         Ok((params, body))
@@ -1101,6 +1123,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             abstracted,
             calls: self.calls,
             assumes: self.assumes,
+            guard: self.guard,
         })
     }
 

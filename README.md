@@ -723,7 +723,8 @@ with an SMT solver, on top of the usual run. A proved property reads `passed (pr
 strongest evidence: example < sampled < exhaustive < proved. A property that can't be proved
 keeps its sampled (or exhaustive) evidence, and the CLI adds why, e.g.
 `len-pos: passed (sampled, 100 trials, seed …); proof: not_attempted (uses String in len-pos)`. The proof
-status is one of `proved`, `refuted`, `unknown`, `timeout`, `not_attempted` or `no_solver`.
+status is one of `proved`, `refuted`, `unknown`, `timeout`, `not_attempted`, `no_solver` or
+`vacuous`.
 `--prove` composes with `--exhaustive`, not with `--adequacy`, and doesn't change the exit status
 rules or the call's time budget.
 
@@ -786,8 +787,8 @@ a different one. A change to anything the property reaches gives it a new hash, 
 sampled afresh and has no proof (a modular proof can come back: see below). `unassume`, a stale
 assumption or a new encoding version (an alang upgrade) drops the proof without re-running
 anything: the property falls back to its cached sampled (or exhaustive) evidence. `unknown`,
-`timeout`, `not_attempted`, mismatches and `no_solver` are never cached. Proofs live only in the
-image's cache: `export` doesn't write them, so an imported image is proved again.
+`timeout`, `not_attempted`, `vacuous`, mismatches and `no_solver` are never cached. Proofs live only
+in the image's cache: `export` doesn't write them, so an imported image is proved again.
 
 **Requires rows.** A spec can state a precondition next to its properties:
 
@@ -811,7 +812,11 @@ row. Other inputs are discarded (counted in `discarded`), a requires row that ra
 `check.vacuous`, and a counterexample always meets the requires. A property that calls the
 subject any other way (computed arguments, another order, fewer inputs) is checked unfiltered. The
 filter is part of the property's hash: changing a requires row re-checks the props it filters,
-and is refused (`spec.locked`) when one of them is locked. A requires row is not a property
+and is refused (`spec.locked`) when one of them is locked. With `--prove`, a property whose
+requires rows can never hold all at once is `vacuous`: the solver checks the guard before it
+reports `proved`, and a vacuous proof is never cached. When that check is undecided the proof
+stands, and the CLI adds `; proof note: could not check that the requires can hold (…)`. A
+requires row is not a property
 itself: `check pred/pos` is `check.not_a_property` (as are `--adequacy` and `debug --replay` on
 it), and MCP `ls` shows its `check` as `precondition`.
 

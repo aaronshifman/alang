@@ -47,6 +47,21 @@ pub fn pinned(e: &Encoded, args: &[String]) -> Query {
     }
 }
 
+/// V5.1 R8: whether `p`'s requires guard ([`Program::guard`]) can hold: [`Encoded::decls`] (the
+/// requires rows are inlined functions, so their full definitions), the inputs declared valid
+/// as [`plain`] declares them, and `(assert G)`; no values. `unsat` means the guard never
+/// holds, so a proof of the property is vacuous. `None` for a property with no guard.
+pub fn guard(p: &Program, e: &Encoded) -> Option<Query> {
+    let g = p.guard.as_ref()?;
+    let mut script = e.decls.clone();
+    declare(&mut script, e, None, &p.params);
+    let _ = writeln!(script, "(assert {})", e.printer(None).expr(g));
+    Some(Query {
+        script,
+        values: Vec::new(),
+    })
+}
+
 /// One per division site (A1): `unsat` means the site can't divide by zero.
 #[derive(Debug, Clone)]
 pub struct Obligation {

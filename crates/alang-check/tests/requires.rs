@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use alang_check::prove::prove_one;
+use alang_check::prove::{attempt_one, prove_one};
 use alang_check::{CheckConfig, CheckResult, ProofStatus, Scope, Status, check};
 use alang_interp::Config;
 use alang_store::Codebase;
@@ -129,4 +129,59 @@ fn every_requires_row_filters() {
     let r = run(&mut c, "quot/sign");
     assert_eq!(r.status, Status::Passed, "{r:?}");
     assert!(r.discarded.unwrap() > 0, "{r:?}");
+}
+
+/// V5.1 R8: the solver checks that a guarded property's requires can hold before it reports
+/// `proved`. A property whose rows can never hold (all at once) proves nothing: `vacuous`,
+/// never cached.
+#[test]
+fn a_requires_that_never_holds_is_vacuous_never_proved() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    for src in [
+        // Not constant-folded anywhere: the solver has to see that it is false.
+        "(def f (fn (n) n))
+(spec f : (-> Int Int)
+  (requires never (fn (n) (< n (- n 0))))
+  (prop up (fn (n) (> (f n) n))))",
+        // A literal `false` row.
+        "(def f (fn (n) n))
+(spec f : (-> Int Int) (requires never (fn (n) false)) (prop up (fn (n) (> (f n) n))))",
+        // Each row can hold, but not both at once.
+        "(def f (fn (n) n))
+(spec f : (-> Int Int)
+  (requires neg (fn (n) (< n 0)))
+  (requires pos (fn (n) (> n 0)))
+  (prop up (fn (n) (> (f n) n))))",
+    ] {
+        let mut c = cb(src);
+        let p = attempt_one(&mut c, "f/up", cfg());
+        assert_eq!(p.status, ProofStatus::Vacuous, "{src}: {p:?}");
+        assert_eq!(p.reason.as_deref(), Some("requires never holds"), "{src}");
+        let p = prove_one(&mut c, "f/up", cfg());
+        assert_eq!(p.status, ProofStatus::Vacuous, "{src}: {p:?}");
+        let f = c.current_member(alang_store::Kind::Term, "f").unwrap();
+        let up = c
+            .props()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "f/up")
+            .unwrap();
+        assert_eq!(c.proof_record(up.member, f).unwrap(), None, "never cached");
+    }
+}
+
+#[test]
+fn a_requires_that_can_hold_still_proves() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int)
+  (requires pos (fn (n) (> n 0)))
+  (prop smaller (fn (n) (< (pred n) n))))");
+    let p = prove_one(&mut c, "pred/smaller", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.reason, None);
 }

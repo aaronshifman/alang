@@ -567,16 +567,17 @@ pub struct CheckParams {
     /// Also try to prove each property with an SMT solver (z3; `ALANG_SMT`): pure, total,
     /// first-order Int/Bool/Char/data code, with structural induction. A property that can't
     /// be proved keeps its sampled evidence. Each result then has `proof`: `status` (proved,
-    /// refuted, unknown, timeout, not_attempted or no_solver), with `method` (`modular`, with
-    /// `callees`, when it used callees' proved props; then `by` only for an induction, e.g.
-    /// `induction on xs`), `solver`, `assumptions` (assume-total names it rests on) and
-    /// `reason` where they apply. Calls in the implementation of each spec being checked that
-    /// may break a callee's `requires` get a `spec.precondition` warning.
+    /// refuted, unknown, timeout, not_attempted, no_solver or vacuous), with `method`
+    /// (`modular`, with `callees`, when it used callees' proved props; then `by` only for an
+    /// induction, e.g. `induction on xs`), `solver`, `assumptions` (assume-total names it rests
+    /// on) and `reason` where they apply. Calls in the implementation of each spec being
+    /// checked that may break a callee's `requires` get a `spec.precondition` warning.
     /// `not_attempted`: `reason` names the first construct outside the fragment; `unknown`: the
-    /// solver could not decide; `timeout`: out of time (`cancelled` when halted). A
-    /// `check.smt_mismatch` warning is an alang bug: the sampled evidence stands. A proof is
-    /// cached; a proved pass has `evidence: "proved"`. Does not apply to `adequacy`. Default
-    /// false.
+    /// solver could not decide; `timeout`: out of time (`cancelled` when halted); `vacuous`:
+    /// its requires rows can never hold together (never cached), and a proved proof's `reason`
+    /// is a note when that was undecided. A `check.smt_mismatch` warning is an alang bug: the
+    /// sampled evidence stands. A proof is cached; a proved pass has `evidence: "proved"`. Does
+    /// not apply to `adequacy`. Default false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prove: Option<bool>,
 }

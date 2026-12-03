@@ -51,7 +51,8 @@ pub struct Proof {
     pub solver: Option<String>,
     /// Assumed-total functions the proof rests on, sorted. Empty: a fully checked proof.
     pub assumptions: Vec<String>,
-    /// Why it was not proved (not_attempted/unknown/timeout/no_solver), or the mismatch.
+    /// Why it was not proved (not_attempted/unknown/timeout/no_solver/vacuous), or the
+    /// mismatch; for a proved proof, a note (V5.1 R8: the requires guard was not decided).
     pub reason: Option<String>,
     /// The callees whose proved props it used instead of their bodies (V6 A8), sorted and
     /// deduplicated: empty unless the proof is modular.
@@ -74,6 +75,9 @@ pub enum ProofStatus {
     Timeout,
     NotAttempted,
     NoSolver,
+    /// V5.1 R8: its requires rows can never hold all at once, so it proves nothing. Never
+    /// cached.
+    Vacuous,
 }
 
 impl ProofStatus {
@@ -85,6 +89,7 @@ impl ProofStatus {
             ProofStatus::Timeout => "timeout",
             ProofStatus::NotAttempted => "not_attempted",
             ProofStatus::NoSolver => "no_solver",
+            ProofStatus::Vacuous => "vacuous",
         }
     }
 }
@@ -167,6 +172,9 @@ pub(crate) enum Attempt {
         query: Query,
         /// The abstracted callees' names (V6 A8), sorted: empty unless the proof is modular.
         callees: Vec<String>,
+        /// V5.1 R8 (D4): why the requires guard could not be checked (undecided), if so. Shown
+        /// as the proof's reason; never cached.
+        note: Option<String>,
     },
     /// A replayed failing input, before shrinking, and its trial.
     Refuted {
@@ -185,6 +193,8 @@ pub(crate) enum Attempt {
     Timeout(String),
     NotAttempted(String),
     NoSolver(String),
+    /// V5.1 R8: proved, but its requires guard never holds: never cached.
+    Vacuous,
     /// Cut short by the call's halt: says nothing about the property.
     Cancelled,
 }
@@ -401,17 +411,24 @@ impl Prover {
                     solver,
                     assumed,
                     query,
+                    note,
                     ..
                 } => {
-                    return Attempt::Proved {
+                    let a = Attempt::Proved {
                         method,
                         solver,
                         assumed,
                         query,
                         callees: prog.abstracted.iter().map(|(n, _)| n.clone()).collect(),
+                        note,
                     };
+                    return self.vacuity(&prog, a, until);
                 }
-                a @ (Attempt::Refuted { .. } | Attempt::Cancelled | Attempt::NoSolver(_)) => {
+                // `attempt_program` never gives `Vacuous` (`vacuity` does); it would stand.
+                a @ (Attempt::Refuted { .. }
+                | Attempt::Cancelled
+                | Attempt::NoSolver(_)
+                | Attempt::Vacuous) => {
                     return a;
                 }
                 // V5.1 R9: a model that passes when run. Too weak, unless the inlined encoding,
@@ -452,7 +469,56 @@ impl Prover {
             (Attempt::Timeout(why), Some(t)) if why != CALL_OUT_OF_TIME => Attempt::Timeout(
                 format!("{why}, after {} ms on the modular attempt", t.as_millis()),
             ),
-            (a, _) => a,
+            (a, _) => self.vacuity(&prog, a, until),
+        }
+    }
+
+    /// V5.1 R8: `a`, unless it is a proof of the guarded program `prog` whose requires guard
+    /// never holds: then [`Attempt::Vacuous`]. The guard's query gets what remains by `until`,
+    /// but at least [`GUARD_MIN`]: a proof is not lost for lack of a last slice. An undecided
+    /// guard leaves the proof as it is, with a note (D4); a halt cancels it.
+    fn vacuity(&mut self, prog: &mono::Program, a: Attempt, until: Instant) -> Attempt {
+        if prog.guard.is_none() || !matches!(a, Attempt::Proved { .. }) {
+            return a;
+        }
+        let enc = encode::encode(prog, self.options());
+        let Some(q) = query::guard(prog, &enc) else {
+            return a;
+        };
+        let budget = until
+            .saturating_duration_since(Instant::now())
+            .max(GUARD_MIN);
+        let why = match self.ask(&q, budget) {
+            Ok(Reply { answer, .. }) => match answer {
+                Answer::Unsat => return Attempt::Vacuous,
+                Answer::Sat => return a,
+                Answer::Cancelled => return Attempt::Cancelled,
+                Answer::Unknown(why) => why,
+                Answer::Timeout => {
+                    format!("the solver ran out of time ({} ms)", budget.as_millis())
+                }
+            },
+            Err(why) => why,
+        };
+        match a {
+            Attempt::Proved {
+                method,
+                solver,
+                assumed,
+                query,
+                callees,
+                ..
+            } => Attempt::Proved {
+                method,
+                solver,
+                assumed,
+                query,
+                callees,
+                note: Some(format!(
+                    "could not check that the requires can hold ({why})"
+                )),
+            },
+            a => a,
         }
     }
 
@@ -603,6 +669,7 @@ impl Prover {
                 assumed: prog.assumed.clone(),
                 query: job.query.clone(),
                 callees: Vec::new(),
+                note: None,
             },
             Induction::Unknown(why) => Attempt::Unknown(why),
             Induction::Timeout(why) => Attempt::Timeout(why),
@@ -647,6 +714,10 @@ pub const MODULAR_CAP: Duration = Duration::from_secs(4);
 /// The most R9's pinned query gets (V5.1): it asks about one concrete input, so it is quick
 /// unless something is badly wrong.
 const PINNED_CAP: Duration = Duration::from_millis(500);
+
+/// The least R8's guard query (V5.1) gets, even past the property's deadline: a proof should
+/// not be lost (or carry a note) for lack of a last slice.
+const GUARD_MIN: Duration = Duration::from_millis(200);
 
 /// The most the plain query gets when there is an induction candidate.
 const PLAIN_CAP: Duration = Duration::from_millis(500);
@@ -720,6 +791,7 @@ impl Job<'_> {
                 assumed: self.prog.assumed.clone(),
                 query: self.query.clone(),
                 callees: Vec::new(),
+                note: None,
             },
             Answer::Sat => self.replay(cfg, &reply.values.unwrap_or_default()),
             Answer::Unknown(why) => Attempt::Unknown(why),
@@ -841,15 +913,21 @@ pub(crate) fn proof_of(a: &Attempt, label: Option<&str>) -> Proof {
             solver,
             assumed,
             callees,
+            note,
             ..
         } => Proof {
             status: ProofStatus::Proved,
             method: Some(method.clone()),
             solver: Some(solver.clone()),
             assumptions: assumption_names(assumed.iter().map(|(n, _)| n.as_str())),
-            reason: None,
+            reason: note.clone(),
             callees: callees.clone(),
         },
+        Attempt::Vacuous => proof(
+            ProofStatus::Vacuous,
+            label,
+            Some("requires never holds".into()),
+        ),
         Attempt::Refuted { .. } => Proof {
             method: Some("smt".into()),
             ..proof(ProofStatus::Refuted, label, None)

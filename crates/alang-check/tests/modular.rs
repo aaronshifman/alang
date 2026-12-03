@@ -83,6 +83,29 @@ fn a_modular_proof_reads_as_one() {
     );
 }
 
+/// V5.1 R8: a modular proof is checked for a requires that never holds, as an inlined one is.
+#[test]
+fn a_modular_proof_under_a_requires_that_never_holds_is_vacuous() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{SPECS}
+(def rev2 (fn (xs) (match xs ((Nil) (Nil)) ((Cons x r) (append (rev2 r) (Cons x (Nil)))))))
+(spec rev2 : (-> (List Int) (List Int))
+  (requires empty (fn (xs) (match xs ((Nil) true) ((Cons _ _) false))))
+  (requires full (fn (xs) (match xs ((Nil) false) ((Cons _ _) true))))
+  (prop len (fn (xs) (eq (length (rev2 xs)) (length xs)))))"
+    ));
+    assert_eq!(
+        prove_one(&mut c, "append/len-sum", cfg()).status,
+        ProofStatus::Proved
+    );
+    let p = prove_one(&mut c, "rev2/len", generous());
+    assert_eq!(p.status, ProofStatus::Vacuous, "{p:?}");
+    assert_eq!(p.reason.as_deref(), Some("requires never holds"));
+}
+
 #[test]
 fn without_the_callees_proof_the_caller_is_inlined() {
     if alang_smt::test_solver().is_none() {

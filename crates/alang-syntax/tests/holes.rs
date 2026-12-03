@@ -80,14 +80,22 @@ fn bad_hole_names_are_refused() {
 
 #[test]
 fn question_mark_names_cannot_be_bound() {
-    for src in [
-        "(def ?f 1)",
-        "(def f (fn (?x) 1))",
-        "(def f (let ((?x 1)) 2))",
-        "(def f (match 1 (?x 2)))",
-        "(def f (letrec ((?g (fn (x) x))) 1))",
+    for (src, code) in [
+        ("(def ?f 1)", "parse.bad_name"),
+        ("(def f (fn (?x) 1))", "parse.bad_param"),
+        ("(def f (let ((?x 1)) 2))", "parse.bad_form"),
+        ("(def f (match 1 (?x 2)))", "parse.bad_pattern"),
+        ("(def f (letrec ((?g (fn (x) x))) 1))", "parse.bad_letrec"),
+        ("(def f (handle 1 (op (?x k) 2)))", "parse.bad_form"),
+        ("(def f (handle 1 (return (?x) 2)))", "parse.bad_form"),
     ] {
-        assert!(parse_program(src).is_err(), "{src}");
+        let errs = parse_program(src).unwrap_err();
+        assert_eq!(errs[0].code, code, "{src}");
+        assert!(
+            !errs[0].message.contains("keyword"),
+            "{src}: {}",
+            errs[0].message
+        );
     }
     // A name that only contains `?` is still fine.
     assert!(parse_program("(def sorted? (fn (xs) true))").is_ok());
@@ -97,6 +105,7 @@ fn question_mark_names_cannot_be_bound() {
 fn holes_are_refused_in_specs_and_laws() {
     for src in [
         "(spec f : (-> Int Int) (prop p (fn (x) ?)))",
+        "(spec f : (-> Int Int) (requires r (fn (x) ?)))",
         "(law l (fn (x) ?))",
     ] {
         let errs = parse_forms(src).unwrap_err();

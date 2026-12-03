@@ -16,6 +16,7 @@ pub(crate) fn hole_name_ok(name: &str) -> bool {
 }
 
 /// The expression's children in pre-order, which is the order `to_sexpr` prints them.
+/// Keep this order the same as `number_holes`'s.
 fn children(e: &Expr) -> Vec<&Expr> {
     match e {
         Expr::Lit(_) | Expr::Var(_) | Expr::Hole(_) => vec![],
@@ -57,6 +58,7 @@ pub fn holes_in(e: &Expr) -> Vec<&Hole> {
 }
 
 /// Numbers `e`'s holes 1.. in pre-order. Iterative, like `holes_in`.
+/// Keep its child order the same as `children`'s.
 pub fn number_holes(e: &mut Expr) {
     let mut next = 1;
     let mut stack: Vec<&mut Expr> = vec![e];

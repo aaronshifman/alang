@@ -182,6 +182,32 @@ fn toplevel() -> impl Strategy<Value = TopLevel> {
 
 proptest! {
     #[test]
+    fn holes_are_numbered_one_to_n(e in expr()) {
+        let indices: Vec<u32> = holes_in(&e).iter().map(|h| h.index).collect();
+        let want: Vec<u32> = (1..=indices.len() as u32).collect();
+        prop_assert_eq!(indices, want);
+    }
+
+    #[test]
+    fn hole_spans_match_the_parsed_holes(e in expr()) {
+        let printed = e.to_sexpr().to_string();
+        let parsed = parse_expr(&printed).unwrap();
+        let from_ast: Vec<String> = holes_in(&parsed)
+            .iter()
+            .map(|h| match &h.name {
+                Some(n) => format!("?{n}"),
+                None => "?".to_string(),
+            })
+            .collect();
+        let from_text: Vec<String> = hole_spans(&printed)
+            .unwrap()
+            .iter()
+            .map(|s| printed[s.start..s.end].to_string())
+            .collect();
+        prop_assert_eq!(from_ast, from_text);
+    }
+
+    #[test]
     fn program_round_trips(ast in prop::collection::vec(toplevel(), 0..4)) {
         let text = print_program(&ast);
         let reparsed = parse_program(&text)

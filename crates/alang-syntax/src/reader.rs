@@ -24,7 +24,7 @@ fn read_forms(src: &str, numbered: bool) -> Result<Vec<Sexpr>, Diagnostic> {
         pos: 0,
         depth: 0,
         holes: 0,
-        spans: None,
+        hole_tokens: None,
     };
     let mut out = Vec::new();
     loop {
@@ -54,15 +54,15 @@ pub struct HoleSpan {
     pub column: u32,
 }
 
-/// The hole tokens of `src` (symbols starting with `?`, outside strings and comments), in text
-/// order.
+/// The typed-hole tokens of `src` (symbols starting with `?`), in text order: outside string
+/// text and comments; tokens inside #f"{…}" count.
 pub fn hole_spans(src: &str) -> Result<Vec<HoleSpan>, Diagnostic> {
     let mut r = Reader {
         src,
         pos: 0,
         depth: 0,
         holes: 0,
-        spans: Some(Vec::new()),
+        hole_tokens: Some(Vec::new()),
     };
     loop {
         r.skip_ws();
@@ -74,8 +74,7 @@ pub fn hole_spans(src: &str) -> Result<Vec<HoleSpan>, Diagnostic> {
             locate(src, d, None, stray)
         })?;
     }
-    Ok(r.spans
-        .take()
+    Ok(r.hole_tokens
         .unwrap_or_default()
         .into_iter()
         .map(|(start, end)| {
@@ -165,9 +164,9 @@ struct Reader<'a> {
     /// token (a symbol, a `#` literal or a char body), at any list depth, and a stray one is
     /// `parse.unbalanced`. The hole's own closing `}` is consumed by `read_interpolated`.
     holes: usize,
-    /// The byte ranges of the hole tokens read so far (symbols starting with `?`, TH1), when
-    /// they are being collected (`hole_spans`).
-    spans: Option<Vec<(usize, usize)>>,
+    /// The byte ranges of the typed-hole tokens read so far (TH1: symbols starting with `?`),
+    /// when they are being collected (`hole_spans`). Not the interpolation `holes` above.
+    hole_tokens: Option<Vec<(usize, usize)>>,
 }
 
 impl Reader<'_> {
@@ -557,7 +556,7 @@ impl Reader<'_> {
         }
         let tok = &self.src[start..self.pos];
         if !starts_numeric(tok) {
-            if let Some(spans) = &mut self.spans
+            if let Some(spans) = &mut self.hole_tokens
                 && tok.starts_with('?')
             {
                 spans.push((start, self.pos));

@@ -374,6 +374,7 @@ fn misplaced_hole(h: &Hole, path: &AstPath) -> Diagnostic {
         ),
     )
     .at_path(path)
+    .actual(h.label())
     .hint("write the property in full; put holes only in (def …) bodies")
 }
 
@@ -424,7 +425,8 @@ const CLAUSE_SHAPE: &str = "(OP (ARG ... resume) EXPR)";
 const RETURN_SHAPE: &str = "(return (x) EXPR)";
 
 /// A handler clause's binder at `path`: a variable name or `_`. A keyword is
-/// `parse.reserved_word`; anything else is `bad()`.
+/// `parse.reserved_word`; a hole token is `bad()`'s code with `hole_binder`'s message; anything
+/// else is `bad()`.
 fn binder<'a>(
     s: &'a Sexpr,
     path: &AstPath,
@@ -433,8 +435,19 @@ fn binder<'a>(
     match s {
         Sexpr::Symbol(n) if is_var_name(n) || n == "_" => Ok(n),
         Sexpr::Symbol(n) if is_keyword(n) => Err(reserved(n, "be bound", path)),
+        Sexpr::Symbol(n) if crate::holes::is_hole_token(n) => {
+            Err(hole_binder(&bad().code, n, path))
+        }
         _ => Err(bad()),
     }
+}
+
+/// `code`: the hole token `n` where a name is bound (TH1). Names starting with `?` are holes.
+#[inline(never)]
+fn hole_binder(code: &str, n: &str, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(code, format!("`{n}` is a hole and cannot be bound"))
+        .at_path(path)
+        .hint("names starting with ? are holes; bind a plain lowercase name")
 }
 
 /// `(handle BODY CLAUSE ... [(return (x) EXPR)])`. A clause `(OP (A1 ... An K) EXPR)` desugars
@@ -579,6 +592,9 @@ fn the_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic
 fn bad_param(p: &Sexpr, path: &AstPath) -> Diagnostic {
     match p {
         Sexpr::Symbol(n) if is_keyword(n) => reserved(n, "be bound", path),
+        Sexpr::Symbol(n) if crate::holes::is_hole_token(n) => {
+            hole_binder("parse.bad_param", n, path)
+        }
         _ => Diagnostic::new("parse.bad_param", "expected a parameter name")
             .at_path(path)
             .actual(p.to_string()),
@@ -913,6 +929,7 @@ pub fn pattern_from(s: &Sexpr, path: &AstPath) -> Result<Pattern, Diagnostic> {
             "unit" => Ok(Pattern::Lit(Lit::Unit)),
             _ if is_ctor_name(n) => Err(bare_ctor(n, path)),
             _ if is_var_name(n) => Ok(Pattern::Var(n.clone())),
+            _ if crate::holes::is_hole_token(n) => Err(hole_binder("parse.bad_pattern", n, path)),
             _ => Err(reserved(n, "be bound", path)),
         },
         Sexpr::Int(n) => Ok(Pattern::Lit(Lit::Int(check_int(*n, path)?))),

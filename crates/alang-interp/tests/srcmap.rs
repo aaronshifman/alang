@@ -12,11 +12,9 @@ fn corpus_files() -> Vec<std::path::PathBuf> {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
             // `http_stress` uses std.http, and these codebases hold no std (alang-mcp's
-            // tests/http_stress.rs runs it). `letrec` has no source map until LR1 Task 7, which
-            // removes this exception.
+            // tests/http_stress.rs runs it).
             if p.extension().is_some_and(|x| x == "alang")
-                && p.file_stem()
-                    .is_some_and(|s| s != "http_stress" && s != "letrec")
+                && p.file_stem().is_some_and(|s| s != "http_stress")
             {
                 v.push(p);
             }
@@ -152,4 +150,53 @@ fn every_reachable_member_of_the_corpus_has_a_total_map() {
     }
     assert!(checked > 50, "{checked}");
     assert!(binders > 100, "{binders}");
+}
+
+#[test]
+fn a_letrec_s_map_stops_at_the_letrec_its_member_bodies_and_its_body() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(def ev? (fn (n) (letrec ((ev (fn (k) (if (eq k 0) true (od (- k 1))))) \
+         (od (fn (k) (if (eq k 0) false (ev (- k 1)))))) (ev n))))",
+    )
+    .unwrap();
+    let (h, i) = cb.eval_context().unwrap().resolver().term("ev?").unwrap();
+    let m = cb.source_map(&h, i).unwrap();
+    let stops: Vec<(String, String)> = (0..m.len() as u32)
+        .filter(|n| m.is_stop(*n))
+        .map(|n| (m.path(n).to_string(), m.text(n)))
+        .collect();
+    let stop = |p: &str, t: &str| (format!("ev?/body/fn-body{p}"), t.to_string());
+    assert_eq!(
+        stops,
+        [
+            stop("", "(letrec …)"),
+            stop("/bind[0]/fn-body", "(if (eq k 0) true (od (- k 1)))"),
+            stop("/bind[0]/fn-body/cond", "(eq k 0)"),
+            stop("/bind[0]/fn-body/else", "(od (- k 1))"),
+            stop("/bind[0]/fn-body/else/arg[0]", "(- k 1)"),
+            stop("/bind[1]/fn-body", "(if (eq k 0) false (ev (- k 1)))"),
+            stop("/bind[1]/fn-body/cond", "(eq k 0)"),
+            stop("/bind[1]/fn-body/else", "(ev (- k 1))"),
+            stop("/bind[1]/fn-body/else/arg[0]", "(- k 1)"),
+            stop("/let-body", "(ev n)"),
+        ]
+    );
+    // Both members are in scope in each value and in the body, as member sites of the letrec.
+    let body = (0..m.len() as u32)
+        .find(|n| m.path(*n).to_string() == "ev?/body/fn-body/let-body")
+        .unwrap();
+    let names: Vec<String> = m.scope(body).into_iter().map(|(_, s)| s).collect();
+    assert_eq!(names, ["n", "ev", "od"]);
+    let k = (0..m.len() as u32)
+        .find(|n| m.path(*n).to_string() == "ev?/body/fn-body/bind[1]/fn-body")
+        .unwrap();
+    let scope = m.scope(k);
+    let names: Vec<&str> = scope.iter().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(names, ["n", "ev", "od", "k"]);
+    assert_eq!((scope[2].0.arm, scope[2].0.index), (0, 1));
+    assert!(matches!(
+        cb.term_group(&h).unwrap()[i as usize].body.preorder()[scope[2].0.node as usize],
+        HCore::LetRec { .. }
+    ));
 }

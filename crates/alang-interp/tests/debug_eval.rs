@@ -989,3 +989,24 @@ fn shapes_are_bounded_and_only_visible_binders_are_read() {
     assert!(n <= alang_types::SHAPE_NODES + 2, "{n}");
     assert!(n >= alang_types::SHAPE_NODES, "{n}");
 }
+
+#[test]
+fn a_probe_naming_a_letrec_member_is_unavailable() {
+    // Member sites are not bound in lowering (LR1 FU-1), so a probe inside od's body can read
+    // `k` but not the member `ev`.
+    let (cb, mut s, _, e) = session_cb(
+        "(def ev? (fn (n) (letrec ((ev (fn (k) (if (eq k 0) true (od (- k 1))))) \
+         (od (fn (k) (if (eq k 0) false (ev (- k 1)))))) (ev n))))",
+        "(ev? 1)",
+    );
+    use Mode::Step;
+    let r = steps(&mut s, &[Step; 7]);
+    assert_eq!(r[6], "in ev?: (if (eq k 0) false (ev (- k 1)))", "{r:?}");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(+ k 10)").unwrap(), "10");
+    let r = eval_at(&cb, &e, &mut s, 0, "(ev 3)");
+    assert!(
+        matches!(&r, Err(DebugError::Unavailable(m)) if m.contains("`ev`")),
+        "{r:?}"
+    );
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value false"]);
+}

@@ -734,3 +734,90 @@ fn debug_eval_faults_on_a_perform_its_row_could_not_show() {
     );
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 6"]);
 }
+
+const LR: &str = "(def ev? (fn (n) (letrec ((ev (fn (k) (if (eq k 0) true (od (- k 1))))) \
+                  (od (fn (k) (if (eq k 0) false (ev (- k 1)))))) (ev n))))";
+
+#[test]
+fn step_enters_letrec_functions() {
+    let (mut s, _) = session(LR, "(ev? 1)");
+    use Mode::Step;
+    assert_eq!(
+        steps(&mut s, &[Step; 9]),
+        [
+            "in ev?: (letrec …)", // ev?'s body mark (also the letrec)
+            "in ev?: (ev n)",
+            "in ev?: (if (eq k 0) true (od (- k 1)))", // ev's body
+            "in ev?: (eq k 0)",
+            "in ev?: (od (- k 1))",
+            "in ev?: (- k 1)",
+            "in ev?: (if (eq k 0) false (ev (- k 1)))", // od's body
+            "in ev?: (eq k 0)",
+            "value false",
+        ]
+    );
+}
+
+#[test]
+fn letrec_member_frames_show_their_locals_and_captures() {
+    // od captures the outer n. The members themselves are not bound in lowering (LR1 FU-1),
+    // so they are absent from the locals.
+    let (mut s, _) = session(
+        "(def ev? (fn (n) (letrec ((ev (fn (k) (if (eq k 0) true (od (- k 1))))) \
+         (od (fn (k) (if (eq k 0) (< n 0) (ev (- k 1)))))) (+ 0 (if (ev n) 1 0)))))",
+        "(ev? 1)",
+    );
+    use Mode::Step;
+    let r = steps(&mut s, &[Step; 9]);
+    assert_eq!(r[8], "in ev?: (if (eq k 0) (< n 0) (ev (- k 1)))", "{r:?}");
+    let ts = s.frames().unwrap();
+    let fs: Vec<(String, Vec<(String, String)>)> = ts[0]
+        .frames
+        .iter()
+        .map(|f| (f.location.render(), f.locals.clone()))
+        .collect();
+    let local = |n: &str, v: &str| (n.to_string(), v.to_string());
+    assert_eq!(
+        fs,
+        [
+            (
+                "in ev?: (if (eq k 0) (< n 0) (ev (- k 1)))".into(),
+                vec![local("n", "1"), local("k", "0")]
+            ),
+            ("in ev?: (ev n)".into(), vec![local("n", "1")]),
+        ]
+    );
+    assert_eq!(
+        ts[0].frames[0].location.path.as_deref(),
+        Some("ev?/body/fn-body/bind[1]/fn-body")
+    );
+}
+
+#[test]
+fn a_fault_inside_a_letrec_member_locates_to_its_source() {
+    let (mut s, _) = session(
+        "(def f (fn (n) (letrec ((g (fn (k) (if (eq k 0) (/ 1 k) (g (- k 1)))))) (+ 0 (g n)))))",
+        "(+ 0 (f 2))",
+    );
+    let r = s.step(Mode::Continue).unwrap();
+    let Stop::Fault {
+        code,
+        location,
+        backtrace,
+        ..
+    } = &r.stop
+    else {
+        panic!("{r:?}")
+    };
+    assert_eq!(code, "eval.div_by_zero");
+    let location = location.as_ref().unwrap();
+    assert_eq!(location.render(), "in f: (/ 1 k)");
+    assert_eq!(
+        location.path.as_deref(),
+        Some("f/body/fn-body/bind[0]/fn-body/then")
+    );
+    assert_eq!(
+        backtrace,
+        &["in f: (/ 1 k)", "in f: (g n)", "in expr: (f 2)"]
+    );
+}

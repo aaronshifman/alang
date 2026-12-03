@@ -600,6 +600,36 @@ impl SourceMap {
                     kids.push(kid);
                     true
                 }
+                (Item::Expr(Expr::LetRec(lr)), HCore::LetRec { binds, body: hb })
+                    if lr.binds.len() == binds.len() =>
+                {
+                    stop = true;
+                    // Every member is in scope in every value and in the body.
+                    let enters: Vec<(Binder, String)> = lr
+                        .binds
+                        .iter()
+                        .enumerate()
+                        .map(|(j, b)| {
+                            let at = Binder {
+                                node: id,
+                                arm: 0,
+                                index: j as u32,
+                            };
+                            (at, b.name.clone())
+                        })
+                        .collect();
+                    for (i, (b, hbind)) in lr.binds.iter().zip(binds).enumerate() {
+                        let c = sub(&mut surf, s, Seg::Bind(i as u32));
+                        let mut kid = Work::new(&hbind.value, Item::Expr(&b.value), c, id);
+                        kid.enters = enters.clone();
+                        kids.push(kid);
+                    }
+                    let c = sub(&mut surf, s, Seg::LetBody);
+                    let mut kid = Work::new(hb, Item::Expr(&lr.body), c, id);
+                    kid.enters = enters;
+                    kids.push(kid);
+                    true
+                }
                 (Item::Expr(Expr::If(c, t, e)), HCore::If(hc, ht, he)) => {
                     stop = true;
                     for (x, hx, seg) in [(c, hc, Seg::Cond), (t, ht, Seg::Then), (e, he, Seg::Else)]
@@ -837,8 +867,8 @@ impl SourceMap {
         format!("in {}: {}", self.name, self.text(n))
     }
 
-    /// Whether node `n` is a stop: an application spine head, an `if`, a `match`, or the first
-    /// `let` of a surface `let`.
+    /// Whether node `n` is a stop: an application spine head, an `if`, a `match`, a `letrec`,
+    /// a `handle`, or the first `let` of a surface `let`.
     pub fn is_stop(&self, n: NodeId) -> bool {
         self.nodes[n as usize].stop
     }
@@ -883,6 +913,7 @@ impl SourceMap {
                 | (Expr::App(..), HCore::App(..))
                 | (Expr::Fn(..), HCore::Lam { .. })
                 | (Expr::Let(..), HCore::Let { .. })
+                | (Expr::LetRec(_), HCore::LetRec { .. })
                 | (Expr::If(..), HCore::If(..))
                 | (Expr::Match(..), HCore::Match { .. })
                 | (Expr::Quote(_), HCore::Quote(_))

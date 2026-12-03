@@ -392,6 +392,10 @@ fn evaluated(body: &alang_store::HCore) -> Vec<u32> {
                 walk(scrut, quoted, out);
                 arms.iter().for_each(|(_, b)| walk(b, quoted, out));
             }
+            HCore::LetRec { binds, body } => {
+                binds.iter().for_each(|b| walk(&b.value, quoted, out));
+                walk(body, quoted, out);
+            }
             HCore::Quote(b) => walk(b, true, out),
             HCore::Splice(b) => walk(b, false, out),
             HCore::Handle {
@@ -459,17 +463,22 @@ fn every_expression_node_is_marked_where_it_begins() {
 }
 
 #[test]
-fn every_evaluated_node_of_lambdas_matches_handles_and_quotes_is_marked() {
+fn every_evaluated_node_of_lambdas_matches_handles_quotes_and_letrecs_is_marked() {
+    // `parity`'s letrec: its members' lambdas (a two-parameter one too), a member's call (its head
+    // is called directly, never lowered as a value) and the members' bodies.
     let defs = format!(
         "{STATE}{RUN}\n(data (List a) (Nil) (Cons a (List a)))\n(def two (quote 2))\n\
          (def ret (fn (s) (handle (get) (get (k) (k s)) (put (v k) (k unit)) (return (x) (+ x 1)))))\n\
          (def k (fn (xs) (let ((add (fn (a b) (+ a b))) (q (quote (+ (splice two) 1)))) \
          (match xs ((Cons h _) (if (< h 0) (add h 1) ((fn (z) z) h))) \
-         ((Nil) (let ((u (run 0)) (r (ret 0))) 0))))))"
+         ((Nil) (let ((u (run 0)) (r (ret 0))) 0))))))\n\
+         (def parity (fn (n) (letrec ((ev (fn (m) (if (< m 1) 0 (od (- m 1))))) \
+         (od (fn (m) (if (< m 1) 1 (add2 (ev (- m 1)) 0)))) (add2 (fn (a b) (+ a b)))) \
+         (ev n))))"
     );
     let cb = codebase(&defs);
-    let p = lower_in(&cb, "(k (Cons 1 (Nil)))");
-    for name in ["k", "run", "ret"] {
+    let p = lower_in(&cb, "(+ (k (Cons 1 (Nil))) (parity 3))");
+    for name in ["k", "run", "ret", "parity"] {
         let body = term_body(&cb, name);
         assert_eq!(marked_nodes(&cb, &p, name), evaluated(&body), "{name}");
     }

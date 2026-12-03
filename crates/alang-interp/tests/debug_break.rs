@@ -125,6 +125,48 @@ fn a_multi_parameter_lambda_stops_where_its_closure_is_built() {
 }
 
 #[test]
+fn breakpoints_stop_inside_letrec_members() {
+    // ev 3 -> od 2 -> ev 1 -> od 0 = 1.
+    let defs = "(def p (fn (n) (letrec ((ev (fn (m) (if (< m 1) 0 (od (- m 1))))) \
+                (od (fn (m) (if (< m 1) 1 (ev (- m 1)))))) (ev n))))";
+    // A member's lambda stops once, where the group's closure is built.
+    let (cb, mut s, _, _) = session_cb(defs, "(p 3)");
+    s.set_breaks(vec![brk(&cb, 1, "p/body/fn-body/bind[1]")])
+        .unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!(
+        (at(&r).as_str(), hit(&r)),
+        ("in p: (fn (m) (if (< m 1) 1 (ev (- m 1))))", Some(1))
+    );
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 1"]);
+    // A node in a member's body stops on each call that reaches it; a sibling's call (its
+    // head is called directly) is a path too.
+    let (cb, mut s, _, _) = session_cb(defs, "(p 3)");
+    s.set_breaks(vec![
+        brk(&cb, 1, "p/body/fn-body/bind[1]/fn-body/else"),
+        brk(&cb, 2, "p/body/fn-body/bind[0]/fn-body/else/head"),
+    ])
+    .unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let r = s.step(Mode::Continue).unwrap();
+        if !matches!(r.stop, Stop::Paused(_)) {
+            break;
+        }
+        seen.push((at(&r), hit(&r)));
+    }
+    let want = |t: &str, id| (t.to_string(), Some(id));
+    assert_eq!(
+        seen,
+        [
+            want("in p: od", 2),
+            want("in p: (ev (- m 1))", 1),
+            want("in p: od", 2)
+        ]
+    );
+}
+
+#[test]
 fn a_constants_body_and_its_nodes_stop_in_its_initializer() {
     let defs = "(def c (+ 1 2))\n(def f (fn (x) (+ x c)))";
     let (cb, mut s, _, _) = session_cb(defs, "(f 1)");

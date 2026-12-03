@@ -1211,3 +1211,49 @@ fn a_proof_that_assumed_requires_rows_holds_only_while_they_are_current() {
     let l = prove_one(&mut c, "l", cfg());
     assert_ne!(l.status, ProofStatus::Proved, "{l:?}");
 }
+
+#[test]
+fn a_row_outside_the_fragment_leaves_an_abstracted_callees_other_rows_checked() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // V5.1 item 3: adding `short`, outside the fragment, keeps per/p's proof (it rests on
+    // `nonzero`, still current), so l's calls of the abstracted per must still meet
+    // `nonzero`: (l 1234567) divides by zero.
+    const P: &str = "(prop p (fn (n) (<= (per (if (eq n 0) 1 n)) 100)))";
+    let mut c = cb(&format!(
+        "(def per (fn (n) (/ 100 n)))
+(spec per : (-> Int Int)
+  (requires nonzero (fn (n) (not (eq n 0))))
+  {P})
+(law l (fn (n) (if (eq n 1234567) (eq (per 0) (per 0)) true)))"
+    ));
+    let p = prove_one(&mut c, "per/p", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    c.update(
+        "per",
+        &format!(
+            "(spec per : (-> Int Int)
+  (requires nonzero (fn (n) (not (eq n 0))))
+  (requires short (fn (n) (eq (string-length \"ab\") 2)))
+  {P})"
+        ),
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    let r = alang_check::cached(&c, "per/p").unwrap();
+    let still = r[0].proof.as_ref().map(|p| p.status);
+    assert_eq!(
+        still,
+        Some(ProofStatus::Proved),
+        "per/p's proof stays valid"
+    );
+    let l = prove_one(&mut c, "l", cfg());
+    assert_ne!(l.status, ProofStatus::Proved, "{l:?}");
+    // The modular attempt fails its call obligation; the inlined one, with `per`'s rows not
+    // all in the fragment, assumes none, so per's division is unguarded.
+    let why = l.reason.unwrap_or_default();
+    assert!(
+        why.starts_with("possible division by zero at per/"),
+        "{why}"
+    );
+}

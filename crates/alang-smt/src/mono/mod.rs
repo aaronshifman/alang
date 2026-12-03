@@ -1223,8 +1223,9 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// specialised copy (whose parameters are not its member's): when it has requires rows,
     /// each in the fragment ([`Self::row_in_fragment`]), they are assumed in its body and its
     /// calls checked against them. A row outside the fragment leaves its obligations posed
-    /// unassumed, as before item 3. Each abstracted callee whose rows are all in the fragment
-    /// has its calls checked too (its proved props may rest on them), with nothing to assume.
+    /// unassumed, as before item 3. Each abstracted callee has its calls checked too against
+    /// each of its rows in the fragment (its proved props may rest on them), with nothing to
+    /// assume.
     /// Returns whether it registered any rows.
     fn assume_own_rows(&mut self) -> R<bool> {
         if !self.own_requires {
@@ -1254,19 +1255,29 @@ impl<'a, 'p> Mono<'a, 'p> {
                 continue;
             }
             let opaque = self.funs[f].opaque;
-            // No proof assumes a row outside the fragment (nor the others with it), so an
-            // abstracted callee's calls need not meet such rows either.
-            let mut ok = true;
-            for (_, rm) in &rows {
-                ok &= self.row_in_fragment(*rm)?;
+            // The rows in the fragment. An instance that assumes rows assumes all or none:
+            // one outside the fragment leaves its obligations unassumed. An abstracted
+            // callee's calls are checked against each row in the fragment: no proof assumes
+            // one outside it, and a changed row is another member, which invalidates the proofs
+            // that assumed the old one.
+            let mut kept = Vec::with_capacity(rows.len());
+            for (row, rm) in rows {
+                if self.row_in_fragment(rm)? {
+                    kept.push((row, rm));
+                }
             }
-            if !ok {
+            if kept.is_empty() || (!opaque && kept.len() != self.rows_of(m).len()) {
                 continue;
             }
             let who = self.term_name(m)?;
             let params = self.funs[f].params.clone();
-            let mut own = Vec::with_capacity(rows.len());
-            for (row, rm) in rows {
+            let mut own = Vec::with_capacity(kept.len());
+            for (row, rm) in kept {
+                // Load-bearing for an abstracted callee: the rows its calls are checked
+                // against are no tagged entries of the proof (`Program::assumed_rows`). They
+                // are covered because these row instances are filled functions in the
+                // encoding's declarations, so they are hashed into the caller's modular key:
+                // a row change changes the key.
                 let rf = self.row_instance(rm, &params, &who)?;
                 if !opaque {
                     self.assumes.push((Some(f), rf));

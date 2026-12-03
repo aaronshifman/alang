@@ -262,9 +262,9 @@ pub(crate) struct DebugHook {
     /// The eval pool slot the run holds (C5 plan, A7): given back while paused.
     slot: Option<Slot>,
     /// Requested from outside: pause at the next stop, whatever the mode.
-    interrupt: Halt,
+    pub(super) interrupt: Halt,
     /// The next report is of a stop the interrupt made.
-    interrupted: bool,
+    pub(super) interrupted: bool,
     /// The last watch id handed out (B6); the watches themselves are `Machine::watches`.
     pub(super) next_watch: u32,
     /// Each watch's label, by id.
@@ -318,10 +318,10 @@ impl Breaks {
     /// `specs`, indexed for `prog`: a node breakpoint can stop in every function whose origin is
     /// its member (its closures too); an entry breakpoint in its member's own function or
     /// initializer (D1). A member the program does not lower has no functions in it (every
-    /// origin is a lowered member), so its breakpoints never hit. What was consulted where (`last`) carries over from `old`, the
-    /// breakpoints these replace, so a stop's other marks still pass after a `set_breaks` while
-    /// paused there; so do the typed conditions of each breakpoint whose id, member, node and
-    /// condition are unchanged.
+    /// origin is a lowered member), so its breakpoints never hit. What was consulted where
+    /// (`last`) carries over from `old`, the breakpoints these replace, so a stop's other marks
+    /// still pass after a `set_breaks` while paused there; so do the typed conditions of each
+    /// breakpoint whose id, member, node and condition are unchanged.
     fn new(prog: &Program, specs: Vec<BreakSpec>, old: Breaks) -> Breaks {
         let mut by_fun: Vec<Vec<usize>> = vec![Vec::new(); prog.funs.len()];
         for (i, spec) in specs.iter().enumerate() {
@@ -707,7 +707,7 @@ impl DebugHook {
             let spec = &self.breaks.specs[i];
             let shapes = shapes
                 .clone()
-                .expect("a condition for every instance was found");
+                .expect("no condition for every instance, so the shapes were read");
             let req = TypeRequest {
                 id,
                 member: spec.member,

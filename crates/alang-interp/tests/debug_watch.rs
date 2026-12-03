@@ -1,8 +1,8 @@
 //! Watchpoints on Refs, Arrays and Array elements (debugger D2a, B6–B8).
 mod common;
 
-use alang_interp::Config;
 use alang_interp::debug::*;
+use alang_interp::{Config, Halt};
 use common::*;
 
 const BUMP: &str = "(def bump (fn (r n) (if (< n 1) (ref-get r) (let ((u (ref-set! (+ (ref-get r) 1) r))) (bump r (- n 1))))))\n\
@@ -73,7 +73,7 @@ fn a_watch_on_a_ref_stops_after_each_change() {
 
 #[test]
 fn a_watch_stops_in_every_mode() {
-    let (cb, mut s, _, e) = session_cb(BUMP, "(run 1)");
+    let (cb, mut s, _, e) = session_cb(BUMP, "(run 2)");
     s.set_breaks(vec![brk(&cb, 1, "bump")]).unwrap();
     s.step(Mode::Continue).unwrap();
     s.set_breaks(vec![]).unwrap();
@@ -84,6 +84,15 @@ fn a_watch_stops_in_every_mode() {
     // A step from the watch stop stops at the next node.
     let r = s.step(Mode::Step).unwrap();
     assert!(matches!(r.stop, Stop::Paused(_)), "{r:?}");
+    assert_eq!(at(&r), "in bump: (bump r (- n 1))");
+    // `next` over the tail call: the write in the next frame stops it.
+    assert_eq!(
+        steps(&mut s, &[Mode::Next, Mode::Next]),
+        [
+            "in bump: (- n 1)",
+            "watch 1 1 -> 2 in bump: (ref-set! (+ (ref-get r) 1) r)"
+        ]
+    );
 }
 
 #[test]
@@ -229,8 +238,8 @@ fn unwatch_and_the_wrong_targets() {
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 4"]);
 }
 
-/// A write whose primitive faults (an index out of range) is released by the fault; the run
-/// goes on (the fault is caught) with the heap balanced.
+/// A set out of range faults before anything is noted (`note_write` filters it): the caught
+/// fault leaves the watch working and the heap balanced.
 #[test]
 fn a_faulting_write_to_a_watched_array_leaves_nothing_held() {
     let (cb, mut s, _, e) = session_opts(
@@ -251,4 +260,87 @@ fn a_faulting_write_to_a_watched_array_leaves_nothing_held() {
     let r = steps(&mut s, &[Mode::Continue, Mode::Continue]);
     assert!(r[0].starts_with("watch 1[0] 0 -> 2 in bad:"), "{r:?}");
     assert_eq!(r[1], "value 2");
+}
+
+/// A push that faults (the array is at `max_alloc`) was noted before it ran: the hook's `fault`
+/// releases the pending write. `eval.out_of_memory` ends the run even inside a `catch-fault`,
+/// so the session ends at the fault (the unit test `a_pending_write_is_released` in `watch.rs`
+/// checks the release of a held old value).
+#[test]
+fn a_faulting_push_to_a_watched_array_is_released() {
+    let (cb, mut s, _, e) = session_opts(
+        "(def grow (fn (a) (let ((r (catch-fault (fn () (array-push! 9 a))))) (let ((u (array-set! 0 2 a))) (array-get 0 a)))))\n\
+         (def run (fn (k) (let ((a (array-new 2 k))) (grow a))))",
+        "(run 0)",
+        with_config(Config {
+            check_leaks: true,
+            max_alloc: 2,
+            ..long()
+        }),
+    );
+    s.set_breaks(vec![brk(&cb, 1, "grow")]).unwrap();
+    s.step(Mode::Continue).unwrap();
+    s.set_breaks(vec![]).unwrap();
+    watch_at(&cb, &e, &mut s, 0, "a", None).unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert!(
+        matches!(&r.stop, Stop::Fault { code, last: true, .. } if code == "eval.out_of_memory"),
+        "{r:?}"
+    );
+    assert!(at(&r).ends_with("in grow: (array-push! 9 a)"), "{r:?}");
+    assert!(matches!(s.step(Mode::Continue), Err(DebugError::Ended)));
+}
+
+/// The old value can be an object only the overwritten slot held: the write would free it, but
+/// the noted reference keeps it alive for the stop to show.
+#[test]
+fn a_watch_shows_an_old_value_only_the_slot_held() {
+    let (cb, mut s, _, e) = session_opts(
+        "(def swap (fn (r) (let ((u (ref-set! (string-append \"c\" \"d\") r))) (string-length (ref-get r)))))\n\
+         (def run (fn (k) (let ((r (ref (string-append \"a\" k)))) (swap r))))",
+        "(run \"b\")",
+        leak_checked(),
+    );
+    s.set_breaks(vec![brk(&cb, 1, "swap")]).unwrap();
+    s.step(Mode::Continue).unwrap();
+    s.set_breaks(vec![]).unwrap();
+    watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
+    assert_eq!(
+        steps(&mut s, &[Mode::Continue, Mode::Continue]),
+        [
+            "watch 1 \"ab\" -> \"cd\" in swap: (ref-set! (string-append \"c\" \"d\") r)",
+            "value 2"
+        ]
+    );
+}
+
+/// A watch stop is a stop: an interrupt requested while the step runs is taken there, not left
+/// for the next step's first stop.
+#[test]
+fn a_watch_stop_takes_a_pending_interrupt() {
+    let interrupt = Halt::new();
+    let opts = Opts {
+        interrupt: interrupt.clone(),
+        ..Opts::default()
+    };
+    let (cb, mut s, _, e) = session_opts(
+        "(def put (fn (r) (let ((u (ref-set! 7 r))) (ref-get r))))\n\
+         (def run (fn (k) (let ((r (ref k))) (put r))))",
+        "(run 1)",
+        opts,
+    );
+    s.set_breaks(vec![brk(&cb, 1, "put")]).unwrap();
+    s.step(Mode::Continue).unwrap();
+    s.set_breaks(vec![]).unwrap();
+    watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
+    assert_eq!(steps(&mut s, &[Mode::Step]), ["in put: (ref-set! 7 r)"]);
+    // The write is the next stop: no mark a `continue` could stop at comes before it.
+    interrupt.request();
+    let r = s.step(Mode::Continue).unwrap();
+    assert!(r.interrupted, "{r:?}");
+    assert_eq!(at(&r), "watch 1 1 -> 7 in put: (ref-set! 7 r)");
+    assert!(!interrupt.is_requested());
+    let r = s.step(Mode::Continue).unwrap();
+    assert!(!r.interrupted, "{r:?}");
+    assert_eq!(at(&r), "value 7");
 }

@@ -32,22 +32,37 @@ fn shown(h: &Heap, prog: &Program, w: Word) -> String {
     show_raw(h, prog, w, RETURNED_BYTES, &mut show_budget()).unwrap_or_else(|_| "…".into())
 }
 
-/// Whether a write from `old` to `new` changed the value by the language's `eq`, and whether
-/// the two could be compared at all (A4): values without `eq` (functions, say) count as
-/// changed, and so do values too large to compare within the show budget.
-fn changed(h: &Heap, prog: &Program, old: Word, new: Word) -> (bool, bool) {
+/// What comparing a watched value before and after a write found (A4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Change {
+    /// Equal by `eq`: no stop.
+    Same,
+    /// Different by `eq`.
+    Changed,
+    /// The values have no `eq` (functions, say): counted as changed.
+    Uncomparable,
+    /// Too large to compare within the show budget: counted as changed.
+    TooLarge,
+}
+
+/// Compares the value before a write, `old`, with the value after it, `new`, by the
+/// language's `eq` within the show budget.
+fn changed(h: &Heap, prog: &Program, old: Word, new: Word) -> Change {
     let mut budget = show_budget();
+    // `comparable` decides whether the values have `eq` (A4).
     match comparable(h, old, &mut budget) {
         Ok(true) => {}
-        Ok(false) => return (true, false),
-        Err(_) => return (true, true),
+        Ok(false) => return Change::Uncomparable,
+        Err(_) => return Change::TooLarge,
     }
     match eq(h, prog, old, new, &mut budget) {
-        Ok(same) => (!same, true),
-        // `compare` refuses what it cannot compare as an internal fault; anything else is the
-        // budget running out.
-        Err(f) if f.code == "internal" => (true, false),
-        Err(_) => (true, true),
+        Ok(true) => Change::Same,
+        Ok(false) => Change::Changed,
+        // `compare` refuses what it cannot compare as an internal fault (`new` may hold what
+        // `old` did not); any such fault is treated as uncomparable, a fallback.
+        Err(f) if f.code == "internal" => Change::Uncomparable,
+        // Anything else is the budget running out.
+        Err(_) => Change::TooLarge,
     }
 }
 
@@ -174,9 +189,12 @@ impl DebugHook {
             }
         };
         let (change, compared) = match w.old {
-            // A push always changes the Array.
-            None => (true, true),
-            Some(old) => changed(&m.heap, m.prog, old, new),
+            // A push always changes the Array; there is nothing to compare.
+            None => (true, false),
+            Some(old) => {
+                let c = changed(&m.heap, m.prog, old, new);
+                (c != Change::Same, c == Change::Changed)
+            }
         };
         let values = change.then(|| {
             (
@@ -210,6 +228,8 @@ impl DebugHook {
             compared,
             location,
         };
+        // A watch stop is a stop: it takes a pending interrupt (as `before`'s stops do).
+        self.interrupted = self.interrupt.is_requested() && self.interrupt.take();
         self.pause(m, stop, false)
     }
 
@@ -236,10 +256,8 @@ mod tests {
     use crate::budget::{Budget, Config};
     use crate::machine::CapturedIo;
 
-    /// Ordinary runs have no guard; a session's machine has `Guard::Watch` only while it has
-    /// watches (B8).
-    #[test]
-    fn the_watch_guard_is_there_only_while_there_are_watches() {
+    /// A machine for `1`, for tests that drive its heap and watches directly.
+    fn with_machine(f: impl FnOnce(&mut Machine)) {
         let cb = Codebase::open_in_memory().unwrap();
         let cx = cb.eval_context().unwrap();
         let e = alang_syntax::parse_expr("1").unwrap();
@@ -250,16 +268,50 @@ mod tests {
         let mut budget = Budget::new(&config);
         let mut io = CapturedIo::default();
         let mut m = Machine::new(&prog, &mut io, &config, &mut budget);
-        assert_eq!(m.guard, None);
-        m.watches.list.push(Watched {
-            id: 1,
-            obj: Word::UNIT,
-            index: None,
+        f(&mut m);
+    }
+
+    /// A write noted and never compared (its primitive faulted) holds its old value; releasing
+    /// it gives that reference back, so the old value is freed with its last holder.
+    #[test]
+    fn a_pending_write_is_released() {
+        with_machine(|m| {
+            let old = m.heap.alloc(Obj::Ref(Word::UNIT));
+            let r = m.heap.alloc(Obj::Ref(old));
+            // What `note_write` does: hold the old value for the hook.
+            m.heap.inc(old).unwrap();
+            m.watches.pending = Some(Noted {
+                id: 1,
+                obj: r,
+                index: None,
+                old: Some(old),
+            });
+            release_pending(m).unwrap();
+            assert!(m.watches.pending.is_none());
+            assert_eq!(m.heap.live(), 2);
+            m.heap.dec(r).unwrap();
+            assert_eq!(m.heap.live(), 0);
+            // Nothing pending: nothing to do.
+            release_pending(m).unwrap();
         });
-        DebugHook::guard_watches(&mut m);
-        assert_eq!(m.guard, Some(Guard::Watch));
-        m.watches.list.clear();
-        DebugHook::guard_watches(&mut m);
-        assert_eq!(m.guard, None);
+    }
+
+    /// Ordinary runs have no guard; a session's machine has `Guard::Watch` only while it has
+    /// watches (B8).
+    #[test]
+    fn the_watch_guard_is_there_only_while_there_are_watches() {
+        with_machine(|m| {
+            assert_eq!(m.guard, None);
+            m.watches.list.push(Watched {
+                id: 1,
+                obj: Word::UNIT,
+                index: None,
+            });
+            DebugHook::guard_watches(m);
+            assert_eq!(m.guard, Some(Guard::Watch));
+            m.watches.list.clear();
+            DebugHook::guard_watches(m);
+            assert_eq!(m.guard, None);
+        });
     }
 }

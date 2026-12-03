@@ -494,7 +494,9 @@ pub(crate) enum Guard {
 }
 
 /// The objects a debug session watches (D2a B6, B7), and the write to one just noted. Plain
-/// data, so a snapshot can copy it (B10).
+/// data, but its words are references: a snapshot (B10) that copies it must `inc` each
+/// pinned object and a pending write's held old value, not copy them plainly. Two watches on
+/// one object give one stop per write, labelled with the first added (`Noted::id`).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Watches {
     pub(crate) list: Vec<Watched>,
@@ -1356,8 +1358,9 @@ impl<'p> Machine<'p, '_, '_> {
     /// B7), keeping the value it overwrites alive (one reference) for the hook to compare.
     /// `array-set!`, `array-push!` and `ref-set!` are the only primitives that write a Ref or
     /// an Array (as in `check_guard`). A set out of range notes nothing (it faults). A pending
-    /// write still here (its primitive faulted and no hook released it) is released first.
-    #[cold]
+    /// write still here (its primitive faulted and no hook released it) is released first. So
+    /// writes inside canonical functions (`call_nested` runs without hooks) coalesce: the
+    /// outer step's `after` sees only the last one, with that write's old value.
     fn note_write(&mut self, prim: Prim, args: &[Var]) -> Result<(), Fault> {
         if let Some(Noted { old: Some(w), .. }) = self.watches.pending.take() {
             self.heap.dec(w)?;

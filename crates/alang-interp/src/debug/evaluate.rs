@@ -12,6 +12,7 @@ use super::shape::shape;
 use super::{DebugError, FrameSite, LocalShapes};
 use crate::budget::{Budget, Config, Fault, Site};
 use crate::control::Halt;
+use crate::heap::Heap;
 use crate::locate::trace_lines;
 use crate::machine::Inputs;
 use crate::machine::{CapturedIo, Frame, GState, Guard, Machine, NoHook, Outcome, Shown};
@@ -202,7 +203,8 @@ impl DebugHook {
         scope: &[(Binder, String, bool)],
         halt: Halt,
     ) -> Result<String, DebugError> {
-        self.sub_run(m, site, ext, scope, halt, |sub, args| {
+        let keep = |_: &mut Heap, _: String| {};
+        self.sub_run(m, site, ext, scope, halt, keep, |sub, args| {
             // Shown in the sub-run, before its globals are released (L1 A7).
             match sub.run_shown_with(&mut NoHook, args, Some(VALUE_BYTES))? {
                 Shown::Value(s) => Ok(s),
@@ -221,7 +223,11 @@ impl DebugHook {
         scope: &[(Binder, String, bool)],
         halt: Halt,
     ) -> Result<Word, DebugError> {
-        self.sub_run(m, site, ext, scope, halt, |sub, args| {
+        // A value the sub-run gave but whose globals failed to release is not handed out.
+        let discard = |h: &mut Heap, w: Word| {
+            let _ = h.dec(w);
+        };
+        self.sub_run(m, site, ext, scope, halt, discard, |sub, args| {
             match sub.run_with(&mut NoHook, args)? {
                 Outcome::Value(w) => Ok(w),
                 Outcome::Exited(_) => Err(Fault::internal("a pure expression exited the program")),
@@ -230,6 +236,8 @@ impl DebugHook {
     }
 
     /// `run_probe`'s sub-run, `run` running the sub-machine on the arguments it is given.
+    /// `discard` releases what `run` gave when the sub-run then fails to release its globals.
+    #[allow(clippy::too_many_arguments)]
     fn sub_run<T>(
         &self,
         m: &mut Machine,
@@ -237,6 +245,7 @@ impl DebugHook {
         ext: &Program,
         scope: &[(Binder, String, bool)],
         halt: Halt,
+        discard: impl FnOnce(&mut Heap, T),
         run: impl FnOnce(
             &mut Machine,
             &dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault>,
@@ -319,7 +328,13 @@ impl DebugHook {
         sub.heap.set_no_reuse(old_reuse);
         m.heap = std::mem::take(&mut sub.heap);
         m.heap.dropped = queued;
-        out.and_then(|s| released.map(|()| s))
-            .map_err(|f| self.eval_fault(f))
+        match (out, released) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Ok(v), Err(f)) => {
+                discard(&mut m.heap, v);
+                Err(self.eval_fault(f))
+            }
+            (Err(f), _) => Err(self.eval_fault(f)),
+        }
     }
 }

@@ -103,7 +103,10 @@ pub enum Stop {
         index: Option<usize>,
         old: Option<String>,
         new: String,
-        /// `false`: the values have no `eq` (functions, say), so every write stops (A4).
+        /// Whether `eq` compared `old` and `new` (and found them different). `false` when it
+        /// could not: the values have no `eq` (functions, say), so every write stops (A4);
+        /// they are too large to compare within the show budget; or the write is a push (no
+        /// old value). Each of these counts as a change.
         compared: bool,
         location: Location,
     },

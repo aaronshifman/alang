@@ -2171,17 +2171,20 @@ fn clear_pending_todo(tx: &Connection, todo: &mut Vec<TodoItem>, row: &str) -> R
 
 /// Retries the pending conformance rows of `handlers` (terms whose members just moved): each
 /// is prepared against the effect it is pending for, and bound when it now prepares and its
-/// name is free; otherwise its todo reason is refreshed. It never fails the update.
+/// name is free; otherwise its todo reason is refreshed. It never fails the update. Rows pending
+/// for `synced` (an effect being updated) are left to its sync, which follows: retried here,
+/// a row of a law the update drops would be bound against the old law, then unbound.
 fn retry_pending_conformances(
     tx: &Connection,
     handlers: &HashSet<&str>,
+    synced: Option<&str>,
     moved: &mut Vec<Moved>,
     todo: &mut Vec<TodoItem>,
 ) -> Res<()> {
     let pending: Vec<(String, String)> = pending_conformances(tx)
         .map_err(one)?
         .into_iter()
-        .filter(|(n, _)| handlers.contains(spec_target(n)))
+        .filter(|(n, e)| handlers.contains(spec_target(n)) && synced != Some(e.as_str()))
         .collect();
     if pending.is_empty() {
         return Ok(());
@@ -2776,7 +2779,8 @@ impl Codebase {
             terms.insert(name);
         }
         let mut retried = Vec::new();
-        retry_pending_conformances(&tx, &terms, &mut retried, &mut todo)?;
+        let synced = (kind == Kind::Effect).then_some(name);
+        retry_pending_conformances(&tx, &terms, synced, &mut retried, &mut todo)?;
         moved.extend(retried);
         // Even when the operations (and so the hash) stay: each of the effect's rows is now
         // rebound or unbound, so propagation's todo entries for them are settled. Locked rows

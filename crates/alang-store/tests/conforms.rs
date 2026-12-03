@@ -755,3 +755,43 @@ fn a_handler_moved_through_a_dependency_retries_its_pending_conformance() {
         cb.todo().unwrap()
     );
 }
+
+#[test]
+fn an_effect_update_that_drops_a_pending_law_does_not_bind_its_row() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let handler = noisy_with_pending(&mut cb);
+    // A spec property holds the name while the handler is fixed; dropping the property frees it,
+    // and the row stays pending.
+    cb.define("(spec with-memory-store : (-> (-> Unit Int) Int) (prop put-put (fn () true)))")
+        .unwrap();
+    cb.update("with-memory-store", &handler).unwrap();
+    cb.update(
+        "with-memory-store",
+        "(spec with-memory-store : (-> (-> Unit Int) Int) (prop other (fn () true)))",
+    )
+    .unwrap();
+    assert_eq!(todo_names(&cb), ["with-memory-store/put-put"]);
+    // New key types move the handler, and the update drops `put-put`: its pending row is not
+    // retried (bound against the old law, then unbound by the sync).
+    let u = cb
+        .update(
+            "Store",
+            "(effect Store (put : (-> String Int Unit)) (get : (-> String (Option Int)))\n\
+             (law put-get (fn (k v) (do (put k v) (eq (get k) (Some v)))))\n\
+             (law get-get (fn (k) (eq (get k) (get k)))))",
+        )
+        .unwrap();
+    assert!(u.moved.iter().any(|m| m.name == "with-memory-store"));
+    assert!(
+        !u.moved
+            .iter()
+            .any(|m| m.name == "with-memory-store/put-put"),
+        "{:?}",
+        u.moved
+    );
+    assert_eq!(
+        laws(&cb),
+        ["with-memory-store/get-get", "with-memory-store/put-get"]
+    );
+    assert!(todo_names(&cb).is_empty(), "{:?}", cb.todo().unwrap());
+}

@@ -11,8 +11,8 @@ use alang_syntax::{EffectLawDecl, Form, TopLevel};
 use rusqlite::{Connection, params};
 
 use crate::codebase::stored_form;
-use crate::db::{DbResult, Kind, MemberRef, internal, names};
-use crate::props::{spec_target, stored_prop_form};
+use crate::db::{DbResult, Kind, MemberRef, internal, named};
+use crate::props::stored_prop_form;
 
 pub(crate) const EFFECT_LAW_TAG: &[u8] = b"alang-effect-law\0";
 pub(crate) const CONFORMS_TAG: &[u8] = b"alang-conforms\0";
@@ -38,17 +38,27 @@ pub(crate) fn effect_law_rows(conn: &Connection) -> DbResult<HashSet<String>> {
     rows.collect::<Result<_, _>>().map_err(internal)
 }
 
-/// The current law rows of `effect` (`EFFECT/…`), in name order, with their stored forms.
+/// The current law rows of `effect` (`EFFECT/…`), in name order, with their stored forms: one
+/// range query over the names' key (`/` sorts just before `0`) joined with the tag check.
 pub(crate) fn laws_of(
     conn: &Connection,
     effect: &str,
 ) -> DbResult<Vec<(String, MemberRef, EffectLawDecl)>> {
-    let tagged = effect_law_rows(conn)?;
+    let rows = named(
+        conn,
+        "SELECT n.name, n.hash, n.idx FROM names n JOIN groups g ON g.hash = n.hash \
+         WHERE n.kind = ?1 AND n.name >= ?2 AND n.name < ?3 \
+         AND substr(g.bytes, 1, ?4) = ?5 ORDER BY n.name",
+        params![
+            Kind::Law.as_str(),
+            format!("{effect}/"),
+            format!("{effect}0"),
+            EFFECT_LAW_TAG.len() as i64,
+            EFFECT_LAW_TAG
+        ],
+    )?;
     let mut out = Vec::new();
-    for (n, m) in names(conn, Kind::Law)? {
-        if spec_target(&n) != effect || !tagged.contains(&n) {
-            continue;
-        }
+    for (n, m) in rows {
         let Form::EffectLaw(d) = stored_prop_form(conn, Kind::Law, &n)? else {
             return Err(internal(format!("effect law `{n}` holds no effect law")));
         };

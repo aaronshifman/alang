@@ -2350,7 +2350,7 @@ impl Codebase {
         let (laws, props): (Vec<Form>, Vec<Form>) = props
             .into_iter()
             .partition(|f| matches!(f, Form::EffectLaw(_)));
-        let mut todo = Vec::new();
+        let mut prop_todo = Vec::new();
         for props in [laws, props] {
             if props.is_empty() {
                 continue;
@@ -2373,7 +2373,7 @@ impl Codebase {
                 if let Some(d) = &p.effectful {
                     add_todo(
                         &tx,
-                        &mut todo,
+                        &mut prop_todo,
                         p.kind,
                         &[(p.name.clone(), p.member())],
                         &format!("{}: {}", d.code, d.message),
@@ -2435,6 +2435,17 @@ impl Codebase {
         let form = match form {
             Form::Top(t) => t,
             Form::AssumeTotal(a) => return self.reaffirm(&a.name),
+            Form::EffectLaw(d) => {
+                return Err(one(Diagnostic::new(
+                    "store.not_found",
+                    format!(
+                        "`{}` has no law row to update on its own: an effect's laws are part of its form",
+                        prop_name(&d.effect, &d.law.name)
+                    ),
+                )
+                .at_path(&AstPath::root(name))
+                .hint("update the effect form to change its laws: (effect NAME OP… (law L BODY)…)")));
+            }
             other => return self.update_props(name, other),
         };
         let kind = kind_of(&form);
@@ -2492,7 +2503,9 @@ impl Codebase {
         // Propagation re-validates the options of every data type that moved, this one too.
         propagate(&tx, &mut moved, &mut todo, cap, &frozen).map_err(one)?;
         // Even when the operations (and so the hash) stay: each of the effect's rows is now
-        // rebound or unbound, so propagation's todo entries for them are settled.
+        // rebound or unbound, so propagation's todo entries for them are settled. Locked rows
+        // are compared as propagation left them, so an operation change drifts a locked law
+        // whose text stays, rather than refusing the update.
         if kind == Kind::Effect {
             moved.extend(replace_law_rows(&tx, name, &laws)?);
             todo.retain(|t| !(t.kind == Kind::Law && spec_target(&t.name) == name));
@@ -2574,7 +2587,8 @@ impl Codebase {
             refuse_read_only(&self.conn, n).map_err(one)?;
         }
         refuse_locked_rename(&self.conn, kind, old).map_err(one)?;
-        if kind == Kind::Term {
+        // A definition's locked spec rows, or an effect's locked laws, keep it put (R2).
+        if matches!(kind, Kind::Term | Kind::Effect) {
             refuse_locked_target_rename(&self.conn, old).map_err(one)?;
         }
         let valid = is_valid_symbol(new)
@@ -2780,7 +2794,8 @@ impl Codebase {
                 rename_lock_source(&tx, Kind::Assumption, new, kind, (old, new), &ops)?;
             }
         }
-        // The renamed effect's law rows move with it, as a definition's spec does.
+        // The renamed effect's law rows move with it, as a definition's spec does (none is
+        // locked: refused above).
         if kind == Kind::Effect {
             for (row, lm, d) in laws_of(&tx, old).map_err(one)? {
                 let form =
@@ -2888,10 +2903,13 @@ impl Codebase {
             (rest.is_empty() || rest.starts_with('.'))
                 .then(|| format!("{new}{rest}.{}", last_segment(n)))
         };
-        // A spec row `target/prop` moves with its target.
+        // A spec row `target/prop` moves with its target, and an effect law `E/L` with E.
         let moved = |kind: Kind, n: &str| -> Option<String> {
             match kind {
                 Kind::Spec => moved_name(spec_target(n)).map(|t| prop_name(&t, prop_part(n))),
+                Kind::Law if n.contains('/') => {
+                    moved_name(spec_target(n)).map(|t| prop_name(&t, prop_part(n)))
+                }
                 _ => moved_name(n),
             }
         };
@@ -2918,12 +2936,15 @@ impl Codebase {
         let mut targets = HashSet::new();
         for (kind, from, _, _) in &moves {
             let target = match kind {
-                Kind::Term | Kind::Assumption => Some(from.as_str()),
+                Kind::Term | Kind::Assumption | Kind::Effect => Some(from.as_str()),
                 Kind::Spec => Some(spec_target(from)),
+                Kind::Law if from.contains('/') => Some(spec_target(from)),
                 _ => None,
             };
             let refused = match target {
-                _ if *kind == Kind::Law => refuse_locked_rename(&tx, *kind, from),
+                _ if *kind == Kind::Law && !from.contains('/') => {
+                    refuse_locked_rename(&tx, *kind, from)
+                }
                 Some(t) if targets.insert(t) => refuse_locked_target_rename(&tx, t),
                 _ => Ok(()),
             };

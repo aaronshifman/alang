@@ -488,7 +488,7 @@ fn refs(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> DbResult<Vec<
     Ok(out)
 }
 
-fn named(
+pub(crate) fn named(
     conn: &Connection,
     sql: &str,
     p: impl rusqlite::Params,

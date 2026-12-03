@@ -14,6 +14,7 @@ use crate::db::{
     DbResult, Kind, MemberRef, dependencies, get_name, hash_of, in_todo, internal, member,
     name_source, names_pointing_to,
 };
+use crate::laws::laws_of;
 use crate::libs::refuse_read_only;
 use crate::props::spec_rows;
 
@@ -185,13 +186,19 @@ pub(crate) fn all_locks(conn: &Connection) -> DbResult<Vec<Lock>> {
     Ok(out)
 }
 
-/// The rows `name` denotes: a law, one spec property (`target/prop`), or every property of the
-/// spec for definition `name`; then the assumption about `name`, if there is one.
+/// The rows `name` denotes: a law, one spec property (`target/prop`), every law of the effect
+/// `name` (V8), or every property of the spec for definition `name`; then the assumption about
+/// `name`, if there is one.
 fn rows_for(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String, MemberRef)>> {
     let mut out = if let Some(m) = get_name(conn, Kind::Law, name)? {
         vec![(Kind::Law, name.to_string(), m)]
     } else if let Some(m) = get_name(conn, Kind::Spec, name)? {
         vec![(Kind::Spec, name.to_string(), m)]
+    } else if get_name(conn, Kind::Effect, name)?.is_some() {
+        laws_of(conn, name)?
+            .into_iter()
+            .map(|(n, m, _)| (Kind::Law, n, m))
+            .collect()
     } else {
         spec_rows(conn, name)?
             .into_iter()
@@ -218,7 +225,7 @@ fn nothing_to_lock(conn: &Connection, name: &str) -> Diagnostic {
         format!("`{name}` has no spec, law or assumption to lock"),
     )
     .at_path(&AstPath::root(name))
-    .hint("only a definition's spec properties, laws and (assume-total NAME) assumptions can be locked")
+    .hint("only a definition's spec properties, laws, an effect's laws and (assume-total NAME) assumptions can be locked")
 }
 
 impl Codebase {
@@ -381,7 +388,8 @@ pub(crate) fn refuse_locked_rename(conn: &Connection, kind: Kind, name: &str) ->
 }
 
 /// `spec.locked` for renaming or moving the definition `name` while a lock names it: a locked
-/// spec row `name/…`, or a locked assumption that `name` is total. The lock would follow the
+/// spec row `name/…`, or a locked assumption that `name` is total. Likewise for the effect
+/// `name` and its locked law rows `name/…` (V8). The lock would follow the
 /// definition off `name`, which could then be defined again without it (review R2).
 pub(crate) fn refuse_locked_target_rename(conn: &Connection, name: &str) -> DbResult<()> {
     // Only rows that exist move; a drifted lock whose row is gone stays where it is.
@@ -391,7 +399,9 @@ pub(crate) fn refuse_locked_target_rename(conn: &Connection, name: &str) -> DbRe
             continue;
         }
         match k {
+            // A spec property, or a law of the effect `name` (V8).
             Kind::Spec => rows.push(n),
+            Kind::Law if n != name => rows.push(n),
             Kind::Assumption => rows.push(format!("(assume-total {n})")),
             _ => {}
         }
@@ -418,7 +428,7 @@ pub(crate) fn refuse_locked_target_rename(conn: &Connection, name: &str) -> DbRe
 /// How a diagnostic names the locked thing: a law is itself locked; a spec has locked properties.
 fn subject(kind: Kind, owner: &str) -> String {
     // An effect owns its law rows `EFFECT/LAW` (V8); a law's own name is never a type's.
-    if kind == Kind::Law && alang_syntax::is_ctor_name(owner) {
+    if kind == Kind::Law && !owner.contains('/') && alang_syntax::is_ctor_name(owner) {
         format!("the effect `{owner}` has locked laws")
     } else if kind == Kind::Law {
         format!("the law `{owner}` is locked")

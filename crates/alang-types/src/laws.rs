@@ -20,8 +20,8 @@ pub struct Conformed {
     pub expr: Expr,
 }
 
-/// Where a law's diagnostics point: `EFFECT/LAW/body`.
-fn law_root(effect: &str, law: &str) -> AstPath {
+/// Where a law's diagnostics point: `EFFECT/LAW/body`, the body of its row `EFFECT/LAW`.
+pub fn law_root(effect: &str, law: &str) -> AstPath {
     AstPath::root(prop_name(effect, law)).body()
 }
 

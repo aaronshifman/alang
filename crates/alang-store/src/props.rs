@@ -220,7 +220,10 @@ pub(crate) fn property_expr(env: &Env, form: &Form) -> Res<(Expr, String)> {
             let root = format!("{}/body", prop_name(&s.name, &p.name));
             Ok((with_self(env, &s.name, &s.ty, &p.body), root))
         }
-        Form::EffectLaw(d) => Ok((d.law.body.clone(), effect_law_root(d).to_string())),
+        Form::EffectLaw(d) => Ok((
+            d.law.body.clone(),
+            alang_types::law_root(&d.effect, &d.law.name).to_string(),
+        )),
         Form::Conforms(_) => Err(vec![internal("V8: not yet")]),
         _ => Err(vec![internal("not a stored property's form")]),
     }
@@ -422,36 +425,25 @@ fn prepare_law(view: &View, l: &LawDecl) -> Res<PreparedProp> {
     )
 }
 
-/// Where an effect law's diagnostics point: `EFFECT/LAW/body`.
-fn effect_law_root(d: &EffectLawDecl) -> AstPath {
-    AstPath::root(prop_name(&d.effect, &d.law.name)).body()
-}
-
 /// An effect law (V8 §2): checked by `check_effect_law`, which already refuses every effect but
 /// the law's own, so it skips `finish`'s effect rule. It is never run on its own: the
 /// conformance rows elaborated from it are, with its inputs generated, so an input that can't be
 /// generated is refused here, early.
 fn prepare_effect_law(view: &View, d: &EffectLawDecl) -> Res<PreparedProp> {
     let name = prop_name(&d.effect, &d.law.name);
-    let path = effect_law_root(d);
+    let path = alang_types::law_root(&d.effect, &d.law.name);
     let checked = alang_types::check_effect_law(&view.env, &d.effect, &d.law.name, &d.law.body)
         .map_err(|ds| with_std_hints(&view.env, ds))?;
     let ints = vec![Ty::int(); checked.scheme.vars.len()];
     let params = property_params(&subst_gen(&checked.scheme.ty, &ints), false)
         .ok_or_else(|| vec![internal("a checked effect law is not a property")])?;
-    if let Err((i, why)) = generatable(&view.env, &params) {
-        let hint = alang_types::no_generate_via_hint(&view.env, &why).unwrap_or_else(|| {
-            "a law's inputs are generated for each handler that conforms to it; build functions and references inside the law instead".into()
-        });
-        return Err(vec![
-            Diagnostic::new(
-                "check.ungeneratable",
-                format!("parameter {} of `{name}` cannot be generated: {why}", i + 1),
-            )
-            .at_path(&path)
-            .hint(hint),
-        ]);
-    }
+    refuse_ungeneratable(
+        view,
+        &name,
+        &params,
+        &path,
+        "a law's inputs are generated for each handler that conforms to it; build functions and references inside the law instead",
+    )?;
     let group = hash_prop(view, &name, &checked, EFFECT_LAW_TAG)?;
     Ok(PreparedProp {
         kind: Kind::Law,
@@ -466,6 +458,30 @@ fn prepare_effect_law(view: &View, d: &EffectLawDecl) -> Res<PreparedProp> {
         path,
         requires: false,
     })
+}
+
+/// `check.ungeneratable` at `path` unless every one of `name`'s parameters `params` can be
+/// generated, all together, exactly as the checker will generate them. `hint` is the way
+/// forward, unless the type is opaque without generate-via, which names its own (A3).
+fn refuse_ungeneratable(
+    view: &View,
+    name: &str,
+    params: &[Ty],
+    path: &AstPath,
+    hint: &str,
+) -> Res<()> {
+    let Err((i, why)) = generatable(&view.env, params) else {
+        return Ok(());
+    };
+    let hint = alang_types::no_generate_via_hint(&view.env, &why).unwrap_or_else(|| hint.into());
+    Err(vec![
+        Diagnostic::new(
+            "check.ungeneratable",
+            format!("parameter {} of `{name}` cannot be generated: {why}", i + 1),
+        )
+        .at_path(path)
+        .hint(hint),
+    ])
 }
 
 fn prepare_refines(view: &View, r: &RefinesDecl) -> Res<PreparedProp> {
@@ -539,21 +555,13 @@ fn finish(
             .hint("write it as (fn (x ...) BOOL-EXPR)"),
         ]);
     };
-    // All parameters together, exactly as the checker will generate them.
-    if let Err((i, why)) = generatable(&view.env, &params) {
-        // A3: an opaque type without generate-via names its own way forward.
-        let hint = alang_types::no_generate_via_hint(&view.env, &why).unwrap_or_else(|| {
-            "properties take generated inputs; build functions and references inside the property instead".into()
-        });
-        return Err(vec![
-            Diagnostic::new(
-                "check.ungeneratable",
-                format!("parameter {} of `{name}` cannot be generated: {why}", i + 1),
-            )
-            .at_path(&path)
-            .hint(hint),
-        ]);
-    }
+    refuse_ungeneratable(
+        view,
+        name,
+        &params,
+        &path,
+        "properties take generated inputs; build functions and references inside the property instead",
+    )?;
     let (effects, user) = property_effects(&view.env, &checked.scheme, checked.effects, None);
     let user: Vec<String> = user.into_iter().map(|u| u.name).collect();
     let effectful = effect_rule(&view.env, name, None, effects, &user, &params, &path)

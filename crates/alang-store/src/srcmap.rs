@@ -1036,7 +1036,7 @@ impl Codebase {
                 (AstPath::root(r.name).body(), refined.expr, false)
             }
             (Kind::Law, Some(Form::EffectLaw(l))) => (
-                AstPath::root(prop_name(&l.effect, &l.law.name)).body(),
+                alang_types::law_root(&l.effect, &l.law.name),
                 l.law.body,
                 false,
             ),

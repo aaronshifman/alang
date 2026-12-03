@@ -1,6 +1,6 @@
 //! Effect laws stored as rows of their effect (V8 §2, AM2).
 
-use alang_store::{Codebase, Kind};
+use alang_store::{Codebase, Kind, LockState};
 
 const STORE_OPS: &str = "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int))))";
 const PUT_GET: &str = "(law put-get (fn (k v) (do (put k v) (eq (get k) (Some v)))))";
@@ -259,7 +259,6 @@ fn a_locked_law_cannot_be_changed() {
 fn renaming_the_effect_moves_its_laws() {
     let mut cb = Codebase::open_in_memory().unwrap();
     cb.define(&with_laws(PUT_GET)).unwrap();
-    cb.lock("Store/put-get").unwrap();
     cb.rename(Kind::Effect, "Store", "Box").unwrap();
     assert!(cb.view("Box").unwrap().source.contains("(law put-get"));
     assert!(cb.ls("Store").unwrap().is_empty());
@@ -269,11 +268,45 @@ fn renaming_the_effect_moves_its_laws() {
             .as_deref(),
         Some("(effect-law Box put-get (fn (k v) (do (put k v) (eq (get k) (Some v)))))")
     );
-    // The lock went with it, its approved source following the rename.
-    let locks = cb.locks().unwrap();
-    assert_eq!(locks.len(), 1);
-    assert_eq!(locks[0].name, "Box/put-get");
-    assert!(locks[0].source.starts_with("(effect-law Box "), "{locks:?}");
+}
+
+#[test]
+fn an_effect_with_locked_laws_keeps_its_name() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&with_laws(PUT_GET)).unwrap();
+    cb.lock("Store/put-get").unwrap();
+    let e = cb.rename(Kind::Effect, "Store", "Box").unwrap_err();
+    assert_eq!(e[0].code, "spec.locked", "{e:?}");
+    assert!(
+        e[0].message
+            .contains("`Store` has locked properties (`Store/put-get`)"),
+        "{e:?}"
+    );
+    assert_eq!(law_rows(&cb, ""), ["Store/put-get"]);
+}
+
+#[test]
+fn locking_the_effect_locks_its_laws() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&with_laws(&format!(
+        "{PUT_GET} (law get-get (fn (k) (eq (get k) (get k))))"
+    )))
+    .unwrap();
+    let locked: Vec<String> = cb
+        .lock("Store")
+        .unwrap()
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    assert_eq!(locked, ["Store/get-get", "Store/put-get"]);
+    let e = cb.update("Store", STORE_OPS).unwrap_err();
+    assert_eq!(e[0].code, "spec.locked", "{e:?}");
+    assert!(
+        e[0].message
+            .starts_with("the effect `Store` has locked laws"),
+        "{e:?}"
+    );
+    assert_eq!(cb.unlock("Store").unwrap().len(), 2);
 }
 
 #[test]
@@ -285,6 +318,89 @@ fn renaming_the_namespace_moves_the_laws() {
     assert_eq!(law_rows(&cb, ""), ["shapes.Store/put-get"]);
     let v = cb.view("shapes.Store").unwrap();
     assert!(v.source.contains("(law put-get"), "{}", v.source);
+}
+
+#[test]
+fn a_locked_law_keeps_its_namespace_put() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("(namespace geo)\n{}", with_laws(PUT_GET)))
+        .unwrap();
+    cb.lock("geo.Store/put-get").unwrap();
+    let e = cb.rename_namespace("geo", "shapes").unwrap_err();
+    assert_eq!(e[0].code, "spec.locked", "{e:?}");
+    assert!(
+        e[0].message.contains("`geo.Store` has locked properties"),
+        "{e:?}"
+    );
+    assert_eq!(law_rows(&cb, ""), ["geo.Store/put-get"]);
+}
+
+#[test]
+fn an_effect_law_is_updated_through_its_effect() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&with_laws(PUT_GET)).unwrap();
+    let e = cb
+        .update(
+            "Store",
+            "(effect-law Store put-get (fn (k) (eq (get k) (get k))))",
+        )
+        .unwrap_err();
+    assert_eq!(e[0].code, "store.not_found", "{e:?}");
+    assert!(
+        e[0].hint
+            .as_deref()
+            .unwrap()
+            .starts_with("update the effect form to change its laws"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn an_operation_change_drifts_a_locked_law() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&with_laws(PUT_GET)).unwrap();
+    cb.lock("Store/put-get").unwrap();
+    // The law's text stays, so the update is allowed; its member moves, so the lock drifts.
+    let more =
+        "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int))) (clear : (-> Unit))";
+    cb.update("Store", &format!("{more} {PUT_GET})")).unwrap();
+    assert_eq!(
+        cb.lock_state(Kind::Law, "Store/put-get").unwrap(),
+        Some(LockState::Drifted)
+    );
+}
+
+#[test]
+fn a_type_in_an_operation_moving_rechecks_the_laws() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(data Key (K Int))\n\
+         (effect Store (put : (-> Key Int Unit)) (get : (-> Key (Option Int)))\n\
+           (law put-get (fn (v) (do (put (K 1) v) (eq (get (K 1)) (Some v))))))",
+    )
+    .unwrap();
+    let before = cb.current_member(Kind::Law, "Store/put-get").unwrap();
+    // A new constructor: the law still checks, and is rebound.
+    let u = cb.update("Key", "(data Key (K Int) (J Int))").unwrap();
+    assert!(
+        u.moved
+            .iter()
+            .any(|m| m.kind == Kind::Law && m.name == "Store/put-get"),
+        "{u:?}"
+    );
+    assert_ne!(
+        cb.current_member(Kind::Law, "Store/put-get").unwrap(),
+        before
+    );
+    assert!(cb.todo().unwrap().is_empty());
+    // `K` gone: the law no longer checks, and goes to todo.
+    let u = cb.update("Key", "(data Key (J Int))").unwrap();
+    assert!(
+        u.todo
+            .iter()
+            .any(|t| t.kind == Kind::Law && t.name == "Store/put-get"),
+        "{u:?}"
+    );
 }
 
 #[test]

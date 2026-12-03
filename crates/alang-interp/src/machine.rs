@@ -488,6 +488,42 @@ pub(crate) enum Guard {
     Pure(usize),
     /// A splice expanding (C5 plan, A6): io faults with `splice.io`; async is allowed.
     Splice,
+    /// A debug session with watches (D2a B8): writes to watched objects are noted
+    /// (`Machine::note_write`). Nothing is refused.
+    Watch,
+}
+
+/// The objects a debug session watches (D2a B6, B7), and the write to one just noted. Plain
+/// data, so a snapshot can copy it (B10).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Watches {
+    pub(crate) list: Vec<Watched>,
+    /// Noted before the write runs, taken by the hook's `after` (or released by its `fault`
+    /// when the write faulted, or by the next `note_write`).
+    pub(crate) pending: Option<Noted>,
+}
+
+/// A watched Ref or Array: the session holds one reference to it (the pin), so its slot is
+/// never another object's.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Watched {
+    pub(crate) id: u32,
+    pub(crate) obj: Word,
+    /// For an element watch, the element's index.
+    pub(crate) index: Option<usize>,
+}
+
+/// A write to a watched object, noted before it runs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Noted {
+    /// The first watch it hits.
+    pub(crate) id: u32,
+    pub(crate) obj: Word,
+    /// The element written (`None` for a Ref); for a push, the index it creates.
+    pub(crate) index: Option<usize>,
+    /// The value before the write, held (one reference) until the hook has compared it;
+    /// `None` for a push.
+    pub(crate) old: Option<Word>,
 }
 
 pub(crate) struct Machine<'p, 'io, 'b> {
@@ -549,8 +585,11 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) liveness: HashMap<FunId, Rc<Vec<BTreeSet<Var>>>>,
     /// The serial the next frame gets.
     pub(crate) next_serial: u64,
-    /// The primitives this run refuses (`check_guard`). `None` in ordinary runs.
+    /// The primitives this run refuses (`check_guard`), or notes (`note_write`). `None` in
+    /// ordinary runs.
     pub(crate) guard: Option<Guard>,
+    /// A debug session's watches; empty, and never read, unless `guard` is `Guard::Watch`.
+    pub(crate) watches: Watches,
     /// Handler records, by `Ret::Handle` index; `None` is free (V7 H28).
     pub(crate) handles: Vec<Option<HandleRec>>,
     pub(crate) free_handles: Vec<u32>,
@@ -653,6 +692,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             liveness: HashMap::new(),
             next_serial: 0,
             guard: config.splice.then_some(Guard::Splice),
+            watches: Watches::default(),
             handles: Vec::new(),
             free_handles: Vec::new(),
             conts: Vec::new(),
@@ -1070,7 +1110,10 @@ impl<'p> Machine<'p, '_, '_> {
 
     fn op(&mut self, dst: Var, op: &'p Op) -> Result<Step, Fault> {
         if let (Some(guard), Op::Prim { prim, args }) = (self.guard, op) {
-            self.check_guard(*prim, args, guard)?;
+            match guard {
+                Guard::Watch => self.note_write(*prim, args)?,
+                g => self.check_guard(*prim, args, g)?,
+            }
         }
         let v = match op {
             Op::Const(c) => self.constant(c),
@@ -1286,7 +1329,7 @@ impl<'p> Machine<'p, '_, '_> {
                     format!("a splice may not perform io: it called `{}`", prim.name()),
                 ));
             }
-            Guard::Splice => return Ok(()),
+            Guard::Splice | Guard::Watch => return Ok(()),
         };
         let refused = match prim {
             ArraySet => Heap::slot(self.get(args[2]))
@@ -1307,6 +1350,61 @@ impl<'p> Machine<'p, '_, '_> {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Under `Guard::Watch`: notes a write `prim` is about to make to a watched object (D2a
+    /// B7), keeping the value it overwrites alive (one reference) for the hook to compare.
+    /// `array-set!`, `array-push!` and `ref-set!` are the only primitives that write a Ref or
+    /// an Array (as in `check_guard`). A set out of range notes nothing (it faults). A pending
+    /// write still here (its primitive faulted and no hook released it) is released first.
+    #[cold]
+    fn note_write(&mut self, prim: Prim, args: &[Var]) -> Result<(), Fault> {
+        if let Some(Noted { old: Some(w), .. }) = self.watches.pending.take() {
+            self.heap.dec(w)?;
+        }
+        let (obj, at) = match prim {
+            Prim::RefSet => (self.get(args[1]), None),
+            Prim::ArraySet => (self.get(args[2]), Some(self.get(args[0]))),
+            Prim::ArrayPush => (self.get(args[1]), None),
+            _ => return Ok(()),
+        };
+        let Some(slot) = Heap::slot(obj) else {
+            return Ok(());
+        };
+        let (index, old) = match (self.heap.get(obj), prim) {
+            (Some(Obj::Ref(x)), _) => (None, Some(*x)),
+            (Some(Obj::Array(xs)), Prim::ArrayPush) => (Some(xs.len()), None),
+            (Some(Obj::Array(xs)), _) => {
+                let Some(k) = at
+                    .and_then(|i| match i.decode() {
+                        Decoded::Int(i) => usize::try_from(i).ok(),
+                        _ => None,
+                    })
+                    .filter(|&k| k < xs.len())
+                else {
+                    return Ok(());
+                };
+                (Some(k), Some(xs[k]))
+            }
+            _ => return Ok(()),
+        };
+        let Some(w) =
+            self.watches.list.iter().find(|w| {
+                Heap::slot(w.obj) == Some(slot) && (w.index.is_none() || w.index == index)
+            })
+        else {
+            return Ok(());
+        };
+        if let Some(o) = old {
+            self.heap.inc(o)?;
+        }
+        self.watches.pending = Some(Noted {
+            id: w.id,
+            obj,
+            index,
+            old,
+        });
+        Ok(())
     }
 
     fn term(&mut self, t: &'p Term) -> Result<Step, Fault> {

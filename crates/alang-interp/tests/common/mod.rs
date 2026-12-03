@@ -125,6 +125,19 @@ pub fn at(r: &Report) -> String {
             "fault {code} {}",
             location.as_ref().map(|l| l.render()).unwrap_or_default()
         ),
+        Stop::Watched {
+            watch,
+            index,
+            old,
+            new,
+            location,
+            ..
+        } => format!(
+            "watch {watch}{} {} -> {new} {}",
+            index.map(|i| format!("[{i}]")).unwrap_or_default(),
+            old.as_deref().unwrap_or("-"),
+            location.render()
+        ),
     }
 }
 
@@ -200,4 +213,50 @@ pub fn eval_at(
     )
     .map_err(DebugError::Diagnostics)?;
     s.eval(site, ext, probe.scope, Halt::new())
+}
+
+/// Watches what `expr` gives in frame `frame` of `task` (default: the paused one), the way the
+/// front ends do: probe, `compile_watch`, `Session::watch`, labelled `expr`.
+pub fn watch_in(
+    cb: &Codebase,
+    entry: &Entry,
+    s: &mut Session,
+    task: Option<u32>,
+    frame: usize,
+    expr: &str,
+    index: Option<usize>,
+) -> Result<WatchInfo, DebugError> {
+    let site = s.frame_site(task, frame)?;
+    let cx = cb.eval_context().unwrap();
+    let at = match site.member {
+        Some((h, i)) => ProbeAt::Member(h, i),
+        None => ProbeAt::Entry(&entry.0, &entry.1),
+    };
+    let held = cx.name_shapes(s.frame_shapes(site)?);
+    let w = compile_watch(
+        cb,
+        &cx,
+        at,
+        site.node,
+        expr,
+        &held,
+        index,
+        s.program(),
+        &Config::default(),
+        &mut Expansions::default(),
+    )
+    .map_err(DebugError::Diagnostics)?;
+    s.watch(site, w, expr.to_string(), Halt::new())
+}
+
+/// `watch_in` in the paused task.
+pub fn watch_at(
+    cb: &Codebase,
+    entry: &Entry,
+    s: &mut Session,
+    frame: usize,
+    expr: &str,
+    index: Option<usize>,
+) -> Result<WatchInfo, DebugError> {
+    watch_in(cb, entry, s, None, frame, expr, index)
 }

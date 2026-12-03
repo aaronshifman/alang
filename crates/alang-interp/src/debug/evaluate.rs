@@ -14,7 +14,7 @@ use crate::budget::{Budget, Config, Fault, Site};
 use crate::control::Halt;
 use crate::locate::trace_lines;
 use crate::machine::Inputs;
-use crate::machine::{CapturedIo, Frame, GState, Guard, Machine, NoHook, Shown};
+use crate::machine::{CapturedIo, Frame, GState, Guard, Machine, NoHook, Outcome, Shown};
 use crate::tasks::TaskId;
 use crate::value::Word;
 
@@ -202,6 +202,46 @@ impl DebugHook {
         scope: &[(Binder, String, bool)],
         halt: Halt,
     ) -> Result<String, DebugError> {
+        self.sub_run(m, site, ext, scope, halt, |sub, args| {
+            // Shown in the sub-run, before its globals are released (L1 A7).
+            match sub.run_shown_with(&mut NoHook, args, Some(VALUE_BYTES))? {
+                Shown::Value(s) => Ok(s),
+                Shown::Exited(_) => Err(Fault::internal("a pure expression exited the program")),
+            }
+        })
+    }
+
+    /// `run_probe`, returning the value itself, not printed: the caller holds one reference to
+    /// it (watch targets, B6).
+    pub(super) fn run_probe_word(
+        &self,
+        m: &mut Machine,
+        site: FrameSite,
+        ext: &Program,
+        scope: &[(Binder, String, bool)],
+        halt: Halt,
+    ) -> Result<Word, DebugError> {
+        self.sub_run(m, site, ext, scope, halt, |sub, args| {
+            match sub.run_with(&mut NoHook, args)? {
+                Outcome::Value(w) => Ok(w),
+                Outcome::Exited(_) => Err(Fault::internal("a pure expression exited the program")),
+            }
+        })
+    }
+
+    /// `run_probe`'s sub-run, `run` running the sub-machine on the arguments it is given.
+    fn sub_run<T>(
+        &self,
+        m: &mut Machine,
+        site: FrameSite,
+        ext: &Program,
+        scope: &[(Binder, String, bool)],
+        halt: Halt,
+        run: impl FnOnce(
+            &mut Machine,
+            &dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault>,
+        ) -> Result<T, Fault>,
+    ) -> Result<T, DebugError> {
         let (t, i) = (site.task, site.frame);
         if self.site(m, Some(t), i).ok() != Some(site) {
             return Err(DebugError::BadFrame(format!(
@@ -266,32 +306,20 @@ impl DebugHook {
                 }
             }
         }
-        let out = match shared {
-            Err(f) => Err(f),
-            // Shown in the sub-run, before its globals are released (L1 A7).
-            Ok(()) => sub.run_shown_with(
-                &mut NoHook,
-                &|i: &mut Inputs| {
-                    for &w in &args {
-                        i.heap().inc(w)?;
-                    }
-                    Ok(args.clone())
-                },
-                Some(VALUE_BYTES),
-            ),
-        };
-        let shown = match out {
-            Ok(Shown::Value(s)) => Ok(s),
-            Ok(Shown::Exited(_)) => Err(Fault::internal("a pure expression exited the program")),
-            Err(f) => Err(f),
-        };
+        let out = shared.and_then(|()| {
+            run(&mut sub, &|i: &mut Inputs| {
+                for &w in &args {
+                    i.heap().inc(w)?;
+                }
+                Ok(args.clone())
+            })
+        });
         // A run that ended normally or unwound has released them; one cut short has not.
         let released = sub.release_globals();
         sub.heap.set_no_reuse(old_reuse);
         m.heap = std::mem::take(&mut sub.heap);
         m.heap.dropped = queued;
-        shown
-            .and_then(|s| released.map(|()| s))
+        out.and_then(|s| released.map(|()| s))
             .map_err(|f| self.eval_fault(f))
     }
 }

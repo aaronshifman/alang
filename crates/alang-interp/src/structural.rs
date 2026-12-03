@@ -102,6 +102,26 @@ pub fn eq(h: &Heap, prog: &Program, a: Word, b: Word, budget: &mut Budget) -> Re
     Ok(compare(h, prog, a, b, budget)? == Ordering::Equal)
 }
 
+/// Whether `eq` can compare `w`: it holds no function, continuation or other value `eq`
+/// refuses (`compare` would refuse it however the other side looks, unless they are the same
+/// word). A debug watch on values without `eq` stops on every write (D2a A4).
+pub(crate) fn comparable(h: &Heap, w: Word, budget: &mut Budget) -> Result<bool, Fault> {
+    let mut work = vec![w];
+    while let Some(w) = work.pop() {
+        budget.charge()?;
+        if Heap::slot(w).is_none() {
+            continue;
+        }
+        match h.get(w) {
+            Some(Obj::Ctor { fields: ws, .. } | Obj::Array(ws)) => work.extend(ws),
+            Some(Obj::Ref(x)) => work.push(*x),
+            Some(Obj::Str(_) | Obj::Bytes(_) | Obj::Float(_) | Obj::Code(_)) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// The order of two values by their representation (never through canonical functions).
 pub fn compare(
     h: &Heap,

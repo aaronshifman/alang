@@ -1,12 +1,13 @@
-//! What a front end types and lowers for a session: breakpoint conditions (D2a B4). Shared by
-//! the MCP server and the tests.
+//! What a front end types and lowers for a session: breakpoint conditions (D2a B4) and watch
+//! targets (B6). Shared by the MCP server and the tests.
 
 use std::sync::Arc;
 
-use alang_store::{Codebase, EvalContext, ProbeAt};
+use alang_lower::Program;
+use alang_store::{Codebase, EvalContext, Held, NodeId, ProbeAt};
 use alang_syntax::Diagnostic;
 
-use super::{Condition, TypeRequest};
+use super::{Condition, TypeRequest, WatchTarget};
 use crate::budget::{Budget, Config};
 use crate::expand::{Expansions, prepare_extension};
 use crate::machine::CapturedIo;
@@ -61,5 +62,53 @@ pub fn compile_condition(
         ext: Arc::new(ext),
         scope: probe.scope,
         every_instance,
+    })
+}
+
+/// Types `expr` in a paused frame as `debug_eval` does (`debug_probe_held` at `at`, `node`,
+/// with the frame's locals `held`) and lowers it as an extension of `prog`, for
+/// `Session::watch` (B6). Its type must be a Ref or an Array (`debug.watch_type`); `index`
+/// (an element watch) needs an Array.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_watch(
+    cb: &Codebase,
+    cx: &EvalContext,
+    at: ProbeAt,
+    node: NodeId,
+    expr: &str,
+    held: &Held,
+    index: Option<usize>,
+    prog: &Program,
+    config: &Config,
+    cache: &mut Expansions,
+) -> Result<WatchTarget, Vec<Diagnostic>> {
+    let probe = cb.debug_probe_held(cx, at, node, expr, held)?;
+    let t = &probe.type_text;
+    let wrong = if t.starts_with("(Ref ") {
+        index.map(|_| format!("`{expr}` is {t}: only an Array has elements to watch"))
+    } else if t.starts_with("(Array ") {
+        None
+    } else {
+        Some(format!("`{expr}` is {t}, not a Ref or an Array"))
+    };
+    if let Some(why) = wrong {
+        return Err(vec![Diagnostic::new("debug.watch_type", why).hint(
+            "locals can't be rebound: watch a Ref or Array, or an Array element with `index`",
+        )]);
+    }
+    let ext = prepare_extension(
+        cb,
+        cx,
+        prog,
+        &probe.def,
+        config,
+        &mut Budget::new(config),
+        &mut CapturedIo::with_limit(0),
+        cache,
+    )?;
+    Ok(WatchTarget {
+        ext: Arc::new(ext),
+        scope: probe.scope,
+        index,
     })
 }

@@ -7,6 +7,7 @@ mod hook;
 mod inspect;
 mod maps;
 mod shape;
+mod watch;
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -24,9 +25,10 @@ use crate::machine::Inputs;
 use crate::value::Word;
 use evaluate::EvalRequest;
 use hook::{Cmd, Progress, Reply};
+use watch::WatchRequest;
 
 pub use alang_store::BreakAt;
-pub use compile::compile_condition;
+pub use compile::{compile_condition, compile_watch};
 pub use maps::Maps;
 
 /// How long a session waits for its next command before it ends.
@@ -92,6 +94,19 @@ pub enum Stop {
         backtrace: Vec<String>,
         last: bool,
     },
+    /// A watched Ref or Array changed (D2a B7): `watch` (its `WatchInfo::id`), named `target`,
+    /// at element `index` (`None` for a Ref), from `old` (`None` for a push) to `new`. Paused
+    /// just after the write, `location` the writing frame.
+    Watched {
+        watch: u32,
+        target: String,
+        index: Option<usize>,
+        old: Option<String>,
+        new: String,
+        /// `false`: the values have no `eq` (functions, say), so every write stops (A4).
+        compared: bool,
+        location: Location,
+    },
 }
 
 /// A breakpoint as a session holds it (D2a B1–B3): where in its member it stops.
@@ -148,6 +163,29 @@ pub struct Condition {
     /// Otherwise typed at the request's shapes, and reused only where the locals' shapes are
     /// those (equal shapes are the same instance).
     pub every_instance: bool,
+}
+
+/// A watch's target, lowered (`compile_watch`): a probe that gives the Ref or Array.
+#[derive(Debug, Clone)]
+pub struct WatchTarget {
+    /// A `lower_extension` of the session's program whose entry is the target's probe.
+    pub ext: Arc<Program>,
+    /// The probe's binders (`Probe::scope`).
+    pub scope: Vec<(Binder, String, bool)>,
+    /// The element an element watch watches; `None` watches the whole Ref or Array.
+    pub index: Option<usize>,
+}
+
+/// A watch a session holds (B6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchInfo {
+    /// Per session, from 1.
+    pub id: u32,
+    /// How stops name it (`Session::watch`'s `label`).
+    pub target: String,
+    pub index: Option<usize>,
+    /// What it holds now, printed: the Ref or Array, or the watched element.
+    pub value: String,
 }
 
 /// What a session's front end gives `Session::step_with` to type breakpoint conditions.
@@ -400,6 +438,39 @@ impl Session {
         self.ask(|reply| Cmd::Eval(req, reply))
     }
 
+    /// Evaluates `w` (from `compile_watch`) in the frame at `site`, as `eval` does, and
+    /// watches the Ref or Array it gives (B6): from then on, a write that changes it (by `eq`)
+    /// stops the session just after it (`Stop::Watched`), in every mode. `label` is how stops
+    /// name it. The object must be one the program made (`debug.watch_fresh` for one the
+    /// expression made), and an element watch's index within the Array (`debug.watch_index`).
+    /// The session holds the object (one reference) until `unwatch` or the run's end. `halt`
+    /// stops the evaluation (`eval.cancelled`).
+    pub fn watch(
+        &mut self,
+        site: FrameSite,
+        w: WatchTarget,
+        label: String,
+        halt: Halt,
+    ) -> Result<WatchInfo, DebugError> {
+        let req = Box::new(WatchRequest {
+            site,
+            target: w,
+            label,
+            halt,
+        });
+        self.ask(|reply| Cmd::Watch(req, reply))
+    }
+
+    /// Removes watch `id`; whether there was one.
+    pub fn unwatch(&mut self, id: u32) -> Result<bool, DebugError> {
+        self.ask(|reply| Cmd::Unwatch(id, reply))
+    }
+
+    /// The session's watches, by id, with what each holds now.
+    pub fn watches(&mut self) -> Result<Vec<WatchInfo>, DebugError> {
+        self.ask(Cmd::Watches)
+    }
+
     /// Ends the session and stops its thread.
     pub fn end(&mut self) {
         if let Some(t) = self.thread.take() {
@@ -441,7 +512,7 @@ impl Session {
     ) -> Result<Report, DebugError> {
         loop {
             match self.answer(rx)? {
-                Progress::Stopped(r) => return Ok(self.stopped(r)),
+                Progress::Stopped(r) => return Ok(self.stopped(*r)),
                 Progress::Typing(req) => {
                     let typed = typer(&req);
                     if self.cmds.send(Cmd::Typed(typed)).is_err() {

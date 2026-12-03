@@ -446,6 +446,29 @@ fn report_json(r: Report, ended: bool) -> Value {
             "backtrace": backtrace,
             "final": last,
         }),
+        Stop::Watched {
+            watch,
+            target,
+            index,
+            old,
+            new,
+            compared,
+            location,
+        } => {
+            let mut w = json!({ "id": watch, "target": target, "new": new });
+            if let Some(i) = index {
+                w["index"] = json!(i);
+            }
+            // Omitted for a push.
+            if let Some(o) = old {
+                w["old"] = json!(o);
+            }
+            // Only when the values have no `eq` (A4).
+            if !compared {
+                w["compared"] = json!(false);
+            }
+            json!({ "watch": w, "location": location_json(&location) })
+        }
     };
     if !r.stdout.is_empty() {
         v["stdout"] = json!(r.stdout);

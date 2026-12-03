@@ -1,0 +1,265 @@
+//! Watchpoints on the session thread (D2a B6–B8): pinning the Ref or Array a probe gives, and
+//! stopping after a write that changes it.
+
+use alang_lower::Program;
+use alang_syntax::Diagnostic;
+
+use super::hook::{DebugHook, Point, RETURNED_BYTES, show_budget};
+use super::{DebugError, FrameSite, Stop, WatchInfo, WatchTarget};
+use crate::budget::Fault;
+use crate::control::Halt;
+use crate::heap::{Heap, Obj};
+use crate::machine::{Guard, Machine, Noted, Watched};
+use crate::structural::{comparable, eq, show_raw};
+use crate::value::Word;
+
+/// What `Cmd::Watch` asks for (boxed: a `WatchTarget` holds a program).
+pub(crate) struct WatchRequest {
+    /// The frame, as `site` described it when the target was typed.
+    pub(crate) site: FrameSite,
+    pub(crate) target: WatchTarget,
+    pub(crate) label: String,
+    /// Stops the target's evaluation (the request's cancellation).
+    pub(crate) halt: Halt,
+}
+
+fn diagnostic(code: &'static str, message: String) -> DebugError {
+    DebugError::Diagnostics(vec![Diagnostic::new(code, message)])
+}
+
+/// `w` printed as a paused frame's values are, or `…` past the show budget.
+fn shown(h: &Heap, prog: &Program, w: Word) -> String {
+    show_raw(h, prog, w, RETURNED_BYTES, &mut show_budget()).unwrap_or_else(|_| "…".into())
+}
+
+/// Whether a write from `old` to `new` changed the value by the language's `eq`, and whether
+/// the two could be compared at all (A4): values without `eq` (functions, say) count as
+/// changed, and so do values too large to compare within the show budget.
+fn changed(h: &Heap, prog: &Program, old: Word, new: Word) -> (bool, bool) {
+    let mut budget = show_budget();
+    match comparable(h, old, &mut budget) {
+        Ok(true) => {}
+        Ok(false) => return (true, false),
+        Err(_) => return (true, true),
+    }
+    match eq(h, prog, old, new, &mut budget) {
+        Ok(same) => (!same, true),
+        // `compare` refuses what it cannot compare as an internal fault; anything else is the
+        // budget running out.
+        Err(f) if f.code == "internal" => (true, false),
+        Err(_) => (true, true),
+    }
+}
+
+impl DebugHook {
+    /// The watch's id, its label, element and what it holds now.
+    fn info(&self, m: &Machine, w: &Watched) -> WatchInfo {
+        let value = match (w.index, m.heap.get(w.obj)) {
+            (Some(i), Some(Obj::Array(xs))) if i < xs.len() => shown(&m.heap, m.prog, xs[i]),
+            (Some(_), Some(Obj::Array(_))) => "(no such element yet)".into(),
+            _ => shown(&m.heap, m.prog, w.obj),
+        };
+        WatchInfo {
+            id: w.id,
+            target: self.watch_labels.get(&w.id).cloned().unwrap_or_default(),
+            index: w.index,
+            value,
+        }
+    }
+
+    /// `m.guard` for the watches it has: `Guard::Watch` only while there are some (B8).
+    fn guard_watches(m: &mut Machine) {
+        m.guard = if m.watches.list.is_empty() {
+            None
+        } else {
+            Some(Guard::Watch)
+        };
+    }
+
+    /// Evaluates the target in its frame and watches the object it gives (B6).
+    pub(super) fn watch(
+        &mut self,
+        m: &mut Machine,
+        r: WatchRequest,
+    ) -> Result<WatchInfo, DebugError> {
+        let WatchRequest {
+            site,
+            target,
+            label,
+            halt,
+        } = r;
+        // Objects the sub-run makes take slots from here on.
+        let mark = m.heap.watermark();
+        let w = self.run_probe_word(m, site, &target.ext, &target.scope, halt)?;
+        let refused = if Heap::slot(w).is_some_and(|i| i >= mark) {
+            Some(diagnostic(
+                "debug.watch_fresh",
+                "the expression made a new Ref or Array; watch one the program holds".into(),
+            ))
+        } else {
+            match (m.heap.get(w), target.index) {
+                (Some(Obj::Ref(_)), None) => None,
+                (Some(Obj::Array(_)), None) => None,
+                (Some(Obj::Array(xs)), Some(i)) if i < xs.len() => None,
+                (Some(Obj::Array(xs)), Some(i)) => Some(diagnostic(
+                    "debug.watch_index",
+                    format!(
+                        "the Array has {} elements; {i} is not one of them",
+                        xs.len()
+                    ),
+                )),
+                _ => Some(diagnostic(
+                    "internal",
+                    "the watch target is not a Ref or an Array".into(),
+                )),
+            }
+        };
+        if let Some(e) = refused {
+            m.heap.dec(w).map_err(|f| self.internal(f))?;
+            return Err(e);
+        }
+        // The reference the sub-run gave is the pin.
+        self.next_watch += 1;
+        let watched = Watched {
+            id: self.next_watch,
+            obj: w,
+            index: target.index,
+        };
+        m.watches.list.push(watched);
+        self.watch_labels.insert(watched.id, label);
+        Self::guard_watches(m);
+        Ok(self.info(m, &watched))
+    }
+
+    /// Removes watch `id`, releasing its object; whether there was one.
+    pub(super) fn unwatch(&mut self, m: &mut Machine, id: u32) -> Result<bool, DebugError> {
+        let Some(k) = m.watches.list.iter().position(|w| w.id == id) else {
+            return Ok(false);
+        };
+        let w = m.watches.list.remove(k);
+        self.watch_labels.remove(&id);
+        Self::guard_watches(m);
+        m.heap.dec(w.obj).map_err(|f| self.internal(f))?;
+        Ok(true)
+    }
+
+    /// The watches, by id.
+    pub(super) fn watches(&self, m: &Machine) -> Vec<WatchInfo> {
+        m.watches.list.iter().map(|w| self.info(m, w)).collect()
+    }
+
+    /// Releases every watch and a write still pending: at the run's end, before its heap is
+    /// checked for leaks.
+    pub(super) fn release_watches(&mut self, m: &mut Machine) -> Result<(), Fault> {
+        release_pending(m)?;
+        for w in std::mem::take(&mut m.watches.list) {
+            m.heap.dec(w.obj)?;
+        }
+        self.watch_labels.clear();
+        Self::guard_watches(m);
+        Ok(())
+    }
+
+    /// After a step: the write it made to a watched object, if any, stops the session when it
+    /// changed the value (B7). The stop is the writing frame, just after the write.
+    pub(super) fn written(&mut self, m: &mut Machine, w: Noted) -> Result<(), Fault> {
+        let new = match (m.heap.get(w.obj), w.index) {
+            (Some(Obj::Ref(x)), _) => *x,
+            (Some(Obj::Array(xs)), Some(i)) if i < xs.len() => xs[i],
+            _ => {
+                if let Some(o) = w.old {
+                    m.heap.dec(o)?;
+                }
+                return Err(Fault::internal("a watched write left no value"));
+            }
+        };
+        let (change, compared) = match w.old {
+            // A push always changes the Array.
+            None => (true, true),
+            Some(old) => changed(&m.heap, m.prog, old, new),
+        };
+        let values = change.then(|| {
+            (
+                w.old.map(|o| shown(&m.heap, m.prog, o)),
+                shown(&m.heap, m.prog, new),
+            )
+        });
+        if let Some(o) = w.old {
+            m.heap.dec(o)?;
+        }
+        let Some((old, new)) = values else {
+            return Ok(());
+        };
+        let prog = m.prog;
+        let Some(fr) = m.frames.last() else {
+            return Err(Fault::internal("a watched write ran in no frame"));
+        };
+        let fun = &prog.funs[fr.fun as usize];
+        let node = fun.origin_before(fr.block, fr.pc);
+        self.top = Point {
+            node,
+            finished: true,
+        };
+        let location = self.location(m, fun, node);
+        let stop = Stop::Watched {
+            watch: w.id,
+            target: self.watch_labels.get(&w.id).cloned().unwrap_or_default(),
+            index: w.index,
+            old,
+            new,
+            compared,
+            location,
+        };
+        self.pause(m, stop, false)
+    }
+
+    /// A fault while handling a watch command, as the command's error.
+    fn internal(&self, f: Fault) -> DebugError {
+        diagnostic("internal", f.message)
+    }
+}
+
+/// Releases the value a write noted and no hook compared: its primitive faulted.
+pub(super) fn release_pending(m: &mut Machine) -> Result<(), Fault> {
+    if let Some(Noted { old: Some(w), .. }) = m.watches.pending.take() {
+        m.heap.dec(w)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alang_store::Codebase;
+    use alang_types::check_expr;
+
+    use super::*;
+    use crate::budget::{Budget, Config};
+    use crate::machine::CapturedIo;
+
+    /// Ordinary runs have no guard; a session's machine has `Guard::Watch` only while it has
+    /// watches (B8).
+    #[test]
+    fn the_watch_guard_is_there_only_while_there_are_watches() {
+        let cb = Codebase::open_in_memory().unwrap();
+        let cx = cb.eval_context().unwrap();
+        let e = alang_syntax::parse_expr("1").unwrap();
+        let e = cx.resolve_expr(&Default::default(), &e).unwrap();
+        let checked = check_expr(cx.env(), &e).unwrap();
+        let prog = alang_lower::lower(&cb, &cx.convert(&checked).unwrap()).unwrap();
+        let config = Config::default();
+        let mut budget = Budget::new(&config);
+        let mut io = CapturedIo::default();
+        let mut m = Machine::new(&prog, &mut io, &config, &mut budget);
+        assert_eq!(m.guard, None);
+        m.watches.list.push(Watched {
+            id: 1,
+            obj: Word::UNIT,
+            index: None,
+        });
+        DebugHook::guard_watches(&mut m);
+        assert_eq!(m.guard, Some(Guard::Watch));
+        m.watches.list.clear();
+        DebugHook::guard_watches(&mut m);
+        assert_eq!(m.guard, None);
+    }
+}

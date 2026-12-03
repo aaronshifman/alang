@@ -13,9 +13,10 @@ use alang_syntax::Diagnostic;
 
 use super::evaluate::EvalRequest;
 use super::inspect::resting_point;
+use super::watch::{WatchRequest, release_pending};
 use super::{
     BreakAt, BreakHit, BreakSpec, Condition, DebugError, FrameSite, LocalShapes, Location, Maps,
-    Mode, Report, Start, Stop, TaskFrames, TypeRequest,
+    Mode, Report, Start, Stop, TaskFrames, TypeRequest, WatchInfo,
 };
 use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
@@ -55,12 +56,18 @@ pub(crate) enum Cmd {
     Shapes(FrameSite, Reply<LocalShapes>),
     /// Evaluates a probe in a frame.
     Eval(Box<EvalRequest>, Reply<String>),
+    /// Evaluates a watch target in a frame and watches it (B6).
+    Watch(Box<WatchRequest>, Reply<WatchInfo>),
+    /// Removes a watch.
+    Unwatch(u32, Reply<bool>),
+    /// The watches.
+    Watches(Reply<Vec<WatchInfo>>),
     End,
 }
 
 /// What a step's reply channel carries: requests to type a condition (B5), then its stop.
 pub(crate) enum Progress {
-    Stopped(Report),
+    Stopped(Box<Report>),
     /// The session waits for `Cmd::Typed`.
     Typing(TypeRequest),
 }
@@ -69,7 +76,7 @@ pub(crate) enum Progress {
 const CONDITIONS_KEPT: usize = 16;
 
 /// The most bytes of a value `finish` reports.
-const RETURNED_BYTES: usize = 10_000;
+pub(super) const RETURNED_BYTES: usize = 10_000;
 /// The steps showing a value (`finish`), or every local of one `frames` call, may take.
 const SHOW_STEPS: u64 = 100_000;
 
@@ -151,6 +158,8 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
         slot,
         interrupt,
         interrupted: false,
+        next_watch: 0,
+        watch_labels: HashMap::new(),
     };
     let mut m = Machine::new(&prog, &mut io, &config, &mut budget);
     let args = RefCell::new(args);
@@ -164,6 +173,12 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
         },
         None,
     );
+    // The watched objects are the session's, not the program's: released before the heap is
+    // checked. Like the globals, only once the run has ended.
+    let r = match r {
+        Ok(shown) => hook.release_watches(&mut m).map(|()| shown),
+        Err(f) => Err(f),
+    };
     let stop = match r {
         // As `eval` checks (`Config::check_leaks`): the run released everything.
         Ok(Shown::Value(_)) if hook.config.check_leaks && m.heap.live() != 0 => Stop::Fault {
@@ -190,7 +205,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
     // The slot is free before the reply arrives: a finished run holds none.
     drop(hook.slot.take());
     if let Some(r) = hook.reply.take() {
-        let _ = r.send(Ok(Progress::Stopped(report)));
+        let _ = r.send(Ok(Progress::Stopped(Box::new(report))));
     }
 }
 
@@ -250,6 +265,10 @@ pub(crate) struct DebugHook {
     interrupt: Halt,
     /// The next report is of a stop the interrupt made.
     interrupted: bool,
+    /// The last watch id handed out (B6); the watches themselves are `Machine::watches`.
+    pub(super) next_watch: u32,
+    /// Each watch's label, by id.
+    pub(super) watch_labels: HashMap<u32, String>,
 }
 
 /// How much of the captured output a report has covered.
@@ -477,7 +496,7 @@ impl DebugHook {
 
     /// Reports `stop` and serves commands until one resumes the run. `last`: the run cannot
     /// resume; only inspection and `End` are served.
-    fn pause(&mut self, m: &mut Machine, stop: Stop, last: bool) -> Result<(), Fault> {
+    pub(super) fn pause(&mut self, m: &mut Machine, stop: Stop, last: bool) -> Result<(), Fault> {
         let mut report = self.report(stop);
         if last {
             // The run's end: its notes come with it, as with a final report (`run`).
@@ -489,7 +508,7 @@ impl DebugHook {
             s.suspend();
         }
         reply
-            .send(Ok(Progress::Stopped(report)))
+            .send(Ok(Progress::Stopped(Box::new(report))))
             .map_err(|_| ended())?;
         let mut since = Instant::now();
         loop {
@@ -547,6 +566,33 @@ impl DebugHook {
                     }
                     let _ = reply.send(r);
                 }
+                // A run that cannot resume writes nothing more.
+                Ok(Cmd::Watch(_, reply)) if last => {
+                    let _ = reply.send(Err(DebugError::Ended));
+                }
+                Ok(Cmd::Watch(req, reply)) => {
+                    // As `Eval`: the target's sub-run holds a slot while it runs.
+                    if let Some(s) = &mut self.slot
+                        && !s.resume_or(&req.halt)
+                    {
+                        let _ = reply.send(Err(DebugError::Diagnostics(vec![Diagnostic::new(
+                            "eval.cancelled",
+                            "evaluation was cancelled before it started",
+                        )])));
+                        continue;
+                    }
+                    let r = self.watch(m, *req);
+                    if let Some(s) = &mut self.slot {
+                        s.suspend();
+                    }
+                    let _ = reply.send(r);
+                }
+                Ok(Cmd::Unwatch(id, reply)) => {
+                    let _ = reply.send(self.unwatch(m, id));
+                }
+                Ok(Cmd::Watches(reply)) => {
+                    let _ = reply.send(Ok(self.watches(m)));
+                }
                 Ok(Cmd::End) | Err(_) => return Err(ended()),
             }
         }
@@ -564,7 +610,7 @@ impl DebugHook {
 
     /// Where `fun`'s frame in the current task is when it is at `node` (`NO_NODE`: somewhere
     /// unknown).
-    fn location(&self, m: &Machine, fun: &Fun, node: NodeId) -> Location {
+    pub(super) fn location(&self, m: &Machine, fun: &Fun, node: NodeId) -> Location {
         let map = self
             .maps
             .of(fun)
@@ -753,6 +799,9 @@ fn refuse(cmd: Cmd, why: &str) {
         Cmd::Site(_, _, r) => no(r, why),
         Cmd::Shapes(_, r) => no(r, why),
         Cmd::Eval(_, r) => no(r, why),
+        Cmd::Watch(_, r) => no(r, why),
+        Cmd::Unwatch(_, r) => no(r, why),
+        Cmd::Watches(r) => no(r, why),
         Cmd::Typed(_) | Cmd::End => {}
     }
 }
@@ -933,6 +982,10 @@ impl Hook for DebugHook {
     }
 
     fn after(&mut self, m: &mut Machine) -> Result<(), Fault> {
+        // A write to a watched object (B7): its own stop, before `finish`'s.
+        if let Some(w) = m.watches.pending.take() {
+            self.written(m, w)?;
+        }
         if self.mode != Mode::Finish || self.finish_parked {
             return Ok(());
         }
@@ -984,6 +1037,8 @@ impl Hook for DebugHook {
         // A fault in the entry ends the run, unless a catch-fault will catch it (N7a); a stack
         // overflow it never catches.
         let last = f.ends_run() || (m.cur == 0 && !(f.catchable() && m.fault_would_be_caught()));
+        // The write a faulting primitive was about to make (B8).
+        release_pending(m)?;
         self.pending_return = false;
         // Usually inside the faulting statement; a deadlock or a full heap found after a step
         // can find the task parked on a `Retry`, between statements.

@@ -1,5 +1,7 @@
 //! `debug_eval`'s typing (debugger plan A13): the expression is checked *in place*, inside the
 //! frame's own member source, so it sees exactly the scope and types it would have there.
+//! Since D1.5 it is checked at the paused instance: the definition's type variables the
+//! frame's locals' values show are those values' types while the expression is checked.
 
 use alang_syntax::{
     AstPath, DefDecl, Diagnostic, Expr, Form, Lit, TopLevel, parse_eval, parse_forms, prop_name,
@@ -53,8 +55,8 @@ pub struct Probe {
     pub notes: Vec<Diagnostic>,
 }
 
-/// A probe's type error that involves the frame definition's own type variables, which are
-/// rigid in the probe (A13): `Codebase::debug_polymorphic`.
+/// A probe's type error that involves the frame definition's own type variables, which stay
+/// rigid where no local's value showed them (D1.5): `Codebase::debug_polymorphic`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Polymorphic {
     /// The frame's definition, as `debug_frames` locations name it.
@@ -348,7 +350,8 @@ fn find_probe_value(
 
 impl Codebase {
     /// `debug_probe_held` without the frame's values: EXPR is typed for every instance of the
-    /// frame's definition.
+    /// frame's definition, as before D1.5. For where there are no paused values to read; a
+    /// paused frame's `debug_eval` uses `debug_probe_held`.
     pub fn debug_probe(
         &self,
         cx: &EvalContext,
@@ -517,8 +520,9 @@ impl Codebase {
     }
 
     /// Why `d`, a `debug_probe_held` error at the same frame (with the same `held`), may
-    /// surprise: it mentions a type variable the frame's definition is quantified over (a
-    /// skolem in the probe, A13), though at run time the frame has a concrete instance of it.
+    /// surprise: it mentions a type variable the frame's definition is quantified over that no
+    /// local's value showed (a skolem in the probe, D1.5), though at run time the frame has a
+    /// concrete instance of it.
     /// The variables, and the locals in scope whose type, typed at `held`, still mentions them.
     /// `None` when it mentions none, or the frame is not in a definition.
     pub fn debug_polymorphic(

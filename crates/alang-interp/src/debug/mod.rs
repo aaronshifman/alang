@@ -134,7 +134,7 @@ pub struct Report {
     pub notes: Vec<Diagnostic>,
 }
 
-/// Where a frame is, for typing an expression there (`Codebase::debug_probe`): its member
+/// Where a frame is, for typing an expression there (`Codebase::debug_probe_held`): its member
 /// (`None`: the evaluated expression) and its node. `eval` takes it back and refuses a frame
 /// that has moved on since (by its serial and node).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

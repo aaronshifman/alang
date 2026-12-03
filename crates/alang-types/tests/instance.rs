@@ -5,8 +5,8 @@
 use alang_syntax::{AstPath, parse_program};
 use alang_types::*;
 
-/// `def` after the test data types, checked watching the lambda at `at`, as `debug_probe`
-/// does, with `held` as the paused locals.
+/// `def` after the test data types, checked watching the lambda at `at`, as
+/// `debug_probe_held` does, with `held` as the paused locals.
 fn probe_def(
     def: &str,
     at: AstPath,

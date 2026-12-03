@@ -3232,7 +3232,7 @@ pub(crate) fn owned_in(
 }
 
 /// Why `debug_eval` never runs `prim`, if it doesn't. These are exactly the built-ins whose V3
-/// row has `io` ("performs io") or `async` ("is async"), the labels `debug_probe` refuses
+/// row has `io` ("performs io") or `async` ("is async"), the labels `debug_probe_held` refuses
 /// statically (`Prim::is_io` and `is_async` are pinned to those rows by a test). The dynamic
 /// check is the backstop for effects the static one cannot see: calls through function values
 /// whose rows are open (a closure in the paused heap reached through a parameter). The other

@@ -1476,7 +1476,7 @@ fn isolated_forms_reserving(
 
 /// What `install_report` did: the rows added (outermost first), and for the users a forced
 /// `lib remove` of the mount put in todo, which ones check again and which still need work.
-/// Dependents that only move to the reinstalled members are not listed.
+/// Dependents re-pointed along the way (moves) are not listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub rows: Vec<Lib>,

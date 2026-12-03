@@ -1846,6 +1846,7 @@ fn lib_pack_install_upgrade_remove() {
     let out = stdout(&o);
     assert!(out.starts_with("lib.mylib mylib 2.0.0\n"), "{out}");
     assert!(out.contains("cleared term four"), "{out}");
+    assert_eq!(out.lines().count(), 2, "{out}");
     let o = alang(&["eval", "--codebase", &user, "four"]);
     assert_eq!(stdout(&o), "4 : Int\n");
 

@@ -298,25 +298,21 @@ impl Codebase {
     /// The full name `name` resolves to and its notes, oldest first. An exact current name
     /// comes first; otherwise `name` may be a short name that exactly one current data, effect
     /// or term name ends with (`.{name}`), library names included (`http.http-serve` for
-    /// `lib.std.http.http-serve`). Several such names are `store.ambiguous`; none is the exact
-    /// lookup's `store.not_found`. A spec or law name is `notes.unsupported`.
+    /// `lib.std.http.http-serve`) but not dependency mounts (`lib.NAME.lib.…`). Several such
+    /// names are `store.ambiguous`; none is the exact lookup's `store.not_found`. A spec or law
+    /// name, full or short (when no definition matches), is `notes.unsupported`.
     pub fn notes_named(&self, name: &str) -> Result<(String, Vec<Note>), Diagnostic> {
         let not_found = match current(&self.conn, name) {
             Ok((kind, cur)) => return Ok((name.to_string(), load(&self.conn, kind, name, cur)?)),
             Err(d) if d.code == "store.not_found" => d,
             Err(d) => return Err(d),
         };
-        let suffix = format!(".{name}");
-        let mut hits: Vec<String> = Vec::new();
-        for kind in [Kind::Data, Kind::Effect, Kind::Term] {
-            for (n, _) in crate::db::names(&self.conn, kind)? {
-                if n.ends_with(&suffix) {
-                    hits.push(n);
-                }
-            }
+        // Definitions first, so that a spec or law can't make a definition's short name
+        // ambiguous; then specs and laws, so that their short names are `notes.unsupported`.
+        let mut hits = self.ending_with(name, &[Kind::Data, Kind::Effect, Kind::Term])?;
+        if hits.is_empty() {
+            hits = self.ending_with(name, &[Kind::Spec, Kind::Law])?;
         }
-        hits.sort();
-        hits.dedup();
         match hits.as_slice() {
             [] => Err(not_found),
             [full] => {
@@ -333,6 +329,23 @@ impl Codebase {
                 .hint("pass the full name"))
             }
         }
+    }
+
+    /// The current names of `kinds` ending in `.{name}`, sorted, leaving out dependency mounts
+    /// (`lib.NAME.lib.…`), which are hidden from short names as in the resolver.
+    fn ending_with(&self, name: &str, kinds: &[Kind]) -> Result<Vec<String>, Diagnostic> {
+        let suffix = format!(".{name}");
+        let mut hits: Vec<String> = Vec::new();
+        for &kind in kinds {
+            for (n, _) in crate::db::names(&self.conn, kind)? {
+                if n.ends_with(&suffix) && !crate::resolve::transitive(&n) {
+                    hits.push(n);
+                }
+            }
+        }
+        hits.sort();
+        hits.dedup();
+        Ok(hits)
     }
 
     /// Every current name that has notes, data types first, then effects, then terms, each sorted by name

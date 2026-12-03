@@ -310,6 +310,9 @@ fn notes_named_resolves_a_unique_short_name() {
     );
     let d = c.notes_named("nothing").unwrap_err();
     assert_eq!(d.code, "store.not_found");
+    let d = c.notes_named("arae").unwrap_err();
+    assert_eq!(d.code, "store.not_found");
+    assert!(d.hint.is_some(), "the not-found hint is kept: {d:?}");
     let d = c.notes_named("ar").unwrap_err();
     assert_eq!(d.code, "store.not_found", "a suffix match is per segment");
 }
@@ -349,6 +352,33 @@ fn a_spec_or_law_name_still_takes_no_notes() {
     )
     .unwrap();
     assert_eq!(code(c.notes_named("geo.sq")), "notes.unsupported");
+    assert_eq!(
+        code(c.notes_named("sq")),
+        "notes.unsupported",
+        "a law's short name"
+    );
+}
+
+#[test]
+fn a_short_spec_name_takes_no_notes() {
+    let mut c = cb();
+    c.define(
+        "(namespace geo)\n(spec area : (-> Int Int) (prop p (fn (n) (>= (area n) 0))))\n\
+         (def area (fn (n) (* n n)))",
+    )
+    .unwrap();
+    assert_eq!(code(c.notes_named("geo.area/p")), "notes.unsupported");
+    assert_eq!(code(c.notes_named("area/p")), "notes.unsupported");
+}
+
+#[test]
+fn a_law_does_not_make_a_definition_ambiguous() {
+    let mut c = cb();
+    c.define("(namespace y)\n(def sq (fn (n) (* n n)))")
+        .unwrap();
+    c.define("(namespace x)\n(law sq (fn (n) (eq (y.sq n) (* n n))))")
+        .unwrap();
+    assert_eq!(c.notes_named("sq").unwrap().0, "y.sq");
 }
 
 #[test]
@@ -372,4 +402,27 @@ fn library_names_count_as_suffix_matches() {
         "{}",
         d.message
     );
+}
+
+#[test]
+fn dependency_mounts_are_not_suffix_matches() {
+    let mut dev = cb();
+    dev.define("(namespace b)\n(def base 41)").unwrap();
+    dev.note_add("b.base", "the base").unwrap();
+    let bb = dev.pack("b", None, Some("1")).unwrap();
+    let mut a = cb();
+    a.install(&bb, Some("a.lib.b"), "t").unwrap();
+    a.define("(namespace a)\n(def top (+ 1 lib.b.base))")
+        .unwrap();
+    let ab = a.pack("a", None, Some("1")).unwrap();
+    let mut c = cb();
+    c.install(&ab, None, "t").unwrap();
+    // Only the nested copy: hidden from short names, reachable by its full name.
+    assert_eq!(code(c.notes_named("b.base")), "store.not_found");
+    let (name, ns) = c.notes_named("lib.a.lib.b.base").unwrap();
+    assert_eq!((name.as_str(), ns.len()), ("lib.a.lib.b.base", 1));
+    // A top-level copy as well: the short name is that one, not ambiguous.
+    c.install(&bb, None, "t").unwrap();
+    assert_eq!(c.notes_named("b.base").unwrap().0, "lib.b.base");
+    assert_eq!(c.notes_named("base").unwrap().0, "lib.b.base");
 }

@@ -206,7 +206,7 @@ pub struct UnassumeParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct NotesParams {
-    /// A current data type or definition name.
+    /// A current data type or definition name, or a unique short name for one.
     pub name: String,
 }
 

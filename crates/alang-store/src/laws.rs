@@ -91,6 +91,39 @@ pub(crate) fn conformance_rows(
          WHERE n.kind = ?1 AND substr(g.bytes, 1, ?2) = ?3 ORDER BY n.name",
         params![Kind::Law.as_str(), CONFORMS_TAG.len() as i64, CONFORMS_TAG],
     )?;
+    conformance_forms(conn, rows)
+}
+
+/// The current conformance rows of `handler` (`HANDLER/…`), in name order: a range query, as
+/// `laws_of` makes.
+pub(crate) fn conformances_of(
+    conn: &Connection,
+    handler: &str,
+) -> DbResult<Vec<(String, MemberRef, ConformsDecl)>> {
+    let rows = named(
+        conn,
+        "SELECT n.name, n.hash, n.idx FROM names n JOIN groups g ON g.hash = n.hash \
+         WHERE n.kind = ?1 AND n.name >= ?2 AND n.name < ?3 \
+         AND substr(g.bytes, 1, ?4) = ?5 ORDER BY n.name",
+        params![
+            Kind::Law.as_str(),
+            format!("{handler}/"),
+            format!("{handler}0"),
+            CONFORMS_TAG.len() as i64,
+            CONFORMS_TAG
+        ],
+    )?;
+    // A handler whose own name has a `/` (`h/x`) has rows in the range too.
+    let mut out = conformance_forms(conn, rows)?;
+    out.retain(|(_, _, c)| c.handler == handler);
+    Ok(out)
+}
+
+/// The stored forms of the conformance rows `rows`.
+fn conformance_forms(
+    conn: &Connection,
+    rows: Vec<(String, MemberRef)>,
+) -> DbResult<Vec<(String, MemberRef, ConformsDecl)>> {
     let mut out = Vec::new();
     for (n, m) in rows {
         let Form::Conforms(c) = stored_prop_form(conn, Kind::Law, &n)? else {
@@ -99,15 +132,4 @@ pub(crate) fn conformance_rows(
         out.push((n, m, c));
     }
     Ok(out)
-}
-
-/// The current conformance rows of `handler`, in name order.
-pub(crate) fn conformances_of(
-    conn: &Connection,
-    handler: &str,
-) -> DbResult<Vec<(String, MemberRef, ConformsDecl)>> {
-    Ok(conformance_rows(conn)?
-        .into_iter()
-        .filter(|(_, _, c)| c.handler == handler)
-        .collect())
 }

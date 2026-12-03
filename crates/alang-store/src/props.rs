@@ -1329,6 +1329,28 @@ fn op_names(conn: &Connection, code: &[TopLevel]) -> DbResult<Vec<String>> {
     Ok(out)
 }
 
+/// The rows `(conforms H E [L])` makes in a batch of `forms`: one per law of E, stored or added
+/// by an `effect-law` form of the batch (bound before conformances are prepared), or only L's.
+/// An unknown effect or law makes none; preparing reports it.
+fn conformance_row_names(
+    conn: &Connection,
+    c: &ConformsDecl,
+    forms: &[Form],
+) -> DbResult<Vec<String>> {
+    let mut laws: Vec<String> = laws_of(conn, &c.effect)?
+        .into_iter()
+        .map(|(_, _, d)| d.law.name)
+        .collect();
+    laws.extend(forms.iter().filter_map(|f| match f {
+        Form::EffectLaw(d) if d.effect == c.effect => Some(d.law.name.clone()),
+        _ => None,
+    }));
+    laws.sort();
+    laws.dedup();
+    laws.retain(|l| c.law.as_ref().is_none_or(|w| w == l));
+    Ok(laws.iter().map(|l| prop_name(&c.handler, l)).collect())
+}
+
 /// Rejects spec and law forms whose names are taken, in the codebase or earlier in the batch.
 pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLevel]) -> Res<()> {
     let mut errs = Vec::new();
@@ -1355,6 +1377,13 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             _ => None,
         })
         .collect();
+    // The rows the batch's conformances make, which its laws may not take.
+    let mut batch_conformances: Vec<String> = Vec::new();
+    for f in forms {
+        if let Form::Conforms(c) = f {
+            batch_conformances.extend(conformance_row_names(conn, c, forms).map_err(|d| vec![d])?);
+        }
+    }
     // Operations share the term namespace with definitions, and so with laws (H4).
     let ops = if batch_laws.is_empty() {
         Vec::new()
@@ -1392,33 +1421,25 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
                 continue;
             }
             Form::Conforms(c) => {
-                let mut laws: Vec<String> = laws_of(conn, &c.effect)
-                    .map_err(|d| vec![d])?
-                    .into_iter()
-                    .map(|(_, _, d)| d.law.name)
-                    .collect();
-                // A law of the batch is bound before the conformance is prepared.
-                laws.extend(forms.iter().filter_map(|f| match f {
-                    Form::EffectLaw(d) if d.effect == c.effect => Some(d.law.name.clone()),
-                    _ => None,
-                }));
-                laws.sort();
-                laws.dedup();
-                // An unknown effect, law or a missing one is reported when it is prepared.
-                laws.retain(|l| c.law.as_ref().is_none_or(|w| w == l));
-                for l in laws {
-                    let row = prop_name(&c.handler, &l);
-                    let clash = if batch_rows.contains(&row) {
-                        Some(
+                for row in conformance_row_names(conn, c, forms).map_err(|d| vec![d])? {
+                    let taken_by = if batch_rows.contains(&row) {
+                        Some("a spec property")
+                    } else if batch_laws.contains(&row.as_str()) {
+                        Some("a law")
+                    } else {
+                        None
+                    };
+                    let clash = match taken_by {
+                        Some(what) => Some(
                             Diagnostic::new(
                                 "store.name_exists",
-                                format!("a spec property named `{row}` exists"),
+                                format!("{what} named `{row}` exists"),
                             )
                             .at_path(&AstPath::root(row.as_str()))
-                            .hint("law names and spec property names (`target/prop`) must differ"),
-                        )
-                    } else {
-                        conformance_clash(conn, c, &row, &conformances).map_err(|d| vec![d])?
+                            .hint("law names, spec property names (`target/prop`) and conformance rows (`HANDLER/LAW`) must differ"),
+                        ),
+                        None => conformance_clash(conn, c, &row, &conformances)
+                            .map_err(|d| vec![d])?,
                     };
                     errs.extend(clash);
                     conformances.push((row, c.effect.clone()));
@@ -1501,6 +1522,17 @@ pub(crate) fn check_prop_names(conn: &Connection, forms: &[Form], code: &[TopLev
             );
             continue;
         }
+        if kind == Kind::Law && batch_conformances.iter().any(|r| r == name) {
+            errs.push(
+                Diagnostic::new(
+                    "store.name_exists",
+                    format!("a conformance of the batch makes a law named `{name}`"),
+                )
+                .at_path(&path)
+                .hint("law names and conformance rows (`HANDLER/LAW`) must differ: choose another name for the law"),
+            );
+            continue;
+        }
         if kind == Kind::Law
             && (!spec_rows(conn, name).map_err(|d| vec![d])?.is_empty()
                 || batch_targets.contains(&name))
@@ -1577,6 +1609,19 @@ pub(crate) fn conformance_clash(
     seen: &[(String, String)],
 ) -> DbResult<Option<Diagnostic>> {
     let path = AstPath::root(row);
+    if seen.iter().any(|(r, e)| r == row && *e == c.effect) {
+        return Ok(Some(
+            Diagnostic::new(
+                "store.name_exists",
+                format!(
+                    "`{}` conforms to `{}` twice in the batch (the row `{row}`)",
+                    c.handler, c.effect
+                ),
+            )
+            .at_path(&path)
+            .hint("remove one of the (conforms …) forms"),
+        ));
+    }
     // `Some(effect)` for a conformance, `None` for another law.
     let bound = match seen.iter().find(|(r, _)| r == row) {
         Some((_, e)) => Some(Some(e.clone())),

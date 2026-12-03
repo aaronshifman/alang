@@ -478,7 +478,7 @@ fn locked(kind: Kind, owner: &str, rows: &[String], why: &str) -> Diagnostic {
 }
 
 /// The lock rows `name` denotes even when the row itself is gone: an exact law or spec-row
-/// lock, or the spec-row locks `name/%`.
+/// lock, or the spec-row and law locks `name/%`.
 fn lock_rows_named(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String)>> {
     let mut out = Vec::new();
     for kind in [Kind::Law, Kind::Spec, Kind::Assumption] {
@@ -492,15 +492,18 @@ fn lock_rows_named(conn: &Connection, name: &str) -> DbResult<Vec<(Kind, String)
         )
         .map_err(internal)?;
     let prefix = format!("{name}/");
-    let rows: Vec<String> = stmt
-        .query_map(
-            params![Kind::Spec.as_str(), prefix.chars().count() as i64, prefix],
-            |r| r.get(0),
-        )
-        .map_err(internal)?
-        .collect::<Result<_, _>>()
-        .map_err(internal)?;
-    out.extend(rows.into_iter().map(|n| (Kind::Spec, n)));
+    // Spec rows `target/prop`, and (V8) an effect's laws or a handler's conformance rows.
+    for kind in [Kind::Spec, Kind::Law] {
+        let rows: Vec<String> = stmt
+            .query_map(
+                params![kind.as_str(), prefix.chars().count() as i64, prefix],
+                |r| r.get(0),
+            )
+            .map_err(internal)?
+            .collect::<Result<_, _>>()
+            .map_err(internal)?;
+        out.extend(rows.into_iter().map(|n| (kind, n)));
+    }
     Ok(out)
 }
 

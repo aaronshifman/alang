@@ -447,3 +447,180 @@ fn exported_conformances_read_back() {
         cb.view("with-memory-store/put-get").unwrap().item.hash
     );
 }
+
+/// `STORE` plus an effect `Ask` with law `ask-ask`, a handler `both` of both effects, and
+/// `both`'s conformance to each.
+fn both_conforming(cb: &mut Codebase) {
+    cb.define(STORE).unwrap();
+    cb.define("(effect Ask (ask : (-> Int)) (law ask-ask (fn () (eq (ask) (ask)))))")
+        .unwrap();
+    cb.define(
+        "(def both (fn (th) (with-memory-store (fn () (handle (th unit) (ask (k) (k 1)))))))",
+    )
+    .unwrap();
+    cb.define("(conforms both Store)\n(conforms both Ask)")
+        .unwrap();
+}
+
+const ASK_WITH_GET_GET: &str = "(effect Ask (ask : (-> Int)) (law ask-ask (fn () (eq (ask) (ask))))\n\
+  (law get-get (fn () (eq (ask) (ask)))))";
+
+fn assert_clash_refused(cb: &Codebase, e: &[alang_syntax::Diagnostic]) {
+    assert_eq!(e[0].code, "conforms.law_clash", "{e:?}");
+    assert_eq!(e[0].hint.as_deref(), Some("rename one of the laws"));
+    // Nothing moved: `both/get-get` is still Store's.
+    assert_eq!(
+        cb.conformance("both/get-get").unwrap().unwrap().effect,
+        "Store"
+    );
+    assert!(cb.view("Ask/get-get").is_err());
+}
+
+#[test]
+fn a_new_law_that_clashes_with_another_conformance_is_refused() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    both_conforming(&mut cb);
+    let e = cb.update("Ask", ASK_WITH_GET_GET).unwrap_err();
+    assert_clash_refused(&cb, &e);
+}
+
+#[test]
+fn a_standalone_law_that_clashes_with_another_conformance_is_refused() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    both_conforming(&mut cb);
+    let e = cb
+        .define("(effect-law Ask get-get (fn () (eq (ask) (ask))))")
+        .unwrap_err();
+    assert_clash_refused(&cb, &e);
+}
+
+#[test]
+fn a_clashing_law_is_refused_even_when_the_conformance_is_locked() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    both_conforming(&mut cb);
+    cb.lock("both").unwrap();
+    let e = cb.update("Ask", ASK_WITH_GET_GET).unwrap_err();
+    assert_clash_refused(&cb, &e);
+}
+
+/// `STORE`'s effect with `law` added.
+fn store_plus(law: &str) -> String {
+    let ops = effect_only(STORE);
+    format!("{}\n  {law})", &ops[..ops.len() - 1])
+}
+
+/// A law `with-memory-store` can never conform to: its parameter shadows the handler.
+const SHADOWING: &str = "(law put-put (fn (with-memory-store) (do (put 1 with-memory-store) \
+  (eq (get 1) (Some with-memory-store)))))";
+
+fn todo_names(cb: &Codebase) -> Vec<String> {
+    let mut v: Vec<String> = cb.todo().unwrap().into_iter().map(|t| t.name).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn renaming_the_handler_moves_a_pending_conformance() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    cb.update("Store", &store_plus(SHADOWING)).unwrap();
+    assert_eq!(todo_names(&cb), ["with-memory-store/put-put"]);
+    cb.rename(Kind::Term, "with-memory-store", "mem").unwrap();
+    assert_eq!(todo_names(&cb), ["mem/put-put"]);
+}
+
+#[test]
+fn a_pending_conformance_keeps_the_claim_until_the_law_is_fixed() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    let ops = "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int)))";
+    // Both laws dropped, a failing one added: no row is left, only the todo entry.
+    cb.update("Store", &format!("{ops}\n  {SHADOWING})"))
+        .unwrap();
+    assert!(laws(&cb).is_empty());
+    assert_eq!(todo_names(&cb), ["with-memory-store/put-put"]);
+    let fixed = SHADOWING.replace("with-memory-store", "v");
+    cb.update("Store", &format!("{ops}\n  {fixed})")).unwrap();
+    assert_eq!(laws(&cb), ["with-memory-store/put-put"]);
+    assert!(todo_names(&cb).is_empty());
+}
+
+#[test]
+fn updating_the_handler_retries_a_pending_conformance() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    let handler = format!(
+        "(def with-memory-store{}",
+        STORE.split("\n(def with-memory-store").nth(1).unwrap()
+    );
+    let noisy = handler.replace(
+        "(fn (s) ((resume unit) (Cons (Pair k v) s)))",
+        "(fn (s) (do (println \"put\") ((resume unit) (Cons (Pair k v) s))))",
+    );
+    cb.update("with-memory-store", &noisy).unwrap();
+    // The new law's row fails like the others, but was never bound.
+    cb.update(
+        "Store",
+        &store_plus("(law put-put (fn (k v w) (do (put k v) (put k w) (eq (get k) (Some w)))))"),
+    )
+    .unwrap();
+    assert!(todo_names(&cb).contains(&"with-memory-store/put-put".to_string()));
+    cb.update("with-memory-store", &handler).unwrap();
+    assert_eq!(
+        laws(&cb),
+        [
+            "with-memory-store/get-get",
+            "with-memory-store/put-get",
+            "with-memory-store/put-put"
+        ]
+    );
+    assert!(todo_names(&cb).is_empty(), "{:?}", cb.todo().unwrap());
+}
+
+#[test]
+fn syncing_one_effect_keeps_another_effects_pending_conformance() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    both_conforming(&mut cb);
+    cb.update(
+        "Ask",
+        "(effect Ask (ask : (-> Int)) (law ask-ask (fn () (eq (ask) (ask))))\n\
+         (law ask-sh (fn (both) (eq (ask) (ask)))))",
+    )
+    .unwrap();
+    assert_eq!(todo_names(&cb), ["both/ask-sh"]);
+    cb.update(
+        "Store",
+        &store_plus("(law put-put (fn (k v w) (do (put k v) (put k w) (eq (get k) (Some w)))))"),
+    )
+    .unwrap();
+    assert_eq!(todo_names(&cb), ["both/ask-sh"]);
+    assert!(laws(&cb).contains(&"both/put-put".to_string()));
+}
+
+#[test]
+fn a_conformance_and_a_law_of_one_batch_may_not_share_a_name() {
+    for order in [
+        "(conforms with-memory-store Store)\n(law with-memory-store/put-get (fn (x) (eq x x)))",
+        "(law with-memory-store/put-get (fn (x) (eq x x)))\n(conforms with-memory-store Store)",
+    ] {
+        let mut cb = Codebase::open_in_memory().unwrap();
+        let e = cb.define(&format!("{STORE}\n{order}")).unwrap_err();
+        assert_eq!(e[0].code, "store.name_exists", "{e:?}");
+        assert!(laws(&cb).is_empty());
+    }
+}
+
+#[test]
+fn a_conformance_twice_in_one_batch_says_so() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let e = cb
+        .define(&format!(
+            "{STORE}\n(conforms with-memory-store Store)\n(conforms with-memory-store Store)"
+        ))
+        .unwrap_err();
+    assert_eq!(e[0].code, "store.name_exists", "{e:?}");
+    assert!(e[0].message.contains("in the batch"), "{e:?}");
+}

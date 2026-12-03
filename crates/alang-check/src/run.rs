@@ -51,6 +51,10 @@ pub struct CheckConfig {
     /// A property without inputs still runs once. Deepening gets the first 3/4 of a property's
     /// time; if not even size 0 finishes by then, the rest goes to random trials.
     pub exhaustive: bool,
+    /// Under `exhaustive`, stop deepening each property after finishing this size (`None`: until
+    /// its deadline). Tests use it to be independent of the clock. A bounded pass is recorded as
+    /// what it is (`exhaustive`, its bound, not complete), as if its time had run out there.
+    pub max_bound: Option<u32>,
     /// Each trial's interpreter limits. A requested `trial.halt` ends the whole call early, as if
     /// its time ran out: what finished is reported and cached, the rest is `Unchecked`.
     pub trial: Config,
@@ -68,6 +72,7 @@ impl Default for CheckConfig {
             time: Duration::from_secs(2),
             seed: Seed::Derived,
             exhaustive: false,
+            max_bound: None,
             trial: Config {
                 max_steps: 1_000_000,
                 timeout: Duration::from_secs(1),
@@ -1291,7 +1296,7 @@ fn sample(
         let deepen_until = now + deadline.saturating_duration_since(now) * 3 / 4;
         let en = Enumerator::new(&g);
         // Discards are counted over the enumerated inputs, as over random ones.
-        let outcome = deepen(&en, tys, deepen_until, &mut |args| {
+        let outcome = deepen(&en, tys, deepen_until, cfg.max_bound, &mut |args| {
             let t = harness.run(args, deepen_until);
             if cut(&t, deepen_until) {
                 return None;

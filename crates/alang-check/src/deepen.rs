@@ -38,10 +38,13 @@ pub(crate) enum Deepened {
 
 /// Runs `run` on the inputs of types `tys`, layer by layer, until `deadline`. `run` returns
 /// `None` when a trial was cut short by the deadline: it says nothing about the property.
+/// `stop_after`: `Some(k)`: stop once every input of size ≤ k passed (not complete unless the
+/// inputs ran out there too).
 pub(crate) fn deepen(
     en: &Enumerator,
     tys: &[Ty],
     deadline: Instant,
+    stop_after: Option<u32>,
     run: &mut dyn FnMut(&[Val]) -> Option<Trial>,
 ) -> Deepened {
     // The size past which no parameter has more values, if every one is finite.
@@ -110,6 +113,14 @@ pub(crate) fn deepen(
                 too_big: None,
             };
         }
+        if stop_after.is_some_and(|k| n >= k) {
+            return Deepened::Passed {
+                bound: n,
+                complete: false,
+                trials,
+                too_big: None,
+            };
+        }
     }
     match bound {
         Some(bound) => Deepened::Passed {
@@ -138,7 +149,7 @@ mod tests {
         let e = env(DATA);
         let g = Gen::new(&e, &AnyData, tys);
         let en = Enumerator::new(&g);
-        deepen(&en, tys, later(), run)
+        deepen(&en, tys, later(), None, run)
     }
 
     #[test]
@@ -269,7 +280,7 @@ mod tests {
         let tys = [Ty::int()];
         let g = Gen::new(&e, &AnyData, &tys);
         let en = Enumerator::new(&g);
-        let r = deepen(&en, &tys, Instant::now(), &mut |_| Some(Trial::Pass));
+        let r = deepen(&en, &tys, Instant::now(), None, &mut |_| Some(Trial::Pass));
         assert_eq!(r, Deepened::NoBound);
     }
 
@@ -280,7 +291,7 @@ mod tests {
         let g = Gen::new(&e, &AnyData, &tys);
         // Room for the layers up to 2 (29 nodes) but not 3 (56 more), which is reported.
         let en = Enumerator::with_limit(&g, 50);
-        let r = deepen(&en, &tys, later(), &mut |_| Some(Trial::Pass));
+        let r = deepen(&en, &tys, later(), None, &mut |_| Some(Trial::Pass));
         assert_eq!(
             r,
             Deepened::Passed {
@@ -300,7 +311,7 @@ mod tests {
         let tys = [Ty::app("P", vec![Ty::bool()])];
         let g = Gen::new(&e, &AnyData, &tys);
         let en = Enumerator::new(&g);
-        match deepen(&en, &tys, later(), &mut |_| Some(Trial::Pass)) {
+        match deepen(&en, &tys, later(), None, &mut |_| Some(Trial::Pass)) {
             Deepened::Passed {
                 bound,
                 complete: false,
@@ -308,6 +319,36 @@ mod tests {
             } => assert!((7..15).contains(&bound), "{bound}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn deepening_stops_after_the_bound_it_was_given() {
+        let e = env(DATA);
+        let tys = [Ty::int()];
+        let g = Gen::new(&e, &AnyData, &tys);
+        let en = Enumerator::new(&g);
+        let r = deepen(&en, &tys, later(), Some(2), &mut |_| Some(Trial::Pass));
+        assert!(
+            matches!(
+                r,
+                Deepened::Passed {
+                    bound: 2,
+                    complete: false,
+                    too_big: None,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        // Finite inputs that run out first are still complete.
+        let tys = [Ty::bool()];
+        let g = Gen::new(&e, &AnyData, &tys);
+        let en = Enumerator::new(&g);
+        let r = deepen(&en, &tys, later(), Some(5), &mut |_| Some(Trial::Pass));
+        assert!(
+            matches!(r, Deepened::Passed { complete: true, .. }),
+            "{r:?}"
+        );
     }
 
     #[test]

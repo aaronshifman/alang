@@ -2635,9 +2635,12 @@ fn small_domains_are_exhaustive() {
             }
             targets.extend(of);
         }
+        // Budget-independent (F2): each property deepens to size 2 and stops; the time is a
+        // safety net that a loaded machine doesn't reach.
         let cfg = CheckConfig {
             exhaustive: true,
-            time: Duration::from_secs(1),
+            max_bound: Some(2),
+            time: Duration::from_secs(300),
             ..CheckConfig::default()
         };
         for t in targets {

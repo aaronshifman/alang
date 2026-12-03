@@ -44,8 +44,10 @@ pub enum UnifyError {
     NeedsAnnotation,
     /// A skolem (an existential type) would escape the match arm that introduced it.
     Escape(Ty),
-    /// The innermost pair of effect rows that could not be made equal (zonked).
-    EffectMismatch(Ty, Ty),
+    /// The innermost pair of effect rows that could not be made equal (zonked). With `true`, they
+    /// were met inside a type constructor's argument (Ref, Array, Chan, a data type), where no
+    /// row is ever opened: the rows must be equal, and fewer effects do not fit either.
+    EffectMismatch(Ty, Ty, bool),
     /// A task row (H9) would hold the user label `label`: the thunk of `origin` runs on another
     /// task, where no handler is installed. With `rigid`, `label` names a rigid row variable
     /// (that can't be required to hold no user label) instead.
@@ -54,6 +56,16 @@ pub enum UnifyError {
         label: String,
         rigid: bool,
     },
+}
+
+impl UnifyError {
+    /// Marks an effect mismatch as met inside a type constructor's argument.
+    fn in_constructor(self) -> Self {
+        match self {
+            UnifyError::EffectMismatch(x, y, _) => UnifyError::EffectMismatch(x, y, true),
+            e => e,
+        }
+    }
 }
 
 impl Tvs {
@@ -92,7 +104,7 @@ impl Tvs {
             (_, Ty::Skolem(j, _)) if self.refining => self.bind_skolem(info, *j, &a),
             (Ty::Con(n, xs), Ty::Con(m, ys)) if n == m && xs.len() == ys.len() => {
                 for (x, y) in xs.iter().zip(ys) {
-                    self.unify(info, x, y)?;
+                    self.unify(info, x, y).map_err(UnifyError::in_constructor)?;
                 }
                 Ok(())
             }
@@ -206,7 +218,11 @@ impl Tvs {
             },
         };
         if !ok {
-            return Err(UnifyError::EffectMismatch(self.zonk(a), self.zonk(b)));
+            return Err(UnifyError::EffectMismatch(
+                self.zonk(a),
+                self.zonk(b),
+                false,
+            ));
         }
         self.flush_links(info)
     }

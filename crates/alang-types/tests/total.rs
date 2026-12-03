@@ -180,6 +180,21 @@ fn landins_knot_diverges() {
         errors(&format!("{LIST}{cell}{f}{knot}")),
         pairs(&[("type.effect_mismatch", "knot/body/fn-body/bind[0]/arg[1]")])
     );
+    // The cell keeps its row exactly, and the hint says so (not that [st] allows too little).
+    let ds = check_program(
+        &Env::new(),
+        &parse_program(&format!("{LIST}{cell}{f}{knot}")).unwrap(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(ds[0].message, "expected effects [st div], found [st]");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some(
+            "a function type inside Ref, Array, Chan or a data type keeps its row exactly, so \
+             these rows must be equal (one with fewer effects does not fit either)"
+        )
+    );
     // A cell whose row allows div takes `f`, and tying the knot diverges.
     let open = "(def cell : (Ref (-> (List Int) (! [st div] Int))) (ref (fn (x) 0)))\n";
     let src = format!("{LIST}{open}{f}{knot}");

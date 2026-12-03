@@ -681,6 +681,68 @@ fn a_function_argument_with_too_many_effects_says_so() {
     );
 }
 
+const INVARIANT: &str = "a function type inside Ref, Array, Chan or a data type keeps its row \
+                         exactly, so these rows must be equal (one with fewer effects does not fit \
+                         either)";
+
+// A function stored in a Ref keeps its row: neither more nor fewer effects fit, whichever side
+// of the call the mismatch is found on.
+#[test]
+fn a_function_type_inside_a_ref_must_have_exactly_its_row() {
+    for (src, at) in [
+        // More effects, stored into the cell: found at the cell.
+        (
+            "(def g : (-> Int (! [io] Int)) (fn (x) x))\n\
+             (def cell : (Ref (-> Int (! [] Int))) (ref (fn (x) 0)))\n\
+             (def u (fn () (ref-set! g cell)))",
+            "u/body/fn-body/arg[1]",
+        ),
+        // Fewer effects, read from one cell and stored into another.
+        (
+            "(def c0 : (Ref (-> Int (! [] Int))) (ref (fn (x) 0)))\n\
+             (def cell : (Ref (-> Int (! [io] Int))) (ref (fn (x) 0)))\n\
+             (def u (fn () (ref-set! (ref-get c0) cell)))",
+            "u/body/fn-body/arg[1]",
+        ),
+        // A Ref of a function with fewer effects, where one with more is expected.
+        (
+            "(def c0 : (Ref (-> Int (! [] Int))) (ref (fn (x) 0)))\n\
+             (def use : (-> (Ref (-> Int (! [io] Int))) (! [st] Int)) (fn (r) 0))\n\
+             (def u (fn () (use c0)))",
+            "u/body/fn-body/arg[0]",
+        ),
+    ] {
+        let ds = diagnostics(src);
+        assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:?}");
+        assert_eq!(ds[0].path.as_deref(), Some(at), "{ds:?}");
+        assert_eq!(ds[0].hint.as_deref(), Some(INVARIANT), "{src}");
+    }
+}
+
+// A function with fewer effects passed straight to a parameter fits (its row is opened where it
+// is named), so no hint claims the parameter allows too little.
+#[test]
+fn a_function_argument_with_fewer_effects_fits_or_is_not_told_it_has_too_many() {
+    assert_eq!(
+        types(
+            "(def g : (-> Int (! [] Int)) (fn (x) x))\n\
+             (def ap : (-> (-> Int (! [io] Int)) (! [io] Int)) (fn (f) (f 1)))\n\
+             (def u (fn () (ap g)))"
+        )[2],
+        ("u".to_string(), "(-> Unit (! [io] Int))".to_string())
+    );
+    // One read out of a Ref keeps its row, and is refused; the hint does not say it does too
+    // much.
+    let ds = diagnostics(
+        "(def c0 : (Ref (-> Int (! [] Int))) (ref (fn (x) 0)))\n\
+         (def ap : (-> (-> Int (! [io] Int)) (! [io] Int)) (fn (f) (f 1)))\n\
+         (def u (fn () (ap (ref-get c0))))",
+    );
+    assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:?}");
+    assert_eq!(ds[0].message, "expected effects [io], found []");
+    assert_eq!(ds[0].hint, None, "{ds:?}");
+}
+
 #[test]
 fn callbacks_called_with_every_argument_print_flat() {
     assert_eq!(

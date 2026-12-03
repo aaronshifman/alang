@@ -2,7 +2,7 @@
 
 use alang_syntax::{AstPath, Diagnostic};
 
-use crate::effects::Labels;
+use crate::effects::{Labels, RowLabels};
 use crate::env::OPAQUE_TYPES;
 use crate::print::{Namer, type_text};
 use crate::suggest::suggest;
@@ -57,7 +57,7 @@ pub(crate) fn unify_error(
             "annotate the enclosing definition, e.g. (def f : (forall (t) (-> (Expr t) t)) ...), \
              or the match itself, with (the TYPE (match ...))",
         ),
-        UnifyError::EffectMismatch(x, y) => {
+        UnifyError::EffectMismatch(x, y, in_constructor) => {
             let (e, a) = tvs.show_pair(expected, actual);
             let (xs, ys) = shown_rows(tvs, &x, &y);
             let d = Diagnostic::new(
@@ -67,8 +67,11 @@ pub(crate) fn unify_error(
             .at_path(path)
             .expected(e)
             .actual(a);
-            // Rows inside types must be equal; at an argument, that is a function passed with
-            // more effects than its parameter allows.
+            // A row inside a type constructor's argument is never opened, so it must be equal
+            // whichever side has fewer effects (and either side may be the function passed).
+            // Elsewhere, at an argument, a function named or written there has its row opened, so
+            // the mismatch is a function passed with more effects than its parameter allows;
+            // one with fewer (its row fixed elsewhere, e.g. read out of a Ref) gets no hint.
             let at_arg = path
                 .to_string()
                 .rsplit('/')
@@ -76,7 +79,9 @@ pub(crate) fn unify_error(
                 .is_some_and(|s| s.starts_with("arg["));
             if builtin_only(tvs, &x, &y) || builtin_only(tvs, &y, &x) {
                 d.hint(BUILTIN_ONLY)
-            } else if at_arg {
+            } else if in_constructor {
+                d.hint(INVARIANT)
+            } else if at_arg && has_more(tvs, &y, &x) {
                 d.hint(format!(
                     "the function passed here may do {ys}, but the parameter's type allows only {xs}"
                 ))
@@ -100,6 +105,20 @@ pub(crate) fn unify_error(
             .hint("an existential type can only be used inside the arm that unpacks it")
         }
     }
+}
+
+const INVARIANT: &str = "a function type inside Ref, Array, Chan or a data type keeps its row \
+                         exactly, so these rows must be equal (one with fewer effects does not fit \
+                         either)";
+
+/// Whether row `found` has a label (or a tail) that row `allowed` lacks.
+fn has_more(tvs: &Tvs, found: &Ty, allowed: &Ty) -> bool {
+    let (fl, fu, ft) = tvs.row_parts(found);
+    let (al, au, at) = tvs.row_parts(allowed);
+    !RowLabels::new(fl, fu)
+        .minus(&RowLabels::new(al, au))
+        .is_empty()
+        || (ft.is_some() && ft != at)
 }
 
 const BUILTIN_ONLY: &str = "this arrow allows only built-in effects (as arrows written without ! \

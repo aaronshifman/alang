@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 use alang_syntax::{parse_expr, parse_program};
-use alang_types::{Env, check_effect_law, check_program, elaborate_conformance};
+use alang_types::{Env, check_effect_law, check_program, elaborate_conformance, property_effects};
 
 // `List` is std's, not the prelude's: declared here.
 const STORE: &str = "(data (List a) (Nil) (Cons a (List a)))\n\
@@ -56,6 +56,7 @@ fn a_law_is_a_function_to_bool() {
     for src in ["true", "(fn (k) k)"] {
         let e = check_effect_law(&env(), "Store", "l", &parse_expr(src).unwrap()).unwrap_err();
         assert_eq!(e[0].code, "effect.bad_law", "{src}: {e:?}");
+        assert_eq!(e[0].path.as_deref(), Some("Store/l/body"));
     }
 }
 
@@ -126,4 +127,24 @@ fn a_handler_that_leaves_the_effect_unhandled_is_refused() {
         assert_eq!(e[0].code, "conforms.not_a_handler", "{h}: {e:?}");
         assert!(e[0].message.contains(why), "{h}: {e:?}");
     }
+}
+
+#[test]
+fn a_handler_may_leave_residual_effects() {
+    let body = parse_expr("(fn (k v) (do (put k v) (eq (get k) (Some v))))").unwrap();
+    let env = env();
+    let c = elaborate_conformance(&env, "with-io-store", "Store", "put-get", &body).unwrap();
+    let (labels, user) = property_effects(&env, &c.checked.scheme, c.checked.effects, None);
+    assert!(labels.names().contains(&"io"), "{:?}", labels.names());
+    assert!(user.is_empty(), "{user:?}");
+}
+
+#[test]
+fn a_handler_must_call_its_thunk_with_unit() {
+    let env = env_with(
+        "(def with-one (fn (th) (handle (th 1) (put (k v r) (r unit)) (get (k r) (r (None))))))",
+    );
+    let body = parse_expr("(fn (k) (eq (get k) (get k)))").unwrap();
+    let e = elaborate_conformance(&env, "with-one", "Store", "l", &body).unwrap_err();
+    assert_eq!(e[0].code, "conforms.not_a_handler", "{e:?}");
 }

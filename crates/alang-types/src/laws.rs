@@ -21,13 +21,13 @@ pub struct Conformed {
 }
 
 /// Where a law's diagnostics point: `EFFECT/LAW/body`.
-fn law_root(effect: &str, law: &str) -> String {
-    AstPath::root(prop_name(effect, law)).body().to_string()
+fn law_root(effect: &str, law: &str) -> AstPath {
+    AstPath::root(prop_name(effect, law)).body()
 }
 
 fn bad_law(effect: &str, law: &str, why: &str) -> Diagnostic {
     Diagnostic::new("effect.bad_law", format!("law `{law}` of `{effect}` {why}"))
-        .at_path(&AstPath::root(law_root(effect, law)))
+        .at_path(&law_root(effect, law))
         .hint("write a law as (fn (x ...) BOOL-EXPR) over the effect's operations")
 }
 
@@ -42,7 +42,7 @@ pub fn check_effect_law(
         return Err(vec![bad_law(effect, law, "is not a function")]);
     }
     let root = law_root(effect, law);
-    let checked = check_expr_at(env, body, &root)?;
+    let checked = check_expr_at(env, body, &root.to_string())?;
     if property_params(&ints(&checked.scheme.ty), false).is_none() {
         return Err(vec![bad_law(effect, law, "does not return Bool")]);
     }
@@ -63,7 +63,7 @@ pub fn check_effect_law(
                     shown.join(" ")
                 ),
             )
-            .at_path(&AstPath::root(root))
+            .at_path(&root)
             .hint(format!(
                 "a law runs under every handler that conforms to `{effect}`: keep it total and pure apart from `{effect}`'s operations"
             )),
@@ -104,6 +104,10 @@ fn takes_thunk_of(env: &Env, tvs: &Tvs, t: &Ty, effect: &str) -> bool {
 }
 
 /// Conformance of `handler` to law `law` (`body`) of `effect`, rooted at `HANDLER/LAW`.
+///
+/// Precondition: the law was checked with `check_effect_law`, and `handler` and `effect` are
+/// full (resolved) names. The handler may leave residual effects (e.g. `io`); the property
+/// effect rule judges them on the result.
 pub fn elaborate_conformance(
     env: &Env,
     handler: &str,

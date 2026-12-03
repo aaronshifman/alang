@@ -1,6 +1,7 @@
 //! Paused debug sessions (debugger spec §3): a program runs on its own thread with a
 //! `DebugHook` that pauses before source nodes and serves commands while paused.
 
+mod compile;
 mod evaluate;
 mod hook;
 mod inspect;
@@ -22,9 +23,10 @@ use crate::control::{Halt, RUN_STACK, Slots};
 use crate::machine::Inputs;
 use crate::value::Word;
 use evaluate::EvalRequest;
-use hook::{Cmd, Reply};
+use hook::{Cmd, Progress, Reply};
 
 pub use alang_store::BreakAt;
+pub use compile::compile_condition;
 pub use maps::Maps;
 
 /// How long a session waits for its next command before it ends.
@@ -115,6 +117,51 @@ pub struct BreakHit {
     pub id: u32,
     /// Its condition failed to type or faulted: the stop is made with the error (B4).
     pub error: Option<Vec<Diagnostic>>,
+}
+
+/// A breakpoint condition the session needs typed (B5): its breakpoint, where it is typed, and
+/// what the paused frame's locals hold. `Session::step_with`'s typer answers it.
+#[derive(Debug, Clone)]
+pub struct TypeRequest {
+    /// The breakpoint's `BreakSpec::id`.
+    pub id: u32,
+    /// Its member and node (`BreakSpec::member`, `BreakSpec::node`): where `when` is typed.
+    pub member: (Hash, u32),
+    pub node: NodeId,
+    /// The condition's source.
+    pub when: String,
+    /// The paused frame's visible locals (`Session::frame_shapes`): typing at them is the
+    /// fallback when `when` does not type for every instance (B4).
+    pub shapes: LocalShapes,
+    /// The session's program: the condition is lowered as an extension of it.
+    pub prog: Arc<Program>,
+}
+
+/// A typed condition, lowered (`compile_condition`).
+#[derive(Debug, Clone)]
+pub struct Condition {
+    /// A `lower_extension` of the session's program whose entry is the condition's probe.
+    pub ext: Arc<Program>,
+    /// The probe's binders (`Probe::scope`).
+    pub scope: Vec<(Binder, String, bool)>,
+    /// Typed for every instance of its definition: the session reuses it at any hit.
+    /// Otherwise typed at the request's shapes, and reused only where the locals' shapes are
+    /// those (equal shapes are the same instance).
+    pub every_instance: bool,
+}
+
+/// What a session's front end gives `Session::step_with` to type breakpoint conditions.
+pub type Typer<'a> = dyn FnMut(&TypeRequest) -> Result<Condition, Vec<Diagnostic>> + 'a;
+
+/// The typer of a front end that types no conditions (`Session::step`): `debug.no_typer`.
+fn no_typer(_: &TypeRequest) -> Result<Condition, Vec<Diagnostic>> {
+    Err(vec![
+        Diagnostic::new(
+            "debug.no_typer",
+            "this session's front end can't type breakpoint conditions",
+        )
+        .hint("step with `Session::step_with` and a typer (`compile_condition`)"),
+    ])
 }
 
 /// One task's frames while paused.
@@ -269,22 +316,39 @@ impl Session {
         };
         session.thread = Some(thread);
         session.ended = false;
-        let report = match session.answer(first_rx) {
-            Ok(r) => session.stopped(r),
-            Err(_) => internal("the debug session's thread stopped"),
-        };
+        // The first stop is a step's: it types no conditions (B3, B5).
+        let report = session
+            .progress(&first_rx, &mut no_typer)
+            .unwrap_or_else(|_| internal("the debug session's thread stopped"));
         (session, report)
     }
 
-    /// Runs to the next stop `mode` asks for.
+    /// Runs to the next stop `mode` asks for. A conditional breakpoint whose condition is not
+    /// typed yet stops with `debug.no_typer` (`step_with` types them).
     pub fn step(&mut self, mode: Mode) -> Result<Report, DebugError> {
-        let r = self.ask(|reply| Cmd::Step(mode, reply))?;
-        Ok(self.stopped(r))
+        self.step_with(mode, &mut no_typer)
+    }
+
+    /// `step`, typing the conditions of breakpoints hit on the way with `typer` (B5): the
+    /// session asks for each one it has not typed for the paused instance, waiting (its time
+    /// not counted, its eval slot given back) until `typer` answers. A typer that fails makes
+    /// the breakpoint stop with its diagnostics (`BreakHit::error`).
+    pub fn step_with(&mut self, mode: Mode, typer: &mut Typer<'_>) -> Result<Report, DebugError> {
+        if self.ended {
+            return Err(DebugError::Ended);
+        }
+        let (reply, answer) = mpsc::channel();
+        if self.cmds.send(Cmd::Step(mode, reply)).is_err() {
+            self.end();
+            return Err(DebugError::Ended);
+        }
+        self.progress(&answer, typer)
     }
 
     /// Replaces the session's breakpoints with `specs` (B1–B3). A breakpoint stops in every
     /// mode, where the mode would not stop anyway; one whose member the program does not run
-    /// is kept and never hits.
+    /// is kept and never hits. Conditions already typed for a breakpoint whose id, member,
+    /// node and `when` are unchanged are kept.
     pub fn set_breaks(&mut self, specs: Vec<BreakSpec>) -> Result<(), DebugError> {
         self.ask(|reply| Cmd::Breaks(specs, reply))
     }
@@ -362,11 +426,32 @@ impl Session {
             self.end();
             return Err(DebugError::Ended);
         }
-        self.answer(answer)
+        self.answer(&answer)
+    }
+
+    /// The stop `rx` reports, answering the session's requests to type a condition on the way
+    /// with `typer` (B5).
+    fn progress(
+        &mut self,
+        rx: &Receiver<Result<Progress, DebugError>>,
+        typer: &mut Typer<'_>,
+    ) -> Result<Report, DebugError> {
+        loop {
+            match self.answer(rx)? {
+                Progress::Stopped(r) => return Ok(self.stopped(r)),
+                Progress::Typing(req) => {
+                    let typed = typer(&req);
+                    if self.cmds.send(Cmd::Typed(typed)).is_err() {
+                        self.end();
+                        return Err(DebugError::Ended);
+                    }
+                }
+            }
+        }
     }
 
     /// The answer on `rx`; a thread that dropped it without one has ended.
-    fn answer<T>(&mut self, rx: Receiver<Result<T, DebugError>>) -> Result<T, DebugError> {
+    fn answer<T>(&mut self, rx: &Receiver<Result<T, DebugError>>) -> Result<T, DebugError> {
         rx.recv().unwrap_or_else(|_| {
             self.end();
             Err(DebugError::Ended)

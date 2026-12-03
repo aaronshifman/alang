@@ -2,6 +2,11 @@
 mod common;
 
 use alang_interp::debug::*;
+use std::cell::RefCell;
+
+use alang_interp::Slots;
+use alang_store::Codebase;
+use alang_syntax::Diagnostic;
 use common::*;
 
 const F: &str = "(def g (fn (n) (* n 2)))\n(def f (fn (x) (if (< x 2) (g x) (+ (g x) 1))))";
@@ -223,4 +228,169 @@ fn breakpoints_set_while_paused_apply_at_the_same_pc() {
         .unwrap();
     let r = s.step(Mode::Continue).unwrap();
     assert_eq!((at(&r).as_str(), hit(&r)), ("in f: x", Some(1)));
+}
+
+const COUNT: &str = "(def count (fn (n acc) (if (< n 1) acc (count (- n 1) (+ acc 1)))))";
+
+/// The first error code of a stop's breakpoint.
+fn error_code(r: &Report) -> String {
+    let h = r.breakpoint.as_ref().unwrap_or_else(|| panic!("{r:?}"));
+    let e = h.error.as_ref().unwrap_or_else(|| panic!("{r:?}"));
+    e[0].code.clone()
+}
+
+#[test]
+fn a_conditional_breakpoint_stops_only_when_true() {
+    let (cb, mut s, _, e) = session_cb(COUNT, "(count 5 0)");
+    s.set_breaks(vec![brk_when(&cb, 1, "count", "(eq n 2)")])
+        .unwrap();
+    let mut t = typer(&cb);
+    let r = s.step_with(Mode::Continue, &mut t).unwrap();
+    assert_eq!(r.breakpoint, Some(BreakHit { id: 1, error: None }));
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "n").unwrap(), "2");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "acc").unwrap(), "3");
+    assert_eq!(at(&s.step_with(Mode::Continue, &mut t).unwrap()), "value 5");
+}
+
+/// D1.5 typing: `x : a` holding an Int is an Int in the condition.
+#[test]
+fn a_condition_uses_a_local_refined_by_its_value() {
+    let (cb, mut s, _, e) = session_cb(
+        "(def id (fn (x) x))\n(def run (fn (k) (+ (id k) (id (+ k 10)))))",
+        "(run 1)",
+    );
+    s.set_breaks(vec![brk_when(&cb, 1, "id", "(> x 5)")])
+        .unwrap();
+    let mut t = typer(&cb);
+    let r = s.step_with(Mode::Continue, &mut t).unwrap();
+    assert_eq!(r.breakpoint, Some(BreakHit { id: 1, error: None }));
+    // The second call.
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "11");
+    assert_eq!(
+        at(&s.step_with(Mode::Continue, &mut t).unwrap()),
+        "value 12"
+    );
+}
+
+/// What each typing request gave: whether typed for every instance, or the first error code.
+type Requests = RefCell<Vec<Result<bool, String>>>;
+
+/// `typer`, noting each request's outcome in `requests`.
+fn counting<'a>(
+    cb: &'a Codebase,
+    requests: &'a Requests,
+) -> impl FnMut(&TypeRequest) -> Result<Condition, Vec<Diagnostic>> + 'a {
+    let mut inner = typer(cb);
+    move |r| {
+        let c = inner(r);
+        requests.borrow_mut().push(
+            c.as_ref()
+                .map(|c| c.every_instance)
+                .map_err(|e| e[0].code.clone()),
+        );
+        c
+    }
+}
+
+#[test]
+fn compiled_conditions_are_cached_by_shape() {
+    let requests = Requests::default();
+    // count's n is an Int (no type variable): typed once, for every instance, for six hits;
+    // replacing the breakpoint by an equal one keeps it.
+    let (cb, mut s, _, _) = session_cb(COUNT, "(count 5 0)");
+    let spec = brk_when(&cb, 1, "count", "(eq n 2)");
+    s.set_breaks(vec![spec.clone()]).unwrap();
+    let mut t = counting(&cb, &requests);
+    s.step_with(Mode::Continue, &mut t).unwrap();
+    s.set_breaks(vec![spec]).unwrap();
+    assert_eq!(at(&s.step_with(Mode::Continue, &mut t).unwrap()), "value 5");
+    assert_eq!(*requests.borrow(), [Ok(true)]);
+    // id's x : a holding Ints: typed at that shape, once for its three hits; a String is
+    // another shape, typed again (and `>` refuses it).
+    requests.borrow_mut().clear();
+    let (cb, mut s, _, e) = session_cb(
+        "(def id (fn (x) x))\n\
+         (def run (fn (k) (+ (id k) (+ (id (+ k 1)) (id 30)))))\n\
+         (def run2 (fn (k) (let ((s (id \"a\"))) (run k))))",
+        "(run2 1)",
+    );
+    s.set_breaks(vec![brk_when(&cb, 1, "id", "(> x 5)")])
+        .unwrap();
+    let mut t = counting(&cb, &requests);
+    let r = s.step_with(Mode::Continue, &mut t).unwrap();
+    assert!(error_code(&r).starts_with("type."), "{r:?}");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "\"a\"");
+    let r = s.step_with(Mode::Continue, &mut t).unwrap();
+    assert_eq!(r.breakpoint, Some(BreakHit { id: 1, error: None }));
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "30");
+    let codes = requests.borrow().clone();
+    assert_eq!(codes.len(), 2, "{codes:?}");
+    assert!(
+        codes[0].as_ref().is_err_and(|c| c.starts_with("type.")),
+        "{codes:?}"
+    );
+    assert_eq!(codes[1], Ok(false));
+}
+
+#[test]
+fn a_condition_that_fails_to_type_or_faults_stops_with_the_error() {
+    let stop = |when: &str| {
+        let (cb, mut s, _, _) = session_cb(COUNT, "(count 5 0)");
+        s.set_breaks(vec![brk_when(&cb, 1, "count", when)]).unwrap();
+        let r = s.step_with(Mode::Continue, &mut typer(&cb)).unwrap();
+        assert!(at(&r).starts_with("in count: (if (< n 1) acc"), "{r:?}");
+        (error_code(&r), s, cb)
+    };
+    let (code, mut s, cb) = stop("(+ n true)");
+    assert!(code.starts_with("type."), "{code}");
+    // Not kept: the next hit types it again, and stops again.
+    let r = s.step_with(Mode::Continue, &mut typer(&cb)).unwrap();
+    assert!(error_code(&r).starts_with("type."), "{r:?}");
+    assert_eq!(stop("(eq (/ n 0) 1)").0, "eval.div_by_zero");
+    // Typed, and refused: io (A16).
+    let (code, ..) = stop("(let ((u (println \"x\"))) (eq n 1))");
+    assert_eq!(code, "debug.eval_effect");
+}
+
+#[test]
+fn a_condition_must_be_a_bool() {
+    let (cb, mut s, _, _) = session_cb(COUNT, "(count 5 0)");
+    s.set_breaks(vec![brk_when(&cb, 1, "count", "n")]).unwrap();
+    let r = s.step_with(Mode::Continue, &mut typer(&cb)).unwrap();
+    assert_eq!(error_code(&r), "debug.condition_type");
+    // No user type prints as the built-in `Bool`: none can be named so.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    assert!(cb.define("(data Bool (T) (F))").is_err());
+    assert!(cb.define("(data geo.Bool (T) (F))").is_err());
+}
+
+#[test]
+fn step_without_a_typer_reports_no_typer() {
+    let (cb, mut s, _, _) = session_cb(COUNT, "(count 5 0)");
+    s.set_breaks(vec![brk_when(&cb, 1, "count", "(eq n 2)")])
+        .unwrap();
+    let r = s.step(Mode::Continue).unwrap();
+    assert_eq!(error_code(&r), "debug.no_typer");
+}
+
+/// While the front end types a condition the session holds no eval slot (B5).
+#[test]
+fn typing_a_condition_gives_the_slot_back() {
+    let slots = Slots::new(1);
+    let opts = Opts {
+        slots: Some(slots.clone()),
+        ..Opts::default()
+    };
+    let (cb, mut s, _, _) = session_opts(COUNT, "(count 5 0)", opts);
+    s.set_breaks(vec![brk_when(&cb, 1, "count", "(eq n 2)")])
+        .unwrap();
+    let mut inner = typer(&cb);
+    let mut running = Vec::new();
+    let mut t = |r: &TypeRequest| {
+        running.push(slots.running());
+        inner(r)
+    };
+    let r = s.step_with(Mode::Continue, &mut t).unwrap();
+    assert_eq!(r.breakpoint, Some(BreakHit { id: 1, error: None }));
+    assert_eq!(running, [0]);
 }

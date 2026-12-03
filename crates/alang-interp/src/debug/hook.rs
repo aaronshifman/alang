@@ -1,7 +1,7 @@
 //! The session thread and its hook: pausing before marked instructions, serving commands.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -14,8 +14,8 @@ use alang_syntax::Diagnostic;
 use super::evaluate::EvalRequest;
 use super::inspect::resting_point;
 use super::{
-    BreakAt, BreakHit, BreakSpec, DebugError, FrameSite, LocalShapes, Location, Maps, Mode, Report,
-    Start, Stop, TaskFrames,
+    BreakAt, BreakHit, BreakSpec, Condition, DebugError, FrameSite, LocalShapes, Location, Maps,
+    Mode, Report, Start, Stop, TaskFrames, TypeRequest,
 };
 use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
@@ -30,8 +30,10 @@ pub(crate) type Reply<T> = Sender<Result<T, DebugError>>;
 /// What the worker asks of a paused session. Each command carries its own reply channel, so
 /// an inspection command is one variant and one arm of `DebugHook::pause`.
 pub(crate) enum Cmd {
-    /// Resume; the reply is the next stop.
-    Step(Mode, Reply<Report>),
+    /// Resume; the reply is the next stop, after any requests to type a condition (B5).
+    Step(Mode, Reply<Progress>),
+    /// The answer to `Progress::Typing`.
+    Typed(Result<Condition, Vec<Diagnostic>>),
     /// Replaces the breakpoints.
     Breaks(Vec<BreakSpec>, Reply<()>),
     /// Every live task's frames.
@@ -44,6 +46,16 @@ pub(crate) enum Cmd {
     Eval(Box<EvalRequest>, Reply<String>),
     End,
 }
+
+/// What a step's reply channel carries: requests to type a condition (B5), then its stop.
+pub(crate) enum Progress {
+    Stopped(Report),
+    /// The session waits for `Cmd::Typed`.
+    Typing(TypeRequest),
+}
+
+/// The most conditions a breakpoint keeps typed at particular shapes (B4); the oldest goes.
+const CONDITIONS_KEPT: usize = 16;
 
 /// The most bytes of a value `finish` reports.
 const RETURNED_BYTES: usize = 10_000;
@@ -82,7 +94,7 @@ impl Io for SharedIo {
 
 /// The session thread: runs the program under a `DebugHook`, answering `first` with the first
 /// stop, then reports how the run ended.
-pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
+pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
     let Start {
         prog,
         maps,
@@ -103,6 +115,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
     let mut budget = Budget::new(&config);
     let mut hook = DebugHook {
         config: config.clone(),
+        prog: prog.clone(),
         stoppable: stoppable(&prog, &maps),
         maps,
         cmds,
@@ -158,7 +171,7 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Report>) {
     // The slot is free before the reply arrives: a finished run holds none.
     drop(hook.slot.take());
     if let Some(r) = hook.reply.take() {
-        let _ = r.send(Ok(report));
+        let _ = r.send(Ok(Progress::Stopped(report)));
     }
 }
 
@@ -173,12 +186,14 @@ pub(super) struct Point {
 pub(crate) struct DebugHook {
     /// The run's limits; `debug_eval`'s sub-runs get the same.
     pub(super) config: Config,
+    /// The program the machine runs: what a condition is lowered as an extension of.
+    prog: Arc<Program>,
     pub(super) maps: Arc<Maps>,
     /// Per function, block and mark: whether a step can stop there (`stoppable`).
     stoppable: Vec<Vec<Vec<bool>>>,
     cmds: Receiver<Cmd>,
     /// Where the next stop goes: the reply of the step command that resumed the run.
-    reply: Option<Reply<Report>>,
+    reply: Option<Reply<Progress>>,
     idle: Duration,
     mode: Mode,
     /// Where the current step started: task, frame count, top frame serial.
@@ -241,8 +256,24 @@ struct Breaks {
     /// empty for most.
     by_fun: Vec<Vec<usize>>,
     /// Per task, the pc (frame serial, block, pc) breakpoints were last consulted at, and
-    /// which: the other marks of their paths at that pc pass (B2).
+    /// which: the other marks of their paths at that pc pass (B2), and a condition is
+    /// evaluated once there.
     last: HashMap<TaskId, (Pc, Vec<u32>)>,
+    /// Per breakpoint id, its conditions typed so far (B4).
+    conds: HashMap<u32, Conditions>,
+}
+
+/// A breakpoint's typed conditions: one typed for every instance, or up to `CONDITIONS_KEPT`
+/// each typed at the locals' shapes of a hit (oldest first).
+#[derive(Clone, Default)]
+struct Conditions {
+    every: Option<Condition>,
+    at: VecDeque<(LocalShapes, Condition)>,
+}
+
+/// What a breakpoint's condition is typed from: kept across `set_breaks` while these agree.
+fn typed_from(s: &BreakSpec) -> (&(alang_store::Hash, u32), NodeId, &Option<String>) {
+    (&s.member, s.node, &s.when)
 }
 
 impl Breaks {
@@ -251,9 +282,11 @@ impl Breaks {
     /// initializer (D1). A member the program does not lower has no functions in it (every
     /// origin is a lowered member), so its breakpoints never hit. A replay's first stop is its
     /// property's or law's entry, made by `Session::start`'s step, so an entry breakpoint there
-    /// does not label it (B3). `last` carries over from the breakpoints these replace, so a
-    /// stop's other marks still pass after a `set_breaks` while paused there.
-    fn new(prog: &Program, specs: Vec<BreakSpec>, last: HashMap<TaskId, (Pc, Vec<u32>)>) -> Breaks {
+    /// does not label it (B3). What was consulted where (`last`) carries over from `old`, the
+    /// breakpoints these replace, so a stop's other marks still pass after a `set_breaks` while
+    /// paused there; so do the typed conditions of each breakpoint whose id, member, node and
+    /// condition are unchanged.
+    fn new(prog: &Program, specs: Vec<BreakSpec>, old: Breaks) -> Breaks {
         let mut by_fun: Vec<Vec<usize>> = vec![Vec::new(); prog.funs.len()];
         for (i, spec) in specs.iter().enumerate() {
             let own = match prog.members.get(&spec.member) {
@@ -273,10 +306,50 @@ impl Breaks {
                 }
             }
         }
+        let Breaks {
+            specs: old_specs,
+            last,
+            conds: mut old_conds,
+            ..
+        } = old;
+        let conds = specs
+            .iter()
+            .filter(|s| {
+                old_specs
+                    .iter()
+                    .any(|o| o.id == s.id && typed_from(o) == typed_from(s))
+            })
+            .filter_map(|s| Some((s.id, old_conds.remove(&s.id)?)))
+            .collect();
         Breaks {
             specs,
             by_fun,
             last,
+            conds,
+        }
+    }
+
+    /// Breakpoint `id`'s condition typed for every instance, or else at `shapes` (`None`:
+    /// only one typed for every instance is wanted).
+    fn condition(&self, id: u32, shapes: Option<&LocalShapes>) -> Option<&Condition> {
+        let c = self.conds.get(&id)?;
+        c.every.as_ref().or_else(|| {
+            let shapes = shapes?;
+            c.at.iter().find(|(s, _)| s == shapes).map(|(_, c)| c)
+        })
+    }
+
+    /// Keeps `c`, breakpoint `id`'s condition typed at `shapes`.
+    fn keep(&mut self, id: u32, shapes: LocalShapes, c: Condition) {
+        let kept = self.conds.entry(id).or_default();
+        if c.every_instance {
+            kept.every = Some(c);
+            kept.at.clear();
+        } else {
+            if kept.at.len() >= CONDITIONS_KEPT {
+                kept.at.pop_front();
+            }
+            kept.at.push_back((shapes, c));
         }
     }
 
@@ -396,7 +469,9 @@ impl DebugHook {
         if let Some(s) = &mut self.slot {
             s.suspend();
         }
-        reply.send(Ok(report)).map_err(|_| ended())?;
+        reply
+            .send(Ok(Progress::Stopped(report)))
+            .map_err(|_| ended())?;
         let mut since = Instant::now();
         loop {
             let cmd = self.cmds.recv_timeout(self.idle);
@@ -418,15 +493,18 @@ impl DebugHook {
                     return Ok(());
                 }
                 Ok(Cmd::Breaks(specs, reply)) => {
+                    let mut old = std::mem::take(&mut self.breaks);
                     // A finished task never comes back to a pc: its entry can go.
-                    let mut last = std::mem::take(&mut self.breaks.last);
-                    last.retain(|t, _| !matches!(m.tasks[*t as usize].state, State::Done));
-                    self.breaks = Breaks::new(m.prog, specs, last);
+                    old.last
+                        .retain(|t, _| !matches!(m.tasks[*t as usize].state, State::Done));
+                    self.breaks = Breaks::new(m.prog, specs, old);
                     let _ = reply.send(Ok(()));
                 }
                 Ok(Cmd::Frames(reply)) => {
                     let _ = reply.send(Ok(self.frames(m)));
                 }
+                // Nothing asked for it: only `typing` waits for one.
+                Ok(Cmd::Typed(_)) => {}
                 Ok(Cmd::Site(task, frame, reply)) => {
                     let _ = reply.send(self.site(m, task, frame));
                 }
@@ -526,6 +604,131 @@ impl DebugHook {
             Stop::Paused(location)
         }
     }
+
+    /// Whether breakpoint `specs[i]`, whose mark the current task's top frame is at (`top`),
+    /// stops: without a condition it does; with one, when the condition is true, or with the
+    /// error when it fails to type or faults (B4). `Err` only when the session ends while the
+    /// condition is being typed.
+    fn verdict(&mut self, m: &mut Machine, i: usize) -> Result<Option<BreakHit>, Fault> {
+        let spec = &self.breaks.specs[i];
+        let id = spec.id;
+        let Some(when) = spec.when.clone() else {
+            return Ok(Some(BreakHit { id, error: None }));
+        };
+        let (member, node) = (spec.member, spec.node);
+        let stop = |error| {
+            Ok(Some(BreakHit {
+                id,
+                error: Some(error),
+            }))
+        };
+        let site = match self.site(m, Some(m.cur), 0) {
+            Ok(site) => site,
+            Err(e) => return stop(diagnostics(e)),
+        };
+        let c = match self.breaks.condition(id, None) {
+            Some(c) => c.clone(),
+            None => {
+                let shapes = match self.shapes(m, site) {
+                    Ok(shapes) => shapes,
+                    Err(e) => return stop(diagnostics(e)),
+                };
+                match self.breaks.condition(id, Some(&shapes)) {
+                    Some(c) => c.clone(),
+                    None => {
+                        let req = TypeRequest {
+                            id,
+                            member,
+                            node,
+                            when,
+                            shapes: shapes.clone(),
+                            prog: self.prog.clone(),
+                        };
+                        match self.typing(m, req)? {
+                            Ok(c) => {
+                                self.breaks.keep(id, shapes, c.clone());
+                                c
+                            }
+                            // Not kept: the next hit asks again.
+                            Err(ds) => return stop(ds),
+                        }
+                    }
+                }
+            }
+        };
+        // Like a pause, the condition's run is not the program's running time; its steps are
+        // its own (the session's limits afresh). An interrupt halts it.
+        let mut since = Instant::now();
+        let r = self.run_probe(m, site, &c.ext, &c.scope, self.interrupt.clone());
+        not_running(m, &mut since);
+        match r {
+            Ok(v) if v == "true" => Ok(Some(BreakHit { id, error: None })),
+            Ok(v) if v == "false" => Ok(None),
+            Ok(v) => stop(vec![Diagnostic::new(
+                "internal",
+                format!("the condition gave `{v}`, not a Bool"),
+            )]),
+            Err(e) => stop(diagnostics(e)),
+        }
+    }
+
+    /// Asks the front end to type a condition (B5): sends `req` on the step's reply channel and
+    /// waits for `Cmd::Typed`, as a pause waits: the eval slot is given back and the wait is
+    /// not running time. Other commands cannot come (the front end is in `step_with`); one that
+    /// does is refused. `Err` when the session ends meanwhile.
+    fn typing(
+        &mut self,
+        m: &mut Machine,
+        req: TypeRequest,
+    ) -> Result<Result<Condition, Vec<Diagnostic>>, Fault> {
+        let reply = self.reply.as_ref().ok_or_else(ended)?;
+        if let Some(s) = &mut self.slot {
+            s.suspend();
+        }
+        reply.send(Ok(Progress::Typing(req))).map_err(|_| ended())?;
+        let mut since = Instant::now();
+        let typed = loop {
+            let cmd = self.cmds.recv_timeout(self.idle);
+            not_running(m, &mut since);
+            match cmd {
+                Ok(Cmd::Typed(r)) => break r,
+                Ok(Cmd::End) | Err(_) => return Err(ended()),
+                Ok(other) => refuse(other, "the session is typing a breakpoint condition"),
+            }
+        };
+        if let Some(s) = &mut self.slot {
+            s.resume();
+            not_running(m, &mut since);
+        }
+        Ok(typed)
+    }
+}
+
+/// Answers `cmd` with `BadFrame(why)`.
+fn refuse(cmd: Cmd, why: &str) {
+    fn no<T>(why: &str) -> Result<T, DebugError> {
+        Err(DebugError::BadFrame(why.into()))
+    }
+    let _ = match cmd {
+        Cmd::Step(_, r) => r.send(no(why)).is_ok(),
+        Cmd::Breaks(_, r) => r.send(no(why)).is_ok(),
+        Cmd::Frames(r) => r.send(no(why)).is_ok(),
+        Cmd::Site(_, _, r) => r.send(no(why)).is_ok(),
+        Cmd::Shapes(_, r) => r.send(no(why)).is_ok(),
+        Cmd::Eval(_, r) => r.send(no(why)).is_ok(),
+        Cmd::Typed(_) | Cmd::End => true,
+    };
+}
+
+/// A condition's failure as the diagnostics a `BreakHit` carries.
+fn diagnostics(e: DebugError) -> Vec<Diagnostic> {
+    vec![match e {
+        DebugError::Diagnostics(ds) => return ds,
+        DebugError::Effect(m) => Diagnostic::new("debug.eval_effect", m),
+        DebugError::Unavailable(m) => Diagnostic::new("debug.unavailable", m),
+        DebugError::BadFrame(m) => Diagnostic::new("internal", m),
+        DebugError::Ended => Diagnostic::new("internal", "the session ended"),
+    }]
 }
 
 /// The caller's variable a frame returning to `ret` puts its value in, if it is one: through a
@@ -638,11 +841,22 @@ impl Hook for DebugHook {
             } else {
                 Vec::new()
             };
-            // A breakpoint is consulted only where the mode would not stop anyway (B3).
-            let hit = match matching.first() {
-                Some(&i) if !mode_stops => Some(self.breaks.specs[i].id),
-                _ => None,
-            };
+            // A breakpoint is consulted only where the mode would not stop anyway (B3): the
+            // first whose condition holds (or fails) stops.
+            let mut hit = None;
+            if !mode_stops {
+                for &i in &matching {
+                    self.breaks.consulted(t, here, self.breaks.specs[i].id);
+                    self.top = Point {
+                        node,
+                        finished: true,
+                    };
+                    hit = self.verdict(m, i)?;
+                    if hit.is_some() {
+                        break;
+                    }
+                }
+            }
             if !stop && hit.is_none() {
                 continue;
             }
@@ -656,7 +870,7 @@ impl Hook for DebugHook {
                     let id = self.breaks.specs[i].id;
                     self.breaks.consulted(t, here, id);
                 }
-                self.hit = hit.map(|id| BreakHit { id, error: None });
+                self.hit = hit;
                 self.interrupted = interrupted;
                 self.top = Point {
                     node,

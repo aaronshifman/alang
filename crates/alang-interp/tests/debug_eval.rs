@@ -11,40 +11,6 @@ use alang_store::{Codebase, Probe, ProbeAt};
 use alang_types::{Labels, Opacity, Shape};
 use common::*;
 
-/// Evaluates `expr` in frame `frame` (from the innermost) of the paused task, the way the
-/// front ends do: probe, extend the session's program, run in the paused heap.
-fn eval_at(
-    cb: &Codebase,
-    entry: &Entry,
-    s: &mut Session,
-    frame: usize,
-    expr: &str,
-) -> Result<String, DebugError> {
-    let site = s.frame_site(None, frame)?;
-    let cx = cb.eval_context().unwrap();
-    let at = match site.member {
-        Some((h, i)) => ProbeAt::Member(h, i),
-        None => ProbeAt::Entry(&entry.0, &entry.1),
-    };
-    let held = cx.name_shapes(s.frame_shapes(site)?);
-    let probe = cb
-        .debug_probe_held(&cx, at, site.node, expr, &held)
-        .map_err(DebugError::Diagnostics)?;
-    let cfg = Config::default();
-    let ext = prepare_extension(
-        cb,
-        &cx,
-        s.program(),
-        &probe.def,
-        &cfg,
-        &mut Budget::new(&cfg),
-        &mut CapturedIo::default(),
-        &mut Expansions::default(),
-    )
-    .map_err(DebugError::Diagnostics)?;
-    s.eval(site, ext, probe.scope, Halt::new())
-}
-
 #[test]
 fn eval_reads_locals_and_calls_definitions() {
     let (cb, mut s, _, e) = session_cb(

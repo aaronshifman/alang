@@ -182,20 +182,33 @@ impl DebugHook {
         DebugError::Diagnostics(vec![d])
     }
 
-    /// Runs `r.ext`'s entry (a probe's function) applied to the frame's binders, on a
-    /// sub-machine that borrows the paused heap (A14) and refuses effects (A15). The session's
-    /// machine is left as it was: a sub-run that ends or unwinds gives back every reference it
-    /// took. One cut short by a fault that ends a run (its step budget, the heap limit) leaves
-    /// its frames' references held, so their objects stay allocated until the session ends;
-    /// nothing is freed early.
+    /// `debug_eval`'s request: `run_probe`.
     pub(super) fn eval(&self, m: &mut Machine, r: EvalRequest) -> Result<String, DebugError> {
-        let (t, i) = (r.site.task, r.site.frame);
-        if self.site(m, Some(t), i).ok() != Some(r.site) {
+        self.run_probe(m, r.site, &r.ext, &r.scope, r.halt)
+    }
+
+    /// Runs `ext`'s entry (a probe's function) applied to the binders `scope` of the frame at
+    /// `site`, on a sub-machine that borrows the paused heap (A14) and refuses effects (A15),
+    /// with the session's limits afresh; `halt` stops it. Returns the value, printed. The
+    /// session's machine is left as it was: a sub-run that ends or unwinds gives back every
+    /// reference it took. One cut short by a fault that ends a run (its step budget, the heap
+    /// limit) leaves its frames' references held, so their objects stay allocated until the
+    /// session ends; nothing is freed early. `debug_eval` and breakpoint conditions (B4).
+    pub(super) fn run_probe(
+        &self,
+        m: &mut Machine,
+        site: FrameSite,
+        ext: &Program,
+        scope: &[(Binder, String, bool)],
+        halt: Halt,
+    ) -> Result<String, DebugError> {
+        let (t, i) = (site.task, site.frame);
+        if self.site(m, Some(t), i).ok() != Some(site) {
             return Err(DebugError::BadFrame(format!(
                 "frame {i} of task {t} changed since its site was read"
             )));
         }
-        if let Some(why) = self.not_an_extension(m, &r.ext) {
+        if let Some(why) = self.not_an_extension(m, ext) {
             return Err(DebugError::Diagnostics(vec![Diagnostic::new(
                 "internal",
                 format!("the program to evaluate is not an extension of the session's: {why}"),
@@ -206,9 +219,9 @@ impl DebugHook {
             let m: &Machine = m;
             let (fun, p, map) = self.located(m, t, i)?;
             let fr = frame_ref(m, t, i);
-            let scope = map.scope(map.outermost(p.node));
-            let held = locals(fun, &scope, fr, &owned(m, fr, p));
-            r.scope
+            let at = map.scope(map.outermost(p.node));
+            let held = locals(fun, &at, fr, &owned(m, fr, p));
+            scope
                 .iter()
                 .map(|(binder, name, used)| {
                     match held.iter().find(|l| l.binder == *binder).and_then(|l| l.word) {
@@ -223,16 +236,15 @@ impl DebugHook {
                 .collect::<Result<Vec<Word>, DebugError>>()?
         };
 
-        let ext = r.ext;
         // Each eval gets the run's limits afresh (not what is left of the run's budget), so a
         // session that ran out of steps or time can still be inspected. The request can halt it.
         let config = Config {
-            halt: Some(r.halt),
+            halt: Some(halt),
             ..self.config.clone()
         };
         let mut budget = Budget::new(&config);
         let mut io = CapturedIo::with_limit(0);
-        let mut sub = Machine::new(&ext, &mut io, &config, &mut budget);
+        let mut sub = Machine::new(ext, &mut io, &config, &mut budget);
         sub.heap = std::mem::take(&mut m.heap);
         // Continuation ids name the session's slots or the sub-run's (V7): the paused
         // program's queued drops wait for it, and the sub-run's own are settled by its end.

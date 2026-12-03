@@ -47,7 +47,8 @@ pub struct CheckConfig {
     /// The wall-clock budget for the whole call; properties not reached are `Unchecked`.
     pub time: Duration,
     pub seed: Seed,
-    /// Check every input up to a growing size (until the deadline) instead of random trials.
+    /// Check every input up to a growing size (until the deadline, or `max_bound`) instead of
+    /// random trials.
     /// A property without inputs still runs once. Deepening gets the first 3/4 of a property's
     /// time; if not even size 0 finishes by then, the rest goes to random trials.
     pub exhaustive: bool,
@@ -867,8 +868,9 @@ fn check_with(
             }
         });
     }
-    // Under `exhaustive`, deepening runs until its deadline, so the time is shared among the
-    // properties that are sampled.
+    // Under `exhaustive`, deepening runs until its deadline (or stops at `max_bound`, and the
+    // properties after it share what it left), so the time is shared among the properties that
+    // are sampled.
     let mut left = plan
         .iter()
         .filter(|w| matches!(w, Plan::Run { sample: true, .. }))

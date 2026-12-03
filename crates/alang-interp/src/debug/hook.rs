@@ -238,7 +238,7 @@ pub(crate) struct DebugHook {
     /// task's frames says nothing about it until it is attached again.
     finish_parked: bool,
     /// `finish` ended without a value: the next stop reports `Returned`.
-    pending_return: bool,
+    pub(super) pending_return: bool,
     breaks: Breaks,
     /// The breakpoint the stop being made hit, for its report.
     hit: Option<BreakHit>,

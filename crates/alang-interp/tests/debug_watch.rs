@@ -344,3 +344,33 @@ fn a_watch_stop_takes_a_pending_interrupt() {
     assert!(!r.interrupted, "{r:?}");
     assert_eq!(at(&r), "value 7");
 }
+
+/// A `finish` from a scope's callback reports `Returned` at the next stop; a watch stop in
+/// between (the write the callback's value goes to) does not take it, and the step resumed
+/// from the watch stop still reports it.
+#[test]
+fn a_watch_stop_keeps_a_finish_s_returned_for_the_next_stop() {
+    let (cb, mut s, _, e) = session_opts(
+        "(def put (fn (r) (let ((u (ref-set! (scope (fn (s) 7)) r))) (ref-get r))))\n\
+         (def run (fn (k) (let ((r (ref k))) (put r))))",
+        "(run 1)",
+        leak_checked(),
+    );
+    s.set_breaks(vec![brk(&cb, 1, "put")]).unwrap();
+    s.step(Mode::Continue).unwrap();
+    s.set_breaks(vec![]).unwrap();
+    watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
+    assert_eq!(
+        steps(&mut s, &[Mode::Step, Mode::Step, Mode::Step, Mode::Finish]),
+        [
+            "in put: (ref-set! (scope (fn (s) 7)) r)",
+            "in put: (scope (fn (s) 7))",
+            "in put: 7",
+            "watch 1 1 -> 7 in put: (ref-set! (scope (fn (s) 7)) r)",
+        ]
+    );
+    assert_eq!(
+        steps(&mut s, &[Mode::Step, Mode::Step]),
+        ["returned - in put: (ref-get r)", "value 7"]
+    );
+}

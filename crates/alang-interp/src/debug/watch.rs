@@ -230,7 +230,12 @@ impl DebugHook {
         };
         // A watch stop is a stop: it takes a pending interrupt (as `before`'s stops do).
         self.interrupted = self.interrupt.is_requested() && self.interrupt.take();
-        self.pause(m, stop, false)
+        // A `finish` still to be reported (`pending_return`) is not this stop's: the step
+        // resumed from here reports it at its first mark stop.
+        let returning = self.pending_return;
+        self.pause(m, stop, false)?;
+        self.pending_return |= returning;
+        Ok(())
     }
 
     /// A fault while handling a watch command, as the command's error.

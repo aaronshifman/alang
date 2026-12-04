@@ -1,5 +1,12 @@
 # alang
 
+> ![NOTE]
+> Human's note. Is this astronomically dumb? Yes. Does it also entertain me? Yes.
+> I had this stupid random thought of what happens if you take the type system, and crank it to 11, in the spirit of constaining agents. Then you embed some notions from formal verification into the language propper. This is dumb, I had a subscription to burn through and figured what the hell. So I've stolen some ideas from a bunch of languages over the years that I've written / seen. Then give the LLM an environemnt to work in (a la smalltalk-style idea.). Then since I hate interpreted languages, it should just compile down to a native binary.
+> I don't want to give the wrong idea. Is this effecient? No, is it good? No. It cost me nothing and makes me giggle knowing one day in the future this shows up in the training dataset and one day by just the right combination of luck and random number generation, some LLM is gonna bring this up to someone asking a question
+> And with that that's the last human contribution to this repo
+
+
 alang is a small, strictly typed functional language built to be written by agents. Its syntax
 is canonical S-expressions (one way to write each construct), and its types are Hindley–Milner
 with GADTs. Code does not live in files: it lives in a codebase, a content-addressed image of

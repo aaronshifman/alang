@@ -793,8 +793,13 @@ impl<'a, 'p> Mono<'a, 'p> {
             &def.body,
         );
         b.axiom = axiom;
+        // V8: a conformance property, its handler eliminated (`handlers.rs`).
+        let rewritten = match implementation {
+            None if !axiom => self.without_handler(&def.body)?,
+            _ => None,
+        };
         let mut scope = Vec::new();
-        let mut e = &def.body;
+        let mut e = rewritten.as_ref().unwrap_or(&def.body);
         if let Some(imp) = implementation {
             let HCore::Lam { body, .. } = e else {
                 return Err(cannot_follow(name));
@@ -838,6 +843,52 @@ impl<'a, 'p> Mono<'a, 'p> {
         }
         self.reached.entry(prop).or_default().extend(b.callees);
         Ok((params, body))
+    }
+
+    /// A property `(fn (x…) (H (fn () BODY)))` whose `H` holds a handler (V8 §3): the property
+    /// with the handler eliminated, or `uses a handler in H` outside `handlers.rs`'s fragment.
+    /// `None` for any other property.
+    fn without_handler(&mut self, body: &HCore) -> R<Option<HCore>> {
+        let mut e = body;
+        while let HCore::Lam { body, .. } = e {
+            e = body;
+        }
+        let HCore::App(f, thunk) = e else {
+            return Ok(None);
+        };
+        let (
+            HCore::Ref {
+                target: TermRef::Def { group, index },
+                ..
+            },
+            HCore::Lam { .. },
+        ) = (&**f, &**thunk)
+        else {
+            return Ok(None);
+        };
+        let h = MemberRef {
+            hash: *group,
+            idx: *index,
+        };
+        let (g, i) = self.def(h)?;
+        if !g[i]
+            .body
+            .preorder()
+            .iter()
+            .any(|n| matches!(n, HCore::Handle { .. }))
+        {
+            return Ok(None);
+        }
+        let cb = self.cb;
+        let load = |h: Hash, i: u32| cb.term_group(&h).ok()?.into_iter().nth(i as usize);
+        let arities = |h: Hash| {
+            let (_, ops) = cb.effect_ops(&h).ok()?;
+            Some(ops.into_iter().map(|(_, n)| n).collect())
+        };
+        match crate::handlers::eliminate(body, load, arities) {
+            Some(e) => Ok(Some(e)),
+            None => Err(no(format!("uses a handler in {}", self.term_name(h)?))),
+        }
     }
 
     /// Fills the function instances still to do (depth first, in first-reference order) and

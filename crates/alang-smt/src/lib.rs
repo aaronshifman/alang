@@ -3,6 +3,7 @@
 
 pub mod decode;
 pub mod encode;
+mod handlers;
 pub mod mono;
 pub mod query;
 pub mod sexp;

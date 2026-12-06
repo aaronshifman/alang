@@ -1,6 +1,8 @@
 //! Conformance rows (V8 §3, §6): plain laws `H/L`, run by `check` like any other, and selected
 //! by their handler's or their effect's name.
 
+mod common;
+
 use std::time::Duration;
 
 use alang_check::adequacy::{AdequacyConfig, adequacy};
@@ -260,4 +262,56 @@ fn an_implementation_whose_effect_the_prop_leaves_unhandled_hints_at_a_model_han
     let fault = r[0].fault.as_deref().unwrap_or_default();
     assert!(fault.starts_with("type.unhandled_effect"), "{fault}");
     assert!(fault.contains("(with-memory-store (fn () …))"), "{fault}");
+}
+
+#[test]
+fn a_tail_resumptive_handler_is_proved_to_conform() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(effect Tag (tag : (-> Int Int)) (law same-tag (fn (x) (eq (tag x) (tag x)))))\n\
+         (def with-double (fn (th) (handle (th unit) (tag (n k) (k (* 2 n))))))\n\
+         (conforms with-double Tag)",
+    )
+    .unwrap();
+    let p = alang_check::prove::prove_one(&mut cb, "with-double/same-tag", common::cfg());
+    assert_eq!(p.status, alang_check::ProofStatus::Proved, "{p:?}");
+}
+
+#[test]
+fn a_state_threading_handler_is_not_attempted() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    let p = alang_check::prove::prove_one(&mut cb, "with-memory-store/put-get", common::cfg());
+    assert_eq!(p.status, alang_check::ProofStatus::NotAttempted, "{p:?}");
+    assert!(
+        p.reason.as_deref().unwrap_or("").contains("handler"),
+        "{p:?}"
+    );
+}
+
+#[test]
+fn an_eliminated_handler_binds_each_argument_to_its_parameter() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(effect Sub (sub : (-> Int Int Int)) (law minus (fn (a b) (eq (sub a b) (- a b)))))\n\
+         (def with-minus (fn (th) (handle (th unit) (sub (x y k) (k (- x y))))))\n\
+         (def with-flipped (fn (th) (handle (th unit) (sub (x y k) (k (- y x))))))\n\
+         (conforms with-minus Sub)\n\
+         (conforms with-flipped Sub)",
+    )
+    .unwrap();
+    let p = alang_check::prove::prove_one(&mut cb, "with-minus/minus", common::cfg());
+    assert_eq!(p.status, alang_check::ProofStatus::Proved, "{p:?}");
+    let p = alang_check::prove::prove_one(&mut cb, "with-flipped/minus", common::cfg());
+    assert_eq!(p.status, alang_check::ProofStatus::Refuted, "{p:?}");
 }

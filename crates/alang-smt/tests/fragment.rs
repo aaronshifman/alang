@@ -712,3 +712,77 @@ fn a_nested_letrec_captures_through_its_enclosing_member() {
         "halfsum/body/fn-body/bind[0]/fn-body/arm[1]/rhs/arg[0]: (/ y 2)"
     );
 }
+
+const TAG: &str = "(effect Tag (tag : (-> Int Int)) (law same-tag (fn (x) (eq (tag x) (tag x)))))";
+
+fn reason(c: &Codebase, law: &str) -> String {
+    match attempt(c, law) {
+        Ok(_) => panic!("{law} was attempted"),
+        Err(NotAttempted(r)) => r,
+    }
+}
+
+#[test]
+fn a_tail_resumptive_handler_is_eliminated() {
+    let c = cb(&format!(
+        "{TAG}\n(def with-double (fn (th) (handle (th unit) (tag (n k) (k (* 2 n))))))\n\
+         (conforms with-double Tag)"
+    ));
+    let p = attempt(&c, "with-double/same-tag").unwrap();
+    assert_eq!(p.params, [MTy::Int]);
+    assert!(p.funs.is_empty(), "{:?}", p.funs);
+    // A return clause is applied to the body's result.
+    let c = cb(&format!(
+        "{TAG}\n(def with-id (fn (th) (handle (th unit) (tag (n k) (k n)) (return (b) (not (not b))))))\n\
+         (conforms with-id Tag)"
+    ));
+    attempt(&c, "with-id/same-tag").unwrap();
+}
+
+#[test]
+fn a_clause_that_is_not_tail_resumptive_stays_refused() {
+    // Returning without resuming.
+    let c = cb(&format!(
+        "{TAG}\n(def with-abort (fn (th) (handle (th unit) (tag (n k) false) (return (b) b))))\n\
+         (conforms with-abort Tag)"
+    ));
+    assert_eq!(
+        reason(&c, "with-abort/same-tag"),
+        "uses a handler in with-abort"
+    );
+    // Resuming twice: `k` is free in the resumed value.
+    let c = cb(&format!(
+        "{TAG}\n(def with-twice (fn (th) (handle (th unit) (tag (n k) (k (if (k n) 1 2))) (return (b) b))))\n\
+         (conforms with-twice Tag)"
+    ));
+    assert_eq!(
+        reason(&c, "with-twice/same-tag"),
+        "uses a handler in with-twice"
+    );
+}
+
+#[test]
+fn an_operation_performed_through_a_helper_stays_refused() {
+    let c = cb(&format!(
+        "{TAG}\n(def with-double (fn (th) (handle (th unit) (tag (n k) (k (* 2 n))))))\n\
+         (def tag-twice (fn (x) (tag (tag x))))\n\
+         (effect-law Tag via-helper (fn (x) (eq (tag-twice x) (tag (tag x)))))\n\
+         (conforms with-double Tag)"
+    ));
+    assert_eq!(
+        reason(&c, "with-double/via-helper"),
+        "uses a handler in with-double"
+    );
+    // Its other law is still eliminated.
+    attempt(&c, "with-double/same-tag").unwrap();
+}
+
+#[test]
+fn an_operation_without_arguments_is_eliminated() {
+    let c = cb(
+        "(effect Zero (zero : (-> Int)) (law zero-zero (fn () (eq (zero) (zero)))))\n\
+         (def with-zero (fn (th) (handle (th unit) (zero (k) (k 0)))))\n\
+         (conforms with-zero Zero)",
+    );
+    attempt(&c, "with-zero/zero-zero").unwrap();
+}

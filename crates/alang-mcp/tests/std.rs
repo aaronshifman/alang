@@ -303,6 +303,12 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          the_round_to_boundary_survivor_is_equivalent checks every m)",
     ),
     (
+        "fmt.internal.radix",
+        "lib.std.fmt.internal.radix/body/fn-body/let-body/arg[0]/arg[1]/arg[0]/arg[0]/fn-body",
+        "- (bit-and (shift-right-logical (* bits i) u) mask)\n+ (bit-and mask (shift-right-logical (* bits i) u))",
+        "equivalent: bit-and is commutative",
+    ),
+    (
         "fs.internal.below",
         "lib.std.fs.internal.below/body/fn-body/else/let-body/then",
         "- (if (eq k u) (None) (Some (substring (string-length u) (string-length k) k)))\n+ (if false (None) (Some (substring (string-length u) (string-length k) k)))",
@@ -1470,6 +1476,16 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     (
         "float.float-pi",
         "a Float literal: adequacy has no mutants for one; its value prop pins it",
+    ),
+    (
+        "fmt.fmt-pad-left",
+        "(pad-left width #\\space s): adequacy has no mutant for a Char literal and every \
+         argument swap changes a type; std.string's pad-left has its own spec",
+    ),
+    (
+        "fmt.fmt-pad-right",
+        "(pad-right width #\\space s): adequacy has no mutant for a Char literal and every \
+         argument swap changes a type; std.string's pad-right has its own spec",
     ),
     (
         "heap.heap-from-list",
@@ -3103,6 +3119,9 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("float.float-min", "exempt", "x y"),
     ("float.float-max", "exempt", "x y"),
     ("float.round-to", "already compliant", "digits x"),
+    ("fmt.fmt-int-pad", "subject-last", "width n"),
+    ("fmt.fmt-pad-left", "subject-last", "width s"),
+    ("fmt.fmt-pad-right", "subject-last", "width s"),
     ("fs.io-error-message", "already compliant", "p e"),
     ("fs.write-lines", "subject-last", "xs p"),
     ("fs.append-lines", "subject-last", "xs p"),
@@ -3566,7 +3585,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // Fs effect (V8: the effect, its 3 laws, with-memory-fs's 3 conformance rows, 13 terms:
         // with-real-fs, with-memory-fs and 11 internals, the shells' 11 spec properties, and the
         // laws memory-fs-examples, walk-lists-every-file and walk-reports-errors); less 1 in std
-        // 0.11.0, array-to-list's assumption (it has div).
+        // 0.11.0, array-to-list's assumption (it has div). Then 40 for N5b's std.fmt integers (the
+        // FmtError type, 13 terms and 26 spec properties: specs on magnitude, drop-zeros, radix and
+        // signed besides the six exports).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3575,7 +3596,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2005, 0, 1, 0),
+            (1, 2045, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");

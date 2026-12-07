@@ -1,0 +1,17 @@
+== fmt.fmt-int-pad
+`(fmt-int-pad width n)`: n in decimal, zero-padded to width chars, with the zeros after the sign and the sign counting toward the width, as printf's `%05d`: (fmt-int-pad 5 42) is "00042" and (fmt-int-pad 5 -42) is "-0042". A number already at least width chars long is not cut: (fmt-int-pad 2 1234) is "1234".
+
+== fmt.fmt-hex
+Lowercase hexadecimal digits with no prefix and no leading zeros: (fmt-hex 255) is "ff". The sign is written separately, not as two's complement: (fmt-hex -255) is "-ff", and the most negative Int, -2^62, is "-4000000000000000".
+
+== fmt.fmt-bin
+Binary digits with no prefix and no leading zeros: (fmt-bin 5) is "101". The sign is written separately, not as two's complement: (fmt-bin -2) is "-10", and -2^62 is "-1" followed by 62 zeros.
+
+== fmt.fmt-thousands
+n in decimal with a comma every three digits from the right, after the sign: (fmt-thousands -1234567) is "-1,234,567"; (fmt-thousands 999) is "999".
+
+== fmt.fmt-pad-left
+`(fmt-pad-left width s)`: s right-aligned, padded with spaces on the left to width. Width counts Unicode scalar values, not bytes and not display columns: (fmt-pad-left 3 "é") is "  é". A string already at least width long is returned unchanged. std.string's pad-left pads with any char.
+
+== fmt.fmt-pad-right
+`(fmt-pad-right width s)`: s left-aligned, padded with spaces on the right to width. Width counts Unicode scalar values, not bytes and not display columns: (fmt-pad-right 3 "é") is "é  ". A string already at least width long is returned unchanged. std.string's pad-right pads with any char.

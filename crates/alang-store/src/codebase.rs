@@ -1917,24 +1917,30 @@ fn effect_op_moves(conn: &Connection, old: &str, new: &str) -> Res<Vec<(String, 
 /// Replaces `owner`'s rows `old` (of `kind`) with the rows `prepare` checks, `kept` naming
 /// them: what `update` does to a spec's rows, a law, an effect's law rows and a handler's
 /// conformance rows. A locked row may be neither dropped (checked first: it needs no
-/// type-checking) nor changed. Each new row is stored and bound; an old row not in `kept` is
-/// unbound, with its todo entry (a kept row `prepare` leaves out stays bound, for
-/// `sync_conformances` to put in todo).
+/// type-checking) nor changed, unless `drift`: then a locked row changes or goes like any other
+/// and its lock drifts, as a library operation drifts every locked row over the library. Each
+/// new row is stored and bound; an old row not in `kept` is unbound, with its todo entry (a kept
+/// row `prepare` leaves out stays bound, for `sync_conformances` to put in todo).
 fn replace_rows(
     tx: &Connection,
     kind: Kind,
     owner: &str,
     old: &[(String, MemberRef)],
     kept: &[String],
+    drift: bool,
     prepare: impl FnOnce() -> Res<Vec<PreparedProp>>,
 ) -> Res<(Vec<PreparedProp>, Vec<Moved>)> {
-    refuse_locked_drops(tx, kind, owner, old, kept).map_err(one)?;
+    if !drift {
+        refuse_locked_drops(tx, kind, owner, old, kept).map_err(one)?;
+    }
     let prepared = prepare()?;
     let new_rows: Vec<(String, MemberRef, String)> = prepared
         .iter()
         .map(|p| (p.name.clone(), p.member(), p.source.clone()))
         .collect();
-    refuse_locked_changes(tx, kind, owner, old, &new_rows).map_err(one)?;
+    if !drift {
+        refuse_locked_changes(tx, kind, owner, old, &new_rows).map_err(one)?;
+    }
     let mut moved = Vec::new();
     for p in &prepared {
         store_prop(tx, p).map_err(one)?;
@@ -1960,7 +1966,7 @@ fn replace_law_rows(tx: &Connection, effect: &str, laws: &[EffectLawDecl]) -> Re
         .iter()
         .map(|d| prop_name(&d.effect, &d.law.name))
         .collect();
-    let (_, moved) = replace_rows(tx, Kind::Law, effect, &old, &kept, || {
+    let (_, moved) = replace_rows(tx, Kind::Law, effect, &old, &kept, false, || {
         let view = load_view(tx, &[]).map_err(one)?;
         let mut out = Vec::new();
         let mut errs = Vec::new();
@@ -2004,7 +2010,7 @@ fn update_conforms(tx: &Connection, c: &ConformsDecl) -> Res<Vec<Moved>> {
     if !clashes.is_empty() {
         return Err(clashes);
     }
-    let (_, moved) = replace_rows(tx, Kind::Law, h, &old, &kept, || {
+    let (_, moved) = replace_rows(tx, Kind::Law, h, &old, &kept, false, || {
         let view = load_view(tx, &[]).map_err(one)?;
         prepare_props(tx, &view, &Form::Conforms(c.clone()), false)
     })?;
@@ -2017,13 +2023,14 @@ fn update_conforms(tx: &Connection, c: &ConformsDecl) -> Res<Vec<Moved>> {
 /// rebound when it changed, and loses the rows of dropped laws (AM3: all of them when no law is
 /// left). A new row that another conformance or law already has fails the change
 /// (`conforms.law_clash`, `store.name_exists`), and locked rows are refused as `update` refuses
-/// them. A row that doesn't prepare goes to todo with its diagnostic, even a new law's row that
-/// was never bound (then pending): it never fails the effect's change. `lenient` is import's
-/// (`define`).
-fn sync_conformances(
+/// them, or with `drift` (a library operation, whose laws the user can't change) drift. A row
+/// that doesn't prepare goes to todo with its diagnostic, even a new law's row that was never
+/// bound (then pending): it never fails the effect's change. `lenient` is import's (`define`).
+pub(crate) fn sync_conformances(
     tx: &Connection,
     effect: &str,
     lenient: bool,
+    drift: bool,
     todo: &mut Vec<TodoItem>,
 ) -> Res<Vec<Moved>> {
     let rows: Vec<(String, MemberRef, ConformsDecl)> = conformance_rows(tx)
@@ -2083,7 +2090,7 @@ fn sync_conformances(
             return Err(clashes);
         }
         let mut failed = Vec::new();
-        let (prepared, m) = replace_rows(tx, Kind::Law, h, &old, &kept, || {
+        let (prepared, m) = replace_rows(tx, Kind::Law, h, &old, &kept, drift, || {
             let mut out = Vec::new();
             for (_, _, d) in &laws {
                 let c = Form::Conforms(conforms(&d.law.name));
@@ -2138,7 +2145,11 @@ fn sync_conformances(
 /// Forgets the law rows an effect update left unbound: propagation rebinds a dropped law's row
 /// (`E/L`, or a conformance's `H/L`) before the update's sync unbinds it, so neither its move nor
 /// its todo entry stands. A pending conformance row is unbound by design and keeps its entry.
-fn drop_unbound_laws(tx: &Connection, moved: &mut Vec<Moved>, todo: &mut Vec<TodoItem>) -> Res<()> {
+pub(crate) fn drop_unbound_laws(
+    tx: &Connection,
+    moved: &mut Vec<Moved>,
+    todo: &mut Vec<TodoItem>,
+) -> Res<()> {
     let pending: HashSet<String> = pending_conformances(tx)
         .map_err(one)?
         .into_iter()
@@ -2387,7 +2398,10 @@ impl Codebase {
                         ),
                     )
                     .at_path(&AstPath::root(name))
-                    .hint("wrap main's body in (handle …), with a clause for each operation"),
+                    .hint(cx.edge_refusal_hint(
+                        &user,
+                        "wrap main's body in (handle …), with a clause for each operation",
+                    )),
                 );
             }
         }
@@ -2645,7 +2659,9 @@ impl Codebase {
         for (phase, props) in [laws, props].into_iter().enumerate() {
             if phase == 1 {
                 for e in &extended {
-                    sync_conformances(&tx, e, self.lenient, &mut prop_todo)?;
+                    // A library's install or upgrade (it holds `lib_watch`) drifts locked rows.
+                    let drift = self.lib_watch.is_some();
+                    sync_conformances(&tx, e, self.lenient, drift, &mut prop_todo)?;
                 }
             }
             if props.is_empty() {
@@ -2819,7 +2835,7 @@ impl Codebase {
         if kind == Kind::Effect {
             moved.extend(replace_law_rows(&tx, name, &laws)?);
             todo.retain(|t| !(t.kind == Kind::Law && spec_target(&t.name) == name));
-            moved.extend(sync_conformances(&tx, name, false, &mut todo)?);
+            moved.extend(sync_conformances(&tx, name, false, false, &mut todo)?);
             drop_unbound_laws(&tx, &mut moved, &mut todo)?;
         }
         tx.commit().map_err(|e| one(internal(e)))?;
@@ -2884,7 +2900,7 @@ impl Codebase {
                 .collect(),
             _ => vec![name.to_string()],
         };
-        let (prepared, moved) = replace_rows(&tx, kind, name, &old, &kept, || {
+        let (prepared, moved) = replace_rows(&tx, kind, name, &old, &kept, false, || {
             let view = load_view(&tx, &[]).map_err(one)?;
             prepare_props(&tx, &view, &form, false)
         })?;

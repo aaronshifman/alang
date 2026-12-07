@@ -7,8 +7,8 @@ use rusqlite::{Connection, params};
 use alang_syntax::{Diagnostic, Form};
 
 use crate::codebase::{
-    Codebase, Group, Moved, Source, TodoItem, add_todo, merge_moves, move_cap, propagate_reviving,
-    recheck_dependents, stored_form,
+    Codebase, Group, Moved, Source, TodoItem, add_todo, drop_unbound_laws, merge_moves, move_cap,
+    propagate_reviving, recheck_dependents, stored_form, sync_conformances,
 };
 use crate::db::{DbResult, Kind, MemberRef, hash_of, internal, names, todos};
 use crate::hash::Hash;
@@ -511,6 +511,40 @@ pub struct Upgrade {
 
 type Snapshot = BTreeMap<(Kind, String), (MemberRef, String)>;
 
+/// Removes the conformance rows (and pending rows) to each effect under `mount` (just installed
+/// or upgraded) that is left with no laws (AM3), as `update` of the effect would. The install
+/// itself syncs the effects its bundle gives laws, so only these are left; the library's own
+/// handlers have no rows for them (`conforms.no_laws`). Locked rows drift.
+fn sync_mount_conformances(
+    conn: &Connection,
+    mount: &str,
+    moved: &mut Vec<Moved>,
+    todo: &mut Vec<TodoItem>,
+) -> Result<(), Vec<Diagnostic>> {
+    let one = |d| vec![d];
+    let effects: BTreeSet<String> = crate::laws::conformance_rows(conn)
+        .map_err(one)?
+        .into_iter()
+        .map(|(_, _, c)| c.effect)
+        .chain(
+            crate::laws::pending_conformances(conn)
+                .map_err(one)?
+                .into_iter()
+                .map(|(_, e)| e),
+        )
+        .filter(|e| under(mount, e))
+        .collect();
+    for e in effects {
+        let bound = crate::db::get_name(conn, Kind::Effect, &e)
+            .map_err(one)?
+            .is_some();
+        if bound && crate::laws::laws_of(conn, &e).map_err(one)?.is_empty() {
+            moved.extend(sync_conformances(conn, &e, false, true, todo)?);
+        }
+    }
+    drop_unbound_laws(conn, moved, todo)
+}
+
 /// Every current name under `mount` with its member and its type text.
 fn snapshot(cb: &Codebase, mount: &str) -> DbResult<Snapshot> {
     let view = load_view(&cb.conn, &[])?;
@@ -930,6 +964,7 @@ impl Codebase {
         if !seeds.is_empty() {
             recheck_dependents(&self.conn, &seeds, &mut moved, &mut todo).map_err(one)?;
         }
+        sync_mount_conformances(&self.conn, mount, &mut moved, &mut todo)?;
         for t in &mut todo {
             t.reason = format!("lib.upgraded: {}", t.reason);
             crate::db::set_todo(&self.conn, t.kind, &t.name, &t.reason).map_err(one)?;
@@ -1528,27 +1563,25 @@ impl Codebase {
                 let one = |d| vec![d];
                 let before = removal_entries(&cb.conn, &mount).map_err(one)?;
                 let rows = cb.install_at(b, &mount, source, false)?;
-                if before.is_empty() {
-                    return Ok(Installed {
-                        rows,
-                        cleared: Vec::new(),
-                        todo: Vec::new(),
-                    });
-                }
-                let new = snapshot(cb, &mount).map_err(one)?;
-                let added: Vec<(Kind, String)> = new.keys().cloned().collect();
-                let mounts: Vec<String> = all_libs(&cb.conn)
-                    .map_err(one)?
-                    .into_iter()
-                    .map(|l| l.mount)
-                    .collect();
-                let (revive, renames) = cb.revived(&mount, &added, &new, &mounts).map_err(one)?;
                 let (mut moved, mut todo) = (Vec::new(), Vec::new());
-                let cap = move_cap(&cb.conn).map_err(one)?;
-                propagate_reviving(
-                    &cb.conn, &mut moved, &mut todo, cap, &mounts, revive, &renames,
-                )
-                .map_err(one)?;
+                if !before.is_empty() {
+                    let new = snapshot(cb, &mount).map_err(one)?;
+                    let added: Vec<(Kind, String)> = new.keys().cloned().collect();
+                    let mounts: Vec<String> = all_libs(&cb.conn)
+                        .map_err(one)?
+                        .into_iter()
+                        .map(|l| l.mount)
+                        .collect();
+                    let (revive, renames) =
+                        cb.revived(&mount, &added, &new, &mounts).map_err(one)?;
+                    let cap = move_cap(&cb.conn).map_err(one)?;
+                    propagate_reviving(
+                        &cb.conn, &mut moved, &mut todo, cap, &mounts, revive, &renames,
+                    )
+                    .map_err(one)?;
+                }
+                // Conformances from before a forced removal to an effect now without laws go.
+                sync_mount_conformances(&cb.conn, &mount, &mut moved, &mut todo)?;
                 for t in &mut todo {
                     t.reason = format!("lib.installed: {}", t.reason);
                     crate::db::set_todo(&cb.conn, t.kind, &t.name, &t.reason).map_err(one)?;

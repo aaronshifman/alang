@@ -944,6 +944,11 @@ fn a_main_leaving_std_fs_and_another_effect_unhandled_is_warned_about() {
     let codes: Vec<&str> = d.warnings.iter().map(|w| w.code.as_str()).collect();
     assert_eq!(codes, ["effect.main_unhandled"], "{:?}", d.warnings);
     assert!(d.warnings[0].message.contains("Ask"), "{:?}", d.warnings);
+    let hint = d.warnings[0].hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains("Fs alone is handled here by with-real-fs"),
+        "{hint}"
+    );
 }
 
 #[test]
@@ -1042,4 +1047,125 @@ fn a_property_leaving_only_std_fs_is_still_refused() {
         .define("(law reads (fn (s) (eq (lib.std.fs.fs-read s) s)))")
         .unwrap_err();
     assert_eq!(ds[0].code, "type.unhandled_effect", "{ds:#?}");
+}
+
+/// `geo` at `version` with its `Store` effect written as `effect`, packed.
+fn geo(effect: &str, version: &str) -> alang_store::Bundle {
+    let mut dev = Codebase::open_in_memory().unwrap();
+    dev.define(&format!("(namespace geo)\n{effect}")).unwrap();
+    dev.pack("geo", None, Some(version)).unwrap()
+}
+
+/// A codebase with `geo` 1 (Store's two laws) installed and the user's `my-store` conforming
+/// to `lib.geo.Store`.
+fn user_of_geo() -> Codebase {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.install(&geo(effect_only(STORE), "1"), None, "test")
+        .unwrap();
+    cb.define(
+        "(data (List a) (Nil) (Cons a (List a)))\n\
+         (def lookup (fn (k xs) (match xs ((Nil) (None)) ((Cons (Pair j v) r) (if (eq j k) (Some v) (lookup k r))))))\n\
+         (def my-store (fn (th) ((handle (th unit)\n\
+           (lib.geo.put (k v resume) (fn (s) ((resume unit) (Cons (Pair k v) s))))\n\
+           (lib.geo.get (k resume) (fn (s) ((resume (lookup k s)) s)))\n\
+           (return (x) (fn (s) x))) (Nil))))\n\
+         (conforms my-store lib.geo.Store)",
+    )
+    .unwrap();
+    assert_eq!(laws(&cb), ["my-store/get-get", "my-store/put-get"]);
+    cb
+}
+
+/// Store with `put-get` written the other way round.
+fn store_put_get_flipped() -> String {
+    effect_only(STORE).replace("(eq (get k) (Some v))", "(eq (Some v) (get k))")
+}
+
+#[test]
+fn a_library_upgrade_adding_a_law_gives_its_conformances_the_row() {
+    let mut cb = user_of_geo();
+    let v2 =
+        store_plus("(law put-put (fn (k v w) (do (put k v) (put k w) (eq (get k) (Some w)))))");
+    cb.upgrade("lib.geo", &geo(&v2, "2"), "test", false)
+        .unwrap();
+    assert_eq!(
+        laws(&cb),
+        ["my-store/get-get", "my-store/put-get", "my-store/put-put"]
+    );
+    assert!(cb.todo().unwrap().is_empty(), "{:?}", cb.todo().unwrap());
+}
+
+#[test]
+fn a_library_upgrade_changing_a_law_re_elaborates_its_conformances() {
+    let mut cb = user_of_geo();
+    let before = cb.view("my-store/put-get").unwrap().item.hash;
+    let kept = cb.view("my-store/get-get").unwrap().item.hash;
+    cb.upgrade(
+        "lib.geo",
+        &geo(&store_put_get_flipped(), "2"),
+        "test",
+        false,
+    )
+    .unwrap();
+    assert_ne!(cb.view("my-store/put-get").unwrap().item.hash, before);
+    assert_eq!(cb.view("my-store/get-get").unwrap().item.hash, kept);
+    assert!(cb.todo().unwrap().is_empty(), "{:?}", cb.todo().unwrap());
+}
+
+#[test]
+fn a_library_upgrade_dropping_every_law_removes_its_conformance_rows() {
+    let mut cb = user_of_geo();
+    let v2 = "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int))))";
+    cb.upgrade("lib.geo", &geo(v2, "2"), "test", false).unwrap();
+    assert!(laws(&cb).is_empty(), "{:?}", laws(&cb));
+    assert!(cb.todo().unwrap().is_empty(), "{:?}", cb.todo().unwrap());
+}
+
+#[test]
+fn a_locked_conformance_row_drifts_when_a_library_upgrade_changes_its_law() {
+    let mut cb = user_of_geo();
+    cb.lock("my-store/put-get").unwrap();
+    cb.upgrade(
+        "lib.geo",
+        &geo(&store_put_get_flipped(), "2"),
+        "test",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        cb.lock_state(Kind::Law, "my-store/put-get").unwrap(),
+        Some(alang_store::LockState::Drifted)
+    );
+    let drift: Vec<String> = cb
+        .todo()
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.reason.starts_with("spec.locked_drift"))
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(drift, ["my-store/put-get"]);
+}
+
+#[test]
+fn a_locked_conformance_row_drifts_when_a_library_upgrade_drops_its_law() {
+    let mut cb = user_of_geo();
+    cb.lock("my-store/put-get").unwrap();
+    let v2 = "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int))))";
+    cb.upgrade("lib.geo", &geo(v2, "2"), "test", false).unwrap();
+    assert!(laws(&cb).is_empty(), "{:?}", laws(&cb));
+    assert_eq!(
+        cb.lock_state(Kind::Law, "my-store/put-get").unwrap(),
+        Some(alang_store::LockState::Drifted)
+    );
+}
+
+#[test]
+fn reinstalling_a_library_without_laws_removes_its_conformance_rows() {
+    let mut cb = user_of_geo();
+    cb.remove_lib("lib.geo", true).unwrap();
+    let v2 = "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int))))";
+    cb.install(&geo(v2, "2"), None, "test").unwrap();
+    assert!(laws(&cb).is_empty(), "{:?}", laws(&cb));
+    let todo: Vec<String> = cb.todo().unwrap().into_iter().map(|t| t.name).collect();
+    assert!(!todo.iter().any(|n| n.starts_with("my-store/")), "{todo:?}");
 }

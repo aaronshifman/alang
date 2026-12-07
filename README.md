@@ -145,8 +145,8 @@ type that holds a function: they judge its values by their view, which may not h
 are pure definitions in the
 type's namespace (or an `internal` one below it). A type with both options gets a law,
 `T/round-trip` (`(eq (f (g v)) v)`), that `check T` runs. `prove` attempts a property whose
-input is an opaque type T with `(generate-via f)` over f's input instead (for every `r`,
-`P (f r)`), when f is in the fragment; its counterexamples show as `(f r)`. An opaque type nested
+input is an opaque type T with `(generate-via f)` by quantifying over f's input instead (for
+every `r`, `P (f r)`), when f is in the fragment; its counterexamples show as `(f r)`. An opaque type nested
 inside another input's type is still not attempted (`uses opaque type …`), nor is a property
 that uses `eq`, `compare`, `hash` or `show` at a type holding a canonical-via type.
 The debugger's locals and `finish` values show a value's representation; `debug_eval` results

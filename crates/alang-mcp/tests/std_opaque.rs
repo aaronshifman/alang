@@ -96,7 +96,7 @@ fn counterexamples_are_generate_via_source_and_paste_back() {
 // attempted; mentioning Map otherwise is, and so (V5.1 item 2) is a Map input, through
 // map-from-list (`std_prove_hof.rs`). Skipped without a solver.
 #[test]
-fn opaque_inputs_and_canonical_eq_are_not_attempted() {
+fn nested_opaque_inputs_and_canonical_eq_are_not_attempted() {
     if alang_smt::test_solver().is_none() {
         return;
     }

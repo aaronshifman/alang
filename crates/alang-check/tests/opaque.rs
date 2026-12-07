@@ -52,7 +52,7 @@ fn declined(c: &mut Codebase, name: &str) -> Option<String> {
 /// that reaches canonical-via, is not attempted; mentioning such a type otherwise is, and so
 /// (V5.1 item 2) is a top-level opaque input, through its generate-via.
 #[test]
-fn opaque_inputs_and_canonical_eq_are_not_attempted() {
+fn nested_opaque_inputs_and_canonical_eq_are_not_attempted() {
     let mut c = codebase();
     assert_eq!(declined(&mut c, "in-bag"), None);
     let mut why = |n: &str| declined(&mut c, n).unwrap_or_else(|| panic!("{n} is attempted"));
@@ -688,7 +688,7 @@ fn via_pos(row: &str, prop: &str, law: &str) -> Codebase {
 /// requires rows are checked there. Any representation, 0 included, is an input, so the row
 /// may break, and the law, true only where it holds, is never proved.
 #[test]
-fn a_generate_via_whose_requires_an_input_may_break_is_not_proved() {
+fn a_generate_via_whose_row_a_representation_breaks_refutes_the_law() {
     if alang_smt::test_solver().is_none() {
         return;
     }
@@ -797,4 +797,83 @@ fn a_proof_through_generate_via_goes_when_the_generate_via_changes() {
     let r = checked(&mut c);
     assert_eq!(r.status, Status::Failed, "{r:?}");
     assert!(r.proof.is_none(), "{r:?}");
+}
+
+/// `bag-size` with a spec prop over a `Bag` input (proved through `bag-of`), and `bad-bag`,
+/// which builds a bag `bag-of` never would.
+const VIA_SPEC: &str = "(def bag-of (fn (xs) (MkBag (length xs) xs)))
+(def bag-size (fn (b) (match b ((MkBag n _) n))))
+(def bag-items (fn (b) (match b ((MkBag _ xs) xs))))
+(data Bag (opaque) (generate-via bag-of) (MkBag Int (List Int)))
+(spec bag-size : (-> Bag Int)
+  (prop counts (fn (b) (eq (bag-size b) (length (bag-items b))))))
+(def bad-bag (fn (n) (MkBag 5 (Nil))))";
+
+/// V5.1 item 2: a prop proved through a generate-via holds only of the values it builds, so it
+/// is never an axiom about every `Bag`: a law about a bag built otherwise is refuted.
+#[test]
+fn a_prop_proved_through_generate_via_is_no_axiom() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{VIA_SPEC}
+(law bad (fn (n) (eq (bag-size (bad-bag n)) (length (bag-items (bad-bag n))))))"
+    ));
+    let p = prove_one(&mut c, "bag-size/counts", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    let p = attempt_one(&mut c, "bad", cfg());
+    assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
+}
+
+/// V5.1 item 2: a callee's prop over an opaque input stays out of its interface, so its plain
+/// props still abstract it, and a caller is still proved modularly.
+#[test]
+fn an_opaque_input_prop_leaves_the_interface_usable() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{VIA_BAG}
+(def pick (fn (n) (if (< n 0) 0 n)))
+(spec pick : (-> Int Int)
+  (prop nonneg (fn (n) (>= (pick n) 0)))
+  (prop bag (fn (b) (>= (pick (bag-size b)) 0))))
+(law twice (fn (n) (>= (pick (pick n)) 0)))"
+    ));
+    for n in ["pick/nonneg", "pick/bag"] {
+        let p = prove_one(&mut c, n, cfg());
+        assert_eq!(p.status, ProofStatus::Proved, "{n}: {p:?}");
+    }
+    let p = attempt_one(&mut c, "twice", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.callees, ["pick"], "{p:?}");
+}
+
+/// V5.1 item 2: `Program::vias` keeps step with the inputs: an opaque input after an Int one
+/// replays as the generate-via call in its own position.
+#[test]
+fn an_opaque_input_after_another_replays_in_place() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{VIA_BAG}\n(law mixed (fn (n b) (< (+ n (bag-size b)) 100)))"
+    ));
+    let p = attempt_one(&mut c, "mixed", cfg());
+    assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
+    let rs = check(
+        &mut c,
+        &Scope::Named("mixed".into()),
+        &CheckConfig {
+            prove: Some(cfg()),
+            ..CheckConfig::default()
+        },
+    )
+    .unwrap();
+    let r = rs.iter().find(|r| r.property == "mixed").unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    let cx = r.counterexample.as_ref().unwrap();
+    assert!(!cx[0].starts_with('('), "{r:?}");
+    assert!(cx[1].starts_with("(bag-of "), "{r:?}");
 }

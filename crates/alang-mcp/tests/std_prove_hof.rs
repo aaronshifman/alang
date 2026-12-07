@@ -50,8 +50,9 @@ fn std_fold_and_filter_specs_are_attempted_and_proved() {
 
 /// V5.1 item 2: a law over std's opaque `Map` input is attempted through its generate-via
 /// (`map-from-list`, a `fold` with a lambda). Recorded rather than required to prove: it is
-/// proved, undecided (V5.1 Task 9: induction on the list times out), or not attempted for a
-/// reason inside `lib.std.map`; never refuted, and never not attempted for the opaque input.
+/// proved, undecided (V5.1 Task 9: induction on the list timed out at 20 s), or not attempted
+/// for a reason inside `lib.std.map`; never refuted, and never not attempted for the opaque
+/// input.
 #[test]
 fn a_law_over_a_std_map_input_is_attempted_through_generate_via() {
     if alang_smt::test_solver().is_none() {
@@ -64,8 +65,21 @@ fn a_law_over_a_std_map_input_is_attempted_through_generate_via() {
   (eq (lib.std.map.map-get k (lib.std.map.map-put k v m)) (Some v))))",
         )
         .unwrap_or_else(|d| panic!("{d:?}"));
+        // Mono itself: the program, or a reason inside `lib.std.map`.
+        let law = c
+            .props()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "get-after-put")
+            .unwrap();
+        if let Err(why) = alang_smt::mono::property(&c, law.member, &law.name, None) {
+            assert!(
+                why.0.contains("lib.std.map") && !why.0.starts_with("uses opaque type"),
+                "{why:?}"
+            );
+        }
         let cfg = ProveConfig {
-            time: Duration::from_secs(20),
+            time: Duration::from_secs(3),
             ..ProveConfig::default()
         };
         let p = prove_one(&mut c, "get-after-put", cfg);

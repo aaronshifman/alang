@@ -1095,23 +1095,16 @@ impl<'a, 'p> Mono<'a, 'p> {
                     } else {
                         self.via_input(&t, name)?
                     };
-                    if let Some((entry, via)) = via {
-                        let repr = value_ty(&entry)
-                            .cloned()
-                            .ok_or_else(|| cannot_follow(name))?;
-                        self.transparent(&repr)?;
-                        self.sort(&repr, name)?;
-                        scope.push(entry);
-                        params.push(repr);
-                        self.vias.push(Some(via));
-                    } else {
-                        self.transparent(&t)?;
-                        self.sort(&t, name)?;
-                        scope.push(Entry::Val(t.clone()));
-                        params.push(t);
-                        if !axiom {
-                            self.vias.push(None);
-                        }
+                    let (p, entry, via) = match via {
+                        Some((repr, entry, via)) => (repr, entry, Some(via)),
+                        None => (t.clone(), Entry::Val(t), None),
+                    };
+                    self.transparent(&p)?;
+                    self.sort(&p, name)?;
+                    scope.push(entry);
+                    params.push(p);
+                    if !axiom {
+                        self.vias.push(via);
                     }
                     e = body;
                 }
@@ -1733,14 +1726,15 @@ impl<'a, 'p> Mono<'a, 'p> {
         }
     }
 
-    /// V5.1 item 2: when property input type `t` is an opaque type with a generate-via `f`
-    /// that is a one-argument definition, the input's scope entry ([`Entry::Via`], whose
-    /// representation type is `f`'s parameter, with `f`'s type variables bound by matching its
-    /// result against `t` and the rest at `Unit`), and its [`Via`]. `f` itself is
-    /// walked at the input's first use, so one outside the fragment declines the property with
-    /// its own reason. None for any other type (an opaque type inside another one included:
-    /// `transparent` names it). `name` names the property in reasons.
-    fn via_input(&mut self, t: &MTy, name: &str) -> R<Option<(Entry, Via)>> {
+    /// V5.1 item 2: when property input type `t` is an opaque type with a generate-via `f`,
+    /// the input's representation type (`f`'s parameter, with `f`'s type variables bound by
+    /// matching its result against `t`), its scope entry ([`Entry::Via`]) and its [`Via`].
+    /// `f`'s other type variables are `Int`, as the harness generates them. `f` must be a
+    /// one-argument definition; it is walked at the input's first use, so one outside the
+    /// fragment declines the property with its own reason. None for any other type (an opaque
+    /// type inside another one included: `transparent` names it). `name` names the property
+    /// in reasons.
+    fn via_input(&mut self, t: &MTy, name: &str) -> R<Option<(MTy, Entry, Via)>> {
         let MTy::Data(d) = t else { return Ok(None) };
         let (true, Some(rel)) = (self.opts[*d].opaque, self.opts[*d].generate_via.clone()) else {
             return Ok(None);
@@ -1764,20 +1758,26 @@ impl<'a, 'p> Mono<'a, 'p> {
         let HTy::Fun(param, _, res) = &def.scheme.ty else {
             return Err(cannot_follow(name));
         };
+        if arity(&def.body) != 1 {
+            return Err(no(format!(
+                "uses opaque type {} (its generate-via {full} is not a one-argument fn)",
+                self.datas[*d].display
+            )));
+        }
         let mut binds = vec![None; def.scheme.first_order.len()];
-        if arity(&def.body) != 1 || !self.unify(res, t, &mut binds, None, name)? {
+        if !self.unify(res, t, &mut binds, None, name)? {
             return Err(cannot_follow(name));
         }
-        let inst: Vec<MTy> = binds.into_iter().map(|b| b.unwrap_or(MTy::Unit)).collect();
+        let inst: Vec<MTy> = binds.into_iter().map(|b| b.unwrap_or(MTy::Int)).collect();
         let who = self.term_name(fun)?;
         let repr = self.ty(param, &inst, None, &who)?;
         let entry = Entry::Via {
-            repr,
+            repr: repr.clone(),
             ty: t.clone(),
             fun,
             inst,
         };
-        Ok(Some((entry, Via { data: (h, i) })))
+        Ok(Some((repr, entry, Via { data: (h, i) })))
     }
 
     /// V5.1 item 2: a use of the opaque input at `index` (an [`Entry::Via`]), at node `node` of
@@ -1802,7 +1802,11 @@ impl<'a, 'p> Mono<'a, 'p> {
         else {
             return Err(cannot_follow(&b.who));
         };
-        // The call's argument is the same variable, bound to the representation for the walk.
+        // The call's argument is the same variable. For the walk its entry is swapped to the
+        // representation's `Val`, so walking the argument gives the representation's variable
+        // rather than coming back here; it is restored afterwards, whatever the outcome. The
+        // argument node is synthetic, not in the body's tree, so nothing may locate it: the call
+        // site (and its path) is `node`'s, the use itself.
         let saved = std::mem::replace(&mut scope[pos], Entry::Val(repr));
         let arg = HCore::Var {
             index,

@@ -51,8 +51,8 @@ impl CtorNames {
                 }
             }
         }
-        // A twin's generate-via is the canonical twin's (A1.5), so every name of a member
-        // gives the same one; the most visible name decides regardless.
+        // A twin's generate-via is the canonical twin's, so every name of a member gives the
+        // same one (A1.5); the most visible name is kept so the choice is deterministic.
         let mut vias: HashMap<(Hash, u32), (String, String)> = HashMap::new();
         for n in cx.env().types.keys() {
             let (Some(ty), Some(c)) = (

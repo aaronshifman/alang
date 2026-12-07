@@ -42,8 +42,8 @@ pub(crate) struct Interfaces<'a> {
 #[derive(Default)]
 pub(crate) struct Memo {
     valid: HashMap<(MemberRef, Option<MemberRef>, Vec<Pair>), Option<Valid>>,
-    /// Per (prop, callee): see [`reaches`].
-    reaches: HashMap<(MemberRef, MemberRef), bool>,
+    /// Per (prop, callee): see [`shape`].
+    shapes: HashMap<(MemberRef, MemberRef), Shape>,
 }
 
 impl Memo {
@@ -52,26 +52,48 @@ impl Memo {
     }
 }
 
-/// Whether `q`'s inlined program (V5's, no specs) against `callee` fills `callee`'s all-`Int`
-/// instance with its body: then a valid proof of `q` discharged that body's definedness
-/// obligations and recorded its assume-total, so abstracting `callee` loses neither (A6, as
-/// refined after the final review). Since V5.1 item 3 those obligations may assume `callee`'s
-/// requires rows, so they hold only for calls that meet them: every call of an abstracted
-/// callee is checked against its rows (a call obligation, `query::call_obligations`). A prop
-/// that ignores its subject never reaches it. A copy specialised for function arguments (V5.1
-/// P-1) is not that body: it does not count.
-fn reaches(cb: &Codebase, q: &PropInfo, callee: MemberRef) -> bool {
-    mono::property(cb, q.member, &q.name, Some(callee)).is_ok_and(|prog| {
-        prog.funs.iter().any(|f| {
-            // A member lifted from `callee`'s body (LR1) is not its body.
-            f.member == callee
-                && f.lifted.is_none()
-                && !f.opaque
-                && f.fns.is_empty()
-                && !f.lambda
-                && f.inst.iter().all(|t| *t == mono::MTy::Int)
-        })
+/// Whether `prog`, a prop `q`'s inlined program (V5's, no specs) against `callee`, fills
+/// `callee`'s all-`Int` instance with its body: then a valid proof of `q` discharged that
+/// body's definedness obligations and recorded its assume-total, so abstracting `callee`
+/// loses neither (A6, as refined after the final review). Since V5.1 item 3 those obligations
+/// may assume `callee`'s requires rows, so they hold only for calls that meet them: every call
+/// of an abstracted callee is checked against its rows (a call obligation,
+/// `query::call_obligations`). A prop that ignores its subject never reaches it. A copy
+/// specialised for function arguments (V5.1 P-1) is not that body: it does not count.
+fn reaches(prog: &mono::Program, callee: MemberRef) -> bool {
+    prog.funs.iter().any(|f| {
+        // A member lifted from `callee`'s body (LR1) is not its body.
+        f.member == callee
+            && f.lifted.is_none()
+            && !f.opaque
+            && f.fns.is_empty()
+            && !f.lambda
+            && f.inst.iter().all(|t| *t == mono::MTy::Int)
     })
+}
+
+/// What `q`'s inlined program (V5's, no specs) against a callee says about using `q` as an
+/// axiom of it: whether it [`reaches`] the callee's body, and (V5.1 item 2) whether it has an
+/// opaque input, proved only of the values its generate-via builds. Such a prop is no axiom:
+/// an axiom holds of every value of its inputs' types, and mono would decline its walk
+/// anyway, losing the whole modular program. Both false when mono declines `q`.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    reaches: bool,
+    via: bool,
+}
+
+fn shape(cb: &Codebase, q: &PropInfo, callee: MemberRef) -> Shape {
+    match mono::property(cb, q.member, &q.name, Some(callee)) {
+        Ok(prog) => Shape {
+            reaches: reaches(&prog, callee),
+            via: prog.vias.iter().any(Option::is_some),
+        },
+        Err(_) => Shape {
+            reaches: false,
+            via: false,
+        },
+    }
 }
 
 impl<'a> Interfaces<'a> {
@@ -206,15 +228,20 @@ impl<'a> Interfaces<'a> {
 
     /// `callee`'s spec props whose proof against it is valid, minus any on the ancestor chain
     /// and any a concrete input refutes (a `false` failure in its checks row: a proof merged
-    /// next to that refutation is not yet forgotten, but is no axiom), in spec order; `None`
-    /// when `callee` has no current name.
+    /// next to that refutation is not yet forgotten, but is no axiom) and any with an opaque
+    /// input (V5.1 item 2, see [`Shape`]), in spec order; `None` when `callee` has no current
+    /// name.
     fn usable(&mut self, callee: MemberRef) -> Option<Vec<PropInfo>> {
         let name = self.current_name(callee)?;
         let props = self.cb.spec_props(&name).ok()?;
         let mut usable = Vec::new();
         for q in props {
             let ancestor = self.ancestors.iter().any(|(a, _)| *a == q.member);
-            if !ancestor && !self.refuted(&q, callee) && self.valid(&q, Some(callee)) {
+            if !ancestor
+                && !self.refuted(&q, callee)
+                && self.valid(&q, Some(callee))
+                && !self.shape(&q, callee).via
+            {
                 usable.push(q);
             }
         }
@@ -225,14 +252,17 @@ impl<'a> Interfaces<'a> {
     /// [`reaches`]): then `callee` may be abstracted with them, the others being true, so they
     /// come along as axioms.
     fn covered(&mut self, callee: MemberRef, props: &[PropInfo]) -> bool {
+        props.iter().any(|q| self.shape(q, callee).reaches)
+    }
+
+    /// `q`'s [`Shape`] against `callee`, memoised.
+    fn shape(&mut self, q: &PropInfo, callee: MemberRef) -> Shape {
         let cb = self.cb;
-        props.iter().any(|q| {
-            *self
-                .memo
-                .reaches
-                .entry((q.member, callee))
-                .or_insert_with(|| reaches(cb, q, callee))
-        })
+        *self
+            .memo
+            .shapes
+            .entry((q.member, callee))
+            .or_insert_with(|| shape(cb, q, callee))
     }
 }
 

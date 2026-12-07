@@ -438,8 +438,9 @@ impl Watch {
 
 /// Deletes the `checks`, `proofs` and `adequacy` rows of every member that depends on one of
 /// `types`, transitively: their properties ran with the old via functions, and (V5.1 item 2)
-/// a proof over an opaque input went through the old generate-via. A modular proof needs
-/// nothing: its key is its query's text, which holds the generate-via's body.
+/// a proof over an opaque input went through the old generate-via. A modular row needs
+/// nothing: its validity rebuilds the current query (which holds the generate-via's body
+/// when it is inlined), and its axioms must currently be proved (when it is abstracted).
 ///
 /// An adequacy row is keyed by its subject and its properties' [`spec_key`]. A row
 /// goes when its subject is stale; when a stale spec row's target is its subject (the spec's

@@ -9,10 +9,10 @@ use alang_syntax::{AstPath, last_segment, namespace_of, segments};
 use crate::builtins::HEAP_READS;
 use crate::effects::Labels;
 use crate::env::Env;
-use crate::infer::{Checker, heap_safe};
+use crate::infer::{Checker, Owner, TvRef, heap_safe};
 use crate::print::{Namer, type_text};
 use crate::suggest::edit_distance;
-use crate::ty::{Scheme, SkolemSlot, TvId, Tvs, Ty, ULabel, VarSlot};
+use crate::ty::{Link, Scheme, SkolemSlot, TvId, Tvs, Ty, ULabel, VarSlot};
 
 /// One hole occurrence, as the checker met it.
 #[derive(Debug)]
@@ -160,7 +160,7 @@ struct Scored {
 struct Trials<'c, 'e> {
     ck: &'c Checker<'e>,
     base: Tvs,
-    map: HashMap<TvId, TvId>,
+    map: HashMap<TvId, Ty>,
     skolems: HashMap<u32, u32>,
 }
 
@@ -174,17 +174,58 @@ impl Trials<'_, '_> {
     fn rename(&mut self, t: &Ty) -> Ty {
         match t {
             Ty::Var(v) => {
-                if let Some(n) = self.map.get(v) {
-                    return Ty::Var(*n);
+                if let Some(t) = self.map.get(v) {
+                    return t.clone();
+                }
+                let old = &self.ck.tvs.vars[v.0 as usize];
+                // A variable an enclosing `let` or `letrec` quantified after the hole was met
+                // (the hole is in the bound value: a parameter's type, a latent row) is free in
+                // the store but stands for any type: every use instantiates the binding's
+                // scheme. A fill may not narrow it, so it comes in rigid. The checker's own
+                // record of what each binding quantified (`owners`, `row_owners`) says which;
+                // the definition's top-level quantifiers (`Owner::Global`) stay flexible, as
+                // the fill decides the definition's type.
+                let key = TvRef::Var(*v);
+                let local = |m: &HashMap<TvRef, Vec<(Owner, u32)>>| {
+                    m.get(&key)
+                        .is_some_and(|os| os.iter().any(|(o, _)| matches!(o, Owner::Local(_))))
+                };
+                if local(&self.ck.owners) || local(&self.ck.row_owners) {
+                    let n = self.base.skolems.len() as u32;
+                    self.base.skolems.push(SkolemSlot {
+                        first_order: old.first_order,
+                        sendable: old.sendable.clone(),
+                        flaggable: false,
+                        level: old.level,
+                        binding: None,
+                        row: old.row,
+                        task_row: old.task_row.clone(),
+                    });
+                    let t = Ty::Skolem(n, "_".to_string());
+                    self.map.insert(*v, t.clone());
+                    return t;
                 }
                 let n = TvId(self.base.vars.len() as u32);
-                let old = &self.ck.tvs.vars[v.0 as usize];
                 self.base.vars.push(VarSlot {
                     binding: None,
                     links: Vec::new(),
                     ..old.clone()
                 });
-                self.map.insert(*v, n);
+                self.map.insert(*v, Ty::Var(n));
+                // A task row's links (H23): what the thunk does must fit the starting call's
+                // row, so a trial adding to the thunk's row is held to it.
+                let links: Vec<Link> = old.links.clone();
+                if !links.is_empty() {
+                    let links = links
+                        .iter()
+                        .map(|l| Link {
+                            target: self.import(&l.target),
+                            at: l.at.clone(),
+                        })
+                        .collect();
+                    self.base.vars[n.0 as usize].links = links;
+                    self.base.linked.push(n);
+                }
                 Ty::Var(n)
             }
             Ty::Con(n, xs) => Ty::Con(n.clone(), xs.iter().map(|x| self.rename(x)).collect()),

@@ -534,14 +534,14 @@ fn a_skolem_hole_takes_only_its_own_type() {
     assert!(!t.contains(&"n".to_string()), "{t:?}");
 }
 
-/// Each candidate of `src`'s only hole, written in its place, checks against `env`.
-fn assert_fills_check_in(env: &Env, src: &str) {
+/// Each candidate of `src`'s only hole, written in its place, checks against `env`. Returns
+/// how many there are.
+fn assert_fills_check_in(env: &Env, src: &str) -> usize {
     let forms = parse_program(src).unwrap();
     let c = check_program(env, &forms).unwrap_or_else(|e| panic!("{e:#?}"));
     let holes: Vec<&HoleReport> = c.defs.iter().flat_map(|d| &d.holes).collect();
     assert_eq!(holes.len(), 1, "{src}");
     let h = holes[0];
-    assert!(!h.candidates.is_empty(), "no candidates in {src}");
     let token = h.name.as_ref().map(|n| format!("?{n}"));
     for fill in texts(h) {
         let filled = match &token {
@@ -562,10 +562,15 @@ fn assert_fills_check_in(env: &Env, src: &str) {
             panic!("the fill `{fill}` fails:\n{filled}\n{e:#?}");
         }
     }
+    h.candidates.len()
 }
 
+/// `assert_fills_check_in` in the test environment, for a hole with some candidates.
 fn assert_fills_check(src: &str) {
-    assert_fills_check_in(&test_env(), src);
+    assert!(
+        assert_fills_check_in(&test_env(), src) > 0,
+        "no candidates in {src}"
+    );
 }
 
 #[test]
@@ -632,6 +637,19 @@ fn every_fill_checks() {
         "(def f : (-> Int (! [] Int)) (fn (n) (let ((k (fn (y) (* y 2)))) (+ 0 ?h))))",
     ] {
         assert_fills_check(src);
+    }
+    for src in [
+        // A hole in a let- or letrec-bound function: its parameter's type and its latent row
+        // are generalized afterwards, so a fill may not narrow them.
+        "(def ig : (-> Unit Int) (fn (u) 0))
+         (def a : (-> String (! [] Int)) (fn (s) (let ((go (fn (n) (ig ?h)))) (go s))))",
+        "(def a : (-> Int (! [] Int)) (fn (m) (let ((go (fn (n) (+ 0 ?h)))) (go m))))",
+        "(def a : (-> Int (! [] Int)) (fn (m) (letrec ((go (fn (n) (+ 0 ?h)))) (go m))))",
+        // A spawned thunk's row is linked to the call's (H23).
+        "(def f : (-> Scope String (! [exn async] (Task Unit))) (fn (sc s) (spawn (fn () ?h) sc)))",
+    ] {
+        // Some may have no fill left at all.
+        assert_fills_check_in(&test_env(), src);
     }
 }
 

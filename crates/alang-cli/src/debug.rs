@@ -13,9 +13,10 @@ use serde_json::{Value, json};
 use crate::{ERROR, open_existing, print_diagnostics};
 
 /// What the REPL takes, for the hint on a command it does not know.
-const COMMANDS: &str = "commands: s (step), n (next), f (finish), c (continue), b PATH / \
-b -ID (set / remove a breakpoint), bt (frames), p EXPR / p@K EXPR (evaluate in frame 0 / K), \
-q (quit)";
+const COMMANDS: &str = "commands: s (step), n (next), f (finish), c (continue), \
+b PATH [when EXPR] / b -ID (set / remove a breakpoint), bl (breakpoints and watches), bt (frames), \
+p EXPR / p@K EXPR (evaluate in frame 0 / K), w EXPR [I] / w@K EXPR [I] / w -ID (watch a Ref, \
+an Array or element I / remove a watch), q (quit)";
 
 /// One REPL command.
 #[derive(Debug, PartialEq, Eq)]
@@ -23,14 +24,29 @@ pub(crate) enum Cmd<'a> {
     /// `s`, `n`, `f`, `c`: `debug_step` with this mode.
     Step(&'static str),
     Frames,
-    /// `b PATH`: a breakpoint at a definition's node path (a bare name: its entry).
-    Break(&'a str),
+    /// `b PATH [when EXPR]`: a breakpoint at a definition's node path (a bare name: its entry),
+    /// stopping only when `EXPR` is true there if given.
+    Break {
+        path: &'a str,
+        when: Option<&'a str>,
+    },
     /// `b -ID`: removes breakpoint `ID`.
     Unbreak(u32),
+    /// `bl`: the breakpoints, and the session's watches.
+    Breaks,
     Eval {
         frame: usize,
         expr: &'a str,
     },
+    /// `w EXPR [I]` / `w@K EXPR [I]`: watches the Ref or Array `EXPR` gives in frame 0 / K (its
+    /// element `I`).
+    Watch {
+        frame: usize,
+        expr: &'a str,
+        index: Option<usize>,
+    },
+    /// `w -ID`: removes watch `ID`.
+    Unwatch(u32),
     Quit,
 }
 
@@ -39,17 +55,48 @@ fn bad_command(message: String) -> Vec<Diagnostic> {
     vec![Diagnostic::new("cli.debug_command", message).hint(COMMANDS)]
 }
 
+/// Splits a trailing element index off a watch's expression: `a [2]` (or `a[2]`) is `a` at 2.
+fn watch_index(rest: &str) -> (&str, Option<usize>) {
+    if let Some(open) = rest.strip_suffix(']').and_then(|r| r.rfind('['))
+        && let Ok(i) = rest[open + 1..rest.len() - 1].trim().parse()
+        && !rest[..open].trim().is_empty()
+    {
+        return (rest[..open].trim_end(), Some(i));
+    }
+    (rest, None)
+}
+
+/// An id after `-` (`b -ID`, `w -ID`).
+fn minus_id(cmd: &str, id: &str, what: &str) -> Result<u32, Vec<Diagnostic>> {
+    id.trim().parse().map_err(|_| {
+        bad_command(format!(
+            "`{cmd} -{}`: remove a {what} by its id, the number `{cmd}` printed (`bl` lists them)",
+            id.trim()
+        ))
+    })
+}
+
 /// Parses one non-empty, trimmed command line.
 pub(crate) fn parse_command(line: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
-    // `p@K` may run straight into its expression: `p@0(g 1)`.
-    if let Some(after) = line.strip_prefix("p@") {
+    // `p@K` / `w@K` may run straight into its expression: `p@0(g 1)`.
+    if let Some((c, after)) = line
+        .strip_prefix("p@")
+        .map(|a| ('p', a))
+        .or_else(|| line.strip_prefix("w@").map(|a| ('w', a)))
+    {
         let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         let frame = after[..digits].parse().map_err(|_| {
-            bad_command(format!("`{line}`: `p@` needs a frame number (`p@1 EXPR`)"))
+            bad_command(format!(
+                "`{line}`: `{c}@` needs a frame number (`{c}@1 EXPR`)"
+            ))
         })?;
         let expr = after[digits..].trim();
         if expr.is_empty() {
-            return Err(bad_command(format!("`p@{frame}` needs an expression")));
+            return Err(bad_command(format!("`{c}@{frame}` needs an expression")));
+        }
+        if c == 'w' {
+            let (expr, index) = watch_index(expr);
+            return Ok(Cmd::Watch { frame, expr, index });
         }
         return Ok(Cmd::Eval { frame, expr });
     }
@@ -69,22 +116,40 @@ pub(crate) fn parse_command(line: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
         "f" => bare(Cmd::Step("finish")),
         "c" => bare(Cmd::Step("continue")),
         "bt" => bare(Cmd::Frames),
+        "bl" => bare(Cmd::Breaks),
         "q" => bare(Cmd::Quit),
         "b" => {
             if let Some(id) = rest.strip_prefix('-') {
-                return id.trim().parse().map(Cmd::Unbreak).map_err(|_| {
-                    bad_command(format!(
-                        "`b -{}`: remove a breakpoint by its id, the number `b` printed",
-                        id.trim()
-                    ))
-                });
+                return minus_id("b", id, "breakpoint").map(Cmd::Unbreak);
             }
-            if rest.is_empty() || rest.contains(char::is_whitespace) {
+            let (path, cond) = rest
+                .split_once(char::is_whitespace)
+                .map_or((rest, ""), |(p, c)| (p, c.trim()));
+            let when = match cond.split_once(char::is_whitespace) {
+                _ if cond.is_empty() => None,
+                Some(("when", e)) => Some(e.trim()),
+                _ => None,
+            };
+            if path.is_empty() || (!cond.is_empty() && when.is_none()) {
                 return Err(bad_command(
-                    "`b` takes one path (`b -ID` removes a breakpoint)".into(),
+                    "`b` takes a path and, optionally, `when EXPR` (`b -ID` removes a \
+                     breakpoint)"
+                        .into(),
                 ));
             }
-            Ok(Cmd::Break(rest))
+            Ok(Cmd::Break { path, when })
+        }
+        "w" if rest.is_empty() => Err(bad_command("`w` needs an expression".into())),
+        "w" => {
+            if let Some(id) = rest.strip_prefix('-') {
+                return minus_id("w", id, "watch").map(Cmd::Unwatch);
+            }
+            let (expr, index) = watch_index(rest);
+            Ok(Cmd::Watch {
+                frame: 0,
+                expr,
+                index,
+            })
         }
         "p" if rest.is_empty() => Err(bad_command("`p` needs an expression".into())),
         "p" => Ok(Cmd::Eval {
@@ -106,9 +171,9 @@ pub(crate) fn gone(cmd: &Cmd, inspect_only: bool, ds: &[Diagnostic]) -> bool {
     })
 }
 
-/// The tools' diagnostics, reworded where they name a tool rather than a REPL command.
-pub(crate) fn for_cli(mut ds: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    const WORDS: [(&str, &str); 6] = [
+/// A tool's text, reworded where it names a tool rather than a REPL command.
+fn reword(s: &mut String) {
+    const WORDS: [(&str, &str); 10] = [
         (
             "start a new one with `debug_start`",
             "run `alang debug` again",
@@ -118,17 +183,23 @@ pub(crate) fn for_cli(mut ds: Vec<Diagnostic>) -> Vec<Diagnostic> {
             "run `alang debug` again",
         ),
         ("`debug_frames`", "`bt`"),
+        ("`debug_breaks`", "`bl`"),
+        ("`debug_unbreak`", "`b -ID`"),
+        ("`debug_watch`", "`w`"),
+        ("`debug_unwatch`", "`w -ID`"),
         ("`debug_eval`", "`p`"),
         ("`debug_end`", "`q`"),
         ("`debug_start`", "`alang debug`"),
     ];
-    let reword = |s: &mut String| {
-        for (from, to) in WORDS {
-            if s.contains(from) {
-                *s = s.replace(from, to);
-            }
+    for (from, to) in WORDS {
+        if s.contains(from) {
+            *s = s.replace(from, to);
         }
-    };
+    }
+}
+
+/// The tools' diagnostics, reworded where they name a tool rather than a REPL command.
+pub(crate) fn for_cli(mut ds: Vec<Diagnostic>) -> Vec<Diagnostic> {
     for d in &mut ds {
         reword(&mut d.message);
         if let Some(h) = &mut d.hint {
@@ -157,8 +228,19 @@ pub(crate) struct Seen {
     pub faulted: bool,
 }
 
+/// A watch's target as the REPL shows it: `EXPR`, or `EXPR[I]` for an element.
+fn watch_target(w: &Value) -> String {
+    let target = w["target"].as_str().unwrap_or_default();
+    match w["index"].as_u64() {
+        Some(i) => format!("{target}[{i}]"),
+        None => target.to_string(),
+    }
+}
+
 /// Writes a stop (after the program's output): its location (`returned V` first after a
-/// `finish`), `=> V`, `exit N`, or `error[CODE]: MESSAGE` with the location and the callers.
+/// `finish`; `watch N TARGET: OLD -> NEW` first after a watched write; ` (breakpoint N)` after
+/// it when a breakpoint made the stop, whose condition's errors go to `err`), `=> V`, `exit N`,
+/// or `error[CODE]: MESSAGE` with the location and the callers.
 pub(crate) fn report(r: &Value, out: &mut dyn Write, err: &mut dyn Write) -> Seen {
     if let Some(s) = r["stdout"].as_str() {
         program_output(s, out);
@@ -192,13 +274,101 @@ pub(crate) fn report(r: &Value, out: &mut dyn Write, err: &mut dyn Write) -> See
         if let Some(v) = r["returned"].as_str() {
             lines.push(format!("returned {v}"));
         }
-        lines.extend(at(&r["location"]));
+        if let Some(w) = r.get("watch") {
+            // A push has no old value.
+            let old = w["old"]
+                .as_str()
+                .map(|o| format!("{o} "))
+                .unwrap_or_default();
+            let why = match w["why"].as_str() {
+                Some("no eq") => " (no eq: every write stops)".to_string(),
+                Some(why) => format!(" ({why})"),
+                None => String::new(),
+            };
+            lines.push(format!(
+                "watch {} {}: {old}-> {}{why}",
+                w["id"],
+                watch_target(w),
+                w["new"].as_str().unwrap_or_default()
+            ));
+        }
+        let mut l = at(&r["location"]).unwrap_or_default();
+        if let Some(b) = r.get("breakpoint") {
+            l.push_str(&format!(" (breakpoint {})", b["id"]));
+            // Its condition's errors, as diagnostic lines (as `print_diagnostics` writes them).
+            for d in b["errors"].as_array().into_iter().flatten() {
+                let mut d = d.clone();
+                for k in ["message", "hint"] {
+                    if let Some(Value::String(s)) = d.get_mut(k) {
+                        reword(s);
+                    }
+                }
+                let _ = writeln!(err, "{d}");
+            }
+        }
+        if !l.is_empty() {
+            lines.push(l);
+        }
     }
     for l in lines {
         let _ = writeln!(out, "{l}");
     }
     let _ = out.flush();
+    let _ = err.flush();
     seen
+}
+
+/// A breakpoint as `debug_break` and `debug_breaks` give it: `breakpoint N at PATH`, then
+/// `when EXPR` (`, typed per hit` when it is typed where it stops) and `(orphaned: WHY)`.
+fn breakpoint_line(b: &Value) -> String {
+    let mut l = format!(
+        "breakpoint {} at {}",
+        b["id"],
+        b["path"].as_str().unwrap_or_default()
+    );
+    if let Some(w) = b["when"].as_str() {
+        l.push_str(&format!(" when {w}"));
+        if b["typing"] == "per_hit" {
+            l.push_str(" (typed per hit)");
+        }
+    }
+    if let Some(why) = b["orphaned"].as_str() {
+        l.push_str(&format!(" (orphaned: {why})"));
+    }
+    l
+}
+
+/// A watch as `debug_watch` and `debug_breaks` give it (its id under `id_key`):
+/// `watch N TARGET = VALUE`.
+fn watch_line(w: &Value, id_key: &str) -> String {
+    format!(
+        "watch {} {} = {}",
+        w[id_key],
+        watch_target(w),
+        w["value"].as_str().unwrap_or_default()
+    )
+}
+
+/// Writes `debug_breaks`: a line per breakpoint, then a line per watch.
+pub(crate) fn breaks(v: &Value, out: &mut dyn Write) {
+    let bs = v["breakpoints"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let ws = v["watches"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if bs.is_empty() && ws.is_empty() {
+        let _ = writeln!(out, "no breakpoints or watches");
+    }
+    for b in bs {
+        let _ = writeln!(out, "{}", breakpoint_line(b));
+    }
+    for w in ws {
+        let _ = writeln!(out, "{}", watch_line(w, "id"));
+    }
+    let _ = out.flush();
 }
 
 /// Writes `debug_frames`: `#K at` and one `    name = value` line per local, under a
@@ -280,13 +450,37 @@ impl Repl {
                 &self.call("debug_frames", json!({ "session": session }))?,
                 out,
             ),
-            Cmd::Break(path) => {
-                let r = self.call("debug_break", json!({ "path": path }))?;
-                let _ = writeln!(out, "breakpoint {} at {}", r["id"], path);
+            Cmd::Break { path, when } => {
+                let r = self.call("debug_break", break_input(path, when))?;
+                let _ = writeln!(out, "{}", breakpoint_line(&r));
             }
             Cmd::Unbreak(id) => {
                 self.call("debug_unbreak", json!({ "id": id }))?;
                 let _ = writeln!(out, "removed breakpoint {id}");
+            }
+            Cmd::Breaks => breaks(
+                &self.call("debug_breaks", json!({ "session": session }))?,
+                out,
+            ),
+            Cmd::Watch { frame, expr, index } => {
+                let mut input = json!({ "session": session, "frame": frame, "expr": expr });
+                if let Some(i) = index {
+                    input["index"] = json!(i);
+                }
+                let r = self.call("debug_watch", input)?;
+                // The session was ended while the target was evaluated.
+                self.ended |= r["ended"].as_bool().unwrap_or(false);
+                let _ = writeln!(out, "{}", watch_line(&r, "watch"));
+            }
+            Cmd::Unwatch(id) => {
+                let r = self.call("debug_unwatch", json!({ "session": session, "watch": id }))?;
+                if r["removed"] != true {
+                    return Err(vec![
+                        Diagnostic::new("debug.no_watch", format!("there is no watch {id}"))
+                            .hint("`bl` lists the watches and their ids"),
+                    ]);
+                }
+                let _ = writeln!(out, "removed watch {id}");
             }
             Cmd::Eval { frame, expr } => {
                 let v = self.call(
@@ -301,14 +495,25 @@ impl Repl {
     }
 }
 
-/// `alang debug`: starts a session on `target` (`{expr}` or `{replay}`), prints where it
-/// paused, then runs commands from stdin until `q`, the end of input, or the session ending.
+/// `debug_break`'s input.
+fn break_input(path: &str, when: Option<&str>) -> Value {
+    let mut input = json!({ "path": path });
+    if let Some(w) = when {
+        input["when"] = json!(w);
+    }
+    input
+}
+
+/// `alang debug`: sets `breaks` (`--break PATH [--when EXPR]`, printing each one's id), starts a
+/// session on `target` (`{expr}` or `{replay}`), prints where it paused, then runs commands
+/// from stdin until `q`, the end of input, or the session ending.
 /// Exits with 1 if the run faulted (a final fault, inspected afterwards or not), if the session
 /// could not start, or if stdin could not be read; the program's `exit n` is shown, not passed
 /// on.
 pub(crate) fn run(
     codebase: PathBuf,
     mut target: Value,
+    breaks: Vec<(String, Option<String>)>,
     max_steps: Option<u64>,
     timeout_ms: Option<u64>,
 ) -> Result<ExitCode, ExitCode> {
@@ -319,6 +524,19 @@ pub(crate) fn run(
         target["timeout_ms"] = json!(n);
     }
     let w = open_existing(codebase)?;
+    // Breakpoints are the server's: set before the session starts, it gets them.
+    for (path, when) in breaks {
+        let input = break_input(&path, when.as_deref());
+        let r: Reply =
+            w.call_blocking(move |st| alang_mcp::tools::dispatch(st, "debug_break", input));
+        match r {
+            Ok(b) => println!("{}", breakpoint_line(&b)),
+            Err(ds) => {
+                print_diagnostics(&for_cli(ds));
+                return Err(ExitCode::from(ERROR));
+            }
+        }
+    }
     let r: Reply = w.call_blocking(move |st| alang_mcp::tools::dispatch(st, "debug_start", target));
     let r = r.map_err(|ds| {
         // A session that never started: not a fault of the program's (status 1, not eval's 101).
@@ -425,12 +643,33 @@ mod tests {
         assert_eq!(parse_command("c").unwrap(), Cmd::Step("continue"));
         assert_eq!(parse_command("bt").unwrap(), Cmd::Frames);
         assert_eq!(parse_command("q").unwrap(), Cmd::Quit);
-        assert_eq!(parse_command("b geo.area").unwrap(), Cmd::Break("geo.area"));
+        let br = |path, when| Cmd::Break { path, when };
+        assert_eq!(parse_command("b geo.area").unwrap(), br("geo.area", None));
         assert_eq!(
             parse_command("b f/body/fn-body/then").unwrap(),
-            Cmd::Break("f/body/fn-body/then")
+            br("f/body/fn-body/then", None)
+        );
+        assert_eq!(
+            parse_command("b f when (> x 3)").unwrap(),
+            br("f", Some("(> x 3)"))
+        );
+        assert_eq!(
+            parse_command("b f/body  when   (eq x (+ 1 2))").unwrap(),
+            br("f/body", Some("(eq x (+ 1 2))"))
         );
         assert_eq!(parse_command("b -2").unwrap(), Cmd::Unbreak(2));
+        assert_eq!(parse_command("bl").unwrap(), Cmd::Breaks);
+        let w = |frame, expr, index| Cmd::Watch { frame, expr, index };
+        assert_eq!(parse_command("w r").unwrap(), w(0, "r", None));
+        assert_eq!(
+            parse_command("w@1 (fst p) [3]").unwrap(),
+            w(1, "(fst p)", Some(3))
+        );
+        assert_eq!(parse_command("w a[2]").unwrap(), w(0, "a", Some(2)));
+        assert_eq!(parse_command("w@0(g 1)").unwrap(), w(0, "(g 1)", None));
+        // A bracket that is not an index stays in the expression.
+        assert_eq!(parse_command("w [x]").unwrap(), w(0, "[x]", None));
+        assert_eq!(parse_command("w -1").unwrap(), Cmd::Unwatch(1));
         assert_eq!(
             parse_command("p (+ n  1)").unwrap(),
             Cmd::Eval {
@@ -453,7 +692,23 @@ mod tests {
             }
         );
         for bad in [
-            "p", "p@", "p@x y", "p@1", "s 1", "b", "b a b", "b -g", "frob", "bt x",
+            "p",
+            "p@",
+            "p@x y",
+            "p@1",
+            "s 1",
+            "b",
+            "b a b",
+            "b -g",
+            "frob",
+            "bt x",
+            "b f when",
+            "b f wen x",
+            "bl 1",
+            "w",
+            "w@",
+            "w@1",
+            "w -r",
         ] {
             let e = parse_command(bad).unwrap_err();
             assert_eq!(e[0].code, "cli.debug_command", "{bad}");
@@ -492,6 +747,16 @@ mod tests {
         );
         assert_eq!(ds[0].hint.as_deref(), Some("run `alang debug` again"));
         assert_eq!(ds[1].hint.as_deref(), Some("`bt` lists the frames"));
+        let ds = for_cli(vec![
+            Diagnostic::new("debug.no_breakpoint", "there is no breakpoint 3")
+                .hint("`debug_breaks` lists the breakpoints and their ids"),
+            Diagnostic::new("m", "`debug_unbreak`, `debug_watch`, `debug_unwatch`"),
+        ]);
+        assert_eq!(
+            ds[0].hint.as_deref(),
+            Some("`bl` lists the breakpoints and their ids")
+        );
+        assert_eq!(ds[1].message, "`b -ID`, `w`, `w -ID`");
     }
 
     fn text(f: impl FnOnce(&mut Vec<u8>)) -> String {
@@ -531,6 +796,35 @@ mod tests {
     }
 
     #[test]
+    fn breakpoints_and_watches_list() {
+        let v = json!({
+            "breakpoints": [
+                { "id": 1, "path": "g" },
+                { "id": 2, "path": "f/body", "when": "(> x 1)", "typing": "once" },
+                { "id": 3, "path": "id", "when": "(> x 1)", "typing": "per_hit" },
+                { "id": 4, "path": "h", "orphaned": "`h` names nothing now" },
+            ],
+            "watches": [
+                { "id": 1, "target": "r", "value": "(ref 2)" },
+                { "id": 2, "target": "a", "index": 0, "value": "5" },
+            ],
+        });
+        assert_eq!(
+            text(|o| breaks(&v, o)),
+            "breakpoint 1 at g\n\
+             breakpoint 2 at f/body when (> x 1)\n\
+             breakpoint 3 at id when (> x 1) (typed per hit)\n\
+             breakpoint 4 at h (orphaned: `h` names nothing now)\n\
+             watch 1 r = (ref 2)\n\
+             watch 2 a[0] = 5\n"
+        );
+        assert_eq!(
+            text(|o| breaks(&json!({ "breakpoints": [], "watches": [] }), o)),
+            "no breakpoints or watches\n"
+        );
+    }
+
+    #[test]
     fn stops_render() {
         let mut err = Vec::new();
         let mut out = Vec::new();
@@ -567,6 +861,50 @@ mod tests {
         assert_eq!(
             one(json!({ "returned": null, "location": { "at": "in g: (* n 2)" } })),
             "in g: (* n 2)\n"
+        );
+        // A breakpoint's stop; its condition's errors go to stderr as diagnostics.
+        assert_eq!(
+            one(json!({ "location": { "at": "in g: (* n 2)" }, "breakpoint": { "id": 2 } })),
+            "in g: (* n 2) (breakpoint 2)\n"
+        );
+        let mut err = Vec::new();
+        let r = json!({ "location": { "at": "in g: (* n 2)" }, "breakpoint": { "id": 1,
+            "errors": [{ "code": "eval.div_by_zero", "message": "division by zero",
+                         "hint": "`debug_breaks` lists them" }] } });
+        assert_eq!(
+            text(|o| {
+                report(&r, o, &mut err);
+            }),
+            "in g: (* n 2) (breakpoint 1)\n"
+        );
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "{\"code\":\"eval.div_by_zero\",\"hint\":\"`bl` lists them\",\"message\":\"division by zero\"}\n"
+        );
+        // Watch stops: a change, a push (no old value), and writes `eq` did not compare.
+        let watched =
+            |w: Value| one(json!({ "watch": w, "location": { "at": "in bump: (ref-set! 2 r)" } }));
+        assert_eq!(
+            watched(json!({ "id": 1, "target": "r", "old": "1", "new": "2" })),
+            "watch 1 r: 1 -> 2\nin bump: (ref-set! 2 r)\n"
+        );
+        assert_eq!(
+            watched(json!({ "id": 2, "target": "a", "index": 3, "new": "9" })),
+            "watch 2 a[3]: -> 9\nin bump: (ref-set! 2 r)\n"
+        );
+        assert_eq!(
+            watched(
+                json!({ "id": 1, "target": "f", "old": "<fn>", "new": "<fn>",
+                            "compared": false, "why": "no eq" })
+            ),
+            "watch 1 f: <fn> -> <fn> (no eq: every write stops)\nin bump: (ref-set! 2 r)\n"
+        );
+        assert_eq!(
+            watched(
+                json!({ "id": 1, "target": "t", "old": "(1 …)", "new": "(2 …)",
+                            "compared": false, "why": "too large to compare" })
+            ),
+            "watch 1 t: (1 …) -> (2 …) (too large to compare)\nin bump: (ref-set! 2 r)\n"
         );
         assert_eq!(
             report(

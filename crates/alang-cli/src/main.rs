@@ -8,7 +8,7 @@
 //! alang update --codebase <file> <name> <source-file|-> [--json]
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
-//!              [--max-steps n] [--timeout-ms n]
+//!              [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
 //! alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
 //!              [--prove]
 //! alang check  --codebase <file> --adequacy [--target <def>] <name>
@@ -70,7 +70,7 @@ const USAGE: &str = "usage:
   alang update --codebase <file> <name> <source-file|-> [--json]
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
-               [--max-steps n] [--timeout-ms n]
+               [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
   alang check  --codebase <file> [name] [--trials n] [--seed s|random] [--exhaustive]
                [--prove]
   alang check  --codebase <file> --adequacy [--target <def>] <name>
@@ -135,8 +135,13 @@ entry, if nested) to the hash the error reports and import again. A tree with no
 
 `debug` runs an expression paused (or, with `--replay`, a property's most recent failing
 check, paused at its entry) and reads commands from stdin, one per line: `s` step, `n` next,
-`f` finish, `c` continue, `b NAME` / `b -NAME` set / remove a breakpoint, `bt` frames and
-locals, `p EXPR` / `p@K EXPR` evaluate in frame 0 / K, `q` quit (as does end of input). Errors
+`f` finish, `c` continue, `b PATH [when EXPR]` / `b -ID` set / remove a breakpoint (PATH is a
+definition's name, its entry, or a node path as locations print it, `f/body/fn-body/then`;
+it stops only when EXPR, a Bool typed in that frame, is true), `bl` list breakpoints and
+watches, `w EXPR [I]` / `w@K EXPR [I]` / `w -ID` watch the Ref or Array EXPR gives in frame
+0 / K (or its element I) / remove a watch: the run stops after a write that changes it, `bt`
+frames and locals, `p EXPR` / `p@K EXPR` evaluate in frame 0 / K, `q` quit (as does end of
+input). `--break PATH [--when EXPR]` (repeatable) sets breakpoints before the run starts. Errors
 are diagnostics on stderr and the REPL goes on. The program's output is printed before each
 stop (ending in a newline); its stderr shares stderr with the diagnostics. `debug` exits with 0,
 or 1 if the run faulted, the session could not start, stdin could not be read, or the session
@@ -219,6 +224,8 @@ struct Args {
     max_steps: Option<u64>,
     /// `--timeout-ms <n>` (`debug`).
     timeout_ms: Option<u64>,
+    /// `--break <path>`, each with the `--when <expr>` after it (`debug`).
+    breaks: Vec<(String, Option<String>)>,
     /// `--real-clock` was given (`eval` runs on wall time).
     real_clock: bool,
     /// `--allow-net` was given (`serve`'s eval and debug sessions reach any host).
@@ -293,6 +300,17 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--version" if flags => a.version = Some(value(arg)?),
             "--replay" if flags => a.replay = Some(value(arg)?),
             "--implementation" if flags => a.implementation = Some(value(arg)?),
+            "--break" if flags => a.breaks.push((value(arg)?, None)),
+            "--when" if flags => {
+                let w = value(arg)?;
+                match a.breaks.last_mut() {
+                    Some((_, when @ None)) => *when = Some(w),
+                    Some((path, Some(_))) => {
+                        return Err(format!("`--break {path}` takes one `--when`"));
+                    }
+                    None => return Err("`--when` needs a `--break <path>` before it".to_string()),
+                }
+            }
             "--max-steps" | "--timeout-ms" if flags => {
                 let v = value(arg)?;
                 if v == "0" {
@@ -1323,11 +1341,13 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     if (a.replay.is_some()
         || a.implementation.is_some()
         || a.max_steps.is_some()
-        || a.timeout_ms.is_some())
+        || a.timeout_ms.is_some()
+        || !a.breaks.is_empty())
         && cmd.as_str() != "debug"
     {
         return Err(usage(
-            "only `debug` takes `--replay`, `--implementation`, `--max-steps` and `--timeout-ms`",
+            "only `debug` takes `--replay`, `--implementation`, `--max-steps`, `--timeout-ms`, \
+             `--break` and `--when`",
         ));
     }
     if a.real_clock && cmd != "eval" {
@@ -1438,7 +1458,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                     ));
                 }
             };
-            debug::run(codebase, target, a.max_steps, a.timeout_ms)
+            debug::run(codebase, target, a.breaks, a.max_steps, a.timeout_ms)
         }
         "build" => {
             no_extra(&a, 0)?;

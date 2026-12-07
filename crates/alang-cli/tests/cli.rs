@@ -2298,7 +2298,8 @@ fn debug_codebase(tag: &str, defs: &str) -> (tempfile::TempDir, String) {
 }
 
 /// `alang args…` with `input` piped to its stdin (closed after it). A command that exits
-/// before reading all of it is fine.
+/// before reading all of it is fine. One still running after 180 s is killed and fails the
+/// test.
 fn alang_with_stdin(args: &[&str], input: impl AsRef<[u8]>) -> Output {
     let mut child = Command::new(ALANG)
         .args(args)
@@ -2313,7 +2314,35 @@ fn alang_with_stdin(args: &[&str], input: impl AsRef<[u8]>) -> Output {
         r => r.unwrap(),
     }
     drop(stdin);
-    child.wait_with_output().unwrap()
+    // Read the pipes while waiting, so a full one can't block the child.
+    let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|r| Box::new(r) as _));
+    let err = drain(child.stderr.take().map(|r| Box::new(r) as _));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`alang {}` still ran after 180 s", args.join(" "));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
 }
 
 /// The `code` of each JSON diagnostic line on stderr.
@@ -2348,7 +2377,7 @@ fn debug_repl_steps_breaks_prints_and_quits() {
         stdout(&o),
         "in expr: (+ 0 (f 5))\n\
          breakpoint 1 at g\n\
-         in g: (* n 2)\n\
+         in g: (* n 2) (breakpoint 1)\n\
          #0 in g: (* n 2)\n    n = 6\n\
          #1 in f: (g y)\n    x = 5\n    y = 6\n\
          #2 in expr: (f 5)\n\
@@ -2388,7 +2417,7 @@ fn debug_repl_steps_finishes_and_evaluates_in_other_frames() {
          in f: (let ((y (+ x 1))) (+ 0 (g y)))\n\
          breakpoint 1 at g\n\
          breakpoint 2 at small\n\
-         in g: (* n 2)\n\
+         in g: (* n 2) (breakpoint 1)\n\
          => 12\n\
          removed breakpoint 1\n\
          returned 12\n\
@@ -2491,6 +2520,80 @@ fn debug_repl_errors_let_it_continue_and_eof_ends_it() {
     status(&o, 1);
 }
 
+/// `--break PATH --when EXPR` sets a conditional breakpoint before the run starts: it stops in
+/// the call where the condition holds.
+#[test]
+fn debug_break_flags_set_conditional_breakpoints() {
+    let (_dir, db) = debug_codebase("debug-break-flag", DEBUG_DEFS);
+    let o = alang_with_stdin(
+        &[
+            "debug",
+            "--codebase",
+            &db,
+            "--break",
+            "g",
+            "--when",
+            "(> n 2)",
+            "--break",
+            "f/body",
+            "(+ (g 1) (g 5))",
+        ],
+        "c\nbt\nbl\nq\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "breakpoint 1 at g when (> n 2)\n\
+         breakpoint 2 at f/body\n\
+         in expr: (+ (g 1) (g 5))\n\
+         in g: (* n 2) (breakpoint 1)\n\
+         #0 in g: (* n 2)\n    n = 5\n\
+         #1 in expr: (g 5)\n\
+         breakpoint 1 at g when (> n 2)\n\
+         breakpoint 2 at f/body\n"
+    );
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+    // A path that does not exist: the session never starts.
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "--break", "g/nope", "(g 1)"],
+        "",
+    );
+    assert_eq!(codes(&o), ["debug.no_path"], "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    status(&o, 1);
+}
+
+/// `w` watches a Ref: the run stops after the write that changes it, showing the old and new
+/// values and the writing frame; `w -ID` removes it.
+#[test]
+fn debug_repl_watches_a_ref() {
+    let (_dir, db) = debug_codebase(
+        "debug-watch",
+        "(def bump (fn (r) (ref-set! (+ (ref-get r) 1) r)))\n\
+         (def run (fn (k) (let ((r (ref k)) (u (bump r)) (v (bump r))) (ref-get r))))",
+    );
+    let o = alang_with_stdin(
+        &["debug", "--codebase", &db, "(run 1)"],
+        "b bump\nc\nw r\nb -1\nc\nbl\nw -1\nw -1\nc\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in expr: (run 1)\n\
+         breakpoint 1 at bump\n\
+         in bump: (ref-set! (+ (ref-get r) 1) r) (breakpoint 1)\n\
+         watch 1 r = (ref 1)\n\
+         removed breakpoint 1\n\
+         watch 1 r: 1 -> 2\n\
+         in bump: (ref-set! (+ (ref-get r) 1) r)\n\
+         watch 1 r = (ref 2)\n\
+         removed watch 1\n\
+         => 3\n"
+    );
+    // The second `w -1`: there is no watch 1 any more.
+    assert_eq!(codes(&o), ["debug.no_watch"], "{}", stderr(&o));
+    status(&o, 0);
+}
+
 #[test]
 fn debug_usage_errors_are_status_2() {
     let (_dir, db) = debug_codebase("debug-usage", DEBUG_DEFS);
@@ -2504,6 +2607,30 @@ fn debug_usage_errors_are_status_2() {
         vec!["debug", "--codebase", &db, "1", "--timeout-ms", "0"],
         vec!["eval", "--codebase", &db, "1", "--max-steps", "5"],
         vec!["check", "--codebase", &db, "--replay", "all_small"],
+        vec![
+            "debug",
+            "--codebase",
+            &db,
+            "--when",
+            "true",
+            "--break",
+            "g",
+            "1",
+        ],
+        vec![
+            "debug",
+            "--codebase",
+            &db,
+            "--break",
+            "g",
+            "--when",
+            "true",
+            "--when",
+            "true",
+            "1",
+        ],
+        vec!["debug", "--codebase", &db, "1", "--break"],
+        vec!["eval", "--codebase", &db, "--break", "g", "1"],
     ] {
         let o = alang_with_stdin(&args, "");
         status(&o, 2);

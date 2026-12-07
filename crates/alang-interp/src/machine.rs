@@ -501,7 +501,7 @@ pub(crate) enum Guard {
 pub(crate) struct Watches {
     pub(crate) list: Vec<Watched>,
     /// Noted before the write runs, taken by the hook's `after` (or released by its `fault`
-    /// when the write faulted, or by the next `note_write`).
+    /// when the write faulted, or by the next write `note_write` notes).
     pub(crate) pending: Option<Noted>,
 }
 
@@ -1357,15 +1357,14 @@ impl<'p> Machine<'p, '_, '_> {
     /// Under `Guard::Watch`: notes a write `prim` is about to make to a watched object (D2a
     /// B7), keeping the value it overwrites alive (one reference) for the hook to compare.
     /// `array-set!`, `array-push!` and `ref-set!` are the only primitives that write a Ref or
-    /// an Array (as in `check_guard`). A set out of range notes nothing (it faults). A pending
-    /// write still here (its primitive faulted and no hook released it) is released first. So
-    /// writes inside canonical functions (`call_nested` runs without hooks) coalesce: the
-    /// outer step's `after` sees only the last one, with that write's old value.
+    /// an Array (as in `check_guard`). A set out of range notes nothing (it faults). Other
+    /// primitives leave a pending write alone; a new noted write releases it first. So writes
+    /// inside canonical functions (`call_nested` runs without hooks) coalesce: the outer step's
+    /// `after` sees only the last one, with that write's old value, whatever the function
+    /// computes after it. (The typer gives canonical functions no effects, so this guards the
+    /// machine rather than a program alang accepts.)
     #[cold]
     fn note_write(&mut self, prim: Prim, args: &[Var]) -> Result<(), Fault> {
-        if let Some(Noted { old: Some(w), .. }) = self.watches.pending.take() {
-            self.heap.dec(w)?;
-        }
         let (obj, at) = match prim {
             Prim::RefSet => (self.get(args[1]), None),
             Prim::ArraySet => (self.get(args[2]), Some(self.get(args[0]))),
@@ -1401,6 +1400,11 @@ impl<'p> Machine<'p, '_, '_> {
         };
         if let Some(o) = old {
             self.heap.inc(o)?;
+        }
+        // An earlier write still pending: one inside a canonical function, or one whose
+        // primitive faulted and was caught.
+        if let Some(Noted { old: Some(w), .. }) = self.watches.pending.take() {
+            self.heap.dec(w)?;
         }
         self.watches.pending = Some(Noted {
             id: w.id,

@@ -110,13 +110,13 @@ limit; the codebase's own files stay protected. The CLI's own `eval` is unrestri
 `debug` uses any path but, like `--allow-fs`, never writes the codebase's own files.
 
 `alang migrate` copies an image of format 5 (S1), 6 (L1's data options), 7 (N6's TLS names), 8
-(Y1's keywords), 9 (N7a's catch-fault, within and real-path) or the current one (10, LR1's
-letrec) into a new file in the current format, by export and import, resolving and inferring
-every source again; fresh locks and notes follow their definitions to new hashes. The old file
-is left untouched, and an image without std gains the builtin std; one with std keeps its copy
-until `alang lib upgrade --codebase NEW lib.std builtin`, which, from std 0.4.0, puts code that
-takes a Map or Set apart or builds one outside std.map or std.set in todo
-(`resolve.opaque_ctor`). Opening a format-5, 6, 7, 8 or 9 image says to migrate it
+(Y1's keywords), 9 (N7a's catch-fault, within and real-path), 10 (LR1's letrec) or the current
+one (11, V8's effect laws and conformances) into a new file in the current format, by export
+and import, resolving and inferring every source again; fresh locks and notes follow their
+definitions to new hashes. The old file is left untouched, and an image without std gains the
+builtin std; one with std keeps its copy until `alang lib upgrade --codebase NEW lib.std
+builtin`, which, from std 0.4.0, puts code that takes a Map or Set apart or builds one outside
+std.map or std.set in todo (`resolve.opaque_ctor`). Opening a format-5, 6, 7, 8, 9 or 10 image says to migrate it
 (`store.needs_migration`). Migrating an older image is refused with `parse.reserved_word`, with
 every use listed, when a source (a library's included) uses a word that became a keyword after
 its format (do, cond, else or ->> in format 8; letrec in format 10) where a keyword can't stand

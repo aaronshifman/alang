@@ -191,11 +191,20 @@ CREATE TABLE IF NOT EXISTS libs (
 /// 4 = N4's prelude names (NetError, Conn, Listener) and net builtins, 5 = S1's argument order
 /// (builtins and std take their subject last), 6 = data options (L1), 7 = N6's prelude names
 /// (TlsError, TlsConn) and TLS builtins, 8 = Y1's keywords (`do cond else ->>`), 9 = N7a's
-/// builtins catch-fault, within and real-path, 10 = LR1's keyword `letrec` and the letrec form.
-/// Images below `REWRITE_BELOW` (0 to 4) are `store.needs_rewrite`; images from `REWRITE_BELOW`
-/// up to the one before the current format (5 to 9) are `store.needs_migration`, and `alang
-/// migrate` copies them by export and import, so every source is resolved and inferred again by
-/// this alang.
+/// builtins catch-fault, within and real-path, 10 = LR1's keyword `letrec` and the letrec form,
+/// 11 = V8's effect laws and conformances. Images below `REWRITE_BELOW` (0 to 4) are
+/// `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one before the current format (5
+/// to 10) are `store.needs_migration`, and `alang migrate` copies them by export and import, so
+/// every source is resolved and inferred again by this alang.
+///
+/// Format 11 adds the table `pending_conforms(row, effect)` (a conformance row that waits in
+/// todo, with the effect it conforms to) and moves no hash: it marks the images that may hold
+/// effect-law rows (`EFFECT/LAW`, stored as `(effect-law …)`) and conformance rows (`HANDLER/LAW`,
+/// stored as `(conforms …)`), which older alangs can't parse, so an older alang refuses the image
+/// (`refuse_newer`) instead of failing on a re-check. Older images hold neither, and V8 reserves
+/// no word (`effect-law` and `conforms` head top-level forms only, so they stay names), so `alang
+/// migrate` scans nothing new; the copy gets the table from the schema (`CREATE TABLE IF NOT
+/// EXISTS`), as any image opened by this alang does.
 ///
 /// Format 10 adds no table or column and moves no hash: it marks the images written since
 /// `letrec` became a keyword (LR1). An older image's sources may use it as a name, so `alang
@@ -240,7 +249,7 @@ CREATE TABLE IF NOT EXISTS libs (
 /// counterexample or adequacy records, so no record made before B1 (or L1) reaches a newer
 /// image. No cache key covers builtin semantics at all, so any future change to what a builtin
 /// does must ship with an image bump or a new cache key component.
-pub const IMAGE_VERSION: i64 = 10;
+pub const IMAGE_VERSION: i64 = 11;
 
 /// The first image format whose images are post-Y1: since it, `do`, `cond`, `else` and `->>`
 /// are keywords. `alang migrate` scans only older images for them (`keywords.rs`): a newer one

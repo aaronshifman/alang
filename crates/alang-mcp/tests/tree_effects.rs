@@ -191,3 +191,136 @@ fn data_reached_by_an_effect_keeps_its_constructors_when_it_has_a_twin() {
         assert_eq!(hash(&cb, n), hash(&new, n), "{n}");
     }
 }
+
+// V8: an effect's laws travel inside its effect file; each conformance row travels as its own
+// `(conforms H E L)` law file.
+
+// The same text as crates/alang-store/tests/conforms.rs STORE (test crates share no modules).
+const STORE: &str = "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int)))\n\
+  (law put-get (fn (k v) (do (put k v) (eq (get k) (Some v)))))\n\
+  (law get-get (fn (k) (eq (get k) (get k)))))\n\
+(data (List a) (Nil) (Cons a (List a)))\n\
+(def lookup (fn (k xs) (match xs ((Nil) (None)) ((Cons (Pair j v) r) (if (eq j k) (Some v) (lookup k r))))))\n\
+(def with-memory-store (fn (th) ((handle (th unit)\n\
+   (put (k v resume) (fn (s) ((resume unit) (Cons (Pair k v) s))))\n\
+   (get (k resume) (fn (s) ((resume (lookup k s)) s)))\n\
+   (return (x) (fn (s) x))) (Nil))))";
+
+/// Every current name outside std with its kind and hash, as `ls` shows them.
+fn listing(cb: &Codebase) -> Vec<(String, Kind, Hash)> {
+    let mut v: Vec<(String, Kind, Hash)> = cb
+        .ls("")
+        .unwrap()
+        .into_iter()
+        .filter(|i| !i.name.starts_with("lib."))
+        .map(|i| (i.name, i.kind, i.hash))
+        .collect();
+    v.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    v
+}
+
+#[test]
+fn effect_laws_and_conformances_round_trip_through_export_and_import() {
+    let d = temp("conforms");
+    let mut cb = Codebase::open(d.path().join("old.alang")).unwrap();
+    cb.define(&format!("{STORE}\n(conforms with-memory-store Store)"))
+        .unwrap();
+    let out = d.path().join("tree");
+    export(&cb, &out);
+    let effect = std::fs::read_to_string(out.join("effects/Store.al")).unwrap();
+    assert!(
+        effect.contains("(law put-get ") && effect.contains("(law get-get "),
+        "{effect}"
+    );
+    for law in ["put-get", "get-get"] {
+        let row = format!("with-memory-store/{law}");
+        let file = out
+            .join("laws")
+            .join(format!("{}.al", tree::encode_component(&row)));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("(conforms with-memory-store Store {law})\n"),
+            "{}",
+            file.display()
+        );
+    }
+    let mut laws: Vec<String> = std::fs::read_dir(out.join("laws"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    laws.sort();
+    assert_eq!(
+        laws,
+        [
+            "with-memory-store%2Fget-get.al",
+            "with-memory-store%2Fput-get.al"
+        ]
+    );
+    let new = import(&out, &d.path().join("new.alang")).unwrap();
+    assert_eq!(listing(&cb), listing(&new));
+    assert!(new.todo().unwrap().is_empty());
+}
+
+#[test]
+fn a_conformance_file_names_its_row() {
+    let src = "(conforms with-memory-store Store put-get)";
+    let shown = "laws/with-memory-store%2Fput-get.al";
+    assert!(tree::check_file(Kind::Law, "with-memory-store/put-get", shown, src).is_ok());
+    for wrong in ["with-memory-store", "with-memory-store/get-get"] {
+        let e = tree::check_file(Kind::Law, wrong, shown, src).unwrap_err();
+        assert_eq!(e[0].code, "import.name_mismatch", "{wrong}");
+    }
+    // A conformance to every law is several rows, so no one file holds it.
+    let all = "(conforms with-memory-store Store)";
+    let e = tree::check_file(Kind::Law, "with-memory-store", "laws/x.al", all).unwrap_err();
+    assert_eq!(e[0].code, "import.name_mismatch");
+    let ns = "(namespace geo)\n(conforms with-memory-store Store put-get)";
+    assert!(tree::check_file(Kind::Law, "geo.with-memory-store/put-get", shown, ns).is_ok());
+    // A bundle writes an effect's laws as rows of their own.
+    let law = "(effect-law Store get-get (fn (k) (eq (get k) (get k))))";
+    assert!(tree::check_file(Kind::Law, "Store/get-get", "laws/Store%2Fget-get.al", law).is_ok());
+    assert!(tree::check_file(Kind::Law, "Store", "laws/Store.al", law).is_err());
+}
+
+#[test]
+fn a_bundle_with_effect_laws_and_a_conformance_installs_and_checks() {
+    let d = temp("conforms-bundle");
+    let mut dev = Codebase::open_in_memory().unwrap();
+    dev.define(&format!(
+        "(namespace geo)\n{STORE}\n(conforms with-memory-store Store)"
+    ))
+    .unwrap();
+    let b = dev.pack("geo", None, Some("1")).unwrap();
+    let dir = d.path().join("bundle");
+    tree::write_bundle(&b, &dir).unwrap();
+    let back = tree::read_bundle(&dir).unwrap();
+    assert_eq!(back.sources, b.sources);
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.install(&back, None, "test").unwrap();
+    let names: Vec<String> = cb
+        .ls("lib.geo")
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    for row in ["lib.geo.Store/put-get", "lib.geo.with-memory-store/put-get"] {
+        assert!(names.iter().any(|n| n == row), "{row}: {names:?}");
+        assert_eq!(cb.view(row).unwrap().item.kind, Kind::Law, "{row}");
+    }
+    assert_eq!(
+        hash(&dev, "geo.with-memory-store/put-get"),
+        hash(&cb, "lib.geo.with-memory-store/put-get")
+    );
+    let generous = alang_check::CheckConfig {
+        time: std::time::Duration::from_secs(60),
+        ..alang_check::CheckConfig::default()
+    };
+    let r = alang_check::check(
+        &mut cb,
+        &alang_check::Scope::Named("lib.geo.with-memory-store/put-get".into()),
+        &generous,
+    )
+    .unwrap();
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].status, alang_check::Status::Passed, "{r:?}");
+}

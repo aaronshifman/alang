@@ -874,3 +874,31 @@ fn each_unhandled_effect_gets_its_own_hint() {
          model handler that conforms to `Store`: (with-memory-store (fn () …))"
     );
 }
+
+#[test]
+fn a_library_carries_effect_laws_and_conformances() {
+    let mut dev = Codebase::open_in_memory().unwrap();
+    dev.define(&format!(
+        "(namespace geo)\n{STORE}\n(conforms with-memory-store Store)"
+    ))
+    .unwrap();
+    let b = dev.pack("geo", None, Some("1")).unwrap();
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.install(&b, None, "test").unwrap();
+    for row in [
+        "lib.geo.Store/put-get",
+        "lib.geo.Store/get-get",
+        "lib.geo.with-memory-store/put-get",
+        "lib.geo.with-memory-store/get-get",
+    ] {
+        let v = cb.view(row).unwrap();
+        assert_eq!(v.item.kind, Kind::Law, "{row}");
+        let local = row.strip_prefix("lib.").unwrap();
+        assert_eq!(v.item.hash, dev.view(local).unwrap().item.hash, "{row}");
+    }
+    assert_eq!(
+        cb.view("lib.geo.with-memory-store/put-get").unwrap().source,
+        "(namespace lib.geo)\n(conforms with-memory-store Store put-get)"
+    );
+    assert!(cb.todo().unwrap().is_empty());
+}

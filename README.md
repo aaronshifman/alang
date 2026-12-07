@@ -40,7 +40,8 @@ sanitizer tests, then each program's `main` built with both sanitizers and run u
 
 ### Upgrading
 
-The current image format is 10 (LR1: the keyword `letrec` and the letrec form). Format 9 is
+The current image format is 11 (V8: effect laws and `conforms` rows, which older alangs can't
+read). Format 10 is LR1's (the keyword `letrec` and the letrec form). Format 9 is
 N7a's (the builtins `catch-fault`, `within` and `real-path`).
 Format 8 is Y1's (the keywords `do`, `cond`, `else` and `->>`). Format 7 is N6's (the prelude
 type `TlsError`, the type `TlsConn` and the TLS builtins; std 0.7.0). Format 6 is L1's (data options, `(opaque)`, `(generate-via f)` and
@@ -61,7 +62,7 @@ in the parent's `[deps.NAME]` entry, then the parent's own when it is refused in
 again. An export tree from before S1 is refused likewise, with `import.needs_rewrite`.
 A bundle packed by an alang before L1 can also be refused with `lib.state_mismatch`, since L1
 changed some definitions' hashes: re-pack it from its source with this alang.
-A format-5, 6, 7, 8 or 9 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
+A format-5, 6, 7, 8, 9 or 10 image is refused with `store.needs_migration`: `alang migrate OLD NEW` copies it into a
 new file in the current format, leaving the old file untouched; an image without std gains the
 builtin std. Every source is resolved and inferred again (a heap read at a type variable now has
 `div`, so some hashes change; fresh locks and notes follow their definitions to the new ones).
@@ -631,7 +632,7 @@ error, 101 on an `eval.*` fault, and `n` when the evaluated program calls `exit 
 | Command | What it does |
 | --- | --- |
 | `alang guide` | Print the language guide (the MCP server's agent instructions). |
-| `alang migrate OLD NEW` | Copy a format-5, 6, 7, 8, 9 or current (10) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
+| `alang migrate OLD NEW` | Copy a format-5, 6, 7, 8, 9, 10 or current (11) image into a new file in the current format (the old file is untouched). Older images are refused with `store.needs_rewrite` (see Upgrading). |
 | `alang serve [--allow-net] [--allow-fs]` | Run the MCP server on stdio. Creates the codebase if missing. `--allow-net` lets its `eval` and debug sessions reach any host (see Networking); `--allow-fs` lets them use files outside the codebase's directory (see File access). |
 | `alang define <source-file\|->` | Add the forms in a file (or stdin, with `-`). Creates the codebase if missing. |
 | `alang update <name> <source-file\|->` | Replace one name with the single form in a file or stdin (a spec by its target's name), as the MCP `update` tool does. |

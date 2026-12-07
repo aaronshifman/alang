@@ -5,8 +5,9 @@
 //! tests run on a current image; the pre-L1 ones on a format-5 image and the pre-N6 ones on a
 //! format-6 image, the pre-Y1 ones on a format-7 image (`KEYWORDS_SINCE - 1`) and the pre-N7a
 //! ones on a format-8 image (`PRE_N7A`), the pre-LR1 ones on a format-9 image
-//! (`LETREC_SINCE - 1`). The late-builtin refusals (`refuse_late_builtins`) run on every
-//! migrate, and their images are current ones (or format-8 ones) with names renamed in SQL.
+//! (`LETREC_SINCE - 1`) and the pre-V8 ones on a format-10 image (`PRE_V8`). The late-builtin
+//! refusals (`refuse_late_builtins`) run on every migrate, and their images are current ones (or
+//! format-8 ones) with names renamed in SQL.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -2965,4 +2966,103 @@ fn migrate_points_an_unprintable_name_at_the_alang_that_made_it() {
     assert!(!new.exists(), "a refused migrate writes nothing");
     assert_eq!(files(d), ["old.alang"], "no temporaries are left");
     assert_eq!(std::fs::read(&old).unwrap(), before, "OLD is untouched");
+}
+
+// V8: format 11 marks images that may hold effect-law and conformance rows. A format-10 image
+// holds neither, and reserves no word: `effect-law` and `conforms` head top-level forms only.
+
+/// The format before V8's (11, effect laws and conformances): LR1's.
+const PRE_V8: i64 = alang_store::LETREC_SINCE;
+
+#[test]
+fn an_image_from_before_v8_needs_migration_and_migrates_with_the_same_hashes() {
+    let tmp = temp("pre-v8");
+    let d = tmp.path();
+    // `conforms` and `effect-law` stay ordinary names; a format-10 image also lacks the
+    // `pending_conforms` table, which opening the copy creates.
+    let src = "(def conforms (fn (x) x))\n(def effect-law 3)\n\
+               (def use (fn () (conforms effect-law)))";
+    let old = old_image_with(d, PRE_V8, src, "DROP TABLE pending_conforms;");
+    let e = Codebase::open(&old)
+        .err()
+        .expect("an image from before V8 is refused");
+    assert_eq!(e.code, "store.needs_migration");
+    assert!(
+        e.message
+            .contains(&format!("format {PRE_V8}, now {IMAGE_VERSION}")),
+        "{}",
+        e.message
+    );
+    let before: Vec<_> = {
+        let c = Codebase::open_legacy(&old).unwrap();
+        ["conforms", "effect-law", "use", "area"]
+            .map(|n| c.view(n).unwrap().item.hash)
+            .to_vec()
+    };
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let mut c = Codebase::open(&new).unwrap();
+    let after: Vec<_> = ["conforms", "effect-law", "use", "area"]
+        .map(|n| c.view(n).unwrap().item.hash)
+        .to_vec();
+    assert_eq!(after, before);
+    assert_eq!(
+        c.view("use").unwrap().source,
+        "(def use (fn () (conforms effect-law)))"
+    );
+    assert_eq!(
+        rusqlite::Connection::open(&new)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        IMAGE_VERSION
+    );
+    // The copy takes effect laws and conformances.
+    c.define(V8_STORE).unwrap();
+    c.define("(conforms with-memory-store Store)").unwrap();
+    assert!(c.view("with-memory-store/put-get").is_ok());
+}
+
+// The same text as crates/alang-store/tests/conforms.rs STORE (test crates share no modules).
+const V8_STORE: &str = "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int)))\n\
+  (law put-get (fn (k v) (do (put k v) (eq (get k) (Some v)))))\n\
+  (law get-get (fn (k) (eq (get k) (get k)))))\n\
+(data (List a) (Nil) (Cons a (List a)))\n\
+(def lookup (fn (k xs) (match xs ((Nil) (None)) ((Cons (Pair j v) r) (if (eq j k) (Some v) (lookup k r))))))\n\
+(def with-memory-store (fn (th) ((handle (th unit)\n\
+   (put (k v resume) (fn (s) ((resume unit) (Cons (Pair k v) s))))\n\
+   (get (k resume) (fn (s) ((resume (lookup k s)) s)))\n\
+   (return (x) (fn (s) x))) (Nil))))";
+
+#[test]
+fn a_current_image_with_effect_laws_and_conformances_migrates_with_the_same_hashes() {
+    let tmp = temp("v8-current");
+    let d = tmp.path();
+    let old = old_image_with(
+        d,
+        IMAGE_VERSION,
+        &format!("{V8_STORE}\n(conforms with-memory-store Store)"),
+        "",
+    );
+    let rows = [
+        "Store",
+        "Store/put-get",
+        "Store/get-get",
+        "with-memory-store/put-get",
+        "with-memory-store/get-get",
+    ];
+    let before: Vec<_> = {
+        let c = Codebase::open(&old).unwrap();
+        rows.map(|n| c.view(n).unwrap().item.hash).to_vec()
+    };
+    let new = d.join("new.alang");
+    migrate_ok(&old, &new);
+    let c = Codebase::open(&new).unwrap();
+    let after: Vec<_> = rows.map(|n| c.view(n).unwrap().item.hash).to_vec();
+    assert_eq!(after, before);
+    assert_eq!(
+        c.view("with-memory-store/put-get").unwrap().source,
+        "(conforms with-memory-store Store put-get)"
+    );
+    assert!(c.todo().unwrap().is_empty());
 }

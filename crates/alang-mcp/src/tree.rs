@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use alang_store::{Bundle, Hash, Kind, Manifest, MemberRef, Note, NoteSet, Source};
-use alang_syntax::{Diagnostic, Form, TopLevel, parse_batch, qualify};
+use alang_syntax::{ConformsDecl, Diagnostic, Form, TopLevel, parse_batch, prop_name, qualify};
 
 /// The marker file that identifies an export directory, and its contents (format version 2).
 /// The eval sandbox protects every directory holding it, so the name is defined there.
@@ -627,7 +627,17 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
                 }
                 Form::AssumeTotal(_) => Kind::Assumption,
             };
-            k == kind && qualify(ns, f.name()) == name
+            // An effect law's and a conformance's rows are named `E/L` and `H/L`, not after
+            // the effect or handler their form names. A file holds one row, so a `conforms`
+            // without its law (one row per law of the effect) names none.
+            let bound = match f {
+                Form::EffectLaw(l) => Some(prop_name(&l.effect, &l.law.name)),
+                Form::Conforms(ConformsDecl { handler, law, .. }) => {
+                    law.as_ref().map(|law| prop_name(handler, law))
+                }
+                _ => Some(f.name().to_string()),
+            };
+            k == kind && bound.is_some_and(|b| qualify(ns, &b) == name)
         }
         _ => false,
     };
@@ -638,7 +648,7 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
         Kind::Data => "data",
         Kind::Term => "def",
         Kind::Spec => "spec",
-        Kind::Law => "law` or `refines",
+        Kind::Law => "law`, `refines`, `effect-law` or `conforms",
         Kind::Assumption => "assume-total",
         Kind::Effect => "effect",
     };

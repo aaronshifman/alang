@@ -432,3 +432,99 @@ fn a_let_that_names_itself_hints_letrec() {
         );
     }
 }
+
+/// `h` calls its argument, whose row may have `div`; `(assume-total h)` takes `div` off its
+/// result, so a `div` in an argument's row goes no further than the call.
+const H: &str = "(def h : (forall (e) (-> (-> Int (! [div | e] Int)) Int (! [div | e] Int))) \
+                 (fn (f k) (f k)))";
+
+/// The types of `src`'s definitions, checked after `H` with `h` assumed total.
+fn after_assumed_h(src: &str) -> Vec<(String, String)> {
+    let mut env = Env::new();
+    env.assumed.insert("h".into());
+    let env = check_program(&env, &parse_program(H).unwrap()).unwrap().env;
+    check_program(&env, &parse_program(src).unwrap())
+        .unwrap_or_else(|e| panic!("{src}: {e:?}"))
+        .defs
+        .iter()
+        .map(|d| (d.name.clone(), type_text(&d.scheme.to_surface())))
+        .collect()
+}
+
+#[test]
+fn an_assumed_total_callee_does_not_absorb_a_local_groups_div() {
+    // At top level, `bad`'s own recursion through `h` keeps `div`.
+    assert_eq!(
+        after_assumed_h("(def bad (fn (k) (h (fn (x) (+ 1 (bad x))) k)))"),
+        pairs(&[("bad", "(-> Int (! [div] Int))")])
+    );
+    // A local group's `div` reaches its owner however the group is reached: `assume-total h`
+    // does not cover `go` (LR1 §2). Each of these loops when called.
+    for src in [
+        // A member called in a lambda passed to `h`.
+        "(def bad (fn (k) (letrec ((go (fn (x) (+ 1 (go x))))) (h (fn (y) (go y)) k))))",
+        // A member passed to `h` itself.
+        "(def bad (fn (k) (letrec ((go (fn (x) (h go x)))) (h go k))))",
+        // The whole group inside a lambda passed to `h`.
+        "(def bad (fn (k) (h (fn (x) (letrec ((go (fn (y) (+ 1 (go y))))) (go x))) k)))",
+        "(def bad (fn (k) (h (fn (x) (letrec ((go (fn (y) (h (fn (z) (go z)) y)))) (go x))) k)))",
+        // A member annotated pure whose own recursion goes through `h`.
+        "(def bad (fn (k) (letrec ((go : (-> Int (! [] Int)) (fn (x) (h (fn (y) (+ 1 (go y))) x)))) \
+                          (go k))))",
+    ] {
+        assert_eq!(
+            after_assumed_h(src),
+            pairs(&[("bad", "(-> Int (! [div] Int))")]),
+            "{src}"
+        );
+    }
+    // Quoted code owns its groups' `div` as a body does: it runs where it is spliced in.
+    assert_eq!(
+        after_assumed_h(
+            "(def q (fn (u) (quote (fn (k) (letrec ((go (fn (x) (+ 1 (go x))))) \
+                                                (h (fn (y) (go y)) k))))))"
+        ),
+        pairs(&[("q", "(forall (a) (-> a (Code (-> Int (! [div] Int)))))")])
+    );
+}
+
+#[test]
+fn a_local_groups_div_refused_at_its_owner_says_why() {
+    let src = "(def bad : (-> Int (! [] Int)) \
+               (fn (k) (letrec ((go (fn (x) (+ 1 (go x))))) (h (fn (y) (go y)) k))))";
+    let mut env = Env::new();
+    env.assumed.insert("h".into());
+    let env = check_program(&env, &parse_program(H).unwrap()).unwrap().env;
+    let ds = check_program(&env, &parse_program(src).unwrap())
+        .err()
+        .unwrap_or_else(|| panic!("{src}: accepted"));
+    assert_eq!(ds[0].code, "type.effect_mismatch");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some(
+            "`go` is a letrec function that may recurse forever, so calling it has `div`; \
+             recurse structurally on a parameter, add div to the enclosing annotation's row, or \
+             move `go` to a top-level definition and claim (assume-total go)"
+        )
+    );
+}
+
+#[test]
+fn a_local_groups_div_stays_where_it_was_when_nothing_absorbs_it() {
+    let src = format!(
+        "{LIST}(def len-via-h (fn (xs) (letrec ((len (fn (ys) (match ys ((Nil) 0) ((Cons _ r) (+ 1 (len r))))))) \
+                                   (h (fn (y) (len xs)) 0))))\n\
+         (def unused (fn (k) (letrec ((go (fn (n) (go n)))) k)))\n\
+         (def mk (fn (k) (fn (x) (letrec ((go (fn (n) (if (<= n 0) k (go (- n 1)))))) (go x)))))\n\
+         (def cnt (letrec ((go (fn (n) (if (<= n 0) 0 (go (- n 1)))))) (fn (k) (go k))))"
+    );
+    assert_eq!(
+        after_assumed_h(&src),
+        pairs(&[
+            ("len-via-h", "(forall (a) (-> (List a) Int))"),
+            ("unused", "(forall (a) (-> a a))"),
+            ("mk", "(forall (a) (-> a Int (! [div] a)))"),
+            ("cnt", "(-> Int (! [div] Int))"),
+        ])
+    );
+}

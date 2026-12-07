@@ -169,8 +169,10 @@ fn check_expr_watch(
     ck.current_def = root.to_string();
     ck.level = 1;
     ck.eff = ck.tvs.fresh_row(1);
+    ck.begin_body(e, &AstPath::root(root));
     let (core, ty) = ck
         .synth(e, None, &AstPath::root(root))
+        .and_then(|r| ck.finish_body().map(|()| r))
         .map_err(|d| refused(&ck, vec![d]))?;
     ck.level = 0;
     let mut errs = Vec::new();
@@ -496,7 +498,11 @@ fn check_batch(
             ck.record_owners(Owner::Global(d.name.clone()), &skolems);
             ck.record_row_owners(Owner::Global(d.name.clone()), &row_skolems);
             ck.top_splice = true;
-            let r = ck.synth(&d.body, Some(&ty), &AstPath::root(d.name.clone()).body());
+            let path = AstPath::root(d.name.clone()).body();
+            ck.begin_body(&d.body, &path);
+            let r = ck
+                .synth(&d.body, Some(&ty), &path)
+                .and_then(|r| ck.finish_body().map(|()| r));
             ck.scoped_tyvars.clear();
             ck.level = 0;
             match r {
@@ -747,7 +753,12 @@ fn check_inferred(
         ck.current_def = d.name.clone();
         ck.eff = ck.eval_rows[&d.name].clone();
         ck.top_splice = true;
-        match ck.synth(&d.body, Some(v), &AstPath::root(d.name.clone()).body()) {
+        let path = AstPath::root(d.name.clone()).body();
+        ck.begin_body(&d.body, &path);
+        match ck
+            .synth(&d.body, Some(v), &path)
+            .and_then(|r| ck.finish_body().map(|()| r))
+        {
             Ok((c, _)) => cores.push(c),
             Err(e) => {
                 errs.push(e);

@@ -144,3 +144,20 @@ fn a_dotted_member_name_is_refused() {
         assert_eq!(ds[0].code, "resolve.bad_segment", "{src}: {ds:#?}");
     }
 }
+
+/// A local group reached through an `(assume-total …)`ed callee keeps its `div` on the
+/// definition that owns it: the claim covers the callee, not the group (LR1 §2).
+#[test]
+fn an_assumed_total_callee_does_not_hide_a_local_groups_div() {
+    let mut c = defined(
+        "(def h : (forall (e) (-> (-> Int (! [div | e] Int)) Int (! [div | e] Int))) \
+         (fn (f k) (f k)))",
+    );
+    c.define("(assume-total h)").unwrap();
+    c.define("(def loops (fn (k) (letrec ((go (fn (x) (+ 1 (go x))))) (h (fn (y) (go y)) k))))")
+        .unwrap();
+    assert_eq!(
+        c.view("loops").unwrap().item.type_text,
+        "(-> Int (! [div] Int))"
+    );
+}

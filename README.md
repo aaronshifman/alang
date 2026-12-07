@@ -71,7 +71,7 @@ The copy keeps its std (0.4.0 from format 5) until `alang lib upgrade --codebase
 builds one outside `std.map` or `std.set` goes to `todo` with `resolve.opaque_ctor`; rewrite it
 with their functions. Since 0.7.0, `std.net`'s readers and `write-string` take a Stream (wrap a
 Conn as `(NetPlain c)`), `write-string` takes the text first, `client-with` takes `extra-ca` first
-and `Url` has an `HttpsUrl` case (see TLS). Since 0.10.0, `std.fs` is an effect: its functions have `Fs` in their rows instead of `io`. Run them with `(with-real-fs (fn () …))`, or under `with-memory-fs` in properties; `alang lib upgrade lib.std builtin --dry-run` lists the callers whose rows move. It still refuses an image with `store.prelude_conflict` when a current name
+and `Url` has an `HttpsUrl` case (see TLS). Since 0.10.0, `std.fs` is an effect: its functions have `Fs` in their rows instead of `io`. Run them with `(with-real-fs (fn () …))`, or under `with-memory-fs` in properties; `eval` and a built `main` apply `with-real-fs` themselves when `Fs` is all they leave unhandled; `alang lib upgrade lib.std builtin --dry-run` lists the callers whose rows move. It still refuses an image with `store.prelude_conflict` when a current name
 is now a builtin or prelude name (images of format 6 or older: `TlsError`, `TlsConn`, `tls-connect`
 and the like; images of format 8 or older: `catch-fault`, `within`, `real-path`). A library's names are exempt: migrate keeps them (std 0.8.0, from before N7a, has
 `queue.internal.within`), and `lib upgrade` replaces them (the builtin std calls it `balanced`).

@@ -1692,4 +1692,30 @@ mod tests {
         std::fs::write(dir.join("docs/terms/f.md"), lf.replace('\n', "\r\n")).unwrap();
         assert_eq!(read_notes(&dir, &sources), Ok(notes));
     }
+
+    #[test]
+    fn notes_read_back_in_name_order_not_file_order() {
+        // `x-y.md` sorts before `x.md` as a file name, but `x` before `x-y` as a name.
+        let tmp = temp("note_order");
+        let dir = tmp.path().join("src");
+        let sources = vec![
+            src(Kind::Term, "x", "(def x 1)"),
+            src(Kind::Term, "x-y", "(def x-y 2)"),
+        ];
+        let notes = vec![
+            NoteSet {
+                kind: Kind::Term,
+                name: "x".into(),
+                notes: vec![note(1, "ex")],
+            },
+            NoteSet {
+                kind: Kind::Term,
+                name: "x-y".into(),
+                notes: vec![note(2, "ex why")],
+            },
+        ];
+        write_tree(&sources, &notes, &[], &dir, &|_| Ok(())).unwrap();
+        let back = read_tree(&dir).unwrap();
+        assert_eq!(read_notes(&dir, &back), Ok(notes));
+    }
 }

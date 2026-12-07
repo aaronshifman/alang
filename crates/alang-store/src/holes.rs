@@ -1,16 +1,25 @@
 //! Typed holes in the store (TH1): which members hold holes, which reach one, and the todo
 //! entries that keep both out of builds and checks until the holes are filled.
 //!
-//! A definition with holes is stored and bound like any other; the `holes` table marks its
-//! member. Binding it puts its name in todo with `type.hole`, and binding a member that reaches
-//! a marked one through `deps` (its recursive siblings included: `deps` holds a group's edges
-//! between its own members) puts that name in todo with `type.hole_dependency`. Neither entry
-//! means the source is stale, so export keeps both names (`is_hole_reason`).
+//! A definition with holes is stored and bound like any other. The `holes` table has a row for
+//! every member that holds holes or reaches one through `deps`, with its own occurrence count
+//! (0 when it only reaches them). Members are immutable, so the row is computed once, at
+//! `store` time, from the member's own holes, its direct dependencies' rows and its group's
+//! (recursive siblings reach each other). A member with no row reaches none.
+//!
+//! Binding a term with holes puts its name in todo with `type.hole`; binding a term, law or spec
+//! row that reaches one puts it in todo with `type.hole_dependency`. Neither entry means the
+//! source is stale, so export keeps both names (`is_hole_reason`).
+//!
+//! A known limit: a data type is stored before the terms of its own batch, so one whose via
+//! function (in the same batch) holds holes gets no row, and neither do its users through it.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::codebase::TodoItem;
-use crate::db::{DbResult, Kind, MemberRef, clear_todo, internal, set_todo, todo_entry_reason};
+use crate::db::{
+    DbResult, Kind, MemberRef, get_name, internal, set_todo, todo_entry_reason, todos,
+};
 
 pub(crate) const HOLE: &str = "type.hole";
 pub(crate) const HOLE_DEPENDENCY: &str = "type.hole_dependency";
@@ -44,46 +53,59 @@ pub struct Span {
 /// Whether a todo reason is one of TH1's: current source, waiting for a fill.
 pub(crate) fn is_hole_reason(reason: &str) -> bool {
     reason
-        .strip_prefix(HOLE)
-        .is_some_and(|rest| rest.starts_with(':') || rest.starts_with("_dependency:"))
+        .split_once(':')
+        .is_some_and(|(code, _)| code == HOLE || code == HOLE_DEPENDENCY)
 }
 
-/// Records that member `m` holds `count` hole occurrences (none: nothing is written).
-pub(crate) fn record(conn: &Connection, m: MemberRef, count: u32) -> DbResult<()> {
-    if count > 0 {
-        conn.execute(
-            "INSERT OR IGNORE INTO holes (hash, idx, count) VALUES (?1, ?2, ?3)",
-            params![&m.hash.0[..], m.idx, count],
-        )
-        .map_err(internal)?;
+/// `m`'s row: its own hole occurrence count, if it holds or reaches holes.
+fn row(conn: &Connection, m: MemberRef) -> DbResult<Option<u32>> {
+    conn.query_row(
+        "SELECT count FROM holes WHERE hash = ?1 AND idx = ?2",
+        params![&m.hash.0[..], m.idx],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(internal)
+}
+
+/// Records the rows of one group's members, given as (member, own hole count, dependencies):
+/// every member reaches holes when any of them holds some or depends on a member that reaches
+/// some. The dependencies' rows must be stored already (groups are stored in dependency order).
+/// Rewriting a stored group's rows writes the same rows.
+pub(crate) fn record_group<'a>(
+    conn: &Connection,
+    members: impl IntoIterator<Item = (MemberRef, u32, &'a [MemberRef])>,
+) -> DbResult<()> {
+    let members: Vec<(MemberRef, u32, &[MemberRef])> = members.into_iter().collect();
+    let mut reaches = members.iter().any(|(_, own, _)| *own > 0);
+    for (m, _, deps) in &members {
+        if reaches {
+            break;
+        }
+        for d in deps.iter().filter(|d| d.hash != m.hash) {
+            if row(conn, *d)?.is_some() {
+                reaches = true;
+                break;
+            }
+        }
+    }
+    if reaches {
+        for (m, own, _) in &members {
+            conn.execute(
+                "INSERT OR IGNORE INTO holes (hash, idx, count) VALUES (?1, ?2, ?3)",
+                params![&m.hash.0[..], m.idx, own],
+            )
+            .map_err(internal)?;
+        }
     }
     Ok(())
 }
 
-/// The hole occurrence count of `m` itself.
-pub(crate) fn count(conn: &Connection, m: MemberRef) -> DbResult<u32> {
-    Ok(conn
-        .query_row(
-            "SELECT count FROM holes WHERE hash = ?1 AND idx = ?2",
-            params![&m.hash.0[..], m.idx],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(internal)?
-        .unwrap_or(0))
-}
-
-/// Whether any member holds holes: the reachability query is skipped when none does.
-fn any(conn: &Connection) -> DbResult<bool> {
-    conn.query_row("SELECT EXISTS (SELECT 1 FROM holes)", [], |r| r.get(0))
-        .map_err(internal)
-}
-
 /// The names of the members with holes that `m` reaches through `deps` (`m` itself included
 /// when `inclusive`), sorted and each once. A member no current term name points at shows the
-/// name it was defined under.
+/// name it was defined under. Walks only members with a row, so it costs what it finds.
 pub(crate) fn reached(conn: &Connection, m: MemberRef, inclusive: bool) -> DbResult<Vec<String>> {
-    if !any(conn)? {
+    if row(conn, m)?.is_none() {
         return Ok(Vec::new());
     }
     let mut stmt = conn
@@ -91,11 +113,12 @@ pub(crate) fn reached(conn: &Connection, m: MemberRef, inclusive: bool) -> DbRes
             "WITH RECURSIVE reach(h, i) AS (
                SELECT ?1, ?2
                UNION
-               SELECT d.to_hash, d.to_idx FROM deps d JOIN reach r
-                 ON d.from_hash = r.h AND d.from_idx = r.i)
+               SELECT d.to_hash, d.to_idx FROM deps d
+                 JOIN reach r ON d.from_hash = r.h AND d.from_idx = r.i
+                 JOIN holes x ON x.hash = d.to_hash AND x.idx = d.to_idx)
              SELECT DISTINCT COALESCE(n.name, m.display_name)
              FROM reach r
-             JOIN holes ho ON ho.hash = r.h AND ho.idx = r.i
+             JOIN holes ho ON ho.hash = r.h AND ho.idx = r.i AND ho.count > 0
              JOIN members m ON m.hash = r.h AND m.idx = r.i
              LEFT JOIN names n ON n.kind = 'term' AND n.hash = r.h AND n.idx = r.i
              WHERE ?3 OR NOT (r.h = ?1 AND r.i = ?2)
@@ -108,10 +131,9 @@ pub(crate) fn reached(conn: &Connection, m: MemberRef, inclusive: bool) -> DbRes
     rows.collect::<Result<_, _>>().map_err(internal)
 }
 
-/// After `name` (of `kind`) is bound to `m`, which already has its `deps`: the TH1 todo entry
-/// it needs, if any. `summary` describes `m`'s own holes (`` `f` has 1 hole: ?1 : Int ``).
-/// Binding cleared the name's todo entry already; a stale TH1 entry is cleared here anyway, so
-/// this is right whenever it runs.
+/// After `name` (of `kind`) is bound to `m` and its todo entry cleared: the TH1 todo entry it
+/// needs, if any. A primary-key lookup, unless `m` reaches holes. `summary` describes `m`'s own
+/// holes (`` `f` has 1 hole: ?1 : Int ``).
 pub(crate) fn mark(
     conn: &Connection,
     kind: Kind,
@@ -119,22 +141,53 @@ pub(crate) fn mark(
     m: MemberRef,
     summary: impl FnOnce() -> String,
 ) -> DbResult<()> {
-    if count(conn, m)? > 0 {
-        return set_todo(conn, kind, name, &format!("{HOLE}: {}", summary()));
+    match row(conn, m)? {
+        None => Ok(()),
+        Some(own) if own > 0 => set_todo(conn, kind, name, &format!("{HOLE}: {}", summary())),
+        Some(_) => match reached(conn, m, false)?.first() {
+            Some(first) => set_todo(conn, kind, name, &dependency_reason(first)),
+            // A row with no holes behind it: only a corrupt image has one.
+            None => Err(internal(format!(
+                "`{name}` reaches holes, but none was found"
+            ))),
+        },
     }
-    if let Some(first) = reached(conn, m, false)?.first() {
-        return set_todo(
-            conn,
-            kind,
-            name,
-            &format!("{HOLE_DEPENDENCY}: depends on a definition with holes (`{first}`)"),
-        );
-    }
-    if todo_entry_reason(conn, kind, name)?
-        .as_deref()
-        .is_some_and(is_hole_reason)
-    {
-        clear_todo(conn, kind, name)?;
+}
+
+fn dependency_reason(first: &str) -> String {
+    format!("{HOLE_DEPENDENCY}: depends on a definition with holes (`{first}`)")
+}
+
+/// Rewrites every TH1 todo entry with the current names, after a rename: a `type.hole` entry
+/// names its own definition, a `type.hole_dependency` one the first definition it reaches.
+pub(crate) fn refresh(conn: &Connection) -> DbResult<()> {
+    for (kind, name, reason) in todos(conn)? {
+        let Some((code, _)) = reason.split_once(':') else {
+            continue;
+        };
+        let Some(m) = get_name(conn, kind, &name)? else {
+            continue;
+        };
+        let fresh = if code == HOLE {
+            // `type.hole: `old` has …`: the summary's own name.
+            match reason
+                .strip_prefix(&format!("{HOLE}: `"))
+                .and_then(|r| r.split_once("` has "))
+            {
+                Some((_, rest)) => format!("{HOLE}: `{name}` has {rest}"),
+                None => continue,
+            }
+        } else if code == HOLE_DEPENDENCY {
+            match reached(conn, m, false)?.first() {
+                Some(first) => dependency_reason(first),
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        if fresh != reason {
+            set_todo(conn, kind, &name, &fresh)?;
+        }
     }
     Ok(())
 }

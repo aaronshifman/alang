@@ -2299,7 +2299,7 @@ fn migrate_lists_every_source_that_uses_a_new_keyword() {
     let (msg, hint) = keyword_refusal(d, &old);
     assert!(
         msg.contains(
-            "this codebase's sources use words that are now keywords: type `Boxy` (uses `do`), \
+            "this codebase's sources use words that are now keywords or typed holes: type `Boxy` (uses `do`), \
              term `calls` (uses `cond`), term `cond` (uses `cond`), term `hnd` (uses `do`), \
              term `lets` (uses `else`), term `pat` (uses `->>`), \
              term `pick` (uses `else`, `->>`), term `tv` (uses `cond`), term `walk` (uses `do`), \
@@ -2437,7 +2437,7 @@ fn migrate_lists_every_source_that_uses_letrec_as_a_name() {
     let (msg, hint) = keyword_refusal(d, &old);
     assert!(
         msg.contains(
-            "this codebase's sources use words that are now keywords: term `letrec` \
+            "this codebase's sources use words that are now keywords or typed holes: term `letrec` \
              (uses `letrec`), term `walk` (uses `letrec`)"
         ),
         "{msg}"
@@ -2468,7 +2468,7 @@ fn an_image_from_before_y1_is_scanned_for_letrec_too() {
     let (msg, _) = keyword_refusal(d, &old);
     assert!(
         msg.contains(
-            "this codebase's sources use words that are now keywords: term `lets` \
+            "this codebase's sources use words that are now keywords or typed holes: term `lets` \
              (uses `letrec`), term `walk` (uses `do`, `letrec`)"
         ),
         "{msg}"
@@ -2567,6 +2567,33 @@ fn migrate_refuses_sources_that_use_a_question_mark_name() {
 }
 
 #[test]
+fn migrate_refuses_a_library_name_with_a_question_mark_segment() {
+    // `lib.geo.?r` is `(def ?r …)` in its bundle; its caller `side` is listed once, for the
+    // symbol it writes.
+    let tmp = temp("th1-lib-name");
+    let d = tmp.path();
+    let old = geo_lib_image(d, "lib.geo", "?r");
+    edit(
+        &old,
+        &format!(
+            "{}PRAGMA user_version = {};",
+            set_source("term", "side", "(def side (lib.geo.?r 1))"),
+            alang_store::HOLES_SINCE - 1
+        ),
+    );
+    let (msg, _) = keyword_refusal(d, &old);
+    assert!(
+        msg.ends_with(
+            "now keywords or typed holes: \
+             term `lib.geo.?r` (uses `lib.geo.?r`, which is now a typed hole) in library `lib.geo`, \
+             term `lib.geo.twice` (uses `lib.geo.?r`, which is now a typed hole) in library \
+             `lib.geo`, term `side` (uses `lib.geo.?r`, which is now a typed hole)"
+        ),
+        "{msg}"
+    );
+}
+
+#[test]
 fn a_current_image_using_the_letrec_form_migrates_with_the_same_hash() {
     let tmp = temp("lr1-current");
     let d = tmp.path();
@@ -2602,7 +2629,9 @@ fn migrate_refuses_a_library_source_that_uses_a_new_keyword() {
     );
     let (msg, hint) = keyword_refusal(d, &old);
     assert!(
-        msg.ends_with("now keywords: term `lib.geo.rnd` (uses `do`) in library `lib.geo`"),
+        msg.ends_with(
+            "now keywords or typed holes: term `lib.geo.rnd` (uses `do`) in library `lib.geo`"
+        ),
         "{msg}"
     );
     // std is installed in this image too, and none of its sources use the words.
@@ -2633,7 +2662,7 @@ fn migrate_refuses_a_library_name_that_is_a_new_keyword_in_its_bundle() {
     let (msg, hint) = keyword_refusal(d, &old);
     assert!(
         msg.ends_with(
-            "now keywords: term `lib.geo.do` (uses `do`) in library `lib.geo`, \
+            "now keywords or typed holes: term `lib.geo.do` (uses `do`) in library `lib.geo`, \
              term `lib.geo.twice` (uses `do`) in library `lib.geo`, \
              term `side` (uses `lib.geo.do`)"
         ),
@@ -2742,7 +2771,7 @@ fn a_refusal_names_every_library_and_keeps_the_user_hint() {
     let (msg, hint) = keyword_refusal(d, &old);
     assert!(
         msg.ends_with(
-            "now keywords: term `lib.geo.rnd` (uses `else`) in library `lib.geo`, \
+            "now keywords or typed holes: term `lib.geo.rnd` (uses `else`) in library `lib.geo`, \
              term `vendor.geo.rnd` (uses `cond`) in library `vendor.geo`, \
              term `walk` (uses `do`)"
         ),
@@ -2798,7 +2827,9 @@ fn a_name_ending_in_a_new_keyword_that_uses_internals_is_refused() {
     );
     let (msg, hint) = keyword_refusal(d, &old);
     assert!(
-        msg.ends_with("now keywords: term `geo.do` (ends in `do` and uses internal names)"),
+        msg.ends_with(
+            "now keywords or typed holes: term `geo.do` (ends in `do` and uses internal names)"
+        ),
         "{msg}"
     );
     assert_eq!(hint, alang_store::OLDER_ALANG_HINT);
@@ -2876,7 +2907,7 @@ fn a_library_name_ending_in_a_new_keyword_that_uses_internals_is_refused() {
     let (msg, hint) = keyword_refusal(d, &old);
     assert!(
         msg.ends_with(
-            "now keywords: term `lib.geo.sub.do` (ends in `do` and uses internal names) \
+            "now keywords or typed holes: term `lib.geo.sub.do` (ends in `do` and uses internal names) \
              in library `lib.geo`"
         ),
         "{msg}"
@@ -2933,7 +2964,7 @@ fn a_spec_or_an_effect_printed_at_the_root_that_uses_internals_is_refused() {
     let (msg, hint) = keyword_refusal(d, &old);
     assert!(
         msg.ends_with(
-            "now keywords: spec `geo.do/p` (ends in `do` and uses internal names), \
+            "now keywords or typed holes: spec `geo.do/p` (ends in `do` and uses internal names), \
              effect `geo.E` (has the operation `geo.do` and uses internal names)"
         ),
         "{msg}"

@@ -1336,6 +1336,9 @@ pub(crate) fn store_prop(conn: &Connection, p: &PreparedProp) -> DbResult<()> {
             insert_dep(conn, m, r)?;
         }
     }
+    // Whether it reaches a definition with holes (TH1): it holds none itself.
+    let deps: Vec<MemberRef> = term_refs(def, h).into_iter().collect();
+    crate::holes::record_group(conn, [(m, 0, deps.as_slice())])?;
     Ok(())
 }
 

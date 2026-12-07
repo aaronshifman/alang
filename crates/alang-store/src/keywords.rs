@@ -5,8 +5,10 @@
 //! scanned only for the words reserved since its format.
 //!
 //! A `?` symbol is worse than a keyword: a binder `?q` fails to import, but a use of it re-reads
-//! silently as a hole. So below `HOLES_SINCE` any symbol starting with `?` is a use (relative to
-//! a library's mount too), wherever it stands.
+//! silently as a hole. So below `HOLES_SINCE` any symbol with a segment starting with `?` is a
+//! use, wherever it stands and in full (`geo.?q` prints short as `?q` in its namespace, and a
+//! library's `lib.geo.?r` as `?r` in its bundle). A caller of such a library name is listed by
+//! that rule too, so it is not one of the bundles' bare keyword names below.
 //!
 //! What can't be written back is a whole symbol that is a keyword: a local binder, a type
 //! variable, a top-level name such as `(def do 1)` and its callers' `(do x)`, or an operation of
@@ -33,7 +35,7 @@
 use std::collections::BTreeSet;
 
 use alang_syntax::{
-    Diagnostic, Sexpr, is_hole_token, last_segment, namespace_of, read_all, segments,
+    Diagnostic, Sexpr, has_hole_segment, last_segment, namespace_of, read_all, segments,
 };
 use rusqlite::Connection;
 
@@ -85,21 +87,13 @@ fn late_words(keywords: &[&'static str], syms: &[&str], mounts: &[&str]) -> Vec<
         .collect()
 }
 
-/// The symbols of `syms` that start with `?`, as written (or relative to one of `mounts`, as its
-/// library's bundle writes them), sorted and each once: below `HOLES_SINCE` each would re-read
-/// as a typed hole (TH1). A namespaced name whose last segment starts with `?` (`geo.?q`) is
-/// one too, in full: `view` would print it short in its namespace.
-fn hole_words<'a>(syms: &[&'a str], mounts: &[&str]) -> Vec<&'a str> {
+/// The symbols of `syms` with a segment that starts with `?` (`?q`, `geo.?q`), sorted and each
+/// once: below `HOLES_SINCE` each would re-read as a typed hole somewhere (TH1).
+fn hole_words<'a>(syms: &[&'a str]) -> Vec<&'a str> {
     let mut out: Vec<&str> = syms
         .iter()
-        .filter_map(|n| {
-            if is_hole_token(last_segment(n)) && !is_hole_token(n) {
-                return Some(*n);
-            }
-            std::iter::once(*n)
-                .chain(mounts.iter().filter_map(|m| relative(m, n)))
-                .find(|w| is_hole_token(w))
-        })
+        .copied()
+        .filter(|n| has_hole_segment(n))
         .collect();
     out.sort_unstable();
     out.dedup();
@@ -148,8 +142,8 @@ fn keyword_tail(keywords: &[&'static str], name: &str) -> Option<&'static str> {
 }
 
 /// Every current name, libraries' included, whose stored source uses a late keyword or (below
-/// `HOLES_SINCE`) a `?` symbol, or that is printed at the root for a keyword while using its
-/// namespace's `internal` names. An image is scanned only for the words reserved since its
+/// `HOLES_SINCE`) a symbol with a `?` segment (`hole_words`), or that is printed at the root for
+/// a keyword while using its namespace's `internal` names. An image is scanned only for the words reserved since its
 /// format (`late_since`): none for an image in the latest such format or later.
 fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
     let version = user_version(conn)?;
@@ -176,7 +170,7 @@ fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
             mounts
                 .iter()
                 .filter_map(|m| relative(m, n))
-                .any(|r| keywords.contains(&r) || (holes && is_hole_token(r)))
+                .any(|r| keywords.contains(&r))
         })
         .collect();
     let mut out = Vec::new();
@@ -206,23 +200,15 @@ fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
         if !uses.is_empty() {
             parts.push(format!("uses {}", uses.join(", ")));
         }
-        let hole_uses = if holes {
-            hole_words(&syms, &within)
-        } else {
-            Vec::new()
-        };
+        let hole_uses = if holes { hole_words(&syms) } else { Vec::new() };
         if !hole_uses.is_empty() {
             let list: Vec<String> = hole_uses.iter().map(|w| format!("`{w}`")).collect();
-            parts.push(format!(
-                "uses {}, which {} now {}",
-                list.join(", "),
-                if list.len() == 1 { "is" } else { "are" },
-                if list.len() == 1 {
-                    "a typed hole"
-                } else {
-                    "typed holes"
-                }
-            ));
+            let now = if list.len() == 1 {
+                "is now a typed hole"
+            } else {
+                "are now typed holes"
+            };
+            parts.push(format!("uses {}, which {now}", list.join(", ")));
         }
         // A name its bundle (or the image's export) writes as `geo.do` is printed at the root,
         // whose code can't use `geo.internal.…`: the import would fail with `resolve.private`.
@@ -311,7 +297,7 @@ pub(crate) fn refuse_late_keywords(conn: &Connection) -> DbResult<()> {
     Err(Diagnostic::new(
         "parse.reserved_word",
         format!(
-            "this codebase's sources use words that are now keywords: {}",
+            "this codebase's sources use words that are now keywords or typed holes: {}",
             found
                 .iter()
                 .map(Use::described)
@@ -382,9 +368,10 @@ mod tests {
 
     #[test]
     fn symbols_starting_with_a_question_mark_are_hole_uses() {
-        let forms = read_all("(def w (fn (?x) (f ?q \"?s\" sorted? lib.geo.?r geo.?t)))").unwrap();
+        let forms =
+            read_all("(def w (fn (?x) (f ?q \"?s\" sorted? a?.b lib.geo.?r a.?b.c)))").unwrap();
         let syms = symbols(&forms);
-        assert_eq!(hole_words(&syms, &[]), ["?q", "?x", "geo.?t", "lib.geo.?r"]);
+        assert_eq!(hole_words(&syms), ["?q", "?x", "a.?b.c", "lib.geo.?r"]);
     }
 
     #[test]

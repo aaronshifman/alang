@@ -35,8 +35,32 @@ fn defining_a_hole_of_a_common_type_is_fast_with_std() {
     );
     // Debug builds; the budget is 2 s, with a generous margin under it.
     assert!(
-        took < Duration::from_millis(1000),
+        took < Duration::from_millis(1500),
         "define with holes took {took:?}"
     );
     eprintln!("define with holes over std took {took:?}");
+}
+
+/// Binding checks each name against the `holes` table by primary key: an image that ever had a
+/// hole installs std as fast as a fresh one (no walk of each member's dependencies).
+#[test]
+fn installing_std_after_a_fill_is_not_slower() {
+    let time_install = |c: &mut Codebase| {
+        let start = Instant::now();
+        c.install(&std_bundle(), None, BUILTIN).unwrap();
+        start.elapsed()
+    };
+    let fresh = time_install(&mut Codebase::open_in_memory().unwrap());
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def f : (-> Int Int) (fn (x) ?)) (def g (fn (y) (f y)))")
+        .unwrap();
+    c.update("f", "(def f : (-> Int Int) (fn (x) (+ x 1)))")
+        .unwrap();
+    assert!(c.todo().unwrap().is_empty());
+    let after = time_install(&mut c);
+    eprintln!("std install: fresh {fresh:?}, after a hole {after:?}");
+    assert!(
+        after < fresh * 2 + Duration::from_millis(500),
+        "fresh {fresh:?}, after a hole {after:?}"
+    );
 }

@@ -259,3 +259,63 @@ fn a_hole_reaching_migration_is_refused() {
             .is_ok()
     );
 }
+
+#[test]
+fn a_dependent_of_an_unnamed_version_with_holes_names_it_by_its_display_name() {
+    // `g` stays in todo on `f`'s old member (its type changed); `h`, defined on `g`, reaches
+    // that member, which no name points at any more.
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) ?))").unwrap();
+    cb.define("(def g (fn (y) (f y)))").unwrap();
+    cb.update("f", "(def f : (-> Bool Bool) (fn (x) x))")
+        .unwrap();
+    let d = cb.define("(def h (fn (z) (g z)))").unwrap();
+    assert_eq!(
+        reason(&d.todo, "h"),
+        "type.hole_dependency: depends on a definition with holes (`f`)"
+    );
+}
+
+#[test]
+fn todo_entries_follow_a_rename() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) ?))").unwrap();
+    cb.define("(def g (fn (y) (f y)))").unwrap();
+    cb.rename(Kind::Term, "f", "f2").unwrap();
+    let todo = cb.todo().unwrap();
+    assert!(
+        reason(&todo, "f2").starts_with("type.hole: `f2` has 1 hole: ?1 : Int"),
+        "{todo:?}"
+    );
+    assert_eq!(
+        reason(&todo, "g"),
+        "type.hole_dependency: depends on a definition with holes (`f2`)"
+    );
+    // And a namespace move.
+    cb.define("(def geo.k : (-> Int Int) (fn (x) (+ x ?)))\n(def geo.user (fn (x) (geo.k x)))")
+        .unwrap();
+    cb.rename_namespace("geo", "shapes").unwrap();
+    let todo = cb.todo().unwrap();
+    assert!(reason(&todo, "shapes.k").starts_with("type.hole: `shapes.k` has 1 hole"));
+    assert_eq!(
+        reason(&todo, "shapes.user"),
+        "type.hole_dependency: depends on a definition with holes (`shapes.k`)"
+    );
+}
+
+#[test]
+fn a_law_updated_to_use_a_definition_with_holes_is_in_the_reply() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) ?)) (def id (fn (x) x))")
+        .unwrap();
+    cb.define("(law same (fn (x) (eq (id x) (id x))))").unwrap();
+    assert!(cb.todo().unwrap().iter().all(|t| t.name != "same"));
+    let u = cb
+        .update("same", "(law same (fn (x) (eq (f x) (f x))))")
+        .unwrap();
+    let law = u.todo.iter().find(|t| t.kind == Kind::Law).unwrap();
+    assert_eq!(
+        law.reason,
+        "type.hole_dependency: depends on a definition with holes (`f`)"
+    );
+}

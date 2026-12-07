@@ -209,10 +209,12 @@ CREATE TABLE IF NOT EXISTS holes (
 /// migrate` scans nothing new; the copy gets the table from the schema (`CREATE TABLE IF NOT
 /// EXISTS`), as any new or current-format image does.
 ///
-/// Format 12 (TH1) adds expression tag 15 (`HOLE_TAG`, a typed hole) and the `holes` table (the
-/// members holding holes, with their counts). Older images hold neither, and no hash moves. A
-/// source that used a symbol starting with `?` would re-read as a hole, so `alang migrate`
-/// refuses an older image whose sources do (`keywords.rs`).
+/// Format 12 (TH1) adds expression tag 15 (`HOLE_TAG`, a typed hole) and the `holes` table (a
+/// row for each member that holds holes or reaches one, with its own count). Older images hold
+/// neither. The encoding of hole-free code is unchanged, so a migrated definition keeps its
+/// hash unless its source no longer reads the same. A source that used a symbol with a segment
+/// starting with `?` would re-read as a hole (or fail to), so `alang migrate` refuses an older
+/// image whose sources do (`keywords.rs`).
 ///
 /// Format 10 adds no table or column and moves no hash: it marks the images written since
 /// `letrec` became a keyword (LR1). An older image's sources may use it as a name, so `alang

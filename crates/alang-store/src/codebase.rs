@@ -355,9 +355,13 @@ impl Prepared {
         }
     }
 
-    /// `` `f` has 1 hole: ?1 : Int ``: the checker's reports of `name`'s holes (TH1).
+    /// `` `f` has 1 hole: ?1 : Int ``: the checker's reports of `name`'s holes (TH1). Every
+    /// term the batch binds was checked in it; should one not be, the entry still says what
+    /// waits, without the list.
     fn hole_summary(&self, name: &str) -> String {
-        match self.checked.defs.iter().find(|d| d.name == name) {
+        let d = self.checked.defs.iter().find(|d| d.name == name);
+        debug_assert!(d.is_some(), "`{name}` was not checked in its batch");
+        match d {
             Some(d) => crate::holes::summary(name, &d.holes),
             None => format!("`{name}` has holes"),
         }
@@ -632,7 +636,42 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
                 insert_dep(conn, m, r)?;
             }
         }
-        crate::holes::record(conn, m, d.body.hole_count())?;
+    }
+    // Which members hold or reach holes (TH1), group by group in dependency order, so each
+    // group's dependencies have their rows already.
+    for g in &p.batch.data_groups {
+        let deps: Vec<Vec<MemberRef>> = g
+            .members
+            .iter()
+            .map(|d| data_refs(d, g.hash).into_iter().collect())
+            .collect();
+        crate::holes::record_group(
+            conn,
+            deps.iter().enumerate().map(|(i, ds)| {
+                let m = MemberRef {
+                    hash: g.hash,
+                    idx: i as u32,
+                };
+                (m, 0, ds.as_slice())
+            }),
+        )?;
+    }
+    for g in &p.batch.term_groups {
+        let deps: Vec<Vec<MemberRef>> = g
+            .members
+            .iter()
+            .map(|d| term_refs(d, g.hash).into_iter().collect())
+            .collect();
+        crate::holes::record_group(
+            conn,
+            g.members.iter().zip(&deps).enumerate().map(|(i, (d, ds))| {
+                let m = MemberRef {
+                    hash: g.hash,
+                    idx: i as u32,
+                };
+                (m, d.body.hole_count(), ds.as_slice())
+            }),
+        )?;
     }
     Ok(())
 }
@@ -3291,6 +3330,8 @@ impl Codebase {
         if kind == Kind::Term {
             refuse_opaque_moves(&tx, &moved_forms)?;
         }
+        // TH1's todo entries name definitions: they follow the rename.
+        crate::holes::refresh(&tx).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(())
     }
@@ -3569,6 +3610,8 @@ impl Codebase {
         }
         watch.after(&tx).map_err(one)?;
         refuse_opaque_moves(&tx, &rewritten)?;
+        // TH1's todo entries name definitions: they follow the moves.
+        crate::holes::refresh(&tx).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
         let mut out: Vec<(Kind, String, String)> =
             moves.into_iter().map(|(k, f, t, _)| (k, f, t)).collect();

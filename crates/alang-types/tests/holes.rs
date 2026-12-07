@@ -456,10 +456,15 @@ fn an_unannotated_definition_is_not_its_own_candidate() {
     let r = reports("(def f (fn (n) (+ 1 ?)))", "f");
     let t = texts(&r[0]);
     assert!(!t.contains(&"(f n)".to_string()), "{t:?}");
-    // An annotated one may recurse.
+    // An annotated one may recurse, where its row allows `div` (a row left out is inferred).
     let r = reports("(def f : (-> Int Int) (fn (n) (+ 1 ?)))", "f");
     let t = texts(&r[0]);
     assert!(t.contains(&"(f n)".to_string()), "{t:?}");
+    let r = reports("(def f : (-> Int (! [div] Int)) (fn (n) (+ 1 ?)))", "f");
+    assert!(texts(&r[0]).contains(&"(f n)".to_string()), "{r:?}");
+    // A pure one may not: the recursion has `div`.
+    let r = reports("(def f : (-> Int (! [] Int)) (fn (n) (+ 0 ?h)))", "f");
+    assert!(!texts(&r[0]).contains(&"(f n)".to_string()), "{r:?}");
 }
 
 fn int_fun() -> Scheme {
@@ -527,4 +532,122 @@ fn a_skolem_hole_takes_only_its_own_type() {
     let t = texts(&r[0]);
     assert_eq!(t[0], "x", "{t:?}");
     assert!(!t.contains(&"n".to_string()), "{t:?}");
+}
+
+/// Each candidate of `src`'s only hole, written in its place, checks against `env`.
+fn assert_fills_check_in(env: &Env, src: &str) {
+    let forms = parse_program(src).unwrap();
+    let c = check_program(env, &forms).unwrap_or_else(|e| panic!("{e:#?}"));
+    let holes: Vec<&HoleReport> = c.defs.iter().flat_map(|d| &d.holes).collect();
+    assert_eq!(holes.len(), 1, "{src}");
+    let h = holes[0];
+    assert!(!h.candidates.is_empty(), "no candidates in {src}");
+    let token = h.name.as_ref().map(|n| format!("?{n}"));
+    for fill in texts(h) {
+        let filled = match &token {
+            Some(t) => src.replacen(t.as_str(), &fill, 1),
+            None => {
+                let i = src
+                    .char_indices()
+                    .find(|(i, c)| {
+                        *c == '?' && matches!(src[i + 1..].chars().next(), Some(')' | ' '))
+                    })
+                    .expect("an anonymous hole")
+                    .0;
+                format!("{}{fill}{}", &src[..i], &src[i + 1..])
+            }
+        };
+        let forms = parse_program(&filled).unwrap();
+        if let Err(e) = check_program(env, &forms) {
+            panic!("the fill `{fill}` fails:\n{filled}\n{e:#?}");
+        }
+    }
+}
+
+fn assert_fills_check(src: &str) {
+    assert_fills_check_in(&test_env(), src);
+}
+
+#[test]
+fn recursive_fills_need_div() {
+    let src = "(def f : (-> Int (! [] Int)) (fn (n) (+ 0 ?h)))";
+    assert_fills_check(src);
+    // A batch member that calls `f` would join its recursion too.
+    let src = "(def g : (-> Int Int) (fn (x) (f x)))
+               (def f : (-> Int (! [] Int)) (fn (n) (+ 0 ?h)))";
+    let t = texts(&reports(src, "f")[0]);
+    assert!(!t.contains(&"(g n)".to_string()), "{t:?}");
+    assert_fills_check(src);
+    // Where `div` is allowed, recursion is a fill.
+    let src = "(def g : (-> Int Int) (fn (x) (f x)))
+               (def f : (-> Int (! [div] Int)) (fn (n) (+ 0 ?g)))";
+    assert!(texts(&reports(src, "f")[0]).contains(&"(g n)".to_string()));
+    assert_fills_check(src);
+}
+
+#[test]
+fn a_non_value_globals_evaluation_effects_count() {
+    let src = "(def g : (-> Int Int) (let ((c (ref 0))) (fn (x) (+ x 1))))
+               (def f : (-> Int (! [] Int)) (fn (n) (+ 0 ?g)))";
+    let t = texts(&reports(src, "f")[0]);
+    assert!(!t.contains(&"(g n)".to_string()), "{t:?}");
+    assert_fills_check(src);
+    let src = "(def g : (-> Int Int) (let ((c (ref 0))) (fn (x) (+ x 1))))
+               (def f : (-> Int (! [st] Int)) (fn (n) (+ 0 ?g)))";
+    assert!(texts(&reports(src, "f")[0]).contains(&"(g n)".to_string()));
+    assert_fills_check(src);
+}
+
+#[test]
+fn reading_a_function_from_the_heap_needs_div() {
+    let src = "(def f : (-> (Ref (-> Int Int)) (! [st] (-> Int Int))) (fn (r) ?h))";
+    let t = texts(&reports(src, "f")[0]);
+    assert!(!t.contains(&"(ref-get r)".to_string()), "{t:?}");
+    let src = "(def f : (-> (Ref (-> Int Int)) (! [st div] (-> Int Int))) (fn (r) ?h))";
+    assert!(texts(&reports(src, "f")[0]).contains(&"(ref-get r)".to_string()));
+    assert_fills_check(src);
+    // First-order data reads have no `div`.
+    let src = "(def f : (-> (Ref Int) (! [st] Int)) (fn (r) ?h))";
+    assert!(texts(&reports(src, "f")[0]).contains(&"(ref-get r)".to_string()));
+    assert_fills_check(src);
+}
+
+#[test]
+fn a_local_shadowing_a_heads_name_hides_it() {
+    let src = "(def f : (-> Int Int Int) (fn (n hash) (+ 0 ?h)))";
+    let t = texts(&reports(src, "f")[0]);
+    assert!(!t.iter().any(|c| c.starts_with("(hash ")), "{t:?}");
+    assert_fills_check(src);
+}
+
+#[test]
+fn every_fill_checks() {
+    for src in [
+        "(def f : (-> Int String Int) (fn (n s) (+ 1 ?)))",
+        "(def len2 : (-> String Int) (fn (s) (string-length s)))
+         (def f : (-> String Int) (fn (s) ?))",
+        "(def g : (-> String (! [io exn] Unit)) (fn (s) ?))",
+        "(def f (fn (x s) (do (string-length s) ?)))",
+        "(def f : (forall (a) (-> a Int a)) (fn (x n) ?))",
+        "(def f : (-> Int (! [] Int)) (fn (n) (let ((k (fn (y) (* y 2)))) (+ 0 ?h))))",
+    ] {
+        assert_fills_check(src);
+    }
+}
+
+const GADT: &str = "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))))";
+
+#[test]
+fn a_named_hole_in_a_refining_arm() {
+    let src = format!(
+        "{GADT}
+         (def f : (forall (t) (-> (Expr t) Int t))
+           (fn (e m) (match e ((Lit n) (+ 0 ?h)) ((BoolE b) b))))"
+    );
+    let r = reports(&src, "f");
+    assert_eq!(r[0].expected, "Int");
+    assert_fills_check(&src);
+    // Anonymous, as before.
+    let src = src.replace("?h", "?");
+    assert_eq!(reports(&src, "f")[0].expected, "Int");
 }

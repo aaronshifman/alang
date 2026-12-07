@@ -160,6 +160,9 @@ pub(crate) struct Checker<'e> {
     /// The type of each named hole of the definition being checked, by name (`enter_def`
     /// clears it).
     pub named_holes: HashMap<String, Ty>,
+    /// The batch definitions each definition refers to (TH1: a fill that calls one joins its
+    /// recursion).
+    pub batch_refs: HashMap<String, HashSet<String>>,
 }
 
 /// The lambda at path `at`, and once it is checked: the definition it is in, its type and its
@@ -211,6 +214,21 @@ fn hole_in_quote(h: &alang_syntax::Hole, path: &AstPath) -> Diagnostic {
     )
     .at_path(path)
     .hint("holes go in code that runs, not in quoted code: fill it, or move it out of the quote")
+}
+
+/// `Checker::heap_safe`, in any store (TH1's candidate trials use their own).
+pub(crate) fn heap_safe(env: &Env, tvs: &Tvs, t: &Ty) -> bool {
+    match &*tvs.head(t) {
+        Ty::Var(_) | Ty::Skolem(..) => false,
+        Ty::Fun(..) => false,
+        Ty::Con(n, xs) => {
+            let con =
+                OPAQUE_TYPES.contains(&n.as_str()) || env.data(n).is_none_or(|d| d.first_order);
+            con && xs.iter().all(|x| heap_safe(env, tvs, x))
+        }
+        Ty::Row(..) | Ty::RowGen(_) => true,
+        Ty::Gen(_) => unreachable!("Gen outside a scheme"),
+    }
 }
 
 /// Syntactic values: the expressions whose types may be generalized (the value restriction).
@@ -267,6 +285,7 @@ impl<'e> Checker<'e> {
             handle_rows: Vec::new(),
             holes: Vec::new(),
             named_holes: HashMap::new(),
+            batch_refs: HashMap::new(),
         }
     }
 
@@ -475,17 +494,7 @@ impl<'e> Checker<'e> {
     /// canonical-via type that holds a function has that. Opaque handles (`Chan`, `Task`,
     /// ...) are looked through to their arguments; a heap read of a handle reads no function.
     fn heap_safe(&self, t: &Ty) -> bool {
-        match &*self.tvs.head(t) {
-            Ty::Var(_) | Ty::Skolem(..) => false,
-            Ty::Fun(..) => false,
-            Ty::Con(n, xs) => {
-                let con = OPAQUE_TYPES.contains(&n.as_str())
-                    || self.env.data(n).is_none_or(|d| d.first_order);
-                con && xs.iter().all(|x| self.heap_safe(x))
-            }
-            Ty::Row(..) | Ty::RowGen(_) => true,
-            Ty::Gen(_) => unreachable!("Gen outside a scheme"),
-        }
+        heap_safe(self.env, &self.tvs, t)
     }
 
     /// How many locals are in scope; pass it to `truncate_locals` to leave a scope.
@@ -619,6 +628,10 @@ impl<'e> Checker<'e> {
             return Ok((Core::Local { id, inst }, ty));
         }
         if let Some(scheme) = self.batch.get(name).cloned() {
+            self.batch_refs
+                .entry(self.current_def.clone())
+                .or_default()
+                .insert(name.to_string());
             let (ty, inst, rows) = self.tvs.instantiate_with_rows(&scheme, self.level, name);
             let arity = self.lambda_arity.get(name).copied().unwrap_or(1);
             // Sound because applying an n-parameter lambda to fewer than n arguments only builds
@@ -888,8 +901,12 @@ impl<'e> Checker<'e> {
                 Some(t) => t.clone(),
                 None => {
                     // At the body's level, not this occurrence's: a `let` around the first
-                    // occurrence must not generalize what the other occurrences share.
-                    let t = self.tvs.fresh(self.def_level);
+                    // occurrence must not generalize what the other occurrences share. But in
+                    // a match arm with type equations, a variable from outside the arm may
+                    // not be bound, so there it is this occurrence's.
+                    let refined = self.refined_stages.iter().any(|s| *s >= self.stage);
+                    let level = if refined { self.level } else { self.def_level };
+                    let t = self.tvs.fresh(level);
                     self.named_holes.insert(n.clone(), t.clone());
                     t
                 }

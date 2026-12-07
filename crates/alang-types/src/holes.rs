@@ -2,12 +2,14 @@
 //! the definition's types are final.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alang_syntax::{AstPath, last_segment, namespace_of, segments};
 
+use crate::builtins::HEAP_READS;
+use crate::effects::Labels;
 use crate::env::Env;
-use crate::infer::Checker;
+use crate::infer::{Checker, heap_safe};
 use crate::print::{Namer, type_text};
 use crate::suggest::edit_distance;
 use crate::ty::{Scheme, SkolemSlot, TvId, Tvs, Ty, ULabel, VarSlot};
@@ -307,19 +309,28 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
     // Globals (the batch's, then the environment's) and builtins, applied to locals; the ones
     // nearest the hole's name first, so that the budget goes to them.
     let ns = namespace_of(&site.def);
+    // A local of the same name would be what the fill's text means.
+    let shadowed = |n: &str| {
+        site.locals
+            .iter()
+            .any(|(l, _)| l == n || l == last_segment(n))
+    };
+    let recursive = reaching(ck, &site.def);
     let mut heads: Vec<(usize, CandidateHead, &Scheme)> = Vec::new();
     for (n, s) in &ck.batch {
-        if !(site.def_inferred && *n == site.def) && usable(n, ns) {
+        if !(site.def_inferred && *n == site.def) && usable(n, ns) && !shadowed(n) {
             heads.push((distance(n), CandidateHead::Global(n.clone()), s));
         }
     }
     for (n, s) in &env.globals {
-        if !ck.batch.contains_key(n) && usable(n, ns) {
+        if !ck.batch.contains_key(n) && usable(n, ns) && !shadowed(n) {
             heads.push((distance(n), CandidateHead::Global(n.clone()), s));
         }
     }
     for (n, s) in &env.builtins {
-        heads.push((distance(n), CandidateHead::Builtin(n.clone()), s));
+        if !shadowed(n) {
+            heads.push((distance(n), CandidateHead::Builtin(n.clone()), s));
+        }
     }
     heads.sort_by(|a, b| (a.0, head_name(&a.1)).cmp(&(b.0, head_name(&b.1))));
     for (dist, head, scheme) in heads {
@@ -327,6 +338,22 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
             break;
         }
         let scheme = tr.scheme(scheme);
+        let needs = Needs {
+            labels: match &head {
+                CandidateHead::Global(n) if recursive.contains(n.as_str()) => {
+                    eval_labels(ck, n).union(Labels::DIV)
+                }
+                CandidateHead::Global(n) => eval_labels(ck, n),
+                _ => Labels::EMPTY,
+            },
+            heap_read: match &head {
+                CandidateHead::Builtin(n) => HEAP_READS
+                    .iter()
+                    .find(|(b, _)| b == n)
+                    .and_then(|(_, v)| scheme.vars.iter().position(|x| x.name == *v)),
+                _ => None,
+            },
+        };
         // The fewest arguments that fit; a cheap look at the scheme skips most heads.
         for n in 1..=MAX_ARGS {
             let Some(res) = peel(&tr.base, &scheme.ty, n) else {
@@ -335,7 +362,7 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
             if !compatible(&tr.base, &res, &want.ty) || never_returns(&tr.base, &scheme.ty, n) {
                 continue;
             }
-            match apply(env, &tr.base, &want, &scheme, n, level, &mut budget) {
+            match apply(env, &tr.base, &want, &scheme, &needs, n, level, &mut budget) {
                 Some((tvs, args)) => {
                     let cand = Candidate {
                         head: head.clone(),
@@ -363,21 +390,66 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
         .collect()
 }
 
+/// What a head's use performs beyond its arrows' rows, as inference adds it.
+struct Needs {
+    /// Evaluating the global (A6), and `div` when calling it joins the definition's recursion.
+    labels: Labels,
+    /// A heap read's element variable (`HEAP_READS`): reading a function has `div`.
+    heap_read: Option<usize>,
+}
+
+/// The labels evaluating the global `name` has (`Checker::global_effects`).
+fn eval_labels(ck: &Checker, name: &str) -> Labels {
+    if let Some(l) = ck
+        .effects_done
+        .get(name)
+        .or_else(|| ck.env.effects.get(name))
+    {
+        return *l;
+    }
+    match ck.eval_rows.get(name) {
+        Some(row) => ck.tvs.row_parts(row).0,
+        None => Labels::EMPTY,
+    }
+}
+
+/// The batch definitions that refer to `def`, directly or through others, and `def` itself: a
+/// fill calling one makes `def` recursive. Whether the recursion is structural is not
+/// looked at; it is taken to have `div`.
+fn reaching<'c>(ck: &'c Checker, def: &'c str) -> HashSet<&'c str> {
+    let mut out: HashSet<&str> = HashSet::from([def]);
+    let mut todo = vec![def];
+    while let Some(d) = todo.pop() {
+        for (from, to) in &ck.batch_refs {
+            if to.contains(d) && out.insert(from.as_str()) {
+                todo.push(from.as_str());
+            }
+        }
+    }
+    out
+}
+
 /// `scheme` applied to `n` locals with a result of the hole's type, in a copy of `base`: the
 /// copy and the locals' names. Each applied arrow's row must fit the hole's context row, since
-/// the call performs it.
+/// the call performs it, and so must what `needs` says the use adds.
+#[allow(clippy::too_many_arguments)]
 fn apply(
     env: &Env,
     base: &Tvs,
     want: &Want,
     scheme: &Scheme,
+    needs: &Needs,
     n: usize,
     level: u32,
     budget: &mut usize,
 ) -> Option<(Tvs, Vec<String>)> {
     *budget = budget.checked_sub(1)?;
     let mut tvs = base.clone();
-    let (mut t, _) = tvs.instantiate(scheme, level);
+    let (mut t, inst) = tvs.instantiate(scheme, level);
+    if !needs.labels.is_empty() {
+        let row = Ty::open_row(needs.labels, tvs.fresh_row(level));
+        tvs.unify(env, &want.eff, &row).ok()?;
+    }
     let mut args = Vec::new();
     for _ in 0..n {
         let Ty::Fun(a, row, r) = tvs.resolve(&t) else {
@@ -405,6 +477,12 @@ fn apply(
     }
     *budget = budget.checked_sub(1)?;
     tvs.unify(env, &want.ty, &t).ok()?;
+    if let Some(i) = needs.heap_read
+        && !heap_safe(env, &tvs, &inst[i])
+    {
+        let row = Ty::open_row(Labels::DIV, tvs.fresh_row(level));
+        tvs.unify(env, &want.eff, &row).ok()?;
+    }
     Some((tvs, args))
 }
 

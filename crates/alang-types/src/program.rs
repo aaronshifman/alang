@@ -18,7 +18,7 @@ use crate::finalize::Finalizer;
 use crate::holes::HoleReport;
 use crate::infer::{Checker, Owner, TvRef, Watch, is_value};
 use crate::instance::Shape;
-use crate::ty::{Scheme, SchemeVar, TaskFlag, Ty, argument_rows, subst_gen, subst_scheme};
+use crate::ty::{Scheme, SchemeVar, TaskFlag, TvId, Ty, argument_rows, subst_gen, subst_scheme};
 
 /// Checks a standalone expression (for `eval`/`typeof`). Its type is always generalized: nothing
 /// else can refer to it, so this is sound even when it is not a syntactic value.
@@ -167,9 +167,8 @@ fn check_expr_watch(
 ) -> Result<(CheckedDef, Option<Watched>), Refused> {
     let mut ck = Checker::new(env);
     watch(&mut ck, at, held);
-    ck.current_def = root.to_string();
     ck.level = 1;
-    ck.def_level = ck.level;
+    ck.enter_def(root);
     ck.eff = ck.tvs.fresh_row(1);
     ck.begin_body(e, &AstPath::root(root));
     let (core, ty) = ck
@@ -474,8 +473,7 @@ fn check_batch(
             .filter(|(_, d, _, _)| members.iter().any(|(_, m)| m.name == d.name))
         {
             ck.level = 1;
-            ck.current_def = d.name.clone();
-            ck.def_level = ck.level;
+            ck.enter_def(&d.name);
             ck.eff = ck.eval_rows[&d.name].clone();
             let skolems: Vec<Ty> = s
                 .vars
@@ -761,8 +759,7 @@ fn check_inferred(
     let mut cores = Vec::new();
     let mut scc_failed = false;
     for ((_, d), v) in members.iter().zip(&vars) {
-        ck.current_def = d.name.clone();
-        ck.def_level = ck.level;
+        ck.enter_def(&d.name);
         ck.eff = ck.eval_rows[&d.name].clone();
         ck.top_splice = true;
         let path = AstPath::root(d.name.clone()).body();
@@ -838,7 +835,7 @@ fn check_inferred(
                 free_globals(&d.body, &mut Vec::new(), &mut used);
                 if !used.iter().any(|n| failed.contains(n)) {
                     let vr = value_restriction(ck, &d.name, v);
-                    errs.push(holes_left_open(vr, &d.body));
+                    errs.push(holes_left_open(ck, &d.name, &fv, vr));
                 }
                 fail(ck, failed, &d.name);
                 continue;
@@ -1414,13 +1411,16 @@ fn value_restriction(ck: &Checker, name: &str, ty: &Ty) -> Diagnostic {
     .hint("annotate it with a concrete type, or make it a function")
 }
 
-/// A value-restriction error on a body with holes (TH1): the hint names them, since a hole is
-/// what leaves the type open.
-fn holes_left_open(d: Diagnostic, body: &Expr) -> Diagnostic {
+/// A value-restriction error on a definition with holes (TH1): the hint names the holes whose
+/// types hold one of the open variables `fv`, since they are what leaves the type open. With
+/// none, the error keeps its own hint.
+fn holes_left_open(ck: &Checker, name: &str, fv: &[TvId], d: Diagnostic) -> Diagnostic {
     let mut labels: Vec<String> = Vec::new();
-    for h in alang_syntax::holes_in(body) {
-        let l = h.label();
-        if !labels.contains(&l) {
+    for s in ck.holes.iter().filter(|s| s.def == name) {
+        let mut own = Vec::new();
+        ck.tvs.free_vars(&s.ty, &mut own);
+        let l = s.label();
+        if own.iter().any(|v| fv.contains(v)) && !labels.contains(&l) {
             labels.push(l);
         }
     }

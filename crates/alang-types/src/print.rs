@@ -352,11 +352,23 @@ impl Tvs {
     /// variables given letters nothing else in the text uses. Its free variables are named as
     /// `to_surface` names them.
     pub fn scheme_surface(&self, s: &Scheme, namer: &mut Namer) -> SType {
-        // Each scheme's `Gen`s and `RowGen`s are its own: forget the previous scheme's names
-        // (still marked used, so they are not handed out again).
-        namer
-            .names
-            .retain(|k, _| !matches!(k, Key::Gen(_) | Key::RowGen(_)));
+        // Each scheme's `Gen`s and `RowGen`s are its own: forget any earlier names for them,
+        // and this scheme's once printed (still marked used, so they are not handed out again).
+        forget_gens(namer);
+        let shown = self.scheme_surface_in(s, namer);
+        forget_gens(namer);
+        shown
+    }
+
+    /// Claims the names of every skolem in `ts` (zonked), so that variables named later keep
+    /// off them: a user's `a` stays `a`.
+    pub(crate) fn claim_skolems(&self, ts: &[&Ty], namer: &mut Namer) {
+        for t in ts {
+            name_skolems(&self.zonk(t), namer);
+        }
+    }
+
+    fn scheme_surface_in(&self, s: &Scheme, namer: &mut Namer) -> SType {
         let ty = self.zonk(&s.ty);
         name_skolems(&ty, namer);
         let mut names: Vec<String> = (0..s.vars.len())
@@ -407,6 +419,12 @@ impl Scheme {
             SType::Forall(names, Box::new(body))
         }
     }
+}
+
+fn forget_gens(namer: &mut Namer) {
+    namer
+        .names
+        .retain(|k, _| !matches!(k, Key::Gen(_) | Key::RowGen(_)));
 }
 
 /// Names every skolem in `t` before any variable is named, so skolems keep their own names.

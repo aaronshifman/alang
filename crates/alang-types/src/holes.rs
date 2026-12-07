@@ -10,7 +10,7 @@ use crate::print::{Namer, type_text};
 use crate::ty::{Scheme, Ty};
 
 /// One hole occurrence, as the checker met it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct HoleSite {
     pub def: String,
     pub name: Option<String>,
@@ -60,10 +60,21 @@ pub enum CandidateHead {
 impl HoleReport {
     /// `?acc` or `?3`.
     pub fn label(&self) -> String {
-        match &self.name {
-            Some(n) => format!("?{n}"),
-            None => format!("?{}", self.index),
-        }
+        label(self.name.as_deref(), self.index)
+    }
+}
+
+impl HoleSite {
+    /// `?acc` or `?3`.
+    pub fn label(&self) -> String {
+        label(self.name.as_deref(), self.index)
+    }
+}
+
+fn label(name: Option<&str>, index: u32) -> String {
+    match name {
+        Some(n) => format!("?{n}"),
+        None => format!("?{index}"),
     }
 }
 
@@ -92,6 +103,10 @@ pub(crate) fn reports(ck: &Checker, def: &str) -> Vec<HoleReport> {
             // One namer per hole, so the locals, the expected type and the effects share names.
             // The locals are named first, so `(fn (x) ?)` reads `x : a`, hole `b`.
             let mut namer = Namer::new();
+            // The user's skolems keep their names: claim them before any variable is named.
+            let schemes = first.locals.iter().map(|(_, s)| &s.ty);
+            let tys: Vec<&Ty> = schemes.chain([&first.ty, &first.eff]).collect();
+            ck.tvs.claim_skolems(&tys, &mut namer);
             let locals = first
                 .locals
                 .iter()

@@ -1,5 +1,3 @@
-#![allow(clippy::result_large_err)]
-
 //! Typed holes (TH1): inference and the basic report.
 
 use alang_syntax::{parse_expr, parse_program};
@@ -41,7 +39,7 @@ fn a_hole_takes_its_contexts_type() {
 }
 
 #[test]
-fn an_unconstrained_hole_is_generalised() {
+fn an_unconstrained_hole_is_generalized() {
     let c = checked("(def f (fn (x) ?))");
     let d = &c.defs[0];
     assert_eq!(d.holes[0].expected, "b");
@@ -91,6 +89,10 @@ fn named_holes_must_agree() {
 fn locals_shadow_and_hide_by_stage() {
     let r = reports("(def f (fn (x) (let ((x \"s\") (y 1)) ?)))", "f");
     assert_eq!(r[0].locals, locals(&[("y", "Int"), ("x", "String")]));
+    // A quoted lambda's parameter is a stage up: not a local of a hole in its splice.
+    let r = reports("(def q (fn (y) (quote (fn (z) (splice ?)))))", "q");
+    assert_eq!(r[0].locals, locals(&[("y", "a")]));
+    assert_eq!(r[0].expected, "(Code b)");
 }
 
 #[test]
@@ -127,13 +129,13 @@ fn a_hole_leaving_a_non_value_open_is_the_value_restriction() {
         errs[0].hint.as_deref(),
         Some("the hole ?1 leaves this type open; annotate the definition with its type")
     );
-    // Several holes are all named, a named one once.
-    let forms = parse_program("(def r (ref (if ?c ?v ?v)))").unwrap();
+    // Every hole that leaves it open is named, a named one once; `?c` is a Bool, so it is not.
+    let forms = parse_program("(def r (ref (if ?c ?v (if true ? ?v))))").unwrap();
     let errs = check_program(&test_env(), &forms).unwrap_err();
     assert_eq!(errs[0].code, "type.value_restriction");
     assert_eq!(
         errs[0].hint.as_deref(),
-        Some("the holes ?c, ?v leave this type open; annotate the definition with its type")
+        Some("the holes ?v, ?3 leave this type open; annotate the definition with its type")
     );
 }
 
@@ -166,6 +168,7 @@ fn anonymous_holes_in_a_let_are_still_generalized() {
         "h",
     );
     assert_eq!(r.len(), 1);
+    assert_eq!(r[0].expected, "c");
 }
 
 #[test]
@@ -270,4 +273,55 @@ fn a_polymorphic_letrec_member_in_the_letrec_body() {
         locals(&[("go", "(forall (a) (-> a a))"), ("x", "b")])
     );
     assert_eq!(r[0].expected, "c");
+}
+
+#[test]
+fn wildcard_parameters_are_not_locals() {
+    let r = reports("(def f (fn (_ x) ?))", "f");
+    assert_eq!(r[0].locals, locals(&[("x", "a")]));
+}
+
+#[test]
+fn definitions_sharing_a_hole_name_are_independent() {
+    let c = checked("(def f (fn (x) (+ x ?n))) (def g (fn (y) (if ?n y 0)))");
+    assert_eq!(c.defs[0].holes[0].expected, "Int");
+    assert_eq!(c.defs[1].holes[0].expected, "Bool");
+}
+
+#[test]
+fn the_value_restriction_names_only_the_holes_that_leave_it_open() {
+    // `?` is a String; the open type comes from `ref`, so the usual hint stays.
+    let forms = parse_program("(def r (do (println ?) (ref (fn (z) z))))").unwrap();
+    let errs = check_program(&test_env(), &forms).unwrap_err();
+    assert_eq!(errs[0].code, "type.value_restriction");
+    assert_eq!(
+        errs[0].hint.as_deref(),
+        Some("annotate it with a concrete type, or make it a function")
+    );
+}
+
+#[test]
+fn a_hole_bound_by_a_let_and_the_value_restriction() {
+    let forms = parse_program("(def r (let ((u ?)) (ref u)))").unwrap();
+    let errs = check_program(&test_env(), &forms).unwrap_err();
+    assert_eq!(errs[0].code, "type.value_restriction");
+    // `u` is generalized, so `ref` gets a fresh instance: the hole's own variable is not the
+    // open one, and the usual hint stays.
+    assert_eq!(
+        errs[0].hint.as_deref(),
+        Some("annotate it with a concrete type, or make it a function")
+    );
+}
+
+#[test]
+fn a_local_never_takes_a_skolems_name() {
+    let r = reports(
+        "(def f : (forall (a) (-> a a)) (fn (x) (let ((id (fn (z) z))) ?)))",
+        "f",
+    );
+    assert_eq!(
+        r[0].locals,
+        locals(&[("id", "(forall (b) (-> b b))"), ("x", "a")])
+    );
+    assert_eq!(r[0].expected, "a");
 }

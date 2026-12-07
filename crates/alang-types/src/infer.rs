@@ -78,7 +78,7 @@ pub(crate) struct Checker<'e> {
     pub level: u32,
     /// The definition currently being checked (recorded on `Use`s).
     pub current_def: String,
-    /// The level the current definition's body is checked at, set with `current_def`: a named
+    /// The level the current definition's body is checked at (`enter_def`): a named
     /// hole's shared variable lives there, so a `let` inside cannot generalize it (TH1).
     pub def_level: u32,
     locals: Vec<LocalBinding>,
@@ -157,8 +157,9 @@ pub(crate) struct Checker<'e> {
     pub handle_rows: Vec<HandleRow>,
     /// Every hole met so far (TH1), for `holes::reports`.
     pub holes: Vec<crate::holes::HoleSite>,
-    /// The type of each named hole of the definition being checked: (definition, name).
-    pub named_holes: HashMap<(String, String), Ty>,
+    /// The type of each named hole of the definition being checked, by name (`enter_def`
+    /// clears it).
+    pub named_holes: HashMap<String, Ty>,
 }
 
 /// The lambda at path `at`, and once it is checked: the definition it is in, its type and its
@@ -867,36 +868,42 @@ impl<'e> Checker<'e> {
         Ok((c, actual))
     }
 
+    /// Starts checking the body of definition `name` at the current level: named holes are
+    /// per definition, and their shared variables live at this level (TH1).
+    pub(crate) fn enter_def(&mut self, name: &str) {
+        self.current_def = name.to_string();
+        self.def_level = self.level;
+        self.named_holes.clear();
+    }
+
     /// A hole: a fresh type variable, shared by a definition's holes of one name, recorded with
     /// its context for the report (TH1).
+    #[inline(never)]
     fn hole(&mut self, h: &alang_syntax::Hole, path: &AstPath) -> Result<(Core, Ty), Diagnostic> {
         if self.stage > 0 {
             return Err(hole_in_quote(h, path));
         }
         let ty = match &h.name {
-            Some(n) => {
-                let key = (self.current_def.clone(), n.clone());
-                match self.named_holes.get(&key) {
-                    Some(t) => t.clone(),
-                    None => {
-                        // At the body's level, not this occurrence's: a `let` around the first
-                        // occurrence must not generalize what the other occurrences share.
-                        let t = self.tvs.fresh(self.def_level);
-                        self.named_holes.insert(key, t.clone());
-                        t
-                    }
+            Some(n) => match self.named_holes.get(n) {
+                Some(t) => t.clone(),
+                None => {
+                    // At the body's level, not this occurrence's: a `let` around the first
+                    // occurrence must not generalize what the other occurrences share.
+                    let t = self.tvs.fresh(self.def_level);
+                    self.named_holes.insert(n.clone(), t.clone());
+                    t
                 }
-            }
+            },
             None => self.tvs.fresh(self.level),
         };
         // Each local's scheme as it is here: a `letrec` member is still monomorphic in its own
         // group's bodies, though it is generalized afterwards.
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let locals = self
             .locals
             .iter()
             .rev()
-            .filter(|b| b.stage == self.stage && b.name != "_" && seen.insert(b.name.clone()))
+            .filter(|b| b.stage == self.stage && b.name != "_" && seen.insert(b.name.as_str()))
             .map(|b| (b.name.clone(), self.local_schemes[b.id as usize].clone()))
             .collect();
         self.holes.push(crate::holes::HoleSite {

@@ -4035,6 +4035,21 @@ impl Codebase {
         }
     }
 
+    /// Whether the current `name` of `kind` holds or reaches a definition with holes through
+    /// `deps` (TH1): `check` skips what does. False for a name that is not bound.
+    pub fn reaches_holes(&self, kind: Kind, name: &str) -> Result<bool, Diagnostic> {
+        match get_name(&self.conn, kind, name)? {
+            Some(m) => self.member_reaches_holes(m),
+            None => Ok(false),
+        }
+    }
+
+    /// [`Codebase::reaches_holes`] for member `m`: a primary-key lookup. An unnamed law (a
+    /// round-trip law, A8) is asked by its member.
+    pub fn member_reaches_holes(&self, m: MemberRef) -> Result<bool, Diagnostic> {
+        crate::holes::reaches_any(&self.conn, m)
+    }
+
     /// The members of `ms` that hold holes themselves, labelled as `holes_reachable` labels
     /// them (TH1). `build` asks it of what it lowered, which takes in the via functions that
     /// `deps` doesn't.

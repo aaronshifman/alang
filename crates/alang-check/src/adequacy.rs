@@ -117,9 +117,29 @@ fn no_target(msg: String, hint: &str) -> Diagnostic {
     Diagnostic::new("check.no_target", msg).hint(hint)
 }
 
-/// Fails when the subject or one of the properties has a stored todo entry: every check of a
-/// mutant would then be `Unchecked`, and the result would be empty rather than a score.
+/// Fails when the subject or one of the properties reaches holes (TH1) or has a stored todo
+/// entry: every check of a mutant would then be `Unchecked`, and the result would be empty
+/// rather than a score.
 fn healthy(cb: &Codebase, props: &[PropInfo], subject: &str) -> Result<(), Diagnostic> {
+    let mut holed = Vec::new();
+    if cb.reaches_holes(Kind::Term, subject)? {
+        holed.push(subject.to_string());
+    }
+    for p in props {
+        if cb.member_reaches_holes(p.member)? {
+            holed.push(p.name.clone());
+        }
+    }
+    if !holed.is_empty() {
+        return Err(Diagnostic::new(
+            "check.needs_work",
+            format!(
+                "{} has holes, so no mutant can be checked",
+                holed.join(", ")
+            ),
+        )
+        .hint("fill them first (`todo` lists each hole with its type and candidates)"));
+    }
     let mut stale = Vec::new();
     if cb.in_stored_todo(Kind::Term, subject)? {
         stale.push(subject.to_string());

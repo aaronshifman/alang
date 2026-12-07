@@ -355,35 +355,54 @@ pub(crate) fn stale_sampled_pass(r: &CheckRecord) -> bool {
         && r.generator < GENERATOR_VERSION
 }
 
-/// Whether `p`'s owner (a spec's target, or the law) or `p` itself has a stored todo entry, so
-/// its member is stale.
-fn needs_work(cb: &Codebase, p: &PropInfo) -> Result<bool, Diagnostic> {
-    Ok(match &p.target {
-        Some(t) => cb.in_stored_todo(Kind::Term, t)? || cb.in_stored_todo(p.kind, &p.name)?,
-        None => cb.in_stored_todo(p.kind, &p.name)?,
-    })
+/// Why `p` is not checked yet, as its `Unchecked` note: [`HAS_HOLES`] when its spec's target or
+/// its own member reaches a definition with holes (TH1; a law or conformance row reaches them
+/// through its own dependencies, a spec's property through its target), else [`NEEDS_WORK`]
+/// when its owner (a spec's target, or the law) or `p` itself has a stored todo entry, so its
+/// member is stale. Holes come first: they are in todo too, and the note says what to do.
+fn needs_work(cb: &Codebase, p: &PropInfo) -> Result<Option<&'static str>, Diagnostic> {
+    let target = |f: &dyn Fn(&str) -> Result<bool, Diagnostic>| match &p.target {
+        Some(t) => f(t),
+        None => Ok(false),
+    };
+    if target(&|t| cb.reaches_holes(Kind::Term, t))? || cb.member_reaches_holes(p.member)? {
+        return Ok(Some(HAS_HOLES));
+    }
+    if target(&|t| cb.in_stored_todo(Kind::Term, t))? || cb.in_stored_todo(p.kind, &p.name)? {
+        return Ok(Some(NEEDS_WORK));
+    }
+    Ok(None)
 }
 
-/// Each property with what it is checked against, or `None` when it needs work first (see
+/// What a property is checked against, or its `Unchecked` note (see [`needs_work`]).
+type Ready = Result<Implementation, &'static str>;
+
+/// Each property with what it is checked against, or why it is not checked yet (see
 /// [`needs_work`]). The view is loaded once for them all.
 fn with_implementations<'a>(
     cb: &Codebase,
     props: &'a [PropInfo],
-) -> Result<Vec<(&'a PropInfo, Option<Implementation>)>, Diagnostic> {
+) -> Result<Vec<(&'a PropInfo, Ready)>, Diagnostic> {
     let mut ready = Vec::new();
-    let mut flags = Vec::new();
+    let mut notes = Vec::new();
     for p in props {
-        let work = needs_work(cb, p)?;
-        if !work {
+        let note = needs_work(cb, p)?;
+        if note.is_none() {
             ready.push(p.clone());
         }
-        flags.push(work);
+        notes.push(note);
     }
     let mut imps = cb.implementations(&ready)?.into_iter();
     Ok(props
         .iter()
-        .zip(flags)
-        .map(|(p, work)| (p, if work { None } else { imps.next() }))
+        .zip(notes)
+        .map(|(p, note)| {
+            let imp = match note {
+                Some(n) => Err(n),
+                None => imps.next().ok_or(NEEDS_WORK),
+            };
+            (p, imp)
+        })
         .collect())
 }
 
@@ -637,6 +656,25 @@ fn reports_known(scope: &Scope, p: &PropInfo) -> bool {
 
 const NEEDS_WORK: &str = "it needs work first; see todo";
 
+/// The note on a property over code with holes (TH1): never run, proved or recorded.
+const HAS_HOLES: &str = "has holes";
+
+/// Whether the trial `t` reached a typed hole (`eval.hole`, TH1): a via function the hole rows
+/// don't follow (a data type has no deps edge to it). It says nothing about the property.
+fn holed(t: &Trial) -> bool {
+    matches!(t, Trial::Fail(Some(f)) if code(f) == "eval.hole")
+}
+
+/// `p`'s result when its code has holes.
+fn has_holes(p: &PropInfo) -> CheckResult {
+    result(p, Status::Unchecked, Some(HAS_HOLES.into()), 0, 0)
+}
+
+/// Whether `r` is [`has_holes`]'s result.
+fn is_has_holes(r: &CheckResult) -> bool {
+    r.status == Status::Unchecked && r.fault.as_deref() == Some(HAS_HOLES)
+}
+
 /// Whether `r` is a verdict worth caching. `Unchecked` is not one; neither is a wall-clock
 /// timeout (not deterministic), a cancellation, or an `internal` fault (a checker bug, not a
 /// verdict).
@@ -837,17 +875,13 @@ fn check_with(
     }
     let mut plan = Vec::new();
     for (p, imp) in with_implementations(cb, &selected)? {
-        let Some(imp) = imp else {
-            plan.push(Plan::Known(
-                annotate(
-                    cb,
-                    p,
-                    result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0),
-                ),
-                p,
-                None,
-            ));
-            continue;
+        let imp = match imp {
+            Ok(imp) => imp,
+            Err(note) => {
+                let r = result(p, Status::Unchecked, Some(note.into()), 0, 0);
+                plan.push(Plan::Known(annotate(cb, p, r), p, None));
+                continue;
+            }
         };
         let implementation = match runnable(p, &imp) {
             Ok(m) => m,
@@ -988,7 +1022,8 @@ fn check_with(
             (r, None)
         };
         let r = match &mut proving {
-            Some(pv) if attempt => {
+            // A run that reached a hole (a via function's) has nothing to prove yet.
+            Some(pv) if attempt && !is_has_holes(&r) => {
                 let job = Attempting {
                     cx: &cx,
                     p,
@@ -1067,13 +1102,13 @@ fn known(cb: &Codebase, selected: &[PropInfo]) -> Result<Vec<CheckResult>, Diagn
     let mut cache = proofcache::Cache::load(cb)?;
     let mut out = Vec::new();
     for (p, imp) in with_implementations(cb, selected)? {
-        let Some(imp) = imp else {
-            out.push(annotate(
-                cb,
-                p,
-                result(p, Status::Unchecked, Some(NEEDS_WORK.into()), 0, 0),
-            ));
-            continue;
+        let imp = match imp {
+            Ok(imp) => imp,
+            Err(note) => {
+                let r = result(p, Status::Unchecked, Some(note.into()), 0, 0);
+                out.push(annotate(cb, p, r));
+                continue;
+            }
         };
         let implementation = match runnable(p, &imp) {
             Ok(m) => m,
@@ -1378,6 +1413,9 @@ fn sample(
                 bound,
                 trials,
             } => {
+                if holed(&trial) {
+                    return Ok(has_holes(p));
+                }
                 cb.remember_counterexample(p.member, &args_json(&args))?;
                 let (status, fault) = verdict(trial);
                 let mut r = result(p, status, fault, 0, trials);
@@ -1458,6 +1496,10 @@ fn sample(
         r.evidence = Some(sampled);
         return Ok(r);
     };
+    // A hole is not a failure: nothing to shrink or remember.
+    if holed(&first) {
+        return Ok(has_holes(p));
+    }
     let (small, last) = shrink_failure(&g, tys, harness, args, first, cfg, deadline);
     let (status, fault) = verdict(last);
     cb.remember_counterexample(p.member, &args_json(&small))?;

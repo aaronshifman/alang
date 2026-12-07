@@ -348,6 +348,11 @@ fn row(conn: &Connection, m: MemberRef) -> DbResult<Option<u32>> {
     .map_err(internal)
 }
 
+/// Whether `m` holds or reaches holes: whether it has a row.
+pub(crate) fn reaches_any(conn: &Connection, m: MemberRef) -> DbResult<bool> {
+    Ok(row(conn, m)?.is_some())
+}
+
 /// Records the rows of one group's members, given as (member, own hole count, dependencies):
 /// every member reaches holes when any of them holds some or depends on a member that reaches
 /// some. The dependencies' rows must be stored already (groups are stored in dependency order).

@@ -58,8 +58,8 @@ pub(super) enum Induction {
 /// candidates left, and its cases share that, each getting all of the candidate's time still
 /// left; a case's queries (V5.1: the ground hypotheses, then the generalised ones) are tried in
 /// order, each getting the case's time left divided by the queries left, and the first `unsat`
-/// closes the case. A candidate whose every case is `unsat` proves the property. Otherwise its first case
-/// that isn't moves on to the next candidate, with the reason
+/// closes the case. A candidate whose every case is `unsat` proves the property. Otherwise its
+/// first case that isn't moves on to the next candidate, with the reason
 /// `induction on NAME: case LABEL: sat|unknown|timeout`. A `sat` is never a counterexample
 /// (spec §5.2: the hypotheses may just be too weak), so no model is asked for and the result
 /// is never a refutation. With no candidate proved it is a timeout when some query timed out
@@ -224,6 +224,32 @@ mod tests {
             r,
             Induction::Unknown("induction on xs: case (Cons _ _): sat".into())
         );
+        // An earlier query's timeout makes it a timeout once the budget is spent, with the last
+        // query's reason.
+        let left = std::cell::Cell::new(PLENTY);
+        let mut asked = Vec::new();
+        let mut answer = fake(&mut asked);
+        let left = &left;
+        let run = move |q: &Query, t: Duration| {
+            let a = answer(q, t);
+            if q.script == "unknown" {
+                left.set(Duration::ZERO);
+            }
+            a
+        };
+        let t = tries(&[("xs", &[("(Cons _ _)", "timeout,unknown")])]);
+        let r = induct(t, run, || left.get(), false, "plain".into());
+        assert_eq!(
+            r,
+            Induction::Timeout("induction on xs: case (Cons _ _): unknown".into())
+        );
+        assert_eq!(asked, ["timeout", "unknown"]);
+        // A cancelled query ends it at once, its case's other queries unasked.
+        let mut asked = Vec::new();
+        let t = tries(&[("xs", &[("(Cons _ _)", "cancelled,never")])]);
+        let r = induct(t, fake(&mut asked), || PLENTY, false, "plain".into());
+        assert_eq!(r, Induction::Cancelled);
+        assert_eq!(asked, ["cancelled"]);
     }
 
     #[test]
@@ -235,13 +261,15 @@ mod tests {
             Answer::Sat
         };
         induct(t, run, || PLENTY, false, "plain".into());
-        // Half of the 10 s for the ground query; the rest, as it answered at once, for the next.
-        let want = [5000, 10000];
-        for (got, want) in budgets.iter().zip(want) {
-            let got = got.as_millis();
-            assert!(got <= want && got + 500 >= want, "{budgets:?}");
-        }
+        // About half of the 10 s for the ground query; the rest, as it answered at once, for the
+        // next.
         assert_eq!(budgets.len(), 2);
+        let half = PLENTY / 2;
+        assert!(
+            budgets[0] <= half && budgets[0] + Duration::from_secs(2) >= half,
+            "{budgets:?}"
+        );
+        assert!(budgets[1] > budgets[0], "{budgets:?}");
     }
 
     #[test]

@@ -519,8 +519,8 @@ pub struct Case {
     pub queries: Vec<Query>,
 }
 
-/// One query per case of induction on input `i` (A19), in constructor order; empty unless `i`
-/// is one of [`candidates`].
+/// One case per constructor shape of induction on input `i` (A19), each with its queries, in
+/// constructor order; empty unless `i` is one of [`candidates`].
 ///
 /// A case is a constructor of input `i`'s instance with fresh constants `|c{n}f{k}|` (case
 /// `n`, its `k`th fresh constant, left to right and depth first) for its fields. A field whose
@@ -693,6 +693,7 @@ impl Cx<'_> {
         let mut base = true;
         // `script` also gets the generalised hypotheses, `ground` only the ground ones.
         let mut ground = script.clone();
+        let mut generalised = false;
         for (h, _) in fresh.iter().filter(|(_, t)| *t == MTy::Data(d)) {
             base = false;
             for s in [&mut script, &mut ground] {
@@ -706,11 +707,12 @@ impl Cx<'_> {
                     _ => format!("(=> (and {}) {body})", guards.join(" ")),
                 };
                 let _ = writeln!(script, "(assert (forall ({}) {body}))", bound.join(" "));
+                generalised = true;
             }
         }
         let negated = format!("(assert (not {}))\n", call(&term, xs));
         let mut scripts = Vec::new();
-        if script != ground {
+        if generalised {
             scripts.push(ground + &negated);
         }
         scripts.push(script + &negated);

@@ -101,6 +101,38 @@ fn question_mark_names_cannot_be_bound() {
     assert!(parse_program("(def sorted? (fn (xs) true))").is_ok());
 }
 
+/// A name with any segment starting with `?` can't be bound either: `view` would print it short
+/// in its namespace (`?q` for `geo.?q`), and the text would re-read as a hole.
+#[test]
+fn names_with_a_question_mark_segment_cannot_be_bound() {
+    for src in [
+        "(def geo.?q 1)",
+        "(def a.?b.c 1)",
+        "(law geo.?l (fn (x) true))",
+        "(spec geo.?q : Int (prop p (fn () true)))",
+        "(data geo.?x.Shape (geo.?x.Circle Int))",
+        "(data Shape (geo.?c.Circle Int))",
+        "(effect geo.?x.E (op : (-> Int Int)))",
+        "(effect E (geo.?op : (-> Int Int)))",
+    ] {
+        let errs = parse_batch(src).unwrap_err();
+        assert_eq!(errs[0].code, "parse.bad_name", "{src}: {errs:?}");
+        assert!(
+            errs[0].hint.as_deref().unwrap_or("").contains('?'),
+            "{src}: {errs:?}"
+        );
+    }
+    for src in ["(namespace geo.?x)\n(def f 1)", "(use a.?b)\n(def f 1)"] {
+        let errs = parse_batch(src).unwrap_err();
+        assert_eq!(errs[0].code, "parse.bad_name", "{src}: {errs:?}");
+    }
+    // As a reference it is no name and no hole.
+    let errs = parse_program("(def f (fn (x) geo.?q))").unwrap_err();
+    assert_eq!(errs[0].code, "parse.bad_hole", "{errs:?}");
+    // Names merely containing `?` are fine.
+    assert!(parse_program("(def geo.sorted? 1) (def a?.b 2)").is_ok());
+}
+
 #[test]
 fn holes_are_refused_in_specs_and_laws() {
     for src in [

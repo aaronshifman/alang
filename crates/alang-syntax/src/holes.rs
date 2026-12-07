@@ -7,6 +7,12 @@ pub fn is_hole_token(s: &str) -> bool {
     s.starts_with('?')
 }
 
+/// Whether a name has a segment that starts with `?` (`?q`, `geo.?q`, `a.?b.c`). Such a name
+/// can't be bound: printed short in a namespace, it would re-read as a hole.
+pub fn has_hole_segment(s: &str) -> bool {
+    crate::names::segments(s).iter().any(|g| is_hole_token(g))
+}
+
 /// Whether `name` (after the `?`) may name a hole: a plain variable name, lowercase first,
 /// with no `.`.
 pub(crate) fn hole_name_ok(name: &str) -> bool {

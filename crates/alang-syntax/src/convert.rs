@@ -41,10 +41,22 @@ pub fn is_ctor_name(s: &str) -> bool {
     crate::names::last_segment(s).starts_with(|c: char| c.is_ascii_uppercase())
 }
 
-/// A variable name: not a constructor, not a keyword and not a hole token (TH1: names starting
-/// with `?` are holes).
+/// A variable name: not a constructor, not a keyword and no segment a hole token (TH1: names
+/// starting with `?` are holes, and so would be a namespaced name's short form).
 pub fn is_var_name(s: &str) -> bool {
-    !is_ctor_name(s) && !KEYWORDS.contains(&s) && !crate::holes::is_hole_token(s)
+    !is_ctor_name(s) && !KEYWORDS.contains(&s) && !crate::holes::has_hole_segment(s)
+}
+
+/// What to do about a binder with a segment starting with `?` (TH1).
+const HOLE_NAME_HINT: &str =
+    "names with a segment starting with ? are holes; choose a name without one";
+
+/// `parse.bad_name` for a `what` name with a segment starting with `?` (TH1), if `n` is one.
+fn hole_name(n: &str, what: &str, path: &AstPath) -> Result<(), Diagnostic> {
+    if crate::holes::has_hole_segment(n) {
+        return Err(bad_name(n, what, HOLE_NAME_HINT, path));
+    }
+    Ok(())
 }
 
 /// Type variables are plain lowercase names with no `.`.
@@ -330,6 +342,12 @@ fn symbol_expr(n: &str, path: &AstPath) -> Result<Expr, Diagnostic> {
         "false" => Ok(Expr::Lit(Lit::Bool(false))),
         "unit" => Ok(Expr::Lit(Lit::Unit)),
         _ if crate::holes::is_hole_token(n) => hole_expr(n, path),
+        _ if crate::holes::has_hole_segment(n) => Err(Diagnostic::new(
+            "parse.bad_hole",
+            format!("`{n}` is not a hole, and no name: a segment starts with ?"),
+        )
+        .at_path(path)
+        .hint("write ? or ?name for a hole; names have no segment starting with ?")),
         _ if is_ctor_name(n) => Err(bare_ctor(n, path)),
         _ if is_var_name(n) => Ok(Expr::Var(n.to_string())),
         _ => Err(Diagnostic::new(
@@ -986,7 +1004,7 @@ fn directive_from(s: &Sexpr, index: usize) -> Option<Result<(bool, Name), Diagno
     let path = AstPath::root(format!("form[{index}]"));
     Some(match rest {
         [Sexpr::Symbol(ns)] if !KEYWORDS.contains(&ns.as_str()) => {
-            Ok((k == "namespace", ns.clone()))
+            hole_name(ns, "namespace", &path).map(|()| (k == "namespace", ns.clone()))
         }
         _ => Err(bad_form(k, &format!("({k} NAMESPACE)"), &path)),
     })
@@ -1113,7 +1131,7 @@ fn bad_name(name: &str, what: &str, hint: &str, path: &AstPath) -> Diagnostic {
     .hint(hint)
 }
 
-const VAR_HINT: &str = "these names may not start with an uppercase letter or be keywords; names starting with ? are holes";
+const VAR_HINT: &str = "these names may not start with an uppercase letter or be keywords; names with a segment starting with ? are holes";
 
 const EFFECT_HINT: &str = "the effect is an effect name, as in (effect NAME ...)";
 
@@ -1355,7 +1373,7 @@ pub fn toplevel_from(s: &Sexpr, index: usize) -> Result<TopLevel, Diagnostic> {
                     format!("`{name}` is not a valid definition name"),
                 )
                 .at_path(&form_path)
-                .hint("definition names may not start with an uppercase letter or be keywords; names starting with ? are holes"));
+                .hint("definition names may not start with an uppercase letter or be keywords; names with a segment starting with ? are holes"));
             }
             let path = AstPath::root(name.clone());
             match rest {
@@ -1392,6 +1410,14 @@ fn decl_head(
     shape: &str,
     form_path: &AstPath,
 ) -> Result<(Name, Vec<Name>), Diagnostic> {
+    if let Sexpr::Symbol(n) = head {
+        hole_name(n, form, form_path)?;
+    }
+    if let Sexpr::List(items) = head
+        && let Some(Sexpr::Symbol(n)) = items.first()
+    {
+        hole_name(n, form, form_path)?;
+    }
     match head {
         Sexpr::Symbol(n) if is_ctor_name(n) => Ok((n.clone(), vec![])),
         Sexpr::List(items) => match items.as_slice() {
@@ -1674,6 +1700,9 @@ fn data_from(head: &Sexpr, ctors: &[Sexpr], form_path: &AstPath) -> Result<TopLe
         let Sexpr::List(parts) = c else {
             return Err(bad_ctor());
         };
+        if let Some(Sexpr::Symbol(cn)) = parts.first() {
+            hole_name(cn, "constructor", &cpath)?;
+        }
         match parts.as_slice() {
             [Sexpr::Symbol(k), ..] if OPTIONS.contains(&k.as_str()) => {
                 return Err(bad_option(

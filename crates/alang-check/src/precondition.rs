@@ -648,7 +648,8 @@ fn rebuild(
         | HCore::Var { .. }
         | HCore::Ref { .. }
         | HCore::Builtin { .. }
-        | HCore::Op { .. } => e.clone(),
+        | HCore::Op { .. }
+        | HCore::Hole { .. } => e.clone(),
         HCore::Ctor {
             ty,
             index,
@@ -788,6 +789,7 @@ mod tests {
                 | HCore::Ref { .. }
                 | HCore::Builtin { .. }
                 | HCore::Op { .. }
+                | HCore::Hole { .. }
         )
     }
 

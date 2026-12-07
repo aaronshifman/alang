@@ -588,6 +588,7 @@ pub(crate) fn drift_todos(conn: &Connection) -> DbResult<Vec<TodoItem>> {
                 "spec.locked_drift: `{}` changed since it was locked ({why}); a human re-approves it with `alang lock {}`",
                 l.name, l.name
             ),
+            holes: Vec::new(),
         });
     }
     Ok(out)

@@ -164,7 +164,17 @@ pub enum HCore {
         clauses: Vec<HCore>,
         ret: Option<Box<HCore>>,
     },
+    /// A typed hole (TH1), expression tag 15 (`HOLE_TAG`): `?` (no name) or `?name`. `index` is
+    /// its 1-based number in the definition, in the pre-order `view` prints.
+    Hole {
+        name: Option<String>,
+        index: u32,
+    },
 }
+
+/// The expression tag of [`HCore::Hole`] (TH1): the next free one after LR1's `LetRec` (14).
+/// Shared by the encoder and the decoder.
+pub(crate) const HOLE_TAG: u8 = 15;
 
 /// One `letrec` member in the hashed IR.
 #[derive(Debug, Clone, PartialEq)]
@@ -276,11 +286,22 @@ impl HCore {
                 | HCore::Var { .. }
                 | HCore::Ref { .. }
                 | HCore::Builtin { .. }
-                | HCore::Op { .. } => {}
+                | HCore::Op { .. }
+                | HCore::Hole { .. } => {}
             }
             stack[at..].reverse();
         }
         out
+    }
+
+    /// How many hole occurrences the expression holds (TH1).
+    pub fn hole_count(&self) -> u32 {
+        let n = self
+            .preorder()
+            .into_iter()
+            .filter(|c| matches!(c, HCore::Hole { .. }))
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 }
 

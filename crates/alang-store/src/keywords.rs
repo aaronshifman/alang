@@ -1,7 +1,12 @@
 //! Words reserved since images may have been written (Y1: `do`, `cond`, `else`, `->>`; LR1:
-//! `letrec`). An older image whose current sources use one where it can't be written back can't
-//! be imported, and nothing renames a local binder, so `alang migrate` refuses it up front with
-//! every use listed. An image is scanned only for the words reserved since its format.
+//! `letrec`; TH1: every symbol that starts with `?`, now a typed hole). An older image whose
+//! current sources use one where it can't be written back can't be imported, and nothing renames
+//! a local binder, so `alang migrate` refuses it up front with every use listed. An image is
+//! scanned only for the words reserved since its format.
+//!
+//! A `?` symbol is worse than a keyword: a binder `?q` fails to import, but a use of it re-reads
+//! silently as a hole. So below `HOLES_SINCE` any symbol starting with `?` is a use (relative to
+//! a library's mount too), wherever it stands.
 //!
 //! What can't be written back is a whole symbol that is a keyword: a local binder, a type
 //! variable, a top-level name such as `(def do 1)` and its callers' `(do x)`, or an operation of
@@ -27,12 +32,14 @@
 
 use std::collections::BTreeSet;
 
-use alang_syntax::{Diagnostic, Sexpr, last_segment, namespace_of, read_all, segments};
+use alang_syntax::{
+    Diagnostic, Sexpr, is_hole_token, last_segment, namespace_of, read_all, segments,
+};
 use rusqlite::Connection;
 
 use crate::db::{
-    DbResult, KEYWORDS_SINCE, Kind, LETREC_SINCE, OLDER_ALANG_HINT, name_source, names,
-    user_version,
+    DbResult, HOLES_SINCE, KEYWORDS_SINCE, Kind, LETREC_SINCE, OLDER_ALANG_HINT, name_source,
+    names, user_version,
 };
 use crate::libs::{all_libs, relative, under};
 use crate::props::spec_target;
@@ -78,6 +85,27 @@ fn late_words(keywords: &[&'static str], syms: &[&str], mounts: &[&str]) -> Vec<
         .collect()
 }
 
+/// The symbols of `syms` that start with `?`, as written (or relative to one of `mounts`, as its
+/// library's bundle writes them), sorted and each once: below `HOLES_SINCE` each would re-read
+/// as a typed hole (TH1). A namespaced name whose last segment starts with `?` (`geo.?q`) is
+/// one too, in full: `view` would print it short in its namespace.
+fn hole_words<'a>(syms: &[&'a str], mounts: &[&str]) -> Vec<&'a str> {
+    let mut out: Vec<&str> = syms
+        .iter()
+        .filter_map(|n| {
+            if is_hole_token(last_segment(n)) && !is_hole_token(n) {
+                return Some(*n);
+            }
+            std::iter::once(*n)
+                .chain(mounts.iter().filter_map(|m| relative(m, n)))
+                .find(|w| is_hole_token(w))
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// A current name whose stored source uses a late keyword.
 struct Use {
     /// ``term `walk` (uses `do`)``.
@@ -119,13 +147,15 @@ fn keyword_tail(keywords: &[&'static str], name: &str) -> Option<&'static str> {
     keywords.iter().find(|k| **k == last).copied()
 }
 
-/// Every current name, libraries' included, whose stored source uses a late keyword, or that is
-/// printed at the root for one while using its namespace's `internal` names. An image is
-/// scanned only for the keywords reserved since its format (`late_since`): none for an image in
-/// the latest such format or later.
+/// Every current name, libraries' included, whose stored source uses a late keyword or (below
+/// `HOLES_SINCE`) a `?` symbol, or that is printed at the root for a keyword while using its
+/// namespace's `internal` names. An image is scanned only for the words reserved since its
+/// format (`late_since`): none for an image in the latest such format or later.
 fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
-    let keywords = late_since(user_version(conn)?);
-    if keywords.is_empty() {
+    let version = user_version(conn)?;
+    let keywords = late_since(version);
+    let holes = version < HOLES_SINCE;
+    if keywords.is_empty() && !holes {
         return Ok(Vec::new());
     }
     let mounts: Vec<String> = all_libs(conn)?.into_iter().map(|l| l.mount).collect();
@@ -146,7 +176,7 @@ fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
             mounts
                 .iter()
                 .filter_map(|m| relative(m, n))
-                .any(|r| keywords.contains(&r))
+                .any(|r| keywords.contains(&r) || (holes && is_hole_token(r)))
         })
         .collect();
     let mut out = Vec::new();
@@ -175,6 +205,24 @@ fn late_keyword_uses(conn: &Connection) -> DbResult<Vec<Use>> {
         let mut parts = Vec::new();
         if !uses.is_empty() {
             parts.push(format!("uses {}", uses.join(", ")));
+        }
+        let hole_uses = if holes {
+            hole_words(&syms, &within)
+        } else {
+            Vec::new()
+        };
+        if !hole_uses.is_empty() {
+            let list: Vec<String> = hole_uses.iter().map(|w| format!("`{w}`")).collect();
+            parts.push(format!(
+                "uses {}, which {} now {}",
+                list.join(", "),
+                if list.len() == 1 { "is" } else { "are" },
+                if list.len() == 1 {
+                    "a typed hole"
+                } else {
+                    "typed holes"
+                }
+            ));
         }
         // A name its bundle (or the image's export) writes as `geo.do` is printed at the root,
         // whose code can't use `geo.internal.…`: the import would fail with `resolve.private`.
@@ -330,6 +378,13 @@ mod tests {
         assert_eq!(late_since(LETREC_SINCE - 1), ["letrec"]);
         assert!(late_since(LETREC_SINCE).is_empty());
         assert!(late_since(crate::IMAGE_VERSION).is_empty());
+    }
+
+    #[test]
+    fn symbols_starting_with_a_question_mark_are_hole_uses() {
+        let forms = read_all("(def w (fn (?x) (f ?q \"?s\" sorted? lib.geo.?r geo.?t)))").unwrap();
+        let syms = symbols(&forms);
+        assert_eq!(hole_words(&syms, &[]), ["?q", "?x", "geo.?t", "lib.geo.?r"]);
     }
 
     #[test]

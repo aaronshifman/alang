@@ -2033,6 +2033,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             }
             HCore::Op { effect, .. } => Err(self.uses_effect(effect, &b.who)),
             HCore::Handle { .. } => Err(no(format!("uses a handler in {}", b.who))),
+            HCore::Hole { .. } => Err(no(format!("has a hole in {}", b.who))),
             #[allow(unreachable_patterns)]
             _ => Err(unsupported(&b.who)),
         }
@@ -3049,7 +3050,11 @@ fn free_vars(e: &HCore, depth: u32, out: &mut BTreeSet<u32>) {
                 out.insert(index - depth);
             }
         }
-        HCore::Lit(_) | HCore::Ref { .. } | HCore::Builtin { .. } | HCore::Op { .. } => {}
+        HCore::Lit(_)
+        | HCore::Ref { .. }
+        | HCore::Builtin { .. }
+        | HCore::Op { .. }
+        | HCore::Hole { .. } => {}
         HCore::Ctor { args, .. } => args.iter().for_each(|a| free_vars(a, depth, out)),
         HCore::App(f, a) => {
             free_vars(f, depth, out);

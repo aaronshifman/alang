@@ -120,6 +120,13 @@ impl Lowerer<'_> {
                     def: cx.name.clone(),
                 });
             }
+            // The checker refuses holes inside `quote` (TH1, `type.hole_in_quote`).
+            HCore::Hole { .. } => {
+                return Err(LowerError::Internal(format!(
+                    "a hole inside `quote` in `{}`",
+                    cx.name
+                )));
+            }
             // Permanent (LR1, spec §6 AM3): `Code` has no recursive binding form.
             HCore::LetRec { .. } => {
                 return Err(LowerError::Unsupported {

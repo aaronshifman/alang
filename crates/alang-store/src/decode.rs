@@ -275,6 +275,15 @@ impl<'a> Dec<'a> {
                 })?,
                 body: b(self)?,
             },
+            HOLE_TAG => {
+                let index = self.u32()?;
+                let name = if self.bool()? {
+                    Some(self.str()?)
+                } else {
+                    None
+                };
+                HCore::Hole { name, index }
+            }
             t => return Err(bad_tag("expression", t)),
         })
     }

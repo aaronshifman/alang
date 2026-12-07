@@ -303,7 +303,8 @@ impl Refs {
             }
             | HCore::Lit(_)
             | HCore::Var { .. }
-            | HCore::Builtin { .. } => {}
+            | HCore::Builtin { .. }
+            | HCore::Hole { .. } => {}
             HCore::Op { effect, .. } => self.effects.push(*effect),
             HCore::Handle {
                 effect,

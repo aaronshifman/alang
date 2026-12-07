@@ -239,6 +239,7 @@ impl Inline<'_> {
             // numbering; an operation in a clause belongs to an outer handler.
             HCore::Let { .. }
             | HCore::LetRec { .. }
+            | HCore::Hole { .. }
             | HCore::Quote(_)
             | HCore::Splice(_)
             | HCore::Op { .. }
@@ -335,7 +336,11 @@ fn shift(e: &HCore, cut: u32, by: i64) -> Option<HCore> {
                 .collect::<Option<_>>()?,
         },
         // Never built by the rewrite (refused in BODY and in clauses).
-        HCore::LetRec { .. } | HCore::Quote(_) | HCore::Splice(_) | HCore::Handle { .. } => {
+        HCore::LetRec { .. }
+        | HCore::Hole { .. }
+        | HCore::Quote(_)
+        | HCore::Splice(_)
+        | HCore::Handle { .. } => {
             return None;
         }
     })
@@ -437,7 +442,11 @@ impl<L: Fn(Hash, u32) -> Option<HDef>> Rewrite<'_, L> {
                     .map(|(p, b)| Some((p.clone(), self.body(b, d + pattern_binders(p))?)))
                     .collect::<Option<_>>()?,
             },
-            HCore::LetRec { .. } | HCore::Quote(_) | HCore::Splice(_) | HCore::Handle { .. } => {
+            HCore::LetRec { .. }
+            | HCore::Hole { .. }
+            | HCore::Quote(_)
+            | HCore::Splice(_)
+            | HCore::Handle { .. } => {
                 return None;
             }
         })

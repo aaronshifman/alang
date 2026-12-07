@@ -93,6 +93,10 @@ pub struct Defined {
     /// for a `main` (any name whose last segment is `main`) that build and eval would refuse
     /// because it performs a user effect no handler handles (Q1).
     pub warnings: Vec<Diagnostic>,
+    /// The names this defined that wait for holes to be filled (TH1): `type.hole` for one with
+    /// holes, `type.hole_dependency` for one that reaches such a definition. They are stored,
+    /// and in `todo`.
+    pub todo: Vec<TodoItem>,
 }
 
 /// The definitions in `code` with an annotation, and the annotation as written: what
@@ -176,6 +180,8 @@ pub struct TodoItem {
     pub kind: Kind,
     pub name: String,
     pub reason: String,
+    /// For a `type.hole` entry, its holes' reports (TH1); empty otherwise.
+    pub holes: Vec<crate::holes::HoleInfo>,
 }
 
 /// The outcome of an update. A name can appear in both `moved` and `todo`: it moved (its entry
@@ -346,6 +352,14 @@ impl Prepared {
         MemberRef {
             hash: *hash,
             idx: *idx,
+        }
+    }
+
+    /// `` `f` has 1 hole: ?1 : Int ``: the checker's reports of `name`'s holes (TH1).
+    fn hole_summary(&self, name: &str) -> String {
+        match self.checked.defs.iter().find(|d| d.name == name) {
+            Some(d) => crate::holes::summary(name, &d.holes),
+            None => format!("`{name}` has holes"),
         }
     }
 
@@ -618,6 +632,7 @@ pub(crate) fn store(conn: &Connection, p: &Prepared) -> DbResult<()> {
                 insert_dep(conn, m, r)?;
             }
         }
+        crate::holes::record(conn, m, d.body.hole_count())?;
     }
     Ok(())
 }
@@ -683,6 +698,10 @@ pub(crate) fn bind_watched(
         let old = get_name(conn, kind, name)?;
         let source = p.source_of(name);
         clear_todo(conn, kind, name)?;
+        // Holes put a bound term back in todo (TH1); `store` recorded them and the deps.
+        if kind == Kind::Term {
+            crate::holes::mark(conn, kind, name, new, || p.hole_summary(name))?;
+        }
         if old == Some(new) && name_source(conn, kind, name)?.as_deref() == Some(source.as_str()) {
             continue;
         }
@@ -992,6 +1011,7 @@ pub(crate) fn add_todo(
             kind,
             name: n.clone(),
             reason: reason.to_string(),
+            holes: Vec::new(),
         });
     }
     Ok(())
@@ -2129,6 +2149,7 @@ pub(crate) fn sync_conformances(
                     kind: Kind::Law,
                     name: row,
                     reason,
+                    holes: Vec::new(),
                 });
             }
         }
@@ -2195,6 +2216,7 @@ fn set_pending_todo(
         kind: Kind::Law,
         name: row,
         reason,
+        holes: Vec::new(),
     });
     Ok(())
 }
@@ -2309,8 +2331,9 @@ impl Codebase {
 
     /// `parse.reserved_word` when an image has current sources, libraries' included, that use a
     /// word reserved since its format as a name: `do`, `cond`, `else` or `->>` below Y1's format
-    /// (`KEYWORDS_SINCE`), `letrec` below LR1's (`LETREC_SINCE`). `alang migrate` refuses it up
-    /// front, with every use listed. Reads only.
+    /// (`KEYWORDS_SINCE`), `letrec` below LR1's (`LETREC_SINCE`), or any symbol starting with
+    /// `?` (now a typed hole) below TH1's (`HOLES_SINCE`). `alang migrate` refuses it up front,
+    /// with every use listed. Reads only.
     pub fn refuse_late_keywords(&self) -> Result<(), Diagnostic> {
         crate::keywords::refuse_late_keywords(&self.conn)
     }
@@ -2501,6 +2524,7 @@ impl Codebase {
             out.items.extend(more.items);
             out.refines.extend(more.refines);
             out.effects_inferred.extend(more.effects_inferred);
+            out.todo.extend(more.todo);
             // Always empty: define_forms never sets warnings (only define_batches adds them);
             // kept for symmetry with the other fields.
             out.warnings.extend(more.warnings);
@@ -2695,12 +2719,22 @@ impl Codebase {
                 items.push(p.item());
             }
         }
+        // The bound names waiting for a fill (TH1), whatever moved them.
+        let mut bound: Vec<(Kind, String)> = items
+            .iter()
+            .map(|i| (i.kind, i.name.clone()))
+            .chain(moved.iter().map(|m| (m.kind, m.name.clone())))
+            .collect();
+        bound.sort();
+        bound.dedup();
+        let todo = crate::holes::todo_items(&tx, &bound).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
         Ok(Defined {
             items,
             refines,
             effects_inferred,
             warnings: Vec::new(),
+            todo,
         })
     }
 
@@ -2838,6 +2872,17 @@ impl Codebase {
             moved.extend(sync_conformances(&tx, name, false, false, &mut todo)?);
             drop_unbound_laws(&tx, &mut moved, &mut todo)?;
         }
+        // What moved and now waits for a fill (TH1): the updated form, if it has holes, and the
+        // dependents that reach one.
+        let waiting: Vec<(Kind, String)> = moved
+            .iter()
+            .map(|m| (m.kind, m.name.clone()))
+            .chain(std::iter::once((kind, name.to_string())))
+            .filter(|(k, n)| !todo.iter().any(|t| t.kind == *k && &t.name == n))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        todo.extend(crate::holes::todo_items(&tx, &waiting).map_err(one)?);
         tx.commit().map_err(|e| one(internal(e)))?;
         let moved = merge_moves(moved);
         let terms = moved.iter().filter(|m| m.kind == Kind::Term);
@@ -2904,6 +2949,9 @@ impl Codebase {
             let view = load_view(&tx, &[]).map_err(one)?;
             prepare_props(&tx, &view, &form, false)
         })?;
+        // Rows that use a definition with holes wait for its fill (TH1).
+        let rows: Vec<(Kind, String)> = prepared.iter().map(|p| (kind, p.name.clone())).collect();
+        let todo = crate::holes::todo_items(&tx, &rows).map_err(one)?;
         tx.commit().map_err(|e| one(internal(e)))?;
         let refines = prepared
             .iter()
@@ -2911,7 +2959,7 @@ impl Codebase {
             .collect();
         Ok(Updated {
             moved,
-            todo: Vec::new(),
+            todo,
             refines,
             effects_inferred: Vec::new(),
             warnings: Vec::new(),
@@ -3954,7 +4002,12 @@ impl Codebase {
     pub fn todo(&self) -> Result<Vec<TodoItem>, Diagnostic> {
         let mut out: Vec<TodoItem> = todos(&self.conn)?
             .into_iter()
-            .map(|(kind, name, reason)| TodoItem { kind, name, reason })
+            .map(|(kind, name, reason)| TodoItem {
+                kind,
+                name,
+                reason,
+                holes: Vec::new(),
+            })
             .collect();
         out.extend(self.check_todos()?);
         out.extend(crate::locks::drift_todos(&self.conn)?);
@@ -3965,11 +4018,14 @@ impl Codebase {
     /// names): data types, terms, laws, assumptions, then specs (one form per specified
     /// definition), each sorted by name. Names under a mounted library (for a spec, its target)
     /// are left out: export writes each library as a bundle instead (plan D16). Fails with
-    /// `export.todo_pending` while todo has entries, because those names point at old, unnamed
-    /// members that source text cannot express, and with `export.unprintable` when a source
+    /// `export.todo_pending` while todo has entries other than TH1's (`type.hole`,
+    /// `type.hole_dependency`), because those names point at old, unnamed members that source
+    /// text cannot express, and with `export.unprintable` when a source
     /// would not read back as its stored form.
     pub fn sources(&self) -> Result<Vec<Source>, Diagnostic> {
-        let pending = todos(&self.conn)?;
+        // A definition waiting for a fill (TH1) has a current source: it exports as it is.
+        let mut pending = todos(&self.conn)?;
+        pending.retain(|(_, _, reason)| !crate::holes::is_hole_reason(reason));
         if !pending.is_empty() {
             let names: Vec<String> = pending.iter().map(|(_, n, _)| format!("`{n}`")).collect();
             return Err(Diagnostic::new(

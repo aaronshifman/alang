@@ -486,7 +486,7 @@ fn stage0_refs(e: &HCore, group: Option<Hash>, level: u32, out: &mut Vec<Key>) {
         HCore::Quote(b) => stage0_refs(b, group, level + 1, out),
         HCore::Splice(b) => stage0_refs(b, group, level.saturating_sub(1), out),
         HCore::Lit(_) | HCore::Var { .. } | HCore::Builtin { .. } => {}
-        HCore::Op { .. } => {}
+        HCore::Op { .. } | HCore::Hole { .. } => {}
         HCore::Handle {
             body, clauses, ret, ..
         } => [&**body]
@@ -556,7 +556,7 @@ fn refs(e: &HCore, group: Option<Hash>, out: &mut Vec<Key>) {
         }
         HCore::Quote(b) | HCore::Splice(b) => go(b, out),
         HCore::Lit(_) | HCore::Var { .. } | HCore::Builtin { .. } => {}
-        HCore::Op { .. } => {}
+        HCore::Op { .. } | HCore::Hole { .. } => {}
         HCore::Handle {
             body, clauses, ret, ..
         } => [&**body]
@@ -628,7 +628,7 @@ fn globalize(e: &HCore, group: Hash) -> HCore {
         },
         HCore::Quote(b) => HCore::Quote(Box::new(go(b))),
         HCore::Splice(b) => HCore::Splice(Box::new(go(b))),
-        HCore::Op { .. } => e.clone(),
+        HCore::Op { .. } | HCore::Hole { .. } => e.clone(),
         HCore::Handle {
             effect,
             inst,

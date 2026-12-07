@@ -1353,6 +1353,11 @@ pub(crate) fn bind_prop(
         // A pending conformance row (V8) is pending no more.
         crate::laws::clear_pending(conn, &p.name)?;
     }
+    // A property can't hold holes (`parse.misplaced_hole`), but it can use a definition that
+    // does: it waits for the fill too (TH1).
+    crate::holes::mark(conn, p.kind, &p.name, new, || {
+        format!("`{}` has holes", p.name)
+    })?;
     if old == Some(new) && name_source(conn, p.kind, &p.name)?.as_deref() == Some(p.source.as_str())
     {
         return Ok(None);
@@ -2214,6 +2219,7 @@ impl Codebase {
                                     kind: Kind::Term,
                                     name: t.clone(),
                                     reason: format!("{reason}{locked}"),
+                                    holes: Vec::new(),
                                 });
                             }
                             continue;
@@ -2257,6 +2263,7 @@ impl Codebase {
                 kind,
                 name,
                 reason: format!("spec.failed: {}", props.join(", ")),
+                holes: Vec::new(),
             });
         }
         Ok(out)
@@ -2271,6 +2278,7 @@ fn target_todo(t: &str, imp: &Implementation) -> Option<TodoItem> {
             kind: Kind::Spec,
             name: t.to_string(),
             reason: format!("spec.unimplemented: `{t}` has a spec but no definition"),
+            holes: Vec::new(),
         }),
         Implementation::Mismatch {
             expected, actual, ..
@@ -2280,6 +2288,7 @@ fn target_todo(t: &str, imp: &Implementation) -> Option<TodoItem> {
             reason: format!(
                 "spec.type_mismatch: its spec wants {expected}, but it has type {actual}"
             ),
+            holes: Vec::new(),
         }),
         _ => None,
     }

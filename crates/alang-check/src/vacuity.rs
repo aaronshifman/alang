@@ -32,7 +32,7 @@ fn uses(e: &HCore, depth: u32) -> bool {
         HCore::If(a, b, c) => uses(a, depth) || uses(b, depth) || uses(c, depth),
         HCore::Quote(x) | HCore::Splice(x) => uses(x, depth),
         HCore::Lit(_) | HCore::Ref { .. } | HCore::Builtin { .. } => false,
-        HCore::Op { .. } => false,
+        HCore::Op { .. } | HCore::Hole { .. } => false,
         // Clauses and the return clause are lambda chains, which count their binders.
         HCore::Handle {
             body, clauses, ret, ..
@@ -79,7 +79,7 @@ fn has_local(c: &HCore) -> bool {
             has_local(scrut) || arms.iter().any(|(_, r)| has_local(r))
         }
         HCore::Quote(x) | HCore::Splice(x) => has_local(x),
-        HCore::Op { .. } => false,
+        HCore::Op { .. } | HCore::Hole { .. } => false,
         HCore::Handle {
             body, clauses, ret, ..
         } => [&**body]

@@ -145,7 +145,7 @@ fn tys_walk(ts: &[HTy], group: Hash, out: &mut Refs) {
 
 fn core_refs(c: &HCore, group: Hash, out: &mut Refs) {
     match c {
-        HCore::Lit(_) => {}
+        HCore::Lit(_) | HCore::Hole { .. } => {}
         HCore::Var { inst, .. } | HCore::Builtin { inst, .. } => tys_walk(inst, group, out),
         HCore::Ref { target, inst } => {
             out.members.insert(match target {

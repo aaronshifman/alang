@@ -281,6 +281,14 @@ impl Enc {
                 self.core(value);
                 self.core(body);
             }
+            HCore::Hole { name, index } => {
+                self.u8(HOLE_TAG);
+                self.u32(*index);
+                self.bool(name.is_some());
+                if let Some(n) = name {
+                    self.str(n);
+                }
+            }
             HCore::LetRec { binds, body } => {
                 self.u8(14);
                 self.len(binds.len());

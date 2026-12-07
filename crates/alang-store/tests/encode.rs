@@ -863,3 +863,47 @@ fn letrec_round_trips_under_tag_14() {
     assert_eq!(bytes, def_bytes(&le(0), &gen0(), &letrec_bytes()));
     assert_eq!(decode_term_group(&bytes).unwrap(), vec![def]);
 }
+
+/// A hole (TH1) is expression tag 15: its number, then whether a name follows, then the name.
+fn hole(index: u32, name: Option<&str>) -> Vec<u8> {
+    let mut b = vec![15];
+    b.extend(le(index));
+    match name {
+        None => b.push(0),
+        Some(n) => {
+            b.push(1);
+            b.extend(le(n.len() as u32));
+            b.extend_from_slice(n.as_bytes());
+        }
+    }
+    b
+}
+
+#[test]
+fn holes_round_trip_and_encode_as_tag_15() {
+    let def = |name: Option<&str>| HDef {
+        scheme: HScheme {
+            first_order: vec![],
+            sendable: vec![],
+            rows: 0,
+            task_rows: vec![],
+            ty: HTy::Gen(0),
+        },
+        tyvars: vec![],
+        effects: vec![],
+        body: HCore::Hole {
+            name: name.map(str::to_string),
+            index: 2,
+        },
+    };
+    for name in [None, Some("acc")] {
+        let d = def(name);
+        let bytes = encode_term_group(std::slice::from_ref(&d));
+        assert_eq!(bytes, def_bytes(&le(0), &gen0(), &hole(2, name)));
+        assert_eq!(decode_term_group(&bytes).unwrap(), vec![d]);
+    }
+    // A bad name flag is refused.
+    let mut bad = hole(2, None);
+    bad[5] = 2;
+    assert!(decode_term_group(&def_bytes(&le(0), &gen0(), &bad)).is_err());
+}

@@ -186,6 +186,8 @@ CREATE TABLE IF NOT EXISTS adequacy (
 CREATE TABLE IF NOT EXISTS libs (
   mount TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL,
   state BLOB NOT NULL, source TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS holes (
+  hash BLOB NOT NULL, idx INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (hash, idx));
 ";
 
 /// The image format: 1 = effect rows (V3), 2 = user effects (V7), 3 = Bytes literals (B1),
@@ -193,10 +195,10 @@ CREATE TABLE IF NOT EXISTS libs (
 /// (builtins and std take their subject last), 6 = data options (L1), 7 = N6's prelude names
 /// (TlsError, TlsConn) and TLS builtins, 8 = Y1's keywords (`do cond else ->>`), 9 = N7a's
 /// builtins catch-fault, within and real-path, 10 = LR1's keyword `letrec` and the letrec form,
-/// 11 = V8's effect laws and conformances. Images below `REWRITE_BELOW` (0 to 4) are
-/// `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one before the current format (5
-/// to 10) are `store.needs_migration`, and `alang migrate` copies them by export and import, so
-/// every source is resolved and inferred again by this alang.
+/// 11 = V8's effect laws and conformances, 12 = TH1's typed holes. Images below `REWRITE_BELOW`
+/// (0 to 4) are `store.needs_rewrite`; images from `REWRITE_BELOW` up to the one before the
+/// current format (5 to 11) are `store.needs_migration`, and `alang migrate` copies them by
+/// export and import, so every source is resolved and inferred again by this alang.
 ///
 /// Format 11 adds the table `pending_conforms(row, effect)` (a conformance row that waits in
 /// todo, with the effect it conforms to) and moves no hash: it marks the images that may hold
@@ -206,6 +208,11 @@ CREATE TABLE IF NOT EXISTS libs (
 /// no word (`effect-law` and `conforms` head top-level forms only, so they stay names), so `alang
 /// migrate` scans nothing new; the copy gets the table from the schema (`CREATE TABLE IF NOT
 /// EXISTS`), as any new or current-format image does.
+///
+/// Format 12 (TH1) adds expression tag 15 (`HOLE_TAG`, a typed hole) and the `holes` table (the
+/// members holding holes, with their counts). Older images hold neither, and no hash moves. A
+/// source that used a symbol starting with `?` would re-read as a hole, so `alang migrate`
+/// refuses an older image whose sources do (`keywords.rs`).
 ///
 /// Format 10 adds no table or column and moves no hash: it marks the images written since
 /// `letrec` became a keyword (LR1). An older image's sources may use it as a name, so `alang
@@ -250,7 +257,7 @@ CREATE TABLE IF NOT EXISTS libs (
 /// counterexample or adequacy records, so no record made before B1 (or L1) reaches a newer
 /// image. No cache key covers builtin semantics at all, so any future change to what a builtin
 /// does must ship with an image bump or a new cache key component.
-pub const IMAGE_VERSION: i64 = 11;
+pub const IMAGE_VERSION: i64 = HOLES_SINCE;
 
 /// The first image format whose images are post-Y1: since it, `do`, `cond`, `else` and `->>`
 /// are keywords. `alang migrate` scans only older images for them (`keywords.rs`): a newer one
@@ -261,6 +268,11 @@ pub const KEYWORDS_SINCE: i64 = 8;
 /// migrate` scans only older images for it (`keywords.rs`): a newer one may hold the letrec form.
 /// Keep this literal when IMAGE_VERSION moves on later bumps.
 pub const LETREC_SINCE: i64 = 10;
+
+/// The first image format whose images are post-TH1: since it, a symbol that starts with `?` is
+/// a typed hole. `alang migrate` scans only older images for such symbols (`keywords.rs`). Keep
+/// this literal when IMAGE_VERSION moves on later bumps.
+pub const HOLES_SINCE: i64 = 12;
 
 /// Images below this format were written before S1 reordered builtin and std arguments: their
 /// stored sources call them in the old order, and no automatic migration rewrites them (S1 spec

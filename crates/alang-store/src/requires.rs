@@ -204,7 +204,8 @@ pub fn calls_subject_on_inputs(def: &HDef, n: usize) -> bool {
             | HCore::Var { .. }
             | HCore::Ref { .. }
             | HCore::Builtin { .. }
-            | HCore::Op { .. } => {}
+            | HCore::Op { .. }
+            | HCore::Hole { .. } => {}
         }
     }
     false

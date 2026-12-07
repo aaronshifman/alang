@@ -46,7 +46,7 @@ fn go(e: &HCore, depth: u32, out: &mut BTreeSet<u32>) {
         }
         HCore::Quote(x) | HCore::Splice(x) => go(x, depth, out),
         HCore::Lit(_) | HCore::Ref { .. } | HCore::Builtin { .. } => {}
-        HCore::Op { .. } => {}
+        HCore::Op { .. } | HCore::Hole { .. } => {}
         // Clauses and the return clause are lambda chains, which count their binders.
         HCore::Handle {
             body, clauses, ret, ..

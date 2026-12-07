@@ -129,7 +129,8 @@ fn renumber_core(c: &mut HCore, idx: &[u32]) {
         | HCore::Var { .. }
         | HCore::Ref { .. }
         | HCore::Builtin { .. }
-        | HCore::Op { .. } => {}
+        | HCore::Op { .. }
+        | HCore::Hole { .. } => {}
         HCore::Ctor { args, .. } => args.iter_mut().for_each(|a| renumber_core(a, idx)),
         HCore::App(a, b) => {
             renumber_core(a, idx);
@@ -194,7 +195,12 @@ fn pat_has_local(p: &HPat) -> bool {
 fn no_local_tys(c: &HCore) -> bool {
     let tys_ok = |ts: &[HTy]| !ts.iter().any(ty_has_local);
     match c {
-        HCore::Lit(_) | HCore::If(..) | HCore::App(..) | HCore::Quote(_) | HCore::Splice(_) => true,
+        HCore::Lit(_)
+        | HCore::If(..)
+        | HCore::App(..)
+        | HCore::Quote(_)
+        | HCore::Splice(_)
+        | HCore::Hole { .. } => true,
         HCore::Var { inst, .. }
         | HCore::Ref { inst, .. }
         | HCore::Builtin { inst, .. }

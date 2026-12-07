@@ -2537,6 +2537,35 @@ fn an_image_from_before_lr1_using_do_migrates() {
     assert_eq!(v.source, src);
 }
 
+// TH1: a symbol starting with `?` is a typed hole since `HOLES_SINCE`. An older image's source
+// using one would re-read as a hole, so migrate refuses it.
+#[test]
+fn migrate_refuses_sources_that_use_a_question_mark_name() {
+    let tmp = temp("th1-holes");
+    let d = tmp.path();
+    let sql = [
+        rename_sql("term", "side", "?side", "(def ?side 2)"),
+        set_source("term", "walk", "(def walk (fn (x) (+ x ?side)))"),
+    ]
+    .concat();
+    let old = old_image_with(
+        d,
+        alang_store::HOLES_SINCE - 1,
+        "(def walk (fn (x) (+ x side)))\n(def sorted? (fn (x) true))",
+        &sql,
+    );
+    let (msg, hint) = keyword_refusal(d, &old);
+    assert!(
+        msg.contains(
+            "term `?side` (uses `?side`, which is now a typed hole), \
+             term `walk` (uses `?side`, which is now a typed hole)"
+        ),
+        "{msg}"
+    );
+    assert!(!msg.contains("sorted?"), "{msg}");
+    assert_eq!(hint, alang_store::OLDER_ALANG_HINT, "only user names");
+}
+
 #[test]
 fn a_current_image_using_the_letrec_form_migrates_with_the_same_hash() {
     let tmp = temp("lr1-current");

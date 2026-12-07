@@ -151,7 +151,11 @@ fn with_hint(mut d: Diagnostic, hint: &str) -> Diagnostic {
 fn uses(h: &HCore, depth: u32, j: u32) -> bool {
     match h {
         HCore::Var { index, .. } => *index == depth + j,
-        HCore::Lit(_) | HCore::Ref { .. } | HCore::Builtin { .. } | HCore::Op { .. } => false,
+        HCore::Lit(_)
+        | HCore::Ref { .. }
+        | HCore::Builtin { .. }
+        | HCore::Op { .. }
+        | HCore::Hole { .. } => false,
         HCore::Ctor { args, .. } => args.iter().any(|a| uses(a, depth, j)),
         HCore::App(f, a) => uses(f, depth, j) || uses(a, depth, j),
         HCore::Lam { body, .. } => uses(body, depth + 1, j),

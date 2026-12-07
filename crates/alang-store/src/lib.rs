@@ -14,6 +14,7 @@ mod encode;
 mod group;
 mod hash;
 mod hir;
+mod holes;
 mod keywords;
 mod laws;
 mod libs;
@@ -43,8 +44,9 @@ pub use breakat::{BreakAt, BreakTarget};
 pub use codebase::{Codebase, Defined, Item, Moved, Refinement, Source, TodoItem, Updated, Viewed};
 pub use context::{EvalContext, edge_wrap};
 pub use db::{
-    CheckRecord, IMAGE_VERSION, KEYWORDS_SINCE, Kind, LETREC_SINCE, LogEntry, MemberRef,
-    OLDER_ALANG_HINT, REWRITE_HINT, UNPRINTABLE_HINT, UNPRINTABLE_MIGRATE_HINT, spec_key,
+    CheckRecord, HOLES_SINCE, IMAGE_VERSION, KEYWORDS_SINCE, Kind, LETREC_SINCE, LogEntry,
+    MemberRef, OLDER_ALANG_HINT, REWRITE_HINT, UNPRINTABLE_HINT, UNPRINTABLE_MIGRATE_HINT,
+    spec_key,
 };
 pub use decode::{DecodeError, decode_data_group, decode_effect, decode_term_group};
 pub use effect::hash_effect;
@@ -55,6 +57,7 @@ pub use encode::{
 pub use group::{HashedGroup, hash_data_group, hash_term_group};
 pub use hash::Hash;
 pub use hir::*;
+pub use holes::{HoleInfo, Span};
 pub use libs::{Bundle, Changed, DepEntry, Installed, Lib, Listing, Manifest, Removed, Upgrade};
 pub use locks::{Lock, LockState, LockView};
 pub use modular::ModularRecord;

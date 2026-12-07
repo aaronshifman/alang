@@ -760,6 +760,11 @@ impl<'a> Lowerer<'a> {
                 what: "splice",
                 def: cx.name.clone(),
             }),
+            // TH1, temporary: holes lower to `Prim::Hole` from task 6.
+            HCore::Hole { .. } => Err(LowerError::Unsupported {
+                what: "hole",
+                def: cx.name.clone(),
+            }),
             HCore::LetRec { binds, body } => {
                 let n = binds.len() as u32;
                 // The group's outer free variables, as indices into `scope`: a value's indices

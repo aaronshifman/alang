@@ -324,6 +324,7 @@ mod tests {
                     kind: Kind::Term,
                     name: "use-k".into(),
                     reason: "type changed".into(),
+                    holes: Vec::new(),
                 }],
                 refines: vec![Refinement {
                     law: "geo.l".into(),

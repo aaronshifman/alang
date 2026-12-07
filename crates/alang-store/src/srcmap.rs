@@ -237,6 +237,7 @@ fn hir_kind(h: &HCore) -> &'static str {
         HCore::Quote(_) => "a quote",
         HCore::Splice(_) => "a splice",
         HCore::Op { .. } => "an operation",
+        HCore::Hole { .. } => "a hole",
         HCore::Handle { .. } => "a handle",
     }
 }
@@ -451,6 +452,7 @@ impl SourceMap {
             let mut stop = false;
             let ok = match (&item, h) {
                 (Item::Expr(Expr::Lit(_)), HCore::Lit(_)) => true,
+                (Item::Expr(Expr::Hole(_)), HCore::Hole { .. }) => true,
                 (Item::Unit, HCore::Lit(Lit::Unit)) => true,
                 (
                     Item::Expr(Expr::Var(_)),
@@ -1061,6 +1063,7 @@ impl SourceMap {
         matches!(
             (self.expr(n), h),
             (Expr::Lit(_), HCore::Lit(_))
+                | (Expr::Hole(_), HCore::Hole { .. })
                 | (
                     Expr::Var(_),
                     HCore::Var { .. }

@@ -1020,3 +1020,36 @@ fn a_probe_calls_letrec_members() {
     );
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 3"]);
 }
+
+/// A member that captures heap values (a string and a list): the probe's re-made closures hold
+/// them too, and the run still ends with nothing allocated.
+#[test]
+fn a_probe_calls_a_letrec_member_that_captures_heap_values() {
+    let defs = "(data L (N) (C Int L))
+                (def len (fn (l) (match l ((N) 0) ((C x r) (+ 1 (len r))))))
+                (def gr (fn (s l) (letrec ((f (fn (k) (if (eq k 0) (+ (string-length s) (len l)) \
+                (g (- k 1))))) (g (fn (k) (f k)))) (f 1))))";
+    let opts = with_config(Config {
+        check_leaks: true,
+        ..long()
+    });
+    let (cb, mut s, _, e) = session_opts(
+        defs,
+        "(gr (string-append \"ab\" \"c\") (C 1 (C 2 (N))))",
+        opts,
+    );
+    s.set_breaks(vec![brk(&cb, 1, "gr/body/fn-body/bind[0]/fn-body")])
+        .unwrap();
+    assert_eq!(
+        at(&s.step(Mode::Continue).unwrap()),
+        "in gr: (if (eq k 0) …)"
+    );
+    s.set_breaks(vec![]).unwrap();
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(f 0)").unwrap(), "5");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(g 3)").unwrap(), "5");
+    assert_eq!(
+        eval_at(&cb, &e, &mut s, 0, "(let ((h g)) (h 0))").unwrap(),
+        "5"
+    );
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 5"]);
+}

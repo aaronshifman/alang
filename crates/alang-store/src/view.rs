@@ -665,15 +665,16 @@ pub(crate) fn labels(names: &[String]) -> DbResult<Labels> {
 }
 
 /// Whether `def`'s body itself reads a value that may be a function out of mutable or shared
-/// storage (`alang_types::reads_function`), as checking it found (`Env::heap_readers`).
+/// storage (`alang_types::reads_function`), as checking it decides (`Env::heap_readers`).
 fn reads_function(env: &Env, def: &HDef, group: Hash, names: TyNames) -> DbResult<bool> {
     for e in def.body.preorder() {
-        if let HCore::Builtin { name, inst } = e {
-            let inst = inst
-                .iter()
-                .map(|t| to_ty(t, group, names))
-                .collect::<DbResult<Vec<Ty>>>()?;
-            if alang_types::reads_function(env, name, &inst) {
+        if let HCore::Builtin { name, inst } = e
+            && let Some(i) = alang_types::heap_read_elem(env, name)
+        {
+            let Some(t) = inst.get(i) else {
+                return Ok(true);
+            };
+            if alang_types::may_be_function(env, &to_ty(t, group, names)?) {
                 return Ok(true);
             }
         }

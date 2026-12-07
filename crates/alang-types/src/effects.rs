@@ -420,26 +420,42 @@ fn holds_no_function(env: &Env, t: &Ty, applied: Option<&BTreeSet<u32>>) -> bool
     }
 }
 
+/// For a heap-read built-in (`builtins::HEAP_READS`), the position in its instantiation of the
+/// type of the value it reads; None for any other name, or when its scheme lacks the variable.
+pub fn heap_read_elem(env: &Env, name: &str) -> Option<usize> {
+    let (_, var) = HEAP_READS.iter().find(|(n, _)| *n == name)?;
+    env.builtins
+        .get(name)?
+        .vars
+        .iter()
+        .position(|v| v.name == *var)
+}
+
+/// Whether a value of type `t` read from the heap may be a function, as `Checker::heap_safe`
+/// decides it: a type variable may be one.
+pub fn may_be_function(env: &Env, t: &Ty) -> bool {
+    !holds_no_function(env, t, None)
+}
+
 /// Whether calling the built-in `name` at instantiation `inst` reads a value that may be a
 /// function out of mutable or shared storage (`builtins::HEAP_READS`), as
 /// `Checker::decide_heap_reads` decides it: such a read has `div`.
 pub fn reads_function(env: &Env, name: &str, inst: &[Ty]) -> bool {
-    let Some((_, var)) = HEAP_READS.iter().find(|(n, _)| *n == name) else {
+    if !HEAP_READS.iter().any(|(n, _)| *n == name) {
         return false;
-    };
-    let i = env
-        .builtins
-        .get(name)
-        .and_then(|s| s.vars.iter().position(|v| v.name == *var));
-    i.and_then(|i| inst.get(i))
-        .is_none_or(|t| !holds_no_function(env, t, None))
+    }
+    heap_read_elem(env, name)
+        .and_then(|i| inst.get(i))
+        .is_none_or(|t| may_be_function(env, t))
 }
 
 /// Whether the definition body `core` itself reads a value that may be a function out of
 /// mutable or shared storage (`reads_function`), with `zonk` resolving its types. An
 /// assumption does not remove that read's `div` (`Env::heap_readers`): the cell may be one
 /// the definition holds (a global, or a ref it captured) and its caller filled with a closure
-/// that calls the definition (Landin's knot).
+/// that calls the definition (Landin's knot). In `close_group` an element type still
+/// unconstrained counts (a variable), though finalizing makes it Unit, which does not: only the
+/// batch's own callers keep `div` then, which is safe (such a value is never called).
 pub fn core_reads_function(env: &Env, core: &Core, zonk: &dyn Fn(&Ty) -> Ty) -> bool {
     let go = |c: &Core| core_reads_function(env, c, zonk);
     match core {

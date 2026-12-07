@@ -37,8 +37,8 @@ pub use core::{CPat, Core, CoreArm, LocalId, RecBinding};
 pub use data::{check_data_batch, mark_negative};
 pub use effdecl::{check_effect_batch, op_scheme};
 pub use effects::{
-    Labels, RowLabels, core_reads_function, holds_mutable, property_effects, reads_function,
-    strip_div, user_spine_labels,
+    Labels, RowLabels, core_reads_function, heap_read_elem, holds_mutable, may_be_function,
+    property_effects, reads_function, strip_div, user_spine_labels,
 };
 pub use env::{BUILTIN_TYPES, CtorInfo, DataInfo, EffectInfo, Env, OPAQUE_TYPES, OpInfo, TypeInfo};
 pub use instance::{Opacity, SHAPE_NODES, Shape};

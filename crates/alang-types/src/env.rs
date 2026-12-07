@@ -205,7 +205,8 @@ pub struct Env {
     /// argument's `div` still reaches them).
     pub assumed: BTreeSet<String>,
     /// Definitions whose own body reads a value that may be a function out of mutable or shared
-    /// storage (`effects::core_reads_function`): an assumption about one removes nothing.
+    /// storage (`effects::core_reads_function`): an assumption about one removes nothing. A
+    /// read in a helper it calls is not its own: that helper's `div` is still removed.
     pub heap_readers: BTreeSet<String>,
     /// User effects by full name.
     pub effect_decls: BTreeMap<String, EffectInfo>,

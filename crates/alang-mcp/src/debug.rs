@@ -855,21 +855,28 @@ pub fn unbreak(st: &mut State, p: DebugUnbreakParams) -> Reply {
     }
 }
 
-/// The server's breakpoints, by id; with `session`, that session's watches too.
+/// The server's breakpoints, by id; with `session`, that session's watches too, or, when they
+/// can't be listed (the session is busy, ended or stale), `watches_error`: the breakpoints are
+/// listed anyway.
 pub fn breaks(st: &mut State, p: DebugBreaksParams) -> Reply {
-    let watches = match p.session {
-        Some(id) => {
-            let cell = st.debug.idle_cell(id, st.generation, &mut st.redact)?;
-            let r = with_session(&cell, |s| s.watches());
-            Some(st.debug.settle(id, r)?)
-        }
-        None => None,
-    };
+    let watches = p.session.map(|id| {
+        let cell = st.debug.idle_cell(id, st.generation, &mut st.redact)?;
+        let r = with_session(&cell, |s| s.watches());
+        st.debug.settle(id, r)
+    });
     st.breaks.refresh(&st.cb, st.generation);
     let list: Vec<Value> = st.breaks.list().map(break_json).collect();
     let mut v = json!({ "breakpoints": list });
-    if let Some(ws) = watches {
-        v["watches"] = ws.iter().map(watch_json).collect();
+    match watches {
+        Some(Ok(ws)) => v["watches"] = ws.iter().map(watch_json).collect(),
+        Some(Err(ds)) => {
+            let d = ds.first();
+            v["watches_error"] = json!({
+                "code": d.map_or("internal", |d| d.code.as_str()),
+                "message": d.map_or("", |d| d.message.as_str()),
+            });
+        }
+        None => {}
     }
     Ok(v)
 }

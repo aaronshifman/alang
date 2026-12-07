@@ -1659,6 +1659,12 @@ fn the_wrong_watch_targets_are_refused() {
         f.err("debug_unwatch", json!({ "session": 99, "id": 1 })),
         "debug.no_session"
     );
+    let l = f.ok("debug_breaks", json!({ "session": 99 }));
+    assert_eq!(l["watches_error"]["code"], "debug.no_session", "{l}");
+    assert!(
+        l["breakpoints"].is_array() && l.get("watches").is_none(),
+        "{l}"
+    );
 }
 
 #[test]
@@ -1695,12 +1701,15 @@ fn watch_calls_on_a_running_session_are_busy() {
     for (tool, input) in [
         ("debug_watch", json!({ "session": id, "expr": "n" })),
         ("debug_unwatch", json!({ "session": id, "id": 1 })),
-        ("debug_breaks", json!({ "session": id })),
     ] {
         assert_eq!(f.code(tool, input), "debug.busy", "{tool}");
     }
-    // The server's breakpoints still list.
+    // The server's breakpoints still list, with why the session's watches don't.
     f.call("debug_breaks", json!({})).unwrap();
+    let l = f.call("debug_breaks", json!({ "session": id })).unwrap();
+    assert_eq!(l["breakpoints"], json!([]), "{l}");
+    assert_eq!(l["watches_error"]["code"], "debug.busy", "{l}");
+    assert!(l.get("watches").is_none(), "{l}");
     f.call("debug_end", json!({ "session": id })).unwrap();
     let r = join_within("the step", step).unwrap();
     assert_eq!(r["ended"], true, "{r}");

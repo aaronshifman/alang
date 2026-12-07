@@ -375,8 +375,9 @@ fn watched(r: &Value, session: u64, out: &mut dyn Write) -> Result<(), Vec<Diagn
     Ok(())
 }
 
-/// Writes `debug_breaks`: a line per breakpoint, then a line per watch.
-pub(crate) fn breaks(v: &Value, out: &mut dyn Write) {
+/// Writes `debug_breaks`: a line per breakpoint, then a line per watch; when the watches could
+/// not be listed, why, as a diagnostic (so a session that has gone stops the REPL).
+pub(crate) fn breaks(v: &Value, out: &mut dyn Write) -> Result<(), Vec<Diagnostic>> {
     let bs = v["breakpoints"]
         .as_array()
         .map(Vec::as_slice)
@@ -385,7 +386,8 @@ pub(crate) fn breaks(v: &Value, out: &mut dyn Write) {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if bs.is_empty() && ws.is_empty() {
+    let error = v.get("watches_error");
+    if bs.is_empty() && ws.is_empty() && error.is_none() {
         let _ = writeln!(out, "no breakpoints or watches");
     }
     for b in bs {
@@ -395,6 +397,13 @@ pub(crate) fn breaks(v: &Value, out: &mut dyn Write) {
         let _ = writeln!(out, "{}", watch_line(w));
     }
     let _ = out.flush();
+    match error {
+        Some(e) => Err(vec![Diagnostic::new(
+            e["code"].as_str().unwrap_or("internal"),
+            e["message"].as_str().unwrap_or_default(),
+        )]),
+        None => Ok(()),
+    }
 }
 
 /// Writes `debug_frames`: `#K at` and one `    name = value` line per local, under a
@@ -487,7 +496,7 @@ impl Repl {
             Cmd::Breaks => breaks(
                 &self.call("debug_breaks", json!({ "session": session }))?,
                 out,
-            ),
+            )?,
             Cmd::Watch { frame, expr, index } => {
                 let mut input = json!({ "session": session, "frame": frame, "expr": expr });
                 if let Some(i) = index {
@@ -850,7 +859,7 @@ mod tests {
             ],
         });
         assert_eq!(
-            text(|o| breaks(&v, o)),
+            text(|o| breaks(&v, o).unwrap()),
             "breakpoint 1 at g\n\
              breakpoint 2 at f/body when (> x 1)\n\
              breakpoint 3 at id when (> x 1) (typed per hit)\n\
@@ -859,9 +868,19 @@ mod tests {
              watch 2 a[0] = 5\n"
         );
         assert_eq!(
-            text(|o| breaks(&json!({ "breakpoints": [], "watches": [] }), o)),
+            text(|o| breaks(&json!({ "breakpoints": [], "watches": [] }), o).unwrap()),
             "no breakpoints or watches\n"
         );
+        // The watches of a session that has gone: the breakpoints, then why.
+        let v = json!({ "breakpoints": [{ "id": 1, "path": "g" }],
+            "watches_error": { "code": "debug.ended", "message": "debug session 1 has ended" } });
+        let mut ds = Vec::new();
+        assert_eq!(
+            text(|o| ds = breaks(&v, o).unwrap_err()),
+            "breakpoint 1 at g\n"
+        );
+        assert_eq!(ds[0].code, "debug.ended");
+        assert!(gone(&Cmd::Breaks, false, &ds));
     }
 
     #[test]

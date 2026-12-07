@@ -98,18 +98,18 @@
 (def internal.under-file (fn (q fs) (any (fn (k) (is-some (internal.below k q))) (map-keys fs))))
 
 ; The names directly under directory d, sorted.
-(def internal.children (fn (d fs)
+(def internal.children : (forall (a) (-> String (Map String a) (! [exn] (List String)))) (fn (d fs)
   (dedup (sort (concat-map (fn (k) (match (internal.below d k)
                                      ((Some r) (Cons (internal.first-seg r) (Nil)))
                                      ((None) (Nil))))
                            (map-keys fs))))))
 
-(def internal.mem-read (fn (p fs) (let ((q (path-normalize p))) (match (map-get q fs)
+(def internal.mem-read : (forall (a) (-> String (Map String a) (! [exn] (Result a IoError)))) (fn (p fs) (let ((q (path-normalize p))) (match (map-get q fs)
   ((Some b) (Ok b))
   ((None) (if (internal.is-dir q fs) (Err (IsDirectory)) (Err (NotFound))))))))
 
 ; (Pair result fs2): bytes b written to p, unless p is a directory or lies under a file.
-(def internal.mem-write (fn (b p fs) (let ((q (path-normalize p)))
+(def internal.mem-write : (forall (a) (-> a String (Map String a) (! [exn] (Pair (Result Unit IoError) (Map String a))))) (fn (b p fs) (let ((q (path-normalize p)))
   (if (internal.is-dir q fs) (Pair (Err (IsDirectory)) fs)
     (if (internal.under-file q fs) (Pair (Err (Other "not a directory")) fs)
       (Pair (Ok unit) (map-put q b fs)))))))
@@ -138,6 +138,40 @@
   map-empty)))
 
 (conforms with-memory-fs Fs)
+
+; What with-memory-fs's notes say, by example: the conformance rows pass whenever a write fails,
+; so this law is what mutates the model's internals (LAW_TARGETS). Paths are normalized; "/" and
+; "." are directories even when empty; "." holds the relative paths that do not climb out of it;
+; "dz" is not under "d".
+(law memory-fs-examples (fn ()
+  (if (eq (with-memory-fs (fn () (Pair (fs-list "/") (fs-list ".")))) (Pair (Ok (Nil)) (Ok (Nil))))
+      (with-memory-fs (fn () (let ((w1 (fs-write "x" "d/a"))
+                                   (w2 (fs-write "n" "./d//n"))
+                                   (w3 (fs-write "" "d/s/t"))
+                                   (w4 (fs-write "hello" "e"))
+                                   (w5 (fs-write-bytes #x"0102" "/r/b"))
+                                   (w6 (fs-write "" "../up"))
+                                   (w7 (fs-write "" "dz")))
+        (all (fn (b) b)
+          (Cons (eq (fs-read "./d//a") (Ok "x"))
+          (Cons (eq (fs-read "d/n") (Ok "n"))
+          (Cons (eq (fs-read "../up") (Ok ""))
+          (Cons (eq (fs-read "./d") (Err (IsDirectory)))
+          (Cons (eq (fs-read "nope") (Err (NotFound)))
+          (Cons (eq (fs-write "y" "./d") (Err (IsDirectory)))
+          (Cons (eq (fs-write "y" "./d/a/z") (Err (Other "not a directory")))
+          (Cons (eq (fs-list ".") (Ok (Cons "d" (Cons "dz" (Cons "e" (Nil))))))
+          (Cons (eq (fs-list "/") (Ok (Cons "r" (Nil))))
+          (Cons (eq (fs-list "/r") (Ok (Cons "b" (Nil))))
+          (Cons (eq (fs-list "./d/") (Ok (Cons "a" (Cons "n" (Cons "s" (Nil))))))
+          (Cons (eq (fs-list "./d/a") (Err (Other "not a directory")))
+          (Cons (eq (fs-list "zz") (Err (NotFound)))
+          (Cons (eq (fs-info "./e") (Ok (FileInfo 5 false 0)))
+          (Cons (eq (fs-info "/r/b") (Ok (FileInfo 2 false 0)))
+          (Cons (eq (fs-info "./d") (Ok (FileInfo 0 true 0)))
+          (Cons (eq (fs-info "zz") (Err (NotFound)))
+          (Nil))))))))))))))))))))))
+      false)))
 
 ; ---------------------------------------------------------------- reading and writing
 
@@ -227,3 +261,39 @@
 (def walk-dir : (-> String (! [Fs exn div] (Result (List String) (Pair String IoError)))) (fn (dir) (match (internal.walk dir (Nil))
   ((Err e) (Err e))
   ((Ok ps) (Ok (sort ps))))))
+
+; walk-dir's spec again, as a law: walk-dir only hands internal.walk's result on sorted, so no
+; mutant of its own fits (NO_MUTANTS), and the walk itself, internal.walk and internal.entries,
+; is mutated under this law and walk-reports-errors (LAW_TARGETS).
+(law walk-lists-every-file (fn (ns)
+  (if (eq (with-memory-fs (fn () (let ((w (fs-write "" "f"))) (walk-dir "f"))))
+          (Err (Pair "f" (Other "not a directory"))))
+      (let ((ps (dedup (sort (map (fn (i) (string-append (if (< i 0) "t/s/f" "t/f") (show i))) ns)))))
+        (eq (with-memory-fs (fn () (let ((w (internal.touch-all ps))) (walk-dir "t"))))
+            (if (eq ps (Nil)) (Err (Pair "t" (NotFound))) (Ok ps))))
+      false)))
+
+; The walk under a stub Fs that gives what with-memory-fs never does: a listed name that
+; fs-info reports NotFound (t/a, listed as a file), an entry after a directory (t/c), an fs-info
+; error (u/a) and an fs-list error below the top (v/s).
+(law walk-reports-errors (fn ()
+  (eq (handle (Cons (walk-dir "t") (Cons (walk-dir "u") (Cons (walk-dir "v") (Nil))))
+        (fs-read (p k) (k (Err (NotFound))))
+        (fs-read-bytes (p k) (k (Err (NotFound))))
+        (fs-write (s p k) (k (Err (NotFound))))
+        (fs-write-bytes (b p k) (k (Err (NotFound))))
+        (fs-append (s p k) (k (Err (NotFound))))
+        (fs-list (p k) (k (if (eq p "t") (Ok (Cons "a" (Cons "b" (Cons "c" (Nil)))))
+                           (if (eq p "t/b") (Ok (Cons "x" (Nil)))
+                           (if (eq p "u") (Ok (Cons "a" (Cons "b" (Nil))))
+                           (if (eq p "v") (Ok (Cons "s" (Nil)))
+                           (Err (PermissionDenied))))))))
+        (fs-info (p k) (k (if (eq p "t/a") (Err (NotFound))
+                           (if (eq p "u/a") (Err (PermissionDenied))
+                           (if (eq p "t/b") (Ok (FileInfo 0 true 0))
+                           (if (eq p "v/s") (Ok (FileInfo 0 true 0))
+                           (Ok (FileInfo 0 false 0)))))))))
+      (Cons (Ok (Cons "t/a" (Cons "t/b/x" (Cons "t/c" (Nil)))))
+      (Cons (Err (Pair "u/a" (PermissionDenied)))
+      (Cons (Err (Pair "v/s" (PermissionDenied)))
+      (Nil)))))))

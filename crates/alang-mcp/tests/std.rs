@@ -297,6 +297,22 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          the_round_to_boundary_survivor_is_equivalent checks every m)",
     ),
     (
+        "fs.internal.below",
+        "lib.std.fs.internal.below/body/fn-body/else/let-body/then",
+        "- (if (eq k u) (None) (Some (substring (string-length u) (string-length k) k)))\n+ (if false (None) (Some (substring (string-length u) (string-length k) k)))",
+        "equivalent: k is a key of the model, path-normalize'd, so it never ends with / unless \
+         it is \"/\", which is never a key (a write there is IsDirectory); u = (internal.under \
+         d) always ends with /, so (eq k u) is always false",
+    ),
+    (
+        "fs.internal.below",
+        "lib.std.fs.internal.below/body/fn-body/else/let-body/then/cond/arg[1]",
+        "- u\n+ d",
+        "equivalent: here k starts with u, which is d with a / added unless d already ends with \
+         one; so (eq k d) is (eq k u) when d ends with / and false otherwise, and (eq k u) is \
+         always false (see the entry above)",
+    ),
+    (
         "heap.heap-insert",
         "lib.std.heap.heap-insert/body/fn-body/arm[0]/rhs/arg[2]",
         "- (lib.std.heap.internal.merge (lib.std.heap.internal.cmp-of o) (lib.std.heap.HeapNode 1 x (lib.std.heap.HeapLeaf) (lib.std.heap.HeapLeaf)) t)\n+ (lib.std.heap.internal.merge (lib.std.heap.internal.cmp-of o) t (lib.std.heap.HeapNode 1 x (lib.std.heap.HeapLeaf) (lib.std.heap.HeapLeaf)))",
@@ -790,6 +806,29 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
 const LAW_TARGETS: &[(&str, &str)] = &[
     ("bytes.concat-is-fold", "bytes.internal.concat"),
     ("bytes.concat-is-fold", "bytes.internal.pairs"),
+    // with-memory-fs's model, under memory-fs-examples and its conformance rows (which pass
+    // whenever a write fails, so alone they kill little), and walk-dir's walk, under
+    // walk-lists-every-file (walk-dir's spec as a law: walk-dir is in NO_MUTANTS) and
+    // walk-reports-errors (a stub Fs for what the memory model never gives).
+    ("fs.memory-fs-examples", "fs.internal.first-seg"),
+    ("fs.memory-fs-examples", "fs.internal.below"),
+    ("fs.memory-fs-examples", "fs.internal.is-dir"),
+    ("fs.memory-fs-examples", "fs.internal.under-file"),
+    ("fs.memory-fs-examples", "fs.internal.children"),
+    ("fs.memory-fs-examples", "fs.internal.mem-read"),
+    ("fs.memory-fs-examples", "fs.internal.mem-write"),
+    ("fs.memory-fs-examples", "fs.internal.mem-list"),
+    ("fs.memory-fs-examples", "fs.internal.mem-info"),
+    ("fs.walk-lists-every-file", "fs.internal.walk"),
+    ("fs.walk-lists-every-file", "fs.internal.entries"),
+    ("fs.walk-reports-errors", "fs.internal.walk"),
+    ("fs.walk-reports-errors", "fs.internal.entries"),
+    ("fs.with-memory-fs/append-read", "fs.internal.mem-read"),
+    ("fs.with-memory-fs/append-read", "fs.internal.mem-write"),
+    ("fs.with-memory-fs/list-after-write", "fs.internal.children"),
+    ("fs.with-memory-fs/list-after-write", "fs.internal.mem-list"),
+    ("fs.with-memory-fs/write-read", "fs.internal.mem-read"),
+    ("fs.with-memory-fs/write-read", "fs.internal.mem-write"),
     ("heap.ops-stay-valid", "heap.internal.merge"),
     ("heap.ops-stay-valid", "heap.internal.merge-all"),
     ("heap.ops-stay-valid", "heap.internal.node"),
@@ -1364,6 +1403,13 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "bytes.bytes-concat",
         "(internal.concat bs): nothing to mutate; the algorithm is internal.concat and \
          internal.pairs, mutated through concat-is-fold (LAW_TARGETS)",
+    ),
+    (
+        "fs.walk-dir",
+        "a match on (internal.walk dir (Nil)) that sorts the Ok side: no literal, condition or \
+         operator, and every variable swap changes its type; the walk is internal.walk and \
+         internal.entries, mutated through walk-lists-every-file and walk-reports-errors \
+         (LAW_TARGETS)",
     ),
     (
         "list.dedup",
@@ -3510,9 +3556,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // http-test (9 terms: http-test, http-test-raw, with-st, st-app, ref-io, client-reads-full,
         // sample-status, sample-server-response and headers-kept, less the retired run-mem; 4 spec
         // properties; and 5 laws); then 9 for the JSON builders (json, json-body and the test-only
-        // internal.json-500 and internal.post-of; 5 spec properties); then 31 for std.fs over the
+        // internal.json-500 and internal.post-of; 5 spec properties); then 34 for std.fs over the
         // Fs effect (V8: the effect, its 3 laws, with-memory-fs's 3 conformance rows, 13 terms:
-        // with-real-fs, with-memory-fs and 11 internals, and the shells' 11 spec properties).
+        // with-real-fs, with-memory-fs and 11 internals, the shells' 11 spec properties, and the
+        // laws memory-fs-examples, walk-lists-every-file and walk-reports-errors).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3521,7 +3568,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2003, 0, 1, 0),
+            (1, 2006, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.10.0");

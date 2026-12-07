@@ -156,6 +156,42 @@ fn build_refuses_holes_listing_them() {
     );
 }
 
+/// The refusal follows `deps` past definitions without holes, and lists a named hole once.
+#[test]
+fn build_refuses_holes_reached_transitively() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def helper : (-> Int Int) (fn (x) (+ ?acc ?acc)))\n\
+         (def mid : (-> Int Int) (fn (x) (helper x)))\n\
+         (def main (fn () (println (show (mid 1)))))",
+    )
+    .unwrap();
+    let ds = build(&c, "main", &scratch().path().join("p")).unwrap_err();
+    assert_eq!(
+        ds[0].message,
+        "`main` reaches definitions with holes: helper (?acc)"
+    );
+}
+
+/// A data type names its canonical-via function rather than depending on it, so one with a
+/// hole is found among what the build lowered, not through `deps`.
+#[test]
+fn build_refuses_holes_behind_a_via_function() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(data D (canonical-via d-rep) (D Int))\n\
+         (def d-rep : (-> D Int) (fn (d) (if ? 0 1)))\n\
+         (def main (fn () (if (eq (D 1) (D 2)) unit unit)))",
+    )
+    .unwrap();
+    let ds = build(&c, "main", &scratch().path().join("p")).unwrap_err();
+    assert_eq!(ds[0].code, "build.has_holes", "{ds:?}");
+    assert_eq!(
+        ds[0].message,
+        "`main` reaches definitions with holes: d-rep (?1)"
+    );
+}
+
 /// 100M rounds of mutual recursion: `ping` (10 parameters) tail-calls the closure `k`, whose
 /// target is only known at run time (`rt_closure_fn` is opaque to LLVM), and `pong` (1 parameter)
 /// tail-calls `ping`. Neither can be folded into a loop, so without real tail calls this overflows

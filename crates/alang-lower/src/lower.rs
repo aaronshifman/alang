@@ -762,10 +762,7 @@ impl<'a> Lowerer<'a> {
             }),
             // `expr` has set the origin to the hole, so its fault's path is the hole's (TH1).
             HCore::Hole { name, index } => {
-                let label = match name {
-                    Some(n) => format!("?{n}"),
-                    None => format!("?{index}"),
-                };
+                let label = alang_syntax::hole_label(name.as_deref(), *index);
                 let m = fb.emit(Op::Const(Const::Str(label)));
                 let v = fb.emit(Op::Prim {
                     prim: Prim::Hole,

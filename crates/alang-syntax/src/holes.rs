@@ -2,6 +2,15 @@
 
 use crate::ast::{Expr, Hole};
 
+/// A hole's label as reports, faults and `fill` show it: `?acc` for a named hole, `?3` for an
+/// anonymous one (its number).
+pub fn hole_label(name: Option<&str>, index: u32) -> String {
+    match name {
+        Some(n) => format!("?{n}"),
+        None => format!("?{index}"),
+    }
+}
+
 /// Whether a symbol is a hole token: it starts with `?`.
 pub fn is_hole_token(s: &str) -> bool {
     s.starts_with('?')

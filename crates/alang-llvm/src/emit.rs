@@ -383,7 +383,10 @@ impl Emitter {
             }
             Op::Prim {
                 prim: Prim::Hole, ..
-            } => return Err("build refuses typed holes before lowering (build.has_holes)".into()),
+            } => return Err(
+                "a typed hole reached native code generation; build.has_holes should have refused it"
+                    .into(),
+            ),
             Op::Prim { prim, args } => {
                 let a = Self::args(args);
                 let sep = if a.is_empty() { "" } else { ", " };

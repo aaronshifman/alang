@@ -49,6 +49,7 @@ fn a_hole_in_an_eval_expression_faults_too() {
     let err = run(&cb, "(+ 1 ?)").unwrap_err();
     assert_eq!(err.code, "eval.hole");
     assert!(err.message.contains("?1"), "{}", err.message);
+    assert_eq!(err.path.as_deref(), Some("expr/arg[1]"));
 }
 
 #[test]
@@ -65,4 +66,16 @@ fn catch_fault_does_not_catch_a_hole() {
             .unwrap()
             .starts_with("(Err"),
     );
+}
+
+#[test]
+fn a_hole_in_a_spawned_task_is_not_caught_either() {
+    let mut cb = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) ?))").unwrap();
+    let err = run(
+        &cb,
+        "(catch-fault (fn () (scope (fn (s) (await (spawn (fn () (f 1)) s))))))",
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "eval.hole");
 }

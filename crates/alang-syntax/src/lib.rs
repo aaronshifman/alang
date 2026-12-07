@@ -34,7 +34,7 @@ pub use convert::{
     is_var_name, parse_batch, parse_eval, parse_expr, parse_forms, parse_program, parse_type,
     pattern_from, refines_from, toplevel_from, type_from,
 };
-pub use holes::{has_hole_segment, holes_in, is_hole_token, number_holes};
+pub use holes::{has_hole_segment, hole_label, holes_in, is_hole_token, number_holes};
 mod unparse;
 
 pub use unparse::print_program;

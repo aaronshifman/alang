@@ -610,8 +610,9 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Unwinding past a `catch-fault` thunk's frame: a task-local fault stops here and becomes
-    /// `(Err (Pair code message))` in the caller's `d`, unless it is a stack overflow
-    /// (`Fault::catchable`: natively one ends the run). Not while the task is cancelled: a
+    /// `(Err (Pair code message))` in the caller's `d`, unless it is a stack overflow (natively
+    /// one ends the run) or a typed hole (TH1: a handler must not hide one), as
+    /// `Fault::catchable` says. Not while the task is cancelled: a
     /// cancellation stays atomic, so a fault raised meanwhile (a scope's, or a drop's) unwinds
     /// the task as the cancellation would have, and ends it faulted.
     fn catch_at(&mut self, d: Var) -> Result<Step, Fault> {

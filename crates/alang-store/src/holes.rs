@@ -11,8 +11,9 @@
 //! row that reaches one puts it in todo with `type.hole_dependency`. Neither entry means the
 //! source is stale, so export keeps both names (`is_hole_reason`).
 //!
-//! A known limit: a data type is stored before the terms of its own batch, so one whose via
-//! function (in the same batch) holds holes gets no row, and neither do its users through it.
+//! A data type names its via functions rather than depending on them, so a row never follows
+//! one: a type whose via function holds holes gets no row, and neither do its users through it.
+//! `build` also asks of every member it lowered whether it holds holes (`holed_labelled`).
 
 use std::collections::HashMap;
 
@@ -393,10 +394,45 @@ pub(crate) fn reached(conn: &Connection, m: MemberRef, inclusive: bool) -> DbRes
 }
 
 /// `reached`, each name with its member's hole labels in number order (`f (?1, ?acc)`), for
-/// `build.has_holes`. A name shared by two members (an alias of an old version) shows each.
+/// `build.has_holes`. A name shared by two members (an alias of an old version) shows once
+/// for each distinct set of labels.
 pub(crate) fn reached_labelled(conn: &Connection, m: MemberRef) -> DbResult<Vec<String>> {
+    labelled(conn, reached_members(conn, m, true)?)
+}
+
+/// The members of `ms` that hold holes themselves, labelled as `reached_labelled` labels them,
+/// sorted by name. A data type's via functions are named, not `deps`, so no row follows them:
+/// `build` asks this of every member it lowered.
+pub(crate) fn holed_labelled(
+    conn: &Connection,
+    ms: impl IntoIterator<Item = MemberRef>,
+) -> DbResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT COALESCE(n.name, m.display_name)
+             FROM holes ho
+             JOIN members m ON m.hash = ho.hash AND m.idx = ho.idx
+             LEFT JOIN names n ON n.kind = 'term' AND n.hash = ho.hash AND n.idx = ho.idx
+             WHERE ho.hash = ?1 AND ho.idx = ?2 AND ho.count > 0",
+        )
+        .map_err(internal)?;
+    let mut found = Vec::new();
+    for m in ms {
+        let names = stmt
+            .query_map(params![&m.hash.0[..], m.idx], |r| r.get::<_, String>(0))
+            .map_err(internal)?;
+        for name in names {
+            found.push((name.map_err(internal)?, m));
+        }
+    }
+    found.sort();
+    labelled(conn, found)
+}
+
+/// Each `(name, member)` as `name (?1, ?acc)`, each text once.
+fn labelled(conn: &Connection, found: Vec<(String, MemberRef)>) -> DbResult<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
-    for (name, h) in reached_members(conn, m, true)? {
+    for (name, h) in found {
         let labels = member_labels(conn, h)?;
         let shown = if labels.is_empty() {
             name
@@ -413,12 +449,18 @@ pub(crate) fn reached_labelled(conn: &Connection, m: MemberRef) -> DbResult<Vec<
 /// The labels of member `m`'s own holes in number order, a named hole once, read from its
 /// stored source. Empty for a member that is not a `def`.
 fn member_labels(conn: &Connection, m: MemberRef) -> DbResult<Vec<String>> {
-    let Some(row) = member(conn, m)? else {
-        return Ok(Vec::new());
-    };
-    let Ok(forms) = parse_program(&row.source) else {
-        return Ok(Vec::new());
-    };
+    let row = member(conn, m)?
+        .ok_or_else(|| internal(format!("member {m:?} has a holes row but no member row")))?;
+    let forms = parse_program(&row.source).map_err(|ds| {
+        internal(format!(
+            "`{}`'s stored source does not parse: {}",
+            row.display_name,
+            ds.iter()
+                .map(|d| d.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
+    })?;
     let mut labels: Vec<String> = Vec::new();
     if let Some(TopLevel::Def(d)) = forms.first() {
         for h in alang_syntax::holes_in(&d.body) {

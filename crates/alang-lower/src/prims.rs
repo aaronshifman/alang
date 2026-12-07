@@ -135,31 +135,33 @@ pub const PRIMS: &[(&str, Prim, usize)] = &[
     ("within", Prim::Within, 2),
 ];
 
+/// The primitives with no surface name, listed as `PRIMS` lists them: only lowering emits them,
+/// and `Prim::of` never finds one. Their names are only for messages.
+pub const INTERNAL_PRIMS: &[(&str, Prim, usize)] = &[
+    // A typed hole reached at run time (TH1); its argument is the hole's label.
+    ("<hole>", Prim::Hole, 1),
+];
+
 impl Prim {
     pub fn of(name: &str) -> Option<Prim> {
         PRIMS.iter().find(|p| p.0 == name).map(|p| p.1)
     }
 
     pub fn arity(self) -> usize {
-        if self == Prim::Hole {
-            return 1;
-        }
-        PRIMS
-            .iter()
-            .find(|p| p.1 == self)
-            .map(|p| p.2)
-            .expect("every primitive is in PRIMS")
+        self.entry().2
     }
 
     pub fn name(self) -> &'static str {
-        if self == Prim::Hole {
-            return "?";
-        }
+        self.entry().0
+    }
+
+    /// The primitive's row in `PRIMS` or `INTERNAL_PRIMS`.
+    fn entry(self) -> &'static (&'static str, Prim, usize) {
         PRIMS
             .iter()
+            .chain(INTERNAL_PRIMS)
             .find(|p| p.1 == self)
-            .map(|p| p.0)
-            .expect("every primitive is in PRIMS")
+            .expect("every primitive is in PRIMS or INTERNAL_PRIMS")
     }
 
     /// Whether the primitive is a yield point (spec 4.4): the scheduler may switch tasks there,

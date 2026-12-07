@@ -4027,12 +4027,22 @@ impl Codebase {
 
     /// The definitions with holes that the term `main` reaches (itself included), each with
     /// its holes, as `name (?1, ?acc)` (TH1, `build.has_holes`). Empty when `main` names no
-    /// term.
+    /// stored term: a builtin or a prelude function, which hold no holes.
     pub fn holes_reachable(&self, main: &str) -> Result<Vec<String>, Diagnostic> {
         match get_name(&self.conn, Kind::Term, main)? {
             Some(m) => crate::holes::reached_labelled(&self.conn, m),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// The members of `ms` that hold holes themselves, labelled as `holes_reachable` labels
+    /// them (TH1). `build` asks it of what it lowered, which takes in the via functions that
+    /// `deps` doesn't.
+    pub fn holes_among(
+        &self,
+        ms: impl IntoIterator<Item = MemberRef>,
+    ) -> Result<Vec<String>, Diagnostic> {
+        crate::holes::holed_labelled(&self.conn, ms)
     }
 
     pub fn dependents(&self, name: &str) -> Result<Vec<Item>, Diagnostic> {

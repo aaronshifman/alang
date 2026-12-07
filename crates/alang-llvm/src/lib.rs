@@ -7,7 +7,7 @@ mod emit;
 use std::path::{Path, PathBuf};
 
 use alang_interp::{Budget, CapturedIo, Config, Expansions, Phase, prepare};
-use alang_store::{Codebase, edge_wrap};
+use alang_store::{Codebase, MemberRef, edge_wrap};
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
 use alang_types::{check_expr, type_text, user_spine_labels};
 
@@ -50,6 +50,24 @@ pub fn build_sanitized(
     build_inner(cb, main, out, &mut Expansions::default(), Some(kind))
 }
 
+/// `build.has_holes` when `holed` (definitions as `name (?1, ?acc)`) is not empty.
+fn has_holes(main: &str, holed: Vec<String>) -> Result<(), Vec<Diagnostic>> {
+    if holed.is_empty() {
+        return Ok(());
+    }
+    Err(vec![
+        Diagnostic::new(
+            "build.has_holes",
+            format!(
+                "`{main}` reaches definitions with holes: {}",
+                holed.join(", ")
+            ),
+        )
+        .at_path(&AstPath::root(main))
+        .hint("fill them first (`todo` lists each hole with its type and candidates)"),
+    ])
+}
+
 fn build_inner(
     cb: &Codebase,
     main: &str,
@@ -59,21 +77,10 @@ fn build_inner(
 ) -> Result<Built, Vec<Diagnostic>> {
     let cx = cb.eval_context().map_err(|d| vec![d])?;
     let m = check_expr(cx.env(), &Expr::Var(main.to_string()))?;
-    // Holes would fault at run time; a binary refuses them up front (TH1).
-    let holed = cb.holes_reachable(main).map_err(|d| vec![d])?;
-    if !holed.is_empty() {
-        return Err(vec![
-            Diagnostic::new(
-                "build.has_holes",
-                format!(
-                    "`{main}` reaches definitions with holes: {}",
-                    holed.join(", ")
-                ),
-            )
-            .at_path(&AstPath::root(main))
-            .hint("fill them first (`todo` lists each hole with its type and candidates)"),
-        ]);
-    }
+    // Holes would fault at run time; a binary refuses them up front (TH1). `main` resolved, so
+    // it is a stored term, or a builtin or prelude function (holding none, as `holes_reachable`
+    // says), which the type check below refuses.
+    has_holes(main, cb.holes_reachable(main).map_err(|d| vec![d])?)?;
     let ty = type_text(&m.scheme.to_surface());
     // `main` qualifies when (-> Unit Unit) is an instance of its type, e.g. `(fn () (exit 7))`.
     let unit = || Type::Con("Unit".to_string(), vec![]);
@@ -139,6 +146,12 @@ fn build_inner(
         &mut unused_io,
         cache,
     )?;
+    // A data type's via functions are no `deps`, so the check above misses one with holes.
+    let lowered = prog
+        .members
+        .keys()
+        .map(|&(hash, idx)| MemberRef { hash, idx });
+    has_holes(main, cb.holes_among(lowered).map_err(|d| vec![d])?)?;
     let ll = emit(&prog).map_err(|m| vec![Diagnostic::new("internal", m)])?;
     compile_with(&ll, out, sanitize).map_err(|d| vec![d])?;
     Ok(Built {

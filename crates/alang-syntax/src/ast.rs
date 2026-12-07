@@ -216,10 +216,7 @@ pub struct Hole {
 impl Hole {
     /// `?acc` for a named hole, `?3` for an anonymous one.
     pub fn label(&self) -> String {
-        match &self.name {
-            Some(n) => format!("?{n}"),
-            None => format!("?{}", self.index),
-        }
+        crate::holes::hole_label(self.name.as_deref(), self.index)
     }
 }
 

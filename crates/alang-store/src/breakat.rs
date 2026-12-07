@@ -173,6 +173,7 @@ fn missing(map: &SourceMap, name: &str, path: &str) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ProbeAt;
     use crate::srcmap::tests::{map_of, term_map};
 
     /// A renamed definition's paths take its new name, in locations and breakpoint paths.
@@ -186,6 +187,31 @@ mod tests {
         let t = cb.debug_break_at(&cx, "h/body/fn-body/arg[0]").unwrap();
         assert_eq!(t.member, cx.resolver().term("h").unwrap());
         assert!(cb.debug_break_at(&cx, "g/body/fn-body/arg[0]").is_err());
+    }
+
+    /// A probe in a renamed definition that no longer checks reports the definition's errors
+    /// at its current name's paths, as its source map spells them.
+    #[test]
+    fn a_renamed_definition_s_probe_errors_take_its_new_name() {
+        let (mut cb, _) = map_of("(def k (fn (n) 1))\n(def g (fn (n) (+ (k n) 1)))", "g");
+        let before = cb.eval_context().unwrap().resolver().term("g").unwrap();
+        // `g` cannot move to the new `k`: it stays on the old one, and its source no longer
+        // checks.
+        cb.update("k", "(def k (fn (n) \"a\"))").ok();
+        assert_eq!(
+            cb.eval_context().unwrap().resolver().term("g"),
+            Some(before)
+        );
+        cb.rename(Kind::Term, "g", "h").unwrap();
+        let cx = cb.eval_context().unwrap();
+        let m = term_map(&cb, "h");
+        let node = m.nodes_at("h/body/fn-body/arg[1]")[0];
+        let ds = cb
+            .debug_probe(&cx, ProbeAt::Member(before.0, before.1), node, "n")
+            .unwrap_err();
+        let paths: Vec<&str> = ds.iter().filter_map(|d| d.path.as_deref()).collect();
+        assert!(!paths.is_empty(), "{ds:#?}");
+        assert!(paths.iter().all(|p| p.starts_with("h/body")), "{ds:#?}");
     }
 
     #[test]

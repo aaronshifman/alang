@@ -86,11 +86,6 @@ pub(crate) fn checked_name(row: &str) -> String {
     format!("{row}{CHECKED_SUFFIX}")
 }
 
-/// The requires row a `checked_name` stands for, or `None` for any other name.
-pub(crate) fn row_of_checked(name: &str) -> Option<&str> {
-    name.strip_suffix(CHECKED_SUFFIX)
-}
-
 /// The definition the requires row `row` is checked as (A1): its body annotated with `ANN`,
 /// under an unwritable name (`checked_name`). A definition rather than `(the ANN BODY)`, because
 /// a polymorphic spec's `ANN` has a `forall`, which only a definition's type may have.

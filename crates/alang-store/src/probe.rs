@@ -17,8 +17,9 @@ use crate::db::{Kind, MemberRef, internal, member};
 use crate::hash::Hash;
 use crate::hir::{Binder, HCore, HDef, HScheme, HTy, NodeId, TyRef, pattern_binders};
 use crate::props::property_expr;
-use crate::requires::{requires_def, requires_shape, row_of_checked};
-use crate::srcmap::{Seg, SourceMap, path_at, replace_at};
+use crate::requires::{requires_def, requires_shape};
+use crate::srcmap::{Seg, SourceMap, path_at, path_name, replace_at};
+use crate::view::member_name;
 
 /// Where a frame is: in a stored member, or in the evaluated expression (its source and HIR).
 #[derive(Clone, Copy)]
@@ -88,8 +89,9 @@ const CONFLICT: &str = "the expression conflicts with how this frame's definitio
 /// What the frame's member is checked as.
 #[derive(Clone)]
 enum Checkable {
-    /// A definition: checked as a definition named `NAME%debug`.
-    Def(DefDecl),
+    /// A definition: checked as a definition named `NAME%debug`, its diagnostics reported at
+    /// the paths of the name it has (`srcmap::path_name`, or the row of a requires row).
+    Def(DefDecl, String),
     /// A property's expression, or the evaluated expression, checked at this root; `reroots`
     /// map its diagnostic paths back to the member's own (a spec property's wrapper, as
     /// `prepare_spec_prop` does).
@@ -103,7 +105,7 @@ enum Checkable {
 impl Checkable {
     fn root_mut(&mut self) -> &mut Expr {
         match self {
-            Checkable::Def(d) => &mut d.body,
+            Checkable::Def(d, _) => &mut d.body,
             Checkable::Expr { expr, .. } => expr,
         }
     }
@@ -111,7 +113,7 @@ impl Checkable {
     /// The path the walked root expression is checked at.
     fn root_path(&self) -> AstPath {
         match self {
-            Checkable::Def(d) => AstPath::root(format!("{}{DEBUG}", d.name)).body(),
+            Checkable::Def(d, _) => AstPath::root(format!("{}{DEBUG}", d.name)).body(),
             Checkable::Expr { root, .. } => AstPath::root(root.clone()),
         }
     }
@@ -119,11 +121,7 @@ impl Checkable {
     /// Path prefixes to rewrite in diagnostics about the member, most specific first.
     fn reroots(&self) -> Vec<(String, String)> {
         match self {
-            // A requires row's definition reports at the row (`requires_def`).
-            Checkable::Def(d) => vec![(
-                format!("{}{DEBUG}", d.name),
-                row_of_checked(&d.name).unwrap_or(&d.name).to_string(),
-            )],
+            Checkable::Def(d, name) => vec![(format!("{}{DEBUG}", d.name), name.clone())],
             Checkable::Expr { reroots, .. } => reroots.clone(),
         }
     }
@@ -576,7 +574,7 @@ impl Codebase {
         if d.code != "type.mismatch" || reprefix(d.path.as_deref()?, "expr", "").is_none() {
             return None;
         }
-        let Ok(Checkable::Def(def)) = self.checkable(cx, h, i) else {
+        let Ok(Checkable::Def(def, _)) = self.checkable(cx, h, i) else {
             return None;
         };
         // The definition's quantified variables (`annotation` flattens leading `forall`s).
@@ -672,7 +670,11 @@ impl Codebase {
                 {
                     d.ann = Some(s.to_surface_exact());
                 }
-                Ok(Checkable::Def(d))
+                // A renamed definition's diagnostics take its current name, as its source map's
+                // paths do.
+                let name = member_name(&self.conn, Kind::Term, m).map_err(one)?;
+                let name = path_name(&name, &d.name);
+                Ok(Checkable::Def(d, name))
             }
             // A requires row is checked as a definition of its body (`requires_def`).
             (Kind::Spec, Form::Spec(s)) if s.props.is_empty() && s.requires.len() == 1 => {
@@ -680,11 +682,9 @@ impl Codebase {
                     one(internal("a stored requires row's spec is not a function"))
                 })?;
                 let r = &s.requires[0];
-                Ok(Checkable::Def(requires_def(
-                    &prop_name(&s.name, &r.name),
-                    shape.ann,
-                    &r.body,
-                )))
+                // It reports at the row.
+                let row = prop_name(&s.name, &r.name);
+                Ok(Checkable::Def(requires_def(&row, shape.ann, &r.body), row))
             }
             (Kind::Law | Kind::Spec, form) => {
                 let (expr, root) = property_expr(&self.conn, cx.env(), &form)?;
@@ -742,7 +742,7 @@ fn check_unhinted(
     held: &Held,
 ) -> Result<(CheckedDef, Option<Watched>), Refused> {
     match code {
-        Checkable::Def(d) => {
+        Checkable::Def(d, _) => {
             let forms = [TopLevel::Def(DefDecl {
                 name: format!("{}{DEBUG}", d.name),
                 ..d.clone()

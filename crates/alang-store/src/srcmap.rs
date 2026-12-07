@@ -1158,10 +1158,22 @@ pub fn abbreviate(s: &Sexpr, width: usize) -> String {
         .collect()
 }
 
+/// The name a definition's paths take, given `current`, its `member_name`, and `source`, the
+/// name its stored source was defined with: its current name, so locations and breakpoint
+/// paths follow a rename (debugger D2a B9); an old version, which has no current name
+/// (`member_name` gives `NAME#hash`, `view::unnamed`), keeps its source's.
+pub(crate) fn path_name(current: &str, source: &str) -> String {
+    if current.contains('#') {
+        source.to_string()
+    } else {
+        current.to_string()
+    }
+}
+
 impl Codebase {
     /// The source map of stored member `idx` of group `hash`: a definition's body, a law's body
-    /// (a `refines` law's elaboration) or a spec property's wrapped body, each at the path the
-    /// checker gave it.
+    /// (a `refines` law's elaboration) or a spec property's wrapped body. A definition's paths
+    /// take its current name (`path_name`); a law's and a property's, the names in their source.
     pub fn source_map(&self, hash: &Hash, idx: u32) -> Result<SourceMap, Diagnostic> {
         let m = MemberRef { hash: *hash, idx };
         let row =
@@ -1188,14 +1200,11 @@ impl Codebase {
             // A renamed definition's source keeps the name it was defined with: its paths
             // take its current name, so locations and breakpoint paths follow the rename
             // (debugger D2a B9). An old version (no current name) keeps its source's.
-            (Kind::Term, Some(Form::Top(TopLevel::Def(d)))) => {
-                let root = if name.contains('#') {
-                    d.name
-                } else {
-                    name.clone()
-                };
-                (AstPath::root(root).body(), d.body, false)
-            }
+            (Kind::Term, Some(Form::Top(TopLevel::Def(d)))) => (
+                AstPath::root(path_name(&name, &d.name)).body(),
+                d.body,
+                false,
+            ),
             (Kind::Law, Some(Form::Law(l))) => (AstPath::root(l.name).body(), l.body, false),
             (Kind::Law, Some(Form::Refines(r))) => {
                 let env = self.env()?;

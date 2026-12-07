@@ -107,6 +107,9 @@ pub(crate) struct Checker<'e> {
     outer_effs: Vec<Ty>,
     /// Evaluation rows of the current group's definitions, still being inferred (A6).
     pub eval_rows: HashMap<String, Ty>,
+    /// The batch's assumed definitions that read a function from the heap themselves, as
+    /// `Env::heap_readers` (their claims remove nothing).
+    pub heap_readers: HashSet<String>,
     /// References to members of the current group, each with the row it requires to
     /// hold the member's evaluation labels, which `close_group` adds once they are known.
     pub group_refs: Vec<(Ty, String, AstPath)>,
@@ -218,6 +221,7 @@ impl<'e> Checker<'e> {
             eff,
             outer_effs: Vec::new(),
             eval_rows: HashMap::new(),
+            heap_readers: HashSet::new(),
             group_refs: Vec::new(),
             latent_refs: Vec::new(),
             effects_done: HashMap::new(),
@@ -839,6 +843,36 @@ impl<'e> Checker<'e> {
         convert_type(self.env, t, &lookup, &mut hole, path)
     }
 
+    /// Why the claim on `name` removed nothing, when a mutable cell is the reason: its own body
+    /// reads a function from one, or an input may hand it one holding a function.
+    fn cell_claim_why(&self, name: &str) -> Option<String> {
+        let reads = self.env.heap_readers.contains(name) || self.heap_readers.contains(name);
+        let scheme = self
+            .batch
+            .get(name)
+            .or_else(|| self.env.globals.get(name))?;
+        if !spine_labels(&scheme.ty).contains(Labels::DIV) {
+            return None;
+        }
+        if reads {
+            Some(format!(
+                "`{name}` is assumed total, but the claim removes nothing: its own body reads a \
+                 function from a mutable cell (Ref, Array, Chan, Mutex or Task), which may call \
+                 back into `{name}` through the cell; add div to the enclosing annotation's row"
+            ))
+        } else if cell_input(self.env, &scheme.ty) {
+            Some(format!(
+                "`{name}` is assumed total, but the claim removes nothing: what it is given (a \
+                 parameter, a callback's argument or result, an operation's result) may hold a \
+                 mutable cell (Ref, Array, Chan, Mutex or Task) that may contain a function, and \
+                 a function read from it may call back into `{name}`; add div to the enclosing \
+                 annotation's row"
+            ))
+        } else {
+            None
+        }
+    }
+
     fn app(&mut self, f: &Expr, args: &[Expr], path: &AstPath) -> Result<(Core, Ty), Diagnostic> {
         let (mut core, mut fty) = self.synth(f, None, &path.head())?;
         // A `letrec` member, or a callee assumed total, at the head: a refused call to it
@@ -847,25 +881,13 @@ impl<'e> Checker<'e> {
             (Core::Local { id, .. }, Expr::Var(name)) if self.letrec_locals.contains(id) => {
                 Some(letrec_div_why(name))
             }
-            // `strip_div` left `div` on the spine for a cell holding a function.
+            // The claim removed nothing: a cell holding a function, or a heap read of its own.
             (Core::Global { name, .. }, Expr::Var(_))
                 if self.env.assumed.contains(name)
                     && !self.eval_rows.contains_key(name)
-                    && self
-                        .batch
-                        .get(name)
-                        .or_else(|| self.env.globals.get(name))
-                        .is_some_and(|s| {
-                            spine_labels(&s.ty).contains(Labels::DIV) && cell_input(self.env, &s.ty)
-                        }) =>
+                    && let Some(why) = self.cell_claim_why(name) =>
             {
-                Some(format!(
-                    "`{name}` is assumed total, but the claim removes nothing: what it is given (a \
-                     parameter, a callback's argument or result, an operation's result) may hold \
-                     a mutable cell (Ref, Array, Chan, Mutex or Task) that may contain a \
-                     function, and a function read from it may call back into `{name}`; add div \
-                     to the enclosing annotation's row"
-                ))
+                Some(why)
             }
             // Not a member of the group being checked: the claim applies after it.
             (Core::Global { name, .. }, Expr::Var(_))

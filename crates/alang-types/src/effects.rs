@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::builtins::HEAP_READS;
+use crate::core::Core;
 use crate::env::{Env, OPAQUE_TYPES};
 use crate::ty::{Scheme, Tvs, Ty, ULabel, merge_labels, subst_gen, subst_scheme};
 
@@ -254,8 +256,9 @@ const CELLS: &[&str] = &["Ref", "Array", "Chan", "Mutex", "Task"];
 /// A type variable in a cell is a function only for the caller: the definition itself can
 /// call a value of that type only by handing it to something that takes one, so it counts
 /// when it also occurs where it can be handed on (`applied_gens`), its final result included
-/// (the caller may call what it gives back, with no read of its own). A cell of `a` whose
-/// values the definition only reads keeps the claim; `(-> (Array a) (List a))` does not.
+/// (the caller may call what it gives back, with no read of its own): `(-> (Array a) (List
+/// a))` does not keep the claim. This covers cells a callee reads too; a read in the
+/// definition's own body keeps its `div` anyway (`Env::heap_readers`).
 pub(crate) fn cell_input(env: &Env, t: &Ty) -> bool {
     let mut applied = BTreeSet::new();
     let mut cur = t;
@@ -414,6 +417,47 @@ fn holds_no_function(env: &Env, t: &Ty, applied: Option<&BTreeSet<u32>>) -> bool
                 && xs.iter().all(|x| holds_no_function(env, x, applied))
         }
         Ty::Row(..) | Ty::RowGen(_) => true,
+    }
+}
+
+/// Whether calling the built-in `name` at instantiation `inst` reads a value that may be a
+/// function out of mutable or shared storage (`builtins::HEAP_READS`), as
+/// `Checker::decide_heap_reads` decides it: such a read has `div`.
+pub fn reads_function(env: &Env, name: &str, inst: &[Ty]) -> bool {
+    let Some((_, var)) = HEAP_READS.iter().find(|(n, _)| *n == name) else {
+        return false;
+    };
+    let i = env
+        .builtins
+        .get(name)
+        .and_then(|s| s.vars.iter().position(|v| v.name == *var));
+    i.and_then(|i| inst.get(i))
+        .is_none_or(|t| !holds_no_function(env, t, None))
+}
+
+/// Whether the definition body `core` itself reads a value that may be a function out of
+/// mutable or shared storage (`reads_function`), with `zonk` resolving its types. An
+/// assumption does not remove that read's `div` (`Env::heap_readers`): the cell may be one
+/// the definition holds (a global, or a ref it captured) and its caller filled with a closure
+/// that calls the definition (Landin's knot).
+pub fn core_reads_function(env: &Env, core: &Core, zonk: &dyn Fn(&Ty) -> Ty) -> bool {
+    let go = |c: &Core| core_reads_function(env, c, zonk);
+    match core {
+        Core::Builtin { name, inst } => {
+            let inst: Vec<Ty> = inst.iter().map(zonk).collect();
+            reads_function(env, name, &inst)
+        }
+        Core::Lit(_) | Core::Local { .. } | Core::Global { .. } | Core::Op { .. } => false,
+        Core::Ctor { args, .. } => args.iter().any(go),
+        Core::App(f, a) => go(f) || go(a),
+        Core::Lam { body, .. } | Core::Quote(body) | Core::Splice(body) => go(body),
+        Core::Let { value, body, .. } => go(value) || go(body),
+        Core::LetRec { binds, body } => binds.iter().any(|b| go(&b.value)) || go(body),
+        Core::If(c, t, e) => go(c) || go(t) || go(e),
+        Core::Match { scrut, arms, .. } => go(scrut) || arms.iter().any(|a| go(&a.body)),
+        Core::Handle {
+            body, clauses, ret, ..
+        } => go(body) || clauses.iter().any(go) || ret.as_deref().is_some_and(go),
     }
 }
 

@@ -634,6 +634,9 @@ fn check_batch(
         if !p.effects.is_empty() {
             out_env.effects.insert(p.name.clone(), p.effects);
         }
+        if crate::effects::core_reads_function(&out_env, &body, &|t| t.clone()) {
+            out_env.heap_readers.insert(p.name.clone());
+        }
         // The checked definition keeps its own rows (A11); the environment applies the claim.
         if out_env.assumed.contains(&p.name) {
             out_env.assume_total(&p.name);
@@ -1188,6 +1191,15 @@ fn close_group(
     // own scheme and evaluation labels, in `pending`, are unchanged.
     for (_, d) in members {
         if !env.assumed.contains(&d.name) || failed.contains(&d.name) {
+            continue;
+        }
+        // Nor does it remove a heap read's `div` (`Env::heap_readers`).
+        let reads = pending.iter().any(|p| {
+            p.name == d.name
+                && crate::effects::core_reads_function(env, &p.core, &|t| ck.tvs.zonk(t))
+        });
+        if reads {
+            ck.heap_readers.insert(d.name.clone());
             continue;
         }
         if let Some(s) = ck.batch.get(&d.name) {

@@ -673,3 +673,27 @@ fn an_assumed_higher_order_function_passes_its_arguments_div_on() {
     assert_eq!(ty(&c, "lam"), "(-> Int (! [div] Int))");
     assert_eq!(ty(&c, "ok"), "(-> Int Int)");
 }
+
+/// A definition that reads a function out of a cell itself keeps its `div` under the claim,
+/// after the assumption is stored as well as when the caller comes later: the caller may fill
+/// the cell with a closure that calls it. One that reads only an Int keeps the claim.
+#[test]
+fn an_assumption_on_a_heap_reader_of_a_function_removes_nothing() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def cell : (Ref (-> Int (! [st] Int))) (ref (fn (x) (+ x 1))))\n\
+         (def h : (-> Int (! [st div] Int)) (fn (k) ((ref-get cell) k)))\n\
+         (def count : (Ref Int) (ref 0))\n\
+         (def hc : (-> Int (! [st div] Int)) \
+           (fn (k) (if (<= k 0) (ref-get count) (hc (- k 1)))))",
+    )
+    .unwrap();
+    c.define("(assume-total h)\n(assume-total hc)").unwrap();
+    assert_eq!(ty(&c, "h"), "(-> Int (! [st div] Int))");
+    assert_eq!(ty(&c, "hc"), "(-> Int (! [st] Int))");
+    // The knot: a closure that calls `h` no longer fits the cell, whose row has no div.
+    let e = c
+        .define("(def kn (fn (k) (let ((u (ref-set! (fn (x) (h x)) cell))) (h k))))")
+        .unwrap_err();
+    assert_eq!(e[0].code, "type.effect_mismatch", "{e:?}");
+}

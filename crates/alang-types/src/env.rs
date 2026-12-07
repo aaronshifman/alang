@@ -204,6 +204,9 @@ pub struct Env {
     /// see their result spines, and what evaluating them does, without `div` (`strip_div`: an
     /// argument's `div` still reaches them).
     pub assumed: BTreeSet<String>,
+    /// Definitions whose own body reads a value that may be a function out of mutable or shared
+    /// storage (`effects::core_reads_function`): an assumption about one removes nothing.
+    pub heap_readers: BTreeSet<String>,
     /// User effects by full name.
     pub effect_decls: BTreeMap<String, EffectInfo>,
     /// Operation full name → (effect name, operation index).
@@ -224,6 +227,7 @@ impl Env {
             globals: BTreeMap::new(),
             effects: BTreeMap::new(),
             assumed: BTreeSet::new(),
+            heap_readers: BTreeSet::new(),
             effect_decls: BTreeMap::new(),
             ops: BTreeMap::new(),
         };
@@ -233,8 +237,12 @@ impl Env {
     }
 
     /// Applies the assumption that `name` terminates to its entry, if it has one: `div` leaves
-    /// its result spine and its evaluation labels. Its stored scheme is not changed.
+    /// its result spine and its evaluation labels. Its stored scheme is not changed. Nothing
+    /// leaves a heap reader's (`heap_readers`).
     pub fn assume_total(&mut self, name: &str) {
+        if self.heap_readers.contains(name) {
+            return;
+        }
         if let Some(s) = self.globals.get(name) {
             let stripped = crate::effects::strip_div(self, s);
             self.globals.insert(name.to_string(), stripped);

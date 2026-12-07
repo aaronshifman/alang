@@ -393,6 +393,9 @@ pub(crate) fn load_view(conn: &Connection, exclude: &[(Kind, String)]) -> DbResu
         if !effects.is_empty() {
             env.effects.insert(n.clone(), effects);
         }
+        if reads_function(&env, def, m.hash, tn)? {
+            env.heap_readers.insert(n.clone());
+        }
     }
     // An assumption that applies removes `div` from its term's rows (plan A11), and from what
     // evaluating it does; the stored type and hash are unchanged.
@@ -659,6 +662,23 @@ pub(crate) fn labels(names: &[String]) -> DbResult<Labels> {
             .map(|l| acc.union(l))
             .ok_or_else(|| internal(format!("unknown effect label {n}")))
     })
+}
+
+/// Whether `def`'s body itself reads a value that may be a function out of mutable or shared
+/// storage (`alang_types::reads_function`), as checking it found (`Env::heap_readers`).
+fn reads_function(env: &Env, def: &HDef, group: Hash, names: TyNames) -> DbResult<bool> {
+    for e in def.body.preorder() {
+        if let HCore::Builtin { name, inst } = e {
+            let inst = inst
+                .iter()
+                .map(|t| to_ty(t, group, names))
+                .collect::<DbResult<Vec<Ty>>>()?;
+            if alang_types::reads_function(env, name, &inst) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn to_ty(t: &HTy, group: Hash, names: TyNames) -> DbResult<Ty> {

@@ -379,8 +379,11 @@ fn a_cell_of_plain_data_keeps_the_claim() {
 fn a_claim_that_removes_nothing_for_a_cell_says_so_when_refused() {
     let mut env = Env::new();
     env.assumed.insert("h".into());
-    let pre = "(def h : (-> (Ref (-> Int (! [st] Int))) Int (! [st div] Int)) \
-               (fn (r k) ((ref-get r) k)))";
+    // A helper reads the cell, so `h`'s own body reads nothing.
+    let pre = "(def rd : (-> (Ref (-> Int (! [st] Int))) Int (! [st div] Int)) \
+                 (fn (r k) ((ref-get r) k)))\n\
+               (def h : (-> (Ref (-> Int (! [st] Int))) Int (! [st div] Int)) \
+               (fn (r k) (rd r k)))";
     let env = check_program(&env, &parse_program(pre).unwrap())
         .unwrap()
         .env;
@@ -417,13 +420,14 @@ fn a_claim_in_the_same_batch_keeps_div_for_a_cell_in_a_data_argument() {
     assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:#?}");
 }
 
-/// `h` cannot call a value of a type variable it only reads, so a cell of one keeps the
-/// claim; one it hands on, to a callback or in its result, does not.
+/// A cell of a type variable that `h` does not hand on keeps the claim (`h` reading it
+/// itself would keep `div` anyway, as a heap read of its own); one it hands on, to a callback
+/// or in its result, does not.
 #[test]
 fn a_type_variable_in_a_cell_keeps_the_claim_when_nothing_takes_it() {
     let pre = "(data (List a) (Nil) (Cons a (List a)))\n\
                (def h : (forall (a) (-> (Array a) Int (! [st exn div] Int))) \
-                 (fn (xs i) (if (<= i 0) 0 (let ((x (array-get i xs))) (h xs (- i 1))))))\n\
+                 (fn (xs i) (if (<= i 0) (array-length xs) (h xs (- i 1)))))\n\
                (def hl : (forall (a) (-> (Array a) (List (-> a Int)) Int (! [st exn div] Int))) \
                  (fn (xs fs i) (match fs ((Nil) i) ((Cons f _) (f (array-get i xs))))))\n\
                (def hr : (forall (a) (-> (Array a) Int (! [st exn div] (List a)))) \
@@ -482,4 +486,67 @@ fn a_function_from_an_operation_keeps_the_claims_div() {
                (def h (fn (k) ((get-fn) k)))";
     assert_eq!(seen(pre, &["h"], "h"), seen(pre, &[], "h"));
     assert!(seen(pre, &[], "h").contains("div"));
+}
+
+/// `h` reads a function out of a cell it holds itself (a global, or a ref its definition
+/// captured): a caller can fill it with a closure that calls `h`, so the claim removes
+/// nothing. One that reads only an Int keeps the claim.
+#[test]
+fn a_function_read_from_a_cell_of_its_own_keeps_the_claims_div() {
+    let pre = "(def cell : (Ref (-> Int (! [st] Int))) (ref (fn (x) (+ x 1))))\n\
+               (def h : (-> Int (! [st div] Int)) (fn (k) ((ref-get cell) k)))\n\
+               (def hk : (-> (Option (-> Int (! [st] Int))) Int (! [st div] Int)) \
+                 (let ((c (ref (fn (x) x)))) \
+                   (fn (o k) (match o ((Some f) (let ((u (ref-set! f c))) k)) \
+                                      ((None) ((ref-get c) k))))))\n\
+               (def count : (Ref Int) (ref 0))\n\
+               (def hc : (-> Int (! [st div] Int)) \
+                 (fn (k) (if (<= k 0) (ref-get count) (hc (- k 1)))))";
+    let all = ["h", "hk", "hc"];
+    assert_eq!(seen(pre, &all, "h"), "(-> Int (! [st div] Int))");
+    assert_eq!(seen(pre, &all, "hc"), "(-> Int (! [st] Int))");
+    let mut env = Env::new();
+    for n in all {
+        env.assumed.insert(n.into());
+    }
+    let env = check_program(&env, &parse_program(pre).unwrap())
+        .unwrap()
+        .env;
+    // The knots: a closure that calls `h` (or `hk`) no longer fits the cell's row.
+    for src in [
+        "(def kn (fn (k) (let ((u (ref-set! (fn (x) (h x)) cell))) (h k))))",
+        "(def kk (fn (k) (let ((u (hk (Some (fn (x) (hk (None) x))) 0))) (hk (None) k))))",
+    ] {
+        let ds = check_program(&env, &parse_program(src).unwrap())
+            .err()
+            .unwrap_or_else(|| panic!("{src}: accepted"));
+        assert_eq!(ds[0].code, "type.effect_mismatch", "{src}: {ds:#?}");
+    }
+}
+
+#[test]
+fn a_heap_reader_of_its_own_says_so_when_refused() {
+    let pre = "(def cell : (Ref (-> Int (! [st] Int))) (ref (fn (x) (+ x 1))))\n\
+               (def h : (-> Int (! [st div] Int)) (fn (k) ((ref-get cell) k)))";
+    let src = "(def bad : (-> Int (! [st] Int)) (fn (k) (h k)))";
+    let mut env = Env::new();
+    env.assumed.insert("h".into());
+    // Stored first, and in one batch with the caller.
+    let stored = check_program(&env, &parse_program(pre).unwrap())
+        .unwrap()
+        .env;
+    for (env, src) in [(&stored, src.to_string()), (&env, format!("{pre}\n{src}"))] {
+        let ds = check_program(env, &parse_program(&src).unwrap())
+            .err()
+            .unwrap_or_else(|| panic!("{src}: accepted"));
+        assert_eq!(
+            ds[0].hint.as_deref(),
+            Some(
+                "`h` is assumed total, but the claim removes nothing: its own body reads a \
+                 function from a mutable cell (Ref, Array, Chan, Mutex or Task), which may call \
+                 back into `h` through the cell; add div to the enclosing annotation's row"
+            ),
+            "{src}"
+        );
+    }
 }

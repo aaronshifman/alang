@@ -141,6 +141,9 @@ impl Prim {
     }
 
     pub fn arity(self) -> usize {
+        if self == Prim::Hole {
+            return 1;
+        }
         PRIMS
             .iter()
             .find(|p| p.1 == self)
@@ -149,6 +152,9 @@ impl Prim {
     }
 
     pub fn name(self) -> &'static str {
+        if self == Prim::Hole {
+            return "?";
+        }
         PRIMS
             .iter()
             .find(|p| p.1 == self)

@@ -2357,6 +2357,15 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Exit => return Ok(PrimResult::Exit(self.int(a[0])?)),
             Panic => return Err(Fault::new("eval.panic", self.str(a[0])?.to_string())),
+            Hole => {
+                return Err(Fault::new(
+                    "eval.hole",
+                    format!(
+                        "reached hole {}: code not written yet; fill it (`todo` lists it)",
+                        self.str(a[0])?
+                    ),
+                ));
+            }
             NetResolve | TcpConnect | TcpListen | TcpAccept | TcpRead | TcpWrite | TcpShutdown
             | TcpClose | ListenerClose | ConnAddrs | ListenerAddr => return self.net_prim(p, a),
             TlsConnect | TlsRead | TlsWrite | TlsClose | TlsInfo => return self.tls_prim(p, a),

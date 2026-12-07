@@ -222,6 +222,9 @@ pub enum Prim {
     WithMutex,
     CatchFault,
     Within,
+    /// A typed hole reached at run time (TH1): its argument is the hole's label; faults
+    /// `eval.hole`. It has no surface name, so it is not in `PRIMS`.
+    Hole,
 }
 
 #[derive(Debug, Clone, PartialEq)]

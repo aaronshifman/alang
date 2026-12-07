@@ -59,6 +59,21 @@ fn build_inner(
 ) -> Result<Built, Vec<Diagnostic>> {
     let cx = cb.eval_context().map_err(|d| vec![d])?;
     let m = check_expr(cx.env(), &Expr::Var(main.to_string()))?;
+    // Holes would fault at run time; a binary refuses them up front (TH1).
+    let holed = cb.holes_reachable(main).map_err(|d| vec![d])?;
+    if !holed.is_empty() {
+        return Err(vec![
+            Diagnostic::new(
+                "build.has_holes",
+                format!(
+                    "`{main}` reaches definitions with holes: {}",
+                    holed.join(", ")
+                ),
+            )
+            .at_path(&AstPath::root(main))
+            .hint("fill them first (`todo` lists each hole with its type and candidates)"),
+        ]);
+    }
     let ty = type_text(&m.scheme.to_surface());
     // `main` qualifies when (-> Unit Unit) is an instance of its type, e.g. `(fn () (exit 7))`.
     let unit = || Type::Con("Unit".to_string(), vec![]);

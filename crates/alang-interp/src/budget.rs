@@ -194,11 +194,11 @@ impl Fault {
     }
 
     /// Whether a `catch-fault` may catch the fault (N7a): not one that ends the run, nor a stack
-    /// overflow. Natively a stack overflow ends the run (a guard-page signal), so it is never
+    /// overflow, nor a typed hole (TH1), which a handler must not hide. Natively a stack overflow ends the run (a guard-page signal), so it is never
     /// caught here either: the fault unwinds its task as any other does, and nothing stops it on
     /// its way out of the run (a scope or an `await` raises it again).
     pub fn catchable(&self) -> bool {
-        !self.ends_run() && self.code != "eval.stack_overflow"
+        !self.ends_run() && self.code != "eval.stack_overflow" && self.code != "eval.hole"
     }
 }
 

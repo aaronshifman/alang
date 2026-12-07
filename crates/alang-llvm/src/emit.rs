@@ -381,6 +381,9 @@ impl Emitter {
                 );
                 Self::call(o, v, &callee, site);
             }
+            Op::Prim {
+                prim: Prim::Hole, ..
+            } => return Err("build refuses typed holes before lowering (build.has_holes)".into()),
             Op::Prim { prim, args } => {
                 let a = Self::args(args);
                 let sep = if a.is_empty() { "" } else { ", " };

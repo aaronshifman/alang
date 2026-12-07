@@ -4025,6 +4025,16 @@ impl Codebase {
             .collect())
     }
 
+    /// The definitions with holes that the term `main` reaches (itself included), each with
+    /// its holes, as `name (?1, ?acc)` (TH1, `build.has_holes`). Empty when `main` names no
+    /// term.
+    pub fn holes_reachable(&self, main: &str) -> Result<Vec<String>, Diagnostic> {
+        match get_name(&self.conn, Kind::Term, main)? {
+            Some(m) => crate::holes::reached_labelled(&self.conn, m),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn dependents(&self, name: &str) -> Result<Vec<Item>, Diagnostic> {
         let (_, m, _) = self.lookup(name)?;
         let view = load_view(&self.conn, &[])?;

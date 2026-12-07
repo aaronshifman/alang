@@ -16,13 +16,14 @@
 
 use std::collections::HashMap;
 
-use alang_syntax::{Form, TopLevel};
+use alang_syntax::{Form, TopLevel, parse_program};
 use alang_types::{CandidateHead, HoleReport};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::codebase::{TodoItem, prepare, stored_form};
 use crate::db::{
-    DbResult, Kind, MemberRef, get_name, internal, set_todo, todo_entry_reason, todos,
+    DbResult, Kind, MemberRef, get_name, internal, member, member_at, set_todo, todo_entry_reason,
+    todos,
 };
 use crate::resolve::{Resolver, Scope, display_source_in, resolver_in};
 
@@ -383,6 +384,59 @@ pub(crate) fn record_group<'a>(
 /// when `inclusive`), sorted and each once. A member no current term name points at shows the
 /// name it was defined under. Walks only members with a row, so it costs what it finds.
 pub(crate) fn reached(conn: &Connection, m: MemberRef, inclusive: bool) -> DbResult<Vec<String>> {
+    let mut names: Vec<String> = reached_members(conn, m, inclusive)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    names.dedup();
+    Ok(names)
+}
+
+/// `reached`, each name with its member's hole labels in number order (`f (?1, ?acc)`), for
+/// `build.has_holes`. A name shared by two members (an alias of an old version) shows each.
+pub(crate) fn reached_labelled(conn: &Connection, m: MemberRef) -> DbResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for (name, h) in reached_members(conn, m, true)? {
+        let labels = member_labels(conn, h)?;
+        let shown = if labels.is_empty() {
+            name
+        } else {
+            format!("{name} ({})", labels.join(", "))
+        };
+        if !out.contains(&shown) {
+            out.push(shown);
+        }
+    }
+    Ok(out)
+}
+
+/// The labels of member `m`'s own holes in number order, a named hole once, read from its
+/// stored source. Empty for a member that is not a `def`.
+fn member_labels(conn: &Connection, m: MemberRef) -> DbResult<Vec<String>> {
+    let Some(row) = member(conn, m)? else {
+        return Ok(Vec::new());
+    };
+    let Ok(forms) = parse_program(&row.source) else {
+        return Ok(Vec::new());
+    };
+    let mut labels: Vec<String> = Vec::new();
+    if let Some(TopLevel::Def(d)) = forms.first() {
+        for h in alang_syntax::holes_in(&d.body) {
+            let l = h.label();
+            if !labels.contains(&l) {
+                labels.push(l);
+            }
+        }
+    }
+    Ok(labels)
+}
+
+/// `reached`'s names with their members, sorted by name.
+fn reached_members(
+    conn: &Connection,
+    m: MemberRef,
+    inclusive: bool,
+) -> DbResult<Vec<(String, MemberRef)>> {
     if row(conn, m)?.is_none() {
         return Ok(Vec::new());
     }
@@ -394,17 +448,19 @@ pub(crate) fn reached(conn: &Connection, m: MemberRef, inclusive: bool) -> DbRes
                SELECT d.to_hash, d.to_idx FROM deps d
                  JOIN reach r ON d.from_hash = r.h AND d.from_idx = r.i
                  JOIN holes x ON x.hash = d.to_hash AND x.idx = d.to_idx)
-             SELECT DISTINCT COALESCE(n.name, m.display_name)
+             SELECT DISTINCT COALESCE(n.name, m.display_name), r.h, r.i
              FROM reach r
              JOIN holes ho ON ho.hash = r.h AND ho.idx = r.i AND ho.count > 0
              JOIN members m ON m.hash = r.h AND m.idx = r.i
              LEFT JOIN names n ON n.kind = 'term' AND n.hash = r.h AND n.idx = r.i
              WHERE ?3 OR NOT (r.h = ?1 AND r.i = ?2)
-             ORDER BY 1",
+             ORDER BY 1, 2, 3",
         )
         .map_err(internal)?;
     let rows = stmt
-        .query_map(params![&m.hash.0[..], m.idx, inclusive], |r| r.get(0))
+        .query_map(params![&m.hash.0[..], m.idx, inclusive], |r| {
+            Ok((r.get(0)?, member_at(r, 1)?))
+        })
         .map_err(internal)?;
     rows.collect::<Result<_, _>>().map_err(internal)
 }

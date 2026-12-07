@@ -130,6 +130,32 @@ fn main_must_be_unit_to_unit() {
     );
 }
 
+/// A build refuses up front when `main` reaches typed holes (TH1), naming each holed definition
+/// and its holes; it needs no clang.
+#[test]
+fn build_refuses_holes_listing_them() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def helper : (-> Int Int) (fn (x) (+ ?acc ?)))\n\
+         (def main (fn () (println (show (helper 1)))))",
+    )
+    .unwrap();
+    let ds = build(&c, "main", &scratch().path().join("p")).unwrap_err();
+    assert_eq!(ds[0].code, "build.has_holes");
+    assert_eq!(
+        ds[0].message,
+        "`main` reaches definitions with holes: helper (?acc, ?2)"
+    );
+    assert_eq!(ds[0].path.as_deref(), Some("main"));
+    // `main` itself holding one is refused the same way.
+    c.update("main", "(def main (fn () ?))").unwrap();
+    let ds = build(&c, "main", &scratch().path().join("p")).unwrap_err();
+    assert_eq!(
+        ds[0].message,
+        "`main` reaches definitions with holes: main (?1)"
+    );
+}
+
 /// 100M rounds of mutual recursion: `ping` (10 parameters) tail-calls the closure `k`, whose
 /// target is only known at run time (`rt_closure_fn` is opaque to LLVM), and `pong` (1 parameter)
 /// tail-calls `ping`. Neither can be folded into a loop, so without real tail calls this overflows

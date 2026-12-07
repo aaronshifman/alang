@@ -760,11 +760,19 @@ impl<'a> Lowerer<'a> {
                 what: "splice",
                 def: cx.name.clone(),
             }),
-            // TH1, temporary: holes lower to `Prim::Hole` from task 6.
-            HCore::Hole { .. } => Err(LowerError::Unsupported {
-                what: "hole",
-                def: cx.name.clone(),
-            }),
+            // `expr` has set the origin to the hole, so its fault's path is the hole's (TH1).
+            HCore::Hole { name, index } => {
+                let label = match name {
+                    Some(n) => format!("?{n}"),
+                    None => format!("?{index}"),
+                };
+                let m = fb.emit(Op::Const(Const::Str(label)));
+                let v = fb.emit(Op::Prim {
+                    prim: Prim::Hole,
+                    args: vec![m],
+                });
+                Ok(deliver(fb, v, cont))
+            }
             HCore::LetRec { binds, body } => {
                 let n = binds.len() as u32;
                 // The group's outer free variables, as indices into `scope`: a value's indices

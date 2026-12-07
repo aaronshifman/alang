@@ -595,7 +595,7 @@ fn a_pre_s1_export_imports_after_the_documented_steps() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
-        out.starts_with("lib.std std 0.9.0 ") && out.ends_with(" builtin\n"),
+        out.starts_with("lib.std std 0.10.0 ") && out.ends_with(" builtin\n"),
         "{out}"
     );
     assert_eq!(out.lines().count(), 1, "{out}");
@@ -606,7 +606,7 @@ fn a_pre_s1_export_imports_after_the_documented_steps() {
     let o = alang(&["eval", "--codebase", b, "lib.std.version"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.starts_with("\"0.9.0\""), "{out}");
+    assert!(out.starts_with("\"0.10.0\""), "{out}");
 }
 
 /// The documented recovery for a pre-S1 export with a library bundle: `outer` (bundling `bits`
@@ -783,11 +783,11 @@ fn a_pre_s1_export_with_a_library_imports_after_the_documented_steps() {
         "{out}"
     );
     assert!(
-        out.contains("lib.std std 0.9.0 ") && out.ends_with(" builtin\n"),
+        out.contains("lib.std std 0.10.0 ") && out.ends_with(" builtin\n"),
         "{out}"
     );
     assert!(ok(&["eval", "--codebase", b, "(h 1)"]).starts_with("5 "));
-    assert!(ok(&["eval", "--codebase", b, "lib.std.version"]).starts_with("\"0.9.0\""));
+    assert!(ok(&["eval", "--codebase", b, "lib.std.version"]).starts_with("\"0.10.0\""));
 }
 
 #[test]
@@ -1806,7 +1806,7 @@ fn migrate_refuses_an_unmounted_name_under_lib_that_ends_in_a_builtin() {
 }
 
 /// The embedded std's version, which `lib upgrade … lib.std builtin` reaches. Bump it with std.
-const EMBEDDED_STD_VERSION: &str = "0.9.0";
+const EMBEDDED_STD_VERSION: &str = "0.10.0";
 
 #[test]
 fn migrate_keeps_a_std_name_that_a_later_builtin_shadows() {

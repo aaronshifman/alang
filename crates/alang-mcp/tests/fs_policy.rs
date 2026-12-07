@@ -73,7 +73,7 @@ fn walk_dir_stops_at_an_escaping_symlink() {
     std::fs::create_dir_all(f.dir.path().join("t/d")).unwrap();
     std::fs::write(f.dir.path().join("t/d/x"), "").unwrap();
     std::os::unix::fs::symlink("/etc", f.dir.path().join("t/zz")).unwrap();
-    let r = f.eval("(use std.fs)\n(walk-dir \"t\")");
+    let r = f.eval("(use std.fs)\n(with-real-fs (fn () (walk-dir \"t\")))");
     assert_eq!(
         r["value"], "(Err (Pair \"t/zz\" (Other \"not allowed\")))",
         "{r}"

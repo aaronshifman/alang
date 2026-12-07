@@ -1,11 +1,38 @@
-; std.fs: thin io shells over the file builtins (read-file, write-file, append-file, list-dir,
-; file-info). The shells do io, so they have no specs (each carries an `io-shell:` note saying
-; which builtins it uses); the pure part, io-error-message, is specified.
+; std.fs: the file system as an effect. Fs's operations mirror the file builtins (read-file,
+; read-file-bytes, write-file, write-file-bytes, append-file, list-dir, file-info), except that
+; fs-list gives a sorted List, not an Array. with-real-fs runs them with the builtins at a
+; program's edge; with-memory-fs runs them over an in-memory map, purely, so code over Fs gets
+; properties. The functions below perform Fs, so they run under either handler.
 (namespace std.fs)
 (use std.list)
 (use std.string)
 (use std.path)
 (use std.array)
+(use std.map)
+(use std.option)
+
+; ---------------------------------------------------------------- Fs
+
+(effect Fs
+  (fs-read : (-> String (Result String IoError)))
+  (fs-read-bytes : (-> String (Result Bytes IoError)))
+  (fs-write : (-> String String (Result Unit IoError)))
+  (fs-write-bytes : (-> Bytes String (Result Unit IoError)))
+  (fs-append : (-> String String (Result Unit IoError)))
+  (fs-list : (-> String (Result (List String) IoError)))
+  (fs-info : (-> String (Result FileInfo IoError)))
+  (law write-read (fn (s p) (match (fs-write s p)
+    ((Ok _) (eq (fs-read p) (Ok s)))
+    ((Err _) true))))
+  (law append-read (fn (s t p) (match (fs-write s p)
+    ((Ok _) (match (fs-append t p)
+      ((Ok _) (eq (fs-read p) (Ok (string-append s t))))
+      ((Err _) false)))
+    ((Err _) true))))
+  (law list-after-write (fn (s i) (let ((n (string-append "f" (show i))))
+    (match (fs-write s (string-append "d/" n))
+      ((Ok _) (match (fs-list "d") ((Ok ns) (any (fn (m) (eq m n)) ns)) ((Err _) false)))
+      ((Err _) true))))))
 
 ; ---------------------------------------------------------------- io-error-message
 
@@ -34,17 +61,121 @@
   ((IsDirectory) "is a directory")
   ((Other m) m))))))
 
+; ---------------------------------------------------------------- with-real-fs
+
+(def with-real-fs : (forall (a e) (-> (-> Unit (! [io st exn Fs | e] a)) (! [io st exn | e] a))) (fn (th) (handle (th unit)
+  (fs-read (p k) (k (read-file p)))
+  (fs-read-bytes (p k) (k (read-file-bytes p)))
+  (fs-write (s p k) (k (write-file s p)))
+  (fs-write-bytes (b p k) (k (write-file-bytes b p)))
+  (fs-append (s p k) (k (append-file s p)))
+  (fs-list (p k) (k (match (list-dir p) ((Ok a) (Ok (sort (array-to-list a)))) ((Err e) (Err e)))))
+  (fs-info (p k) (k (file-info p))))))
+
+; ---------------------------------------------------------------- with-memory-fs
+
+; The model is a Map from path-normalize'd paths to the bytes of the files; directories are
+; implicit (see the notes on with-memory-fs).
+
+; The first component of a relative path ("a" for "a/b").
+(def internal.first-seg (fn (s) (match (split "/" s) ((Cons x _) x) ((Nil) s))))
+
+; The rest of key k after directory d (both normalized), when k lies strictly under d. Under
+; "." lie the relative keys that do not climb out of it (not "..", "../x").
+(def internal.below (fn (d k)
+  (if (eq d ".")
+      (if (starts-with "/" k) (None) (if (eq (internal.first-seg k) "..") (None) (Some k)))
+      (let ((u (internal.under d)))
+        (if (starts-with u k)
+            (if (eq k u) (None) (Some (substring (string-length u) (string-length k) k)))
+            (None))))))
+
+; Whether normalized q is a directory of fs: the root ("/" or "."), or holding a file.
+(def internal.is-dir (fn (q fs)
+  (if (eq q "/") true (if (eq q ".") true (any (fn (k) (is-some (internal.below q k))) (map-keys fs))))))
+
+; Whether normalized q lies under a file of fs (writing there fails, as under a real file).
+(def internal.under-file (fn (q fs) (any (fn (k) (is-some (internal.below k q))) (map-keys fs))))
+
+; The names directly under directory d, sorted.
+(def internal.children (fn (d fs)
+  (dedup (sort (concat-map (fn (k) (match (internal.below d k)
+                                     ((Some r) (Cons (internal.first-seg r) (Nil)))
+                                     ((None) (Nil))))
+                           (map-keys fs))))))
+
+(def internal.mem-read (fn (p fs) (let ((q (path-normalize p))) (match (map-get q fs)
+  ((Some b) (Ok b))
+  ((None) (if (internal.is-dir q fs) (Err (IsDirectory)) (Err (NotFound))))))))
+
+; (Pair result fs2): bytes b written to p, unless p is a directory or lies under a file.
+(def internal.mem-write (fn (b p fs) (let ((q (path-normalize p)))
+  (if (internal.is-dir q fs) (Pair (Err (IsDirectory)) fs)
+    (if (internal.under-file q fs) (Pair (Err (Other "not a directory")) fs)
+      (Pair (Ok unit) (map-put q b fs)))))))
+
+(def internal.mem-list (fn (p fs) (let ((q (path-normalize p)))
+  (if (map-has q fs) (Err (Other "not a directory"))
+    (if (internal.is-dir q fs) (Ok (internal.children q fs)) (Err (NotFound)))))))
+
+(def internal.mem-info (fn (p fs) (let ((q (path-normalize p))) (match (map-get q fs)
+  ((Some b) (Ok (FileInfo (bytes-length b) false 0)))
+  ((None) (if (internal.is-dir q fs) (Ok (FileInfo 0 true 0)) (Err (NotFound))))))))
+
+(def with-memory-fs : (forall (a e) (-> (-> Unit (! [exn Fs | e] a)) (! [exn | e] a))) (fn (th) ((handle (th unit)
+  (fs-read (p k) (fn (fs) ((k (match (internal.mem-read p fs)
+    ((Ok b) (match (bytes->string b) ((Some s) (Ok s)) ((None) (Err (Other "invalid utf-8")))))
+    ((Err e) (Err e)))) fs)))
+  (fs-read-bytes (p k) (fn (fs) ((k (internal.mem-read p fs)) fs)))
+  (fs-write (s p k) (fn (fs) (match (internal.mem-write (string->bytes s) p fs) ((Pair r fs2) ((k r) fs2)))))
+  (fs-write-bytes (b p k) (fn (fs) (match (internal.mem-write b p fs) ((Pair r fs2) ((k r) fs2)))))
+  (fs-append (s p k) (fn (fs)
+    (let ((old (match (map-get (path-normalize p) fs) ((Some b) b) ((None) (string->bytes "")))))
+      (match (internal.mem-write (bytes-append old (string->bytes s)) p fs) ((Pair r fs2) ((k r) fs2))))))
+  (fs-list (p k) (fn (fs) ((k (internal.mem-list p fs)) fs)))
+  (fs-info (p k) (fn (fs) ((k (internal.mem-info p fs)) fs)))
+  (return (x) (fn (fs) x)))
+  map-empty)))
+
+(conforms with-memory-fs Fs)
+
 ; ---------------------------------------------------------------- reading and writing
 
-(def read-lines : (-> String (! [io exn] (Result (List String) IoError))) (fn (p) (match (read-file p)
+; The specs sequence with (let ((w A)) B), not (do A B), which (let ((_ A)) B) also prints as:
+; std's sources use none of Y1's keywords, so migrate's check for them never stops at std.
+
+; Whether read-lines gives line x back after write-lines: no \n in it, no trailing \r.
+(def internal.plain-line (fn (x) (if (contains "\n" x) false (if (ends-with "\r" x) false true))))
+
+(spec read-lines : (-> String (! [Fs exn] (Result (List String) IoError)))
+  (prop missing (fn () (eq (with-memory-fs (fn () (read-lines "nope"))) (Err (NotFound)))))
+  (prop directory (fn () (eq (with-memory-fs (fn () (let ((w (fs-write "" "d/f"))) (read-lines "d"))))
+    (Err (IsDirectory)))))
+  (prop splits (fn (s) (eq (with-memory-fs (fn () (let ((w (fs-write s "f"))) (read-lines "f")))) (Ok (lines s))))))
+(def read-lines : (-> String (! [Fs exn] (Result (List String) IoError))) (fn (p) (match (fs-read p)
   ((Ok s) (Ok (lines s)))
   ((Err e) (Err e)))))
 
-(def write-lines : (-> (List String) String (! [io exn] (Result Unit IoError))) (fn (xs p) (write-file (unlines xs) p)))
+(spec write-lines : (-> (List String) String (! [Fs] (Result Unit IoError)))
+  (prop reads-back (fn (xs) (if (all internal.plain-line xs)
+    (eq (with-memory-fs (fn () (let ((w (write-lines xs "f"))) (read-lines "f")))) (Ok xs))
+    true)))
+  (prop text (fn (xs) (eq (with-memory-fs (fn () (let ((w (write-lines xs "f"))) (fs-read "f")))) (Ok (unlines xs))))))
+(def write-lines : (-> (List String) String (! [Fs] (Result Unit IoError))) (fn (xs p) (fs-write (unlines xs) p)))
 
-(def append-lines : (-> (List String) String (! [io exn] (Result Unit IoError))) (fn (xs p) (append-file (unlines xs) p)))
+(spec append-lines : (-> (List String) String (! [Fs] (Result Unit IoError)))
+  (prop appends (fn (xs ys) (if (all internal.plain-line (append xs ys))
+    (eq (with-memory-fs (fn () (let ((w (write-lines xs "f")) (a (append-lines ys "f"))) (read-lines "f"))))
+        (Ok (append xs ys)))
+    true)))
+  (prop creates (fn (xs) (eq (with-memory-fs (fn () (let ((w (append-lines xs "f"))) (fs-read "f")))) (Ok (unlines xs))))))
+(def append-lines : (-> (List String) String (! [Fs] (Result Unit IoError))) (fn (xs p) (fs-append (unlines xs) p)))
 
-(def read-file-string : (-> String (! [io exn] (Result String String))) (fn (p) (match (read-file p)
+(spec read-file-string : (-> String (! [Fs] (Result String String)))
+  (prop reads (fn (s) (eq (with-memory-fs (fn () (let ((w (fs-write s "f"))) (read-file-string "f")))) (Ok s))))
+  (prop missing (fn (i) (let ((p (string-append "f" (show i))))
+    (eq (with-memory-fs (fn () (read-file-string p))) (Err (io-error-message p (NotFound))))))))
+(def read-file-string : (-> String (! [Fs] (Result String String))) (fn (p) (match (fs-read p)
   ((Ok s) (Ok s))
   ((Err e) (Err (io-error-message p e))))))
 
@@ -63,18 +194,18 @@
 (def internal.under (fn (dir) (if (eq dir "") "" (if (ends-with "/" dir) dir (string-append dir "/")))))
 
 ; The non-directories under dir (a directory), path-joined to dir, prepended to acc in reverse
-; walk order. A name that list-dir gave but file-info reports as NotFound (a dangling symlink,
+; walk order. A name that fs-list gave but fs-info reports as NotFound (a dangling symlink,
 ; or a file removed meanwhile) counts as a non-directory, as in Python's os.walk. Any other
-; list-dir or file-info error stops the walk, paired with the path that failed. It recurses on
+; fs-list or fs-info error stops the walk, paired with the path that failed. It recurses on
 ; paths, not on structure, so it has div: termination rests on the file system (a symlink
 ; cycle ends in an ELOOP error), which the checker cannot see.
-(def internal.walk (fn (dir acc) (match (list-dir dir)
+(def internal.walk (fn (dir acc) (match (fs-list dir)
   ((Err e) (Err (Pair dir e)))
-  ((Ok names) (internal.entries (internal.under dir) (array-to-list names) acc)))))
+  ((Ok names) (internal.entries (internal.under dir) names acc)))))
 (def internal.entries (fn (base names acc) (match names
   ((Nil) (Ok acc))
   ((Cons n rest) (let ((p (string-append base n)))
-    (match (file-info p)
+    (match (fs-info p)
       ((Err (NotFound)) (internal.entries base rest (Cons p acc)))
       ((Err e) (Err (Pair p e)))
       ((Ok (FileInfo _ is-dir _))
@@ -84,6 +215,15 @@
               ((Ok acc2) (internal.entries base rest acc2)))
             (internal.entries base rest (Cons p acc))))))))))
 
-(def walk-dir : (-> String (! [io st exn div] (Result (List String) (Pair String IoError)))) (fn (dir) (match (internal.walk dir (Nil))
+; Writes "" to each of ps, in order (walk-dir's spec builds its trees with it).
+(def internal.touch-all (fn (ps) (fold (fn (_ p) (fs-write "" p)) (Ok unit) ps)))
+
+(spec walk-dir : (-> String (! [Fs exn div] (Result (List String) (Pair String IoError))))
+  (prop lists-every-file (fn (ns) (let ((ps (dedup (sort (map (fn (i) (string-append (if (< i 0) "t/s/f" "t/f") (show i))) ns)))))
+    (eq (with-memory-fs (fn () (let ((w (internal.touch-all ps))) (walk-dir "t"))))
+        (if (eq ps (Nil)) (Err (Pair "t" (NotFound))) (Ok ps))))))
+  (prop a-file (fn () (eq (with-memory-fs (fn () (let ((w (fs-write "" "f"))) (walk-dir "f"))))
+    (Err (Pair "f" (Other "not a directory")))))))
+(def walk-dir : (-> String (! [Fs exn div] (Result (List String) (Pair String IoError)))) (fn (dir) (match (internal.walk dir (Nil))
   ((Err e) (Err e))
   ((Ok ps) (Ok (sort ps))))))

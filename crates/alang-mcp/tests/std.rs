@@ -1820,6 +1820,17 @@ fn spec_targets(c: &Codebase) -> BTreeSet<String> {
         .collect()
 }
 
+/// The handlers under `lib.std.` with a `conforms` row: their effect's laws, run under them,
+/// are their spec.
+fn conformance_handlers(c: &Codebase) -> BTreeSet<String> {
+    c.conformances()
+        .unwrap()
+        .into_iter()
+        .map(|(_, d)| d.handler)
+        .filter(|h| h.starts_with("lib.std."))
+        .collect()
+}
+
 fn is_shell(c: &Codebase, name: &str) -> bool {
     c.notes(name)
         .unwrap()
@@ -2091,7 +2102,7 @@ fn the_version_is_the_manifests() {
 /// L1 makes Map and Set opaque, which changes std's API (A11).
 #[test]
 fn the_version_is_the_manifest_version() {
-    assert_eq!(std_bundle().manifest.version, "0.9.0");
+    assert_eq!(std_bundle().manifest.version, "0.10.0");
 }
 
 /// Map and Set are opaque, generated through their from-list and compared through their
@@ -2420,7 +2431,12 @@ fn every_property_passes() {
 #[test]
 fn exported_pure_terms_have_specs() {
     let c = image();
-    let specced = spec_targets(&c);
+    let mut specced = spec_targets(&c);
+    specced.extend(conformance_handlers(&c));
+    assert!(
+        specced.contains("lib.std.fs.with-memory-fs"),
+        "with-memory-fs has no conformance: {specced:?}"
+    );
     let mut missing = Vec::new();
     for t in exported_terms(&c) {
         if is_shell(&c, &t.name) {
@@ -2821,8 +2837,8 @@ fn scratch(tag: &str) -> tempfile::TempDir {
         .unwrap()
 }
 
-/// The std.fs shells against a real directory, through the MCP worker as an agent calls them
-/// (they have no specs: properties may not do io).
+/// The std.fs shells against a real directory under `with-real-fs`, through the MCP worker as an
+/// agent calls them (their specs run them under `with-memory-fs`).
 #[test]
 fn fs_shells_work() {
     let tmp = scratch("fs_shells_work");
@@ -2836,7 +2852,7 @@ fn fs_shells_work() {
     std::os::unix::fs::symlink("nowhere", dir.join("tree/b/dangling")).unwrap();
     let w = Worker::open(dir.join("code.db")).unwrap();
     let eval = |expr: String| -> Value {
-        let input = json!({"expr": format!("(use std.fs) {expr}")});
+        let input = json!({"expr": format!("(use std.fs) (with-real-fs (fn () {expr}))")});
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
@@ -3205,7 +3221,7 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
         assert!(c.todo().unwrap().is_empty());
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.9.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.10.0");
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.map.Map"),
             "{:?}",
@@ -3270,7 +3286,7 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
         assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.9.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.10.0");
         let changed: BTreeSet<&str> = u.changed.iter().map(|ch| ch.name.as_str()).collect();
         for name in [
             "lib.std.http.url-parse",
@@ -3302,6 +3318,72 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
         }
         let todo: Vec<&str> = u.todo.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(todo, ["greet"], "{:?}", u.todo);
+    });
+}
+
+/// An image made with a std from before 0.10.0, whose std.fs did io, upgrades to std.fs over Fs
+/// (V8 plan Task 10). The old std is built here: 0.9.0's `write-lines`, with the `unlines` it
+/// calls and std.list's List. A caller's row moves from `[io exn]` to `[Fs]` (nothing goes to todo), and it runs under
+/// `with-real-fs`. A `main` that calls it leaves Fs unhandled, so it is warned about.
+#[test]
+fn an_image_with_std_0_9_0_upgrades_to_fs_over_an_effect() {
+    let tmp = scratch("an_image_with_std_0_9_0_upgrades");
+    let dir = tmp.path().to_path_buf();
+    big_stack(move || {
+        let mut old_std = Codebase::open_in_memory().unwrap();
+        old_std
+            .define_batches(&[
+                "(namespace std.list)\n(data (List a) (Nil) (Cons a (List a)))",
+                "(namespace std.string)\n(use std.list)\n(def unlines : (-> (List String) (! [] String)) (fn (xs) \
+                 (match xs ((Nil) \"\") ((Cons x r) (string-append x (string-append \"\\n\" (unlines r)))))))",
+                "(namespace std.fs)\n(use std.list)\n(use std.string)\n(def write-lines : (-> (List String) String \
+                 (! [io exn] (Result Unit IoError))) (fn (xs p) (write-file (unlines xs) p)))",
+                "(namespace std)\n(def version : String \"0.9.0\")",
+            ])
+            .unwrap();
+        let old = old_std.pack("std", Some("std"), Some("0.9.0")).unwrap();
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.install(&old, None, BUILTIN).unwrap();
+        c.define("(def save (fn (xs p) (lib.std.fs.write-lines xs p)))")
+            .unwrap();
+        let before = c.ls("save").unwrap();
+        assert!(has_label(&before[0].type_text, "io"), "{before:?}");
+        let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
+        let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
+        assert_eq!(u, dry);
+        assert_eq!(c.libs().unwrap()[0].version, "0.10.0");
+        assert!(
+            u.changed
+                .iter()
+                .any(|ch| ch.name == "lib.std.fs.write-lines"),
+            "{:?}",
+            u.changed
+        );
+        assert!(u.moved.iter().any(|m| m.name == "save"), "{:?}", u.moved);
+        assert!(u.todo.is_empty(), "{:?}", u.todo);
+        let after = c.ls("save").unwrap();
+        let t = &after[0].type_text;
+        assert!(has_label(t, "Fs") && !has_label(t, "io"), "{t}");
+        // A main that calls it performs Fs, which nothing handles (until program edges handle
+        // it with with-real-fs, V8 Task 11).
+        let d = c
+            .define("(use std.list) (def main (fn () (save (Cons \"a\" (Nil)) \"out\")))")
+            .unwrap();
+        let codes: Vec<&str> = d.warnings.iter().map(|w| w.code.as_str()).collect();
+        assert_eq!(codes, ["effect.main_unhandled"], "{:?}", d.warnings);
+        // Under with-real-fs it writes the file.
+        let out = dir.join("out.txt");
+        let out = out.to_str().unwrap();
+        assert!(!out.contains(['\\', '"']), "temp dir needs escaping: {out}");
+        let v = eval_in(
+            &c,
+            &format!(
+                "(use std.list) (lib.std.fs.with-real-fs (fn () (save (Cons \"a\" (Cons \"b\" (Nil))) \"{out}\")))"
+            ),
+            &Config::default(),
+        );
+        assert_eq!(v, "(Ok unit)");
+        assert_eq!(std::fs::read_to_string(out).unwrap(), "a\nb\n");
     });
 }
 
@@ -3358,7 +3440,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // http-test (9 terms: http-test, http-test-raw, with-st, st-app, ref-io, client-reads-full,
         // sample-status, sample-server-response and headers-kept, less the retired run-mem; 4 spec
         // properties; and 5 laws); then 9 for the JSON builders (json, json-body and the test-only
-        // internal.json-500 and internal.post-of; 5 spec properties).
+        // internal.json-500 and internal.post-of; 5 spec properties); then 31 for std.fs over the
+        // Fs effect (V8: the effect, its 3 laws, with-memory-fs's 3 conformance rows, 13 terms:
+        // with-real-fs, with-memory-fs and 11 internals, and the shells' 11 spec properties).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3367,10 +3451,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 1972, 0, 1, 0),
+            (1, 2003, 0, 1, 0),
             "{u:?}"
         );
-        assert_eq!(c.libs().unwrap()[0].version, "0.9.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.10.0");
         assert!(u.removed.is_empty(), "{:?}", u.removed);
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.version"),
@@ -3414,7 +3498,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
-    assert_eq!(eval("banner")["value"], "\"v0.9.0\"");
+    assert_eq!(eval("banner")["value"], "\"v0.10.0\"");
     assert_eq!(eval("three")["value"], "3");
     // Exactly one library, the embedded std: same version and the same content state.
     let libs = w
@@ -3426,13 +3510,13 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         json!([{
             "mount": "lib.std",
             "name": "std",
-            "version": "0.9.0",
+            "version": "0.10.0",
             "state": b.manifest.state.to_string(),
             "source": BUILTIN,
         }]),
         "{libs:#}"
     );
-    assert_eq!(b.manifest.version, "0.9.0");
+    assert_eq!(b.manifest.version, "0.10.0");
     drop(w);
 }
 

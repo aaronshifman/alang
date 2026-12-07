@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @784184ea7142818c0a26cf10afcca0cc575b072c9bf7665c86c689b185aae885.0
-io-shell: write-file of (std.string.unlines xs): every line followed by \n, so the file ends in \n unless xs is Nil (then the file is empty). Creates or truncates the file; read-lines gives xs back when no line contains \n or ends with \r. The parent directory must exist.
+## #1 2026-11-25T00:00:00Z @2ed46e9810902175f5a96d54bec719fc66c26cc3bd4f3681d423e2f638e65297.0
+fs-write of (std.string.unlines xs): every line followed by \n, so the file ends in \n unless xs is Nil (then the file is empty); it runs under any Fs handler (with-real-fs at a program's edge). Creates or truncates the file; read-lines gives xs back when no line contains \n or ends with \r. Under with-real-fs the parent directory must exist.

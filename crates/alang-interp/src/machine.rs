@@ -494,9 +494,11 @@ pub(crate) enum Guard {
 }
 
 /// The objects a debug session watches (D2a B6, B7), and the write to one just noted. Plain
-/// data, but its words are references: a snapshot (B10) that copies it must `inc` each
-/// pinned object and a pending write's held old value, not copy them plainly. Two watches on
-/// one object give one stop per write, labelled with the first added (`Noted::id`).
+/// data, but its words are references. A snapshot (B10) that shares the live heap must `inc`
+/// each pinned object and a pending write's held old value; one that copies the heap
+/// (copy-on-write, D2b §3) copies their reference counts with it, so a plain clone is right.
+/// Two watches on one object give one stop per write, labelled with the first added
+/// (`Noted::id`).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Watches {
     pub(crate) list: Vec<Watched>,

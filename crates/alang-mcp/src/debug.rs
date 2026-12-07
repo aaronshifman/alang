@@ -869,14 +869,14 @@ pub fn breaks(st: &mut State, p: DebugBreaksParams) -> Reply {
     let list: Vec<Value> = st.breaks.list().map(break_json).collect();
     let mut v = json!({ "breakpoints": list });
     if let Some(ws) = watches {
-        v["watches"] = ws.iter().map(|w| watch_json(w, "id")).collect();
+        v["watches"] = ws.iter().map(watch_json).collect();
     }
     Ok(v)
 }
 
-/// A watch as `debug_watch` (its id as `"watch"`) and `debug_breaks` (as `"id"`) show it.
-fn watch_json(w: &WatchInfo, id: &str) -> Value {
-    let mut v = json!({ id: w.id, "target": w.target, "value": w.value });
+/// A watch as `debug_watch` and `debug_breaks` show it.
+fn watch_json(w: &WatchInfo) -> Value {
+    let mut v = json!({ "id": w.id, "target": w.target, "value": w.value });
     if let Some(i) = w.index {
         v["index"] = json!(i);
     }
@@ -1097,12 +1097,7 @@ pub fn watch(st: &mut State, p: DebugWatchParams, halt: &Halt) -> Answer {
             Some(s) => run(s, sub),
             None => Err(DebugError::Ended),
         });
-        Done::Reply(eval_reply(
-            id,
-            r.map(|w| watch_json(&w, "watch")),
-            done,
-            ended,
-        ))
+        Done::Reply(eval_reply(id, r.map(|w| watch_json(&w)), done, ended))
     }))
 }
 
@@ -1152,9 +1147,16 @@ pub fn unwatch(st: &mut State, p: DebugUnwatchParams) -> Reply {
     let cell = st
         .debug
         .idle_cell(p.session, st.generation, &mut st.redact)?;
-    let r = with_session(&cell, |s| s.unwatch(p.watch));
-    let removed = st.debug.settle(p.session, r)?;
-    Ok(json!({ "removed": removed }))
+    let r = with_session(&cell, |s| s.unwatch(p.id));
+    if st.debug.settle(p.session, r)? {
+        Ok(json!({ "removed": true }))
+    } else {
+        Err(diag(
+            "debug.no_watch",
+            format!("there is no watch {} in debug session {}", p.id, p.session),
+            "`debug_breaks` lists the watches and their ids",
+        ))
+    }
 }
 
 /// The hint for a probe's type mismatch on the frame's own type variables that the locals'

@@ -426,7 +426,7 @@ pub struct DebugUnwatchParams {
     /// The session id from `debug_start`.
     pub session: u64,
     /// The watch's id, from `debug_watch` or `debug_breaks`.
-    pub watch: u32,
+    pub id: u32,
 }
 
 pub(crate) fn one(d: Diagnostic) -> Vec<Diagnostic> {

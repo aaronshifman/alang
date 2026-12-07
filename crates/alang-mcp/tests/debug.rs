@@ -1522,7 +1522,7 @@ fn a_watch_over_mcp() {
     );
     assert_eq!(
         w,
-        json!({ "watch": 1, "target": "r", "value": "(ref 1)" }),
+        json!({ "id": 1, "target": "r", "value": "(ref 1)" }),
         "{w}"
     );
     f.ok("debug_unbreak", json!({ "id": 1 }));
@@ -1551,12 +1551,12 @@ fn a_watch_over_mcp() {
         json!({ "breakpoints": [] })
     );
     assert_eq!(
-        f.ok("debug_unwatch", json!({ "session": id, "watch": 1 })),
+        f.ok("debug_unwatch", json!({ "session": id, "id": 1 })),
         json!({ "removed": true })
     );
     assert_eq!(
-        f.ok("debug_unwatch", json!({ "session": id, "watch": 1 })),
-        json!({ "removed": false })
+        f.err("debug_unwatch", json!({ "session": id, "id": 1 })),
+        "debug.no_watch"
     );
     assert_eq!(f.step(id, "continue").unwrap()["value"], "3");
 }
@@ -1577,7 +1577,7 @@ fn an_element_watch_over_mcp() {
     );
     assert_eq!(
         w,
-        json!({ "watch": 1, "target": "a", "index": 2, "value": "0" }),
+        json!({ "id": 1, "target": "a", "index": 2, "value": "0" }),
         "{w}"
     );
     // The write at index 0 passes; the one at 2 stops.
@@ -1656,7 +1656,7 @@ fn the_wrong_watch_targets_are_refused() {
     let l = f.ok("debug_breaks", json!({ "session": id }));
     assert_eq!(l["watches"], json!([]), "{l}");
     assert_eq!(
-        f.err("debug_unwatch", json!({ "session": 99, "watch": 1 })),
+        f.err("debug_unwatch", json!({ "session": 99, "id": 1 })),
         "debug.no_session"
     );
 }
@@ -1694,7 +1694,7 @@ fn watch_calls_on_a_running_session_are_busy() {
     f.until_running(1);
     for (tool, input) in [
         ("debug_watch", json!({ "session": id, "expr": "n" })),
-        ("debug_unwatch", json!({ "session": id, "watch": 1 })),
+        ("debug_unwatch", json!({ "session": id, "id": 1 })),
         ("debug_breaks", json!({ "session": id })),
     ] {
         assert_eq!(f.code(tool, input), "debug.busy", "{tool}");
@@ -1746,7 +1746,7 @@ fn a_cancelled_debug_watch_sets_no_watch() {
     let w = f
         .call("debug_watch", json!({ "session": id, "expr": "r" }))
         .unwrap();
-    assert_eq!(w["watch"], 1, "{w}");
+    assert_eq!(w["id"], 1, "{w}");
     let r = f
         .call("debug_step", json!({ "session": id, "mode": "continue" }))
         .unwrap();

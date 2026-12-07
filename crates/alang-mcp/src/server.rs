@@ -400,7 +400,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Watch a Ref or Array in a paused session: `expr` is typed and evaluated in the frame (`frame`, default 0, of `task`) as `debug_eval` does, and must give a Ref or Array the program already holds (`debug.watch_type` otherwise: locals can't be rebound, so watch the Ref or Array a local holds; one the expression makes is `debug.watch_fresh`); `index` watches one Array element (`debug.watch_index` past its end). The session then pauses just after any write that changes it (by `eq`), in every step mode: {\"watch\": {\"id\", \"target\", \"index\"?, \"old\"? (none for a push), \"new\"}, \"location\": the writing frame}; values `eq` can't compare (functions, or too large) pause on every write, with \"compared\": false and \"why\". Watches last until `debug_unwatch` or the session's end; `debug_breaks {session}` lists them. Cancelling it sets no watch. Result: {\"watch\": id, \"target\", \"index\"?, \"value\", \"ended\"?} (`ended`: true when the session was ended while it ran; later calls get `debug.ended`). `debug.busy` while the previous command on the session runs.", off_the_queue!()),
+        description = concat!("Watch a Ref or Array in a paused session: `expr` is typed and evaluated in the frame (`frame`, default 0, of `task`) as `debug_eval` does, and must give a Ref or Array the program already holds (`debug.watch_type` otherwise: locals can't be rebound, so watch the Ref or Array a local holds; one the expression makes is `debug.watch_fresh`); `index` watches one Array element (`debug.watch_index` past its end). The session then pauses just after any write that changes it (by `eq`), in every step mode: {\"watch\": {\"id\", \"target\", \"index\"?, \"old\"? (none for a push), \"new\"}, \"location\": the writing frame}; values `eq` can't compare (functions, or too large) pause on every write, with \"compared\": false and \"why\". Watches last until `debug_unwatch` or the session's end; `debug_breaks {session}` lists them. Cancelling it sets no watch. Result: {\"id\", \"target\", \"index\"?, \"value\", \"ended\"?} (`ended`: true when the session was ended while it ran; later calls get `debug.ended`). `debug.busy` while the previous command on the session runs.", off_the_queue!()),
         input_schema = schema::<tools::DebugWatchParams>()
     )]
     async fn debug_watch(
@@ -412,7 +412,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Remove a session's watch by its id. Result: {\"removed\": true or false (no such watch)}. `debug.busy` while the previous command on the session runs.", one_at_a_time!()),
+        description = concat!("Remove a session's watch by its id. Result: {\"removed\": true}; `debug.no_watch` if it has none by that id. `debug.busy` while the previous command on the session runs.", one_at_a_time!()),
         input_schema = schema::<tools::DebugUnwatchParams>()
     )]
     async fn debug_unwatch(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

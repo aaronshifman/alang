@@ -346,12 +346,11 @@ fn breakpoint_line(b: &Value) -> String {
     l
 }
 
-/// A watch as `debug_watch` and `debug_breaks` give it (its id under `id_key`):
-/// `watch N TARGET = VALUE`.
-fn watch_line(w: &Value, id_key: &str) -> String {
+/// A watch as `debug_watch` and `debug_breaks` give it: `watch N TARGET = VALUE`.
+fn watch_line(w: &Value) -> String {
     format!(
         "watch {} {} = {}",
-        w[id_key],
+        w["id"],
         watch_target(w),
         w["value"].as_str().unwrap_or_default()
     )
@@ -360,7 +359,7 @@ fn watch_line(w: &Value, id_key: &str) -> String {
 /// Writes `debug_watch`'s reply: the watch, then `debug.ended` if the session was ended while its
 /// target was evaluated, so the REPL stops as it does for any session that has gone.
 fn watched(r: &Value, session: u64, out: &mut dyn Write) -> Result<(), Vec<Diagnostic>> {
-    let _ = writeln!(out, "{}", watch_line(r, "watch"));
+    let _ = writeln!(out, "{}", watch_line(r));
     if r["ended"] == true {
         return Err(vec![
             Diagnostic::new(
@@ -393,7 +392,7 @@ pub(crate) fn breaks(v: &Value, out: &mut dyn Write) {
         let _ = writeln!(out, "{}", breakpoint_line(b));
     }
     for w in ws {
-        let _ = writeln!(out, "{}", watch_line(w, "id"));
+        let _ = writeln!(out, "{}", watch_line(w));
     }
     let _ = out.flush();
 }
@@ -497,13 +496,7 @@ impl Repl {
                 watched(&self.call("debug_watch", input)?, session, out)?;
             }
             Cmd::Unwatch(id) => {
-                let r = self.call("debug_unwatch", json!({ "session": session, "watch": id }))?;
-                if r["removed"] != true {
-                    return Err(vec![
-                        Diagnostic::new("debug.no_watch", format!("there is no watch {id}"))
-                            .hint("`bl` lists the watches and their ids"),
-                    ]);
-                }
+                self.call("debug_unwatch", json!({ "session": session, "id": id }))?;
                 let _ = writeln!(out, "removed watch {id}");
             }
             Cmd::Eval { frame, expr } => {
@@ -757,11 +750,11 @@ mod tests {
 
     #[test]
     fn a_watch_whose_session_ended_meanwhile_stops_the_repl() {
-        let r = json!({ "watch": 1, "target": "r", "value": "0" });
+        let r = json!({ "id": 1, "target": "r", "value": "0" });
         let mut out = Vec::new();
         assert_eq!(watched(&r, 4, &mut out), Ok(()));
         assert_eq!(String::from_utf8(out).unwrap(), "watch 1 r = 0\n");
-        let r = json!({ "watch": 1, "target": "r", "value": "0", "ended": true });
+        let r = json!({ "id": 1, "target": "r", "value": "0", "ended": true });
         let mut out = Vec::new();
         let ds = watched(&r, 4, &mut out).unwrap_err();
         assert_eq!(String::from_utf8(out).unwrap(), "watch 1 r = 0\n");

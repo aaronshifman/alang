@@ -454,8 +454,14 @@ fn the_length_of_an_insert_is_proved_with_the_ground_hypothesis() {
 (def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))
 (law ilen (fn (x xs) (eq (len (insert x xs)) (+ 1 (len xs)))))
 (law icount (fn (v x xs) (eq (count-of v (insert x xs)) (+ (if (eq v x) 1 0) (count-of v xs)))))");
+    // 60 s, though it normally takes a few: at 20 s ilen timed out once with other phases'
+    // workspace tests running alongside.
+    let t = ProveConfig {
+        time: Duration::from_secs(60),
+        ..cfg()
+    };
     for l in ["ilen", "icount"] {
-        let p = prove_one(&mut c, l, cfg());
+        let p = prove_one(&mut c, l, t.clone());
         assert_eq!(p.status, ProofStatus::Proved, "{l}: {p:?}");
         assert_eq!(p.method.as_deref(), Some("induction on xs"), "{l}");
     }
@@ -1214,6 +1220,10 @@ fn assume_total_does_not_lift_a_divergent_local_group() {
 /// so nothing tells one group from another. Passed to `ap`, which has no `div`, a group is.
 /// `r`'s guard (as in `assume_total_does_not_lift_a_divergent_local_group`) keeps a concrete run
 /// from failing it first, so without the decline the solver is asked.
+///
+/// Since fix/letrec-div the type checker gives `r` `div` from `bad`'s group, so `r` is declined
+/// before mono walks it, and mono's decline is defence in depth there. `inc-h`'s structural
+/// group has no `div`, so it still reaches mono's decline.
 #[test]
 fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
     if alang_smt::test_solver().is_none() {
@@ -1227,25 +1237,30 @@ fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
   true)))
 (law inc-h (fn (a) (eq (h (fn (x) (letrec ((inc (fn (y) (+ y 1)))) (inc x))) a) (+ a 1))))
 (law inc-ap (fn (a) (eq (ap (fn (x) (letrec ((inc (fn (y) (+ y 1)))) (inc x))) a) (+ a 1))))");
-    for l in ["r", "inc-h"] {
-        let p = prove_one(&mut c, l, cfg());
-        assert_eq!(p.status, ProofStatus::NotAttempted, "{l}: {p:?}");
-        assert_eq!(
-            p.reason.as_deref(),
-            Some(&*format!(
-                "may not terminate: a local function in {l} (assume-total covers only top-level \
-                 definitions)"
-            )),
-            "{l}: {p:?}"
-        );
-    }
+    let p = prove_one(&mut c, "r", cfg());
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    assert_eq!(p.reason.as_deref(), Some("may not terminate: r"), "{p:?}");
+    let p = prove_one(&mut c, "inc-h", cfg());
+    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
+    assert_eq!(
+        p.reason.as_deref(),
+        Some(
+            "may not terminate: a local function in inc-h (assume-total covers only top-level \
+             definitions)"
+        ),
+        "{p:?}"
+    );
     let p = prove_one(&mut c, "inc-ap", cfg());
     assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
 }
 
 /// A recursive call inside a function argument whose `div` an assumed-total callee absorbs
 /// (V5.1 P-1 with LR1): the call may close a cycle that nothing says terminates.
-/// - `r2`: `bad`'s group is outside the lambda; its recursive call is inside it.
+/// - `r2`: `bad`'s group is outside the lambda; its recursive call is inside it. Since
+///   fix/letrec-div the type checker gives `r2` `div` from `bad`'s group, so mono's decline is
+///   defence in depth there.
+/// - `r5`: `ln`'s group is structural, so the type checker gives `r5` no `div`, and its call
+///   from the lambda reaches mono's decline. The decline is conservative: `r5` is true.
 /// - `r3`, `bad2`: the cycle's only non-structural edge is inside the lambda. The type checker
 ///   still gives the law and `bad2` `div`, so they are not attempted before mono walks them.
 ///   Once `bad2` is assumed total, its call of itself in the lambda is refused all the same.
@@ -1275,7 +1290,9 @@ fn a_recursive_call_in_an_absorbed_function_argument_is_not_attempted() {
 (def bad2a : (-> Int Int) (fn (k) (h (fn (x) (+ 1 (bad2a x))) k)))
 (law r7 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (bad2a a) 0) true)))
 (def bad8 : (-> Int Int) (fn (k) (h (fn (x) (+ 1 (h bad8 x))) k)))
-(law r9 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (bad8 a) 0) true)))");
+(law r9 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (bad8 a) 0) true)))
+(law r5 (fn (a xs) (letrec ((ln (fn (ys) (match ys ((Nil) 0) ((Cons _ t) (+ 1 (ln t)))))))
+  (eq (h (fn (x) (ln xs)) a) (ln xs)))))");
     let absorbed = |who: &str| {
         format!(
             "may not terminate: a recursive call in a function argument whose div a callee's \
@@ -1287,7 +1304,8 @@ fn a_recursive_call_in_an_absorbed_function_argument_is_not_attempted() {
         assert_eq!(p.status, ProofStatus::NotAttempted, "{l}: {p:?}");
         p.reason.unwrap()
     };
-    assert_eq!(reason(&mut c, "r2"), absorbed("r2"));
+    assert_eq!(reason(&mut c, "r2"), "may not terminate: r2");
+    assert_eq!(reason(&mut c, "r5"), absorbed("r5"));
     assert_eq!(reason(&mut c, "r3"), "may not terminate: r3");
     assert_eq!(reason(&mut c, "r4"), "may not terminate: bad2");
     assert_eq!(reason(&mut c, "r6"), absorbed("own"));

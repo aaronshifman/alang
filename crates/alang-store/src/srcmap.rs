@@ -990,7 +990,8 @@ impl SourceMap {
     /// Every surface expression's path as `path` prints it for its nodes, built in one forward
     /// pass (a surface expression's parent precedes it), so each is spelt once.
     fn surf_paths(&self) -> SurfPaths {
-        /// Where a surface expression is relative to a property's wrapper (`WRAPPED_BODY`).
+        /// Where a surface expression is relative to the root's wrapper (`wrapped`: a spec
+        /// property's `WRAPPED_BODY`, or an evaluated expression's edge handler).
         enum At {
             /// The first `k` steps of the wrapper so far: reported at the root.
             Wrapper(usize),
@@ -1000,10 +1001,11 @@ impl SourceMap {
             Path(String),
         }
         let root = self.root_path.to_string();
+        let body = self.wrapped.unwrap_or(&[]);
         let mut at: Vec<At> = Vec::with_capacity(self.surf.len());
         for (s, info) in self.surf.iter().enumerate() {
             let here = if s == 0 {
-                if self.wrapped {
+                if !body.is_empty() {
                     At::Wrapper(0)
                 } else {
                     At::Path(root.clone())
@@ -1011,8 +1013,8 @@ impl SourceMap {
             } else {
                 match &at[info.parent as usize] {
                     At::Path(p) => At::Path(format!("{p}{}", seg_text(info.seg))),
-                    At::Wrapper(k) if WRAPPED_BODY[*k] == info.seg => match k + 1 {
-                        n if n == WRAPPED_BODY.len() => At::Path(root.clone()),
+                    At::Wrapper(k) if body[*k] == info.seg => match k + 1 {
+                        n if n == body.len() => At::Path(root.clone()),
                         n => At::Wrapper(n),
                     },
                     At::Wrapper(_) | At::Outside => At::Outside,

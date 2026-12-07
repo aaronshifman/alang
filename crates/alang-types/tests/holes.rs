@@ -212,3 +212,62 @@ fn an_expression_reports_its_holes() {
     assert_eq!(d.holes.len(), 1);
     assert_eq!(d.holes[0].expected, "Int");
 }
+
+#[test]
+fn a_polymorphic_let_local_prints_its_forall() {
+    let r = reports("(def k (fn (x) (let ((id (fn (z) z))) ?)))", "k");
+    assert_eq!(
+        r[0].locals,
+        locals(&[("id", "(forall (a) (-> a a))"), ("x", "b")])
+    );
+    assert_eq!(r[0].expected, "c");
+}
+
+#[test]
+fn polymorphic_locals_get_distinct_letters() {
+    // Each scheme's variables get letters of their own, and a row variable prints too.
+    let r = reports(
+        "(def k (fn (x) (let ((id (fn (z) z)) (fst (fn (y w) y)) (ap (fn (f) (f 1)))) ?)))",
+        "k",
+    );
+    assert_eq!(
+        r[0].locals,
+        locals(&[
+            ("ap", "(forall (a e) (-> (-> Int (! e a)) (! e a)))"),
+            ("fst", "(forall (b c) (-> b c b))"),
+            ("id", "(forall (d) (-> d d))"),
+            ("x", "f"),
+        ])
+    );
+    assert_eq!(r[0].expected, "g");
+}
+
+#[test]
+fn a_letrec_member_is_monomorphic_in_its_own_body() {
+    // At the hole, `go` is not generalized yet: its type shares `n`'s and the hole's.
+    let r = reports(
+        "(def k (fn (x) (letrec ((go (fn (n) ?))) (+ (go 1) 1))))",
+        "k",
+    );
+    assert_eq!(
+        r[0].locals,
+        locals(&[("n", "a"), ("go", "(-> a b)"), ("x", "c")])
+    );
+    assert_eq!(r[0].expected, "b");
+    let r = reports("(def k (fn (x) (letrec ((go (fn (n) ?m))) (go 1))))", "k");
+    assert_eq!(
+        r[0].locals,
+        locals(&[("n", "a"), ("go", "(-> a b)"), ("x", "c")])
+    );
+    assert_eq!(r[0].expected, "b");
+}
+
+#[test]
+fn a_polymorphic_letrec_member_in_the_letrec_body() {
+    let r = reports("(def k (fn (x) (letrec ((go (fn (n) n))) ?)))", "k");
+    assert_eq!(
+        r[0].locals,
+        locals(&[("go", "(forall (a) (-> a a))"), ("x", "b")])
+    );
+    assert_eq!(r[0].expected, "c");
+}

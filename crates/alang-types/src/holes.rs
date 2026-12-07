@@ -5,10 +5,9 @@ use std::collections::HashMap;
 
 use alang_syntax::AstPath;
 
-use crate::core::LocalId;
 use crate::infer::Checker;
 use crate::print::{Namer, type_text};
-use crate::ty::Ty;
+use crate::ty::{Scheme, Ty};
 
 /// One hole occurrence, as the checker met it.
 #[derive(Debug, Clone)]
@@ -20,8 +19,9 @@ pub(crate) struct HoleSite {
     pub ty: Ty,
     /// The context row at the hole: what code there may do.
     pub eff: Ty,
-    /// The locals in scope at this stage, innermost first, one per name.
-    pub locals: Vec<(String, LocalId)>,
+    /// The locals in scope at this stage, innermost first, one per name, with their schemes as
+    /// they were at the hole.
+    pub locals: Vec<(String, Scheme)>,
 }
 
 /// What a hole needs (TH1 spec §2), one per hole (a named hole's occurrences share one).
@@ -95,9 +95,9 @@ pub(crate) fn reports(ck: &Checker, def: &str) -> Vec<HoleReport> {
             let locals = first
                 .locals
                 .iter()
-                .map(|(n, id)| {
-                    let t = &ck.local_schemes[*id as usize].ty;
-                    (n.clone(), type_text(&ck.tvs.to_surface(t, &mut namer)))
+                .map(|(n, s)| {
+                    // A generalized local prints with its `forall`.
+                    (n.clone(), type_text(&ck.tvs.scheme_surface(s, &mut namer)))
                 })
                 .collect();
             let expected = type_text(&ck.tvs.to_surface(&first.ty, &mut namer));

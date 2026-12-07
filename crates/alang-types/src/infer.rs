@@ -889,13 +889,15 @@ impl<'e> Checker<'e> {
             }
             None => self.tvs.fresh(self.level),
         };
+        // Each local's scheme as it is here: a `letrec` member is still monomorphic in its own
+        // group's bodies, though it is generalized afterwards.
         let mut seen = HashSet::new();
         let locals = self
             .locals
             .iter()
             .rev()
             .filter(|b| b.stage == self.stage && b.name != "_" && seen.insert(b.name.clone()))
-            .map(|b| (b.name.clone(), b.id))
+            .map(|b| (b.name.clone(), self.local_schemes[b.id as usize].clone()))
             .collect();
         self.holes.push(crate::holes::HoleSite {
             def: self.current_def.clone(),

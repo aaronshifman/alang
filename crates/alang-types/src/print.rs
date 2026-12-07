@@ -49,7 +49,11 @@ impl Namer {
     }
 
     fn var_name(&mut self, v: TvId) -> String {
-        let key = Key::Var(v);
+        self.fresh_letter(Key::Var(v))
+    }
+
+    /// `key`'s name, or else the first letter name not handed out yet.
+    fn fresh_letter(&mut self, key: Key) -> String {
         if let Some(n) = self.names.get(&key) {
             return n.clone();
         }
@@ -341,6 +345,33 @@ impl Tvs {
             .expect("exact rows always show")
             .to_sexpr()
             .to_string()
+    }
+
+    /// A local's scheme in text that shares `namer` with other types (a hole's report, TH1):
+    /// shown as `Scheme::to_surface` shows one, `(forall (c) (-> c c))`, with the quantified
+    /// variables given letters nothing else in the text uses. Its free variables are named as
+    /// `to_surface` names them.
+    pub fn scheme_surface(&self, s: &Scheme, namer: &mut Namer) -> SType {
+        // Each scheme's `Gen`s and `RowGen`s are its own: forget the previous scheme's names
+        // (still marked used, so they are not handed out again).
+        namer
+            .names
+            .retain(|k, _| !matches!(k, Key::Gen(_) | Key::RowGen(_)));
+        let ty = self.zonk(&s.ty);
+        name_skolems(&ty, namer);
+        let mut names: Vec<String> = (0..s.vars.len())
+            .map(|i| namer.fresh_letter(Key::Gen(i as u32)))
+            .collect();
+        let mut counts = HashMap::new();
+        count_rows(&ty, true, &mut counts);
+        let mut p = Printer::new(namer, Mode::Display, true, counts);
+        let body = surface_of(&ty, &mut p);
+        names.extend(p.shown_row_gens);
+        if names.is_empty() {
+            body
+        } else {
+            SType::Forall(names, Box::new(body))
+        }
     }
 }
 

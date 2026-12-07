@@ -602,3 +602,46 @@ fn fill_refuses_a_library_name() {
     let e = cb.fill("lib.m.f", "1", "x").unwrap_err();
     assert_eq!(e[0].code, "lib.read_only");
 }
+
+const PAIR: &str = "(def f : (-> Int Int) (fn (x) ?)) (def g : (-> Int Int) (fn (y) (+ (f y) ?)))";
+
+#[test]
+fn todo_reports_match_view_for_definitions_with_holes_that_use_each_other() {
+    for src in [
+        PAIR,
+        "(def f (fn (x) ?)) (def g (fn (y) (+ (f y) ?)))",
+        "(def f : (-> Int Int) (fn (x) (+ (g x) ?))) \
+         (def g : (-> Int Int) (fn (y) (+ (f y) ?)))",
+        // In one batch, `f`'s claim would be dropped and `g` would see `div`.
+        "(def f (fn (n) (if (<= n 0) ? (f (- n 1))))) (assume-total f) \
+         (def g (fn (y) (+ (f y) ?k)))",
+    ] {
+        let (_dir, mut cb) = fresh();
+        cb.define(src).unwrap();
+        let todo = cb.todo().unwrap();
+        for n in ["f", "g"] {
+            let t = todo.iter().find(|t| t.name == n).unwrap();
+            assert!(!t.holes.is_empty(), "{t:?}");
+            assert_eq!(t.holes, cb.view(n).unwrap().holes, "{n} in {src}");
+        }
+    }
+}
+
+#[test]
+fn a_candidate_that_reaches_the_definition_is_dropped() {
+    let (_dir, mut cb) = fresh();
+    cb.define(PAIR).unwrap();
+    let f = cb.view("f").unwrap().holes.remove(0);
+    assert!(!f.candidates.iter().any(|c| c == "(g x)"), "{f:?}");
+    assert!(!f.candidates.is_empty());
+    let todo = cb.todo().unwrap();
+    let t = todo.iter().find(|t| t.name == "f").unwrap();
+    assert_eq!(t.holes[0].candidates, f.candidates);
+    // Every candidate left is a fill that goes through.
+    for c in &f.candidates {
+        let (_dir, mut cb) = fresh();
+        cb.define(PAIR).unwrap();
+        cb.fill("f", "1", c)
+            .unwrap_or_else(|e| panic!("filling with {c}: {e:?}"));
+    }
+}

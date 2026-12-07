@@ -74,18 +74,26 @@ pub(crate) fn view_infos(
     form: &TopLevel,
     shown: Shown<'_>,
 ) -> DbResult<Vec<HoleInfo>> {
-    if !holds_holes(conn, name)? {
+    let Some(m) = holed_member(conn, name)? else {
         return Ok(Vec::new());
-    }
+    };
     let mut reports = reports(conn, vec![form.clone()]);
-    let reports = reports.remove(name).unwrap_or_default();
+    let mut reports = reports.remove(name).unwrap_or_default();
+    drop_cycles(conn, name, m, &mut reports)?;
     Ok(render(scope, form, shown, &reports))
 }
 
-/// `view_infos` for each of `names` (terms with a `type.hole` todo entry), checked together.
-/// It never fails: a name whose form can't be read or shown gets no reports, and its todo entry
-/// still says what waits. The cost is one check of all of them, or, when they don't check
-/// together, one check each.
+/// `view_infos` for each of `names` (terms with a `type.hole` todo entry). It never fails: a
+/// name whose form can't be read or shown gets no reports, and its todo entry still says what
+/// waits.
+///
+/// The forms are checked as one batch where that gives the reports `view` gives, one check
+/// each otherwise. In a batch the checker takes the members' references to each other as
+/// references within the batch: their schemes are inferred together (monomorphic within a
+/// recursive group) and their `assume-total` claims are dropped, so a form that uses another
+/// of them is checked alone, against that one's stored scheme, as `view` checks it. Direct
+/// references are enough: a form reaching another only through a stored definition sees that
+/// definition's stored scheme either way.
 pub(crate) fn todo_infos(
     conn: &Connection,
     scope: &Scope,
@@ -93,30 +101,120 @@ pub(crate) fn todo_infos(
 ) -> HashMap<String, Vec<HoleInfo>> {
     let mut shown = Vec::new();
     for name in names {
-        if let Ok(true) = holds_holes(conn, name)
+        if let Ok(Some(m)) = holed_member(conn, name)
             && let Ok(form) = stored_form(conn, Kind::Term, name)
         {
             let (text, ns) = display_source_in(scope, name, &Form::Top(form.clone()));
-            shown.push((name, form, text, ns));
+            shown.push((name, m, form, text, ns));
         }
     }
-    let mut reports = reports(conn, shown.iter().map(|(_, f, ..)| f.clone()).collect());
+    let members: Vec<MemberRef> = shown.iter().map(|(_, m, ..)| *m).collect();
+    let (mut batch, mut alone) = (Vec::new(), Vec::new());
+    for (_, m, form, ..) in &shown {
+        let uses_another = members
+            .iter()
+            .any(|o| o != m && uses(conn, *m, *o).unwrap_or(true));
+        if uses_another {
+            alone.push(form.clone());
+        } else {
+            batch.push(form.clone());
+        }
+    }
+    let mut reports = reports(conn, batch);
+    for form in alone {
+        reports.extend(self::reports(conn, vec![form]));
+    }
     shown
         .iter()
-        .map(|(name, form, text, ns)| {
-            let r = reports.remove(*name).unwrap_or_default();
+        .map(|(name, m, form, text, ns)| {
+            let mut r = reports.remove(*name).unwrap_or_default();
+            if drop_cycles(conn, name, *m, &mut r).is_err() {
+                r.clear();
+            }
             let infos = render(scope, form, Shown { text, ns }, &r);
             ((*name).clone(), infos)
         })
         .collect()
 }
 
-/// Whether the current term `name` holds holes itself.
-fn holds_holes(conn: &Connection, name: &str) -> DbResult<bool> {
+/// The member of the current term `name`, if it holds holes itself.
+fn holed_member(conn: &Connection, name: &str) -> DbResult<Option<MemberRef>> {
     Ok(match get_name(conn, Kind::Term, name)? {
-        Some(m) => row(conn, m)?.is_some_and(|own| own > 0),
-        None => false,
+        Some(m) if row(conn, m)?.is_some_and(|own| own > 0) => Some(m),
+        _ => None,
     })
+}
+
+/// Whether `from` refers to `to` directly.
+fn uses(conn: &Connection, from: MemberRef, to: MemberRef) -> DbResult<bool> {
+    conn.query_row(
+        "SELECT 1 FROM deps
+         WHERE from_hash = ?1 AND from_idx = ?2 AND to_hash = ?3 AND to_idx = ?4",
+        params![&from.hash.0[..], from.idx, &to.hash.0[..], to.idx],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|r| r.is_some())
+    .map_err(internal)
+}
+
+/// Whether `from` reaches `to` through `deps`. `to` holds holes, so every member on the way
+/// has a `holes` row: the walk keeps to those.
+fn reaches(conn: &Connection, from: MemberRef, to: MemberRef) -> DbResult<bool> {
+    if row(conn, from)?.is_none() {
+        return Ok(false);
+    }
+    conn.query_row(
+        "WITH RECURSIVE reach(h, i) AS (
+           SELECT ?1, ?2
+           UNION
+           SELECT d.to_hash, d.to_idx FROM deps d
+             JOIN reach r ON d.from_hash = r.h AND d.from_idx = r.i
+             JOIN holes x ON x.hash = d.to_hash AND x.idx = d.to_idx)
+         SELECT 1 FROM reach WHERE h = ?3 AND i = ?4 LIMIT 1",
+        params![&from.hash.0[..], from.idx, &to.hash.0[..], to.idx],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|r| r.is_some())
+    .map_err(internal)
+}
+
+/// Drops the candidates of `name`'s (member `m`) holes whose head is a stored definition that
+/// reaches `m`: filling one in would close a recursion the checker can't see, since it knows a
+/// stored definition only by its scheme. Such a fill may still check (under `div`), so this is
+/// conservative. `name` itself stays: the checker knows its own recursion.
+fn drop_cycles(
+    conn: &Connection,
+    name: &str,
+    m: MemberRef,
+    reports: &mut [HoleReport],
+) -> DbResult<()> {
+    let mut known: HashMap<String, bool> = HashMap::new();
+    for r in reports.iter_mut() {
+        let mut keep = Vec::new();
+        for c in r.candidates.drain(..) {
+            let cycle = match &c.head {
+                CandidateHead::Global(g) if g != name => match known.get(g) {
+                    Some(b) => *b,
+                    None => {
+                        let b = match get_name(conn, Kind::Term, g)? {
+                            Some(h) => reaches(conn, h, m)?,
+                            None => false,
+                        };
+                        known.insert(g.clone(), b);
+                        b
+                    }
+                },
+                _ => false,
+            };
+            if !cycle {
+                keep.push(c);
+            }
+        }
+        r.candidates = keep;
+    }
+    Ok(())
 }
 
 /// The checker's reports for each of `forms` (stored term forms) by name: checked together, as

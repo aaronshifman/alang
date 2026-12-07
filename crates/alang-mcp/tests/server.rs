@@ -636,7 +636,7 @@ async fn the_instructions_law_and_conformance_examples_work() {
     let ty = f.ok("typeof", json!({ "expr": "with-memory-store" })).await;
     assert_eq!(
         without_forall(ty["type"].as_str().unwrap()),
-        shown("(-> (-> Unit (! [Store | e] a)) (! e a))")
+        "(-> (-> Unit (! [Store | e] a)) (! e a))"
     );
     let r = f
         .ok(

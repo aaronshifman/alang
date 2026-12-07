@@ -649,3 +649,27 @@ fn reaffirming_leaves_todo_entries_that_do_not_reach_the_term_alone() {
     assert_eq!(todo_reason(&c, "x"), Some(before));
     assert!(todo_reason(&c, "pinned").is_none());
 }
+
+/// The claim covers the callee's own recursion, not the functions passed to it: a caller
+/// that passes a function that may diverge keeps `div`.
+#[test]
+fn an_assumed_higher_order_function_passes_its_arguments_div_on() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(
+        "(def h : (forall (e) (-> (-> Int (! [div | e] Int)) Int (! [div | e] Int))) \
+         (fn (f k) (if (<= k 0) (f k) (h f (- k 1)))))\n\
+         (def loops (fn (x) (loops x)))\n\
+         (def top (fn (k) (h loops k)))\n\
+         (def lam (fn (k) (h (fn (y) (loops y)) k)))\n\
+         (def ok (fn (k) (h (fn (y) (+ y 1)) k)))",
+    )
+    .unwrap();
+    c.define("(assume-total h)").unwrap();
+    assert_eq!(
+        ty(&c, "h"),
+        "(forall (e) (-> (-> Int (! e Int)) Int (! e Int)))"
+    );
+    assert_eq!(ty(&c, "top"), "(-> Int (! [div] Int))");
+    assert_eq!(ty(&c, "lam"), "(-> Int (! [div] Int))");
+    assert_eq!(ty(&c, "ok"), "(-> Int Int)");
+}

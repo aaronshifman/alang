@@ -303,7 +303,7 @@ impl<'e> Checker<'e> {
             let row = Ty::open_row(Labels::DIV, self.tvs.fresh_row(self.level));
             let r = self
                 .unify_effect(&row, &path)
-                .map_err(|d| self.explain_letrec_div(Some(&name), &row, d));
+                .map_err(|d| self.explain_div(Some(letrec_div_why(&name)), &row, d));
             self.eff = ctx;
             r?;
         }
@@ -841,10 +841,18 @@ impl<'e> Checker<'e> {
 
     fn app(&mut self, f: &Expr, args: &[Expr], path: &AstPath) -> Result<(Core, Ty), Diagnostic> {
         let (mut core, mut fty) = self.synth(f, None, &path.head())?;
-        // A `letrec` member at the head: a refused call to it explains its `div`.
-        let head_local = match (&core, f) {
+        // A `letrec` member, or a callee assumed total, at the head: a refused call to it
+        // explains its `div`.
+        let head_why = match (&core, f) {
             (Core::Local { id, .. }, Expr::Var(name)) if self.letrec_locals.contains(id) => {
-                Some(name.clone())
+                Some(letrec_div_why(name))
+            }
+            (Core::Global { name, .. }, Expr::Var(_)) if self.env.assumed.contains(name) => {
+                Some(format!(
+                    "`{name}` is assumed total, which covers its own recursion but not the \
+                     functions passed to it: an argument here may diverge, so the call has \
+                     `div`; add div to the enclosing annotation's row, or pass a total function"
+                ))
             }
             _ => None,
         };
@@ -868,18 +876,18 @@ impl<'e> Checker<'e> {
                 _ => row,
             };
             self.unify_effect(&row, path)
-                .map_err(|d| self.explain_letrec_div(head_local.as_deref(), &row, d))?;
+                .map_err(|d| self.explain_div(head_why.clone(), &row, d))?;
             core = Core::App(Box::new(core), Box::new(ac));
             fty = res;
         }
         Ok((core, fty))
     }
 
-    /// `d` (refusing a call's effects) with why a call to the `letrec` member `name` has `div`,
-    /// when `div` is among the refused labels: the generic hint's `assume-total` cannot apply to a
-    /// local function. Replaces the hint when only `div` is refused, else adds to it.
-    fn explain_letrec_div(&self, name: Option<&str>, row: &Ty, d: Diagnostic) -> Diagnostic {
-        let Some(name) = name else { return d };
+    /// `d` (refusing a call's effects) with `why` the call has `div`, when `div` is among the
+    /// refused labels: the generic hint's `assume-total` cannot apply to a local function, or
+    /// already applies to the callee. Replaces the hint when only `div` is refused, else adds to it.
+    fn explain_div(&self, why: Option<String>, row: &Ty, d: Diagnostic) -> Diagnostic {
+        let Some(why) = why else { return d };
         if d.code != "type.effect_mismatch" {
             return d;
         }
@@ -890,11 +898,6 @@ impl<'e> Checker<'e> {
         if !refused.builtin.contains(Labels::DIV) {
             return d;
         }
-        let why = format!(
-            "`{name}` is a letrec function that may recurse forever, so calling it has `div`; \
-             recurse structurally on a parameter, add div to the enclosing annotation's row, or \
-             move `{name}` to a top-level definition and claim (assume-total {name})"
-        );
         let only_div = refused.user.is_empty() && refused.builtin.minus(Labels::DIV).is_empty();
         let hint = match (&d.hint, only_div) {
             (Some(h), false) => format!("{h}; {why}"),
@@ -1525,4 +1528,13 @@ impl<'e> Checker<'e> {
             }
         }
     }
+}
+
+/// Why a call to the `letrec` member `name` has `div` (`explain_div`).
+fn letrec_div_why(name: &str) -> String {
+    format!(
+        "`{name}` is a letrec function that may recurse forever, so calling it has `div`; \
+         recurse structurally on a parameter, add div to the enclosing annotation's row, or \
+         move `{name}` to a top-level definition and claim (assume-total {name})"
+    )
 }

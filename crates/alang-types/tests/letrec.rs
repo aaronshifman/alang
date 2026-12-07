@@ -433,8 +433,8 @@ fn a_let_that_names_itself_hints_letrec() {
     }
 }
 
-/// `h` calls its argument, whose row may have `div`; `(assume-total h)` takes `div` off its
-/// result, so a `div` in an argument's row goes no further than the call.
+/// `h` calls its argument, whose row may have `div`; `(assume-total h)` takes its own `div` off
+/// its result, and a `div` in an argument's row reaches the call through `e`.
 const H: &str = "(def h : (forall (e) (-> (-> Int (! [div | e] Int)) Int (! [div | e] Int))) \
                  (fn (f k) (f k)))";
 
@@ -468,9 +468,6 @@ fn an_assumed_total_callee_does_not_absorb_a_local_groups_div() {
         // The whole group inside a lambda passed to `h`.
         "(def bad (fn (k) (h (fn (x) (letrec ((go (fn (y) (+ 1 (go y))))) (go x))) k)))",
         "(def bad (fn (k) (h (fn (x) (letrec ((go (fn (y) (h (fn (z) (go z)) y)))) (go x))) k)))",
-        // A member annotated pure whose own recursion goes through `h`.
-        "(def bad (fn (k) (letrec ((go : (-> Int (! [] Int)) (fn (x) (h (fn (y) (+ 1 (go y))) x)))) \
-                          (go k))))",
     ] {
         assert_eq!(
             after_assumed_h(src),
@@ -478,6 +475,23 @@ fn an_assumed_total_callee_does_not_absorb_a_local_groups_div() {
             "{src}"
         );
     }
+    // A member annotated pure whose own recursion goes through `h` is refused: the lambda's
+    // `div` reaches `h`'s call, inside `go`.
+    let src = "(def bad (fn (k) (letrec ((go : (-> Int (! [] Int)) \
+                                       (fn (x) (h (fn (y) (+ 1 (go y))) x)))) (go k))))";
+    let mut env = Env::new();
+    env.assumed.insert("h".into());
+    let env = check_program(&env, &parse_program(H).unwrap()).unwrap().env;
+    let ds = check_program(&env, &parse_program(src).unwrap())
+        .err()
+        .unwrap_or_else(|| panic!("{src}: accepted"));
+    assert_eq!(
+        (ds[0].code.as_str(), ds[0].path.as_deref()),
+        (
+            "type.effect_mismatch",
+            Some("bad/body/fn-body/bind[0]/fn-body")
+        )
+    );
     // Quoted code owns its groups' `div` as a body does: it runs where it is spliced in.
     assert_eq!(
         after_assumed_h(
@@ -489,7 +503,7 @@ fn an_assumed_total_callee_does_not_absorb_a_local_groups_div() {
 }
 
 #[test]
-fn a_local_groups_div_refused_at_its_owner_says_why() {
+fn a_local_groups_div_refused_at_an_assumed_total_call_says_why() {
     let src = "(def bad : (-> Int (! [] Int)) \
                (fn (k) (letrec ((go (fn (x) (+ 1 (go x))))) (h (fn (y) (go y)) k))))";
     let mut env = Env::new();
@@ -498,13 +512,17 @@ fn a_local_groups_div_refused_at_its_owner_says_why() {
     let ds = check_program(&env, &parse_program(src).unwrap())
         .err()
         .unwrap_or_else(|| panic!("{src}: accepted"));
-    assert_eq!(ds[0].code, "type.effect_mismatch");
+    // The lambda's `div` reaches `h`'s call (the claim covers `h`, not its arguments).
+    assert_eq!(
+        (ds[0].code.as_str(), ds[0].path.as_deref()),
+        ("type.effect_mismatch", Some("bad/body/fn-body/let-body"))
+    );
     assert_eq!(
         ds[0].hint.as_deref(),
         Some(
-            "`go` is a letrec function that may recurse forever, so calling it has `div`; \
-             recurse structurally on a parameter, add div to the enclosing annotation's row, or \
-             move `go` to a top-level definition and claim (assume-total go)"
+            "`h` is assumed total, which covers its own recursion but not the functions passed \
+             to it: an argument here may diverge, so the call has `div`; add div to the \
+             enclosing annotation's row, or pass a total function"
         )
     );
 }
@@ -531,18 +549,21 @@ fn a_local_groups_div_stays_where_it_was_when_nothing_absorbs_it() {
 
 #[test]
 fn a_returned_member_costs_its_owner_div() {
-    // `a`'s own arrow loses `b`'s `div` to `h` inside the group, so only the owner can carry
-    // it: returning `a` costs the function's outer arrow, or a value definition's evaluation.
+    // `b`'s `div` reaches `a`'s own arrow through `h`'s call; returning `a` also costs the
+    // owner: the function's outer arrow, or a value definition's evaluation.
     let group = "(letrec ((a (fn (x) (h (fn (y) (b y)) x))) (b (fn (n) (+ 1 (b n))))) a)";
     assert_eq!(
         after_assumed_h(&format!("(def pa (fn (k) {group}))")),
-        pairs(&[("pa", "(forall (a) (-> a (! [div] (-> Int Int))))")])
+        pairs(&[("pa", "(forall (a) (-> a (! [div] (-> Int (! [div] Int)))))")])
     );
     let mut env = Env::new();
     env.assumed.insert("h".into());
     let env = check_program(&env, &parse_program(H).unwrap()).unwrap().env;
     let c = check_program(&env, &parse_program(&format!("(def pc {group})")).unwrap())
         .unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(type_text(&c.defs[0].scheme.to_surface()), "(-> Int Int)");
+    assert_eq!(
+        type_text(&c.defs[0].scheme.to_surface()),
+        "(-> Int (! [div] Int))"
+    );
     assert!(c.defs[0].effects.contains(Labels::DIV));
 }

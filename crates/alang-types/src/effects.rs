@@ -166,22 +166,48 @@ pub(crate) fn spine_user_labels(t: &Ty) -> Vec<ULabel> {
 }
 
 /// `s` with `div` removed from the rows on its result spine (`assume-total`, plan A11).
+///
+/// The claim covers the definition's own recursion, not its arguments: `div` also leaves the
+/// rows of the functions the caller passes in (the rows in input positions), so an argument
+/// that may diverge puts `div` in their tail, which the result spine shares. A `div` in a
+/// closed input row has no tail to go through, so then nothing is removed.
 pub fn strip_div(s: &Scheme) -> Scheme {
-    fn go(t: &Ty) -> Ty {
-        match t {
-            Ty::Fun(a, e, r) => {
-                let e = match &**e {
-                    Ty::Row(l, u, tail) => Ty::Row(l.minus(Labels::DIV), u.clone(), tail.clone()),
-                    other => other.clone(),
-                };
-                Ty::arrow((**a).clone(), e, go(r))
-            }
+    fn without_div(e: &Ty) -> Ty {
+        match e {
+            Ty::Row(l, u, tail) => Ty::Row(l.minus(Labels::DIV), u.clone(), tail.clone()),
             other => other.clone(),
         }
     }
-    Scheme {
-        ty: go(&s.ty),
-        ..s.clone()
+    // `t` in an input position when `input`: its own rows there lose `div`; None when one of
+    // them is closed.
+    fn inputs(t: &Ty, input: bool) -> Option<Ty> {
+        Some(match t {
+            Ty::Fun(a, e, r) => {
+                let e = match &**e {
+                    Ty::Row(l, _, None) if input && l.contains(Labels::DIV) => return None,
+                    e if input => without_div(e),
+                    e => e.clone(),
+                };
+                Ty::arrow(inputs(a, !input)?, e, inputs(r, input)?)
+            }
+            Ty::Con(n, args) => Ty::Con(
+                n.clone(),
+                args.iter()
+                    .map(|a| inputs(a, input))
+                    .collect::<Option<_>>()?,
+            ),
+            other => other.clone(),
+        })
+    }
+    fn go(t: &Ty) -> Option<Ty> {
+        match t {
+            Ty::Fun(a, e, r) => Some(Ty::arrow(inputs(a, true)?, without_div(e), go(r)?)),
+            other => Some(other.clone()),
+        }
+    }
+    match go(&s.ty) {
+        Some(ty) => Scheme { ty, ..s.clone() },
+        None => s.clone(),
     }
 }
 

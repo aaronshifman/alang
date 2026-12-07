@@ -477,14 +477,17 @@ fn fill_prints_the_expression_canonically() {
 #[test]
 fn fill_errors() {
     let (_dir, mut cb) = fresh();
-    cb.define("(def f : (-> Int Int) (fn (x) ?)) (def g (fn (x) x))")
+    cb.define("(def f : (-> Int Int) (fn (x) ?)) (def g (fn (x) x)) (data T (A))")
         .unwrap();
     let code = |r: Result<_, Vec<alang_syntax::Diagnostic>>| r.unwrap_err()[0].code.clone();
     assert_eq!(code(cb.fill("f", "2", "x")), "store.no_such_hole");
     assert_eq!(code(cb.fill("f", "0", "x")), "store.no_such_hole");
+    assert_eq!(code(cb.fill("f", "+1", "x")), "store.no_such_hole");
     assert_eq!(code(cb.fill("f", "?k", "x")), "store.no_such_hole");
     assert_eq!(code(cb.fill("g", "1", "x")), "store.no_such_hole");
     assert_eq!(code(cb.fill("nope", "1", "x")), "store.not_found");
+    // A data type has no holes, but it is there.
+    assert_eq!(code(cb.fill("T", "1", "x")), "store.no_such_hole");
     assert_eq!(code(cb.fill("f", "1", "x y")), "parse.expected_one_expr");
     assert_eq!(code(cb.fill("f", "1", "\"s\"")), "type.mismatch");
     let e = cb.fill("f", "2", "x").unwrap_err();
@@ -507,7 +510,7 @@ fn fill_works_in_a_namespace() {
 }
 
 #[test]
-fn a_reports_effects_use_the_names_view_prints() {
+fn report_effects_use_the_names_view_prints() {
     let (_dir, mut cb) = fresh();
     cb.define(
         "(namespace geo) (effect Ask (ask : (-> Int))) \
@@ -520,4 +523,82 @@ fn a_reports_effects_use_the_names_view_prints() {
         .unwrap();
     let v = cb.view("g").unwrap();
     assert_eq!(v.holes[0].effects, "[geo.Ask]");
+}
+
+#[test]
+fn type_variables_generic_locals_and_rows_read_back() {
+    let (_dir, mut cb) = fresh();
+    cb.define(
+        "(namespace geo) (data (Bag a) (Empty) (One a)) \
+         (def f (fn (x) (do (print \"a\") ?))) \
+         (def g : (-> Int (! [] Int)) (fn (x) ?)) \
+         (def h : (forall (a) (-> a a)) (fn (x) ?)) \
+         (def k : (-> Int Int) (fn (n) (let ((wrap (fn (y) (One y)))) ?)))",
+    )
+    .unwrap();
+    let hole = |n: &str| cb.view(n).unwrap().holes.remove(0);
+    let f = hole("geo.f");
+    assert_eq!(
+        (f.expected.as_str(), f.effects.as_str()),
+        ("b", "[io exn | e]")
+    );
+    assert_eq!(hole("geo.g").effects, "[]");
+    let h = hole("geo.h");
+    assert_eq!((h.expected.as_str(), h.effects.as_str()), ("a", "e"));
+    assert_eq!(h.locals, [("x".to_string(), "a".to_string())]);
+    let k = hole("geo.k");
+    assert_eq!(
+        k.locals[0],
+        (
+            "wrap".to_string(),
+            "(forall (a) (-> a (Bag a)))".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_local_hides_a_namespace_candidates_short_name() {
+    let (_dir, mut cb) = fresh();
+    cb.define(
+        "(namespace geo) (data Pt (Pt Int Int)) (def mk (fn (n) (Pt n n))) \
+         (def f : (-> Int geo.Pt) (fn (n) ?)) \
+         (def g : (-> Int geo.Pt) (fn (mk) (let ((n 1)) ?)))",
+    )
+    .unwrap();
+    assert!(
+        cb.view("geo.f").unwrap().holes[0]
+            .candidates
+            .contains(&"(mk n)".to_string())
+    );
+    // `mk` here is the local: the global is never offered under that name.
+    let g = &cb.view("geo.g").unwrap().holes[0];
+    assert!(g.candidates.iter().all(|c| !c.starts_with("(mk ")), "{g:?}");
+}
+
+#[test]
+fn a_definition_that_no_longer_checks_shows_no_reports() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def g (fn (x) (+ x 1))) (def f : (-> Int Int) (fn (x) (+ (g x) ?)))")
+        .unwrap();
+    cb.update("g", "(def g (fn (x) \"s\"))").unwrap();
+    // `f` waits against the new `g`: its stored form no longer checks, so it has no reports,
+    // and neither `todo` nor `view` fails over it.
+    let todo = cb.todo().unwrap();
+    let f = todo.iter().find(|t| t.name == "f").unwrap();
+    assert!(f.holes.is_empty(), "{f:?}");
+    let v = cb.view("f").unwrap();
+    assert!(v.source.contains("?"));
+    assert!(v.holes.is_empty());
+}
+
+#[test]
+fn fill_refuses_a_library_name() {
+    let mut dev = Codebase::open_in_memory().unwrap();
+    dev.define("(namespace m)\n(def f : (-> Int Int) (fn (x) (+ x 1)))")
+        .unwrap();
+    let b = dev.pack("m", Some("m"), Some("1.0.0")).unwrap();
+    let (_dir, mut cb) = fresh();
+    cb.install(&b, None, "test").unwrap();
+    let e = cb.fill("lib.m.f", "1", "x").unwrap_err();
+    assert_eq!(e[0].code, "lib.read_only");
 }

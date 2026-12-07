@@ -10,7 +10,7 @@ use alang_syntax::{
 };
 use alang_types::{Env, Ty};
 
-use crate::walk::{Site, map_expr, map_form};
+use crate::walk::{Site, map_expr, map_form, map_row, map_type};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NameKind {
@@ -864,49 +864,46 @@ impl<'a> Resolver<'a> {
     /// and user effect by its shortest suffix. Text that does not read as a type is kept.
     pub(crate) fn short_type_text(&self, text: &str) -> String {
         match alang_syntax::parse_type(text) {
-            Ok(t) => self.short_type(&t).to_sexpr().to_string(),
-            Err(_) => text.to_string(),
+            Ok(t) => map_type(&t, &mut |_, n, _| Ok(self.short_type_name(n)))
+                .expect("shortening never fails")
+                .to_sexpr()
+                .to_string(),
+            Err(d) => {
+                debug_assert!(false, "a reported type does not read back: {text}: {d:?}");
+                text.to_string()
+            }
         }
     }
 
     /// `short_type_text` for an effect row (`[io (lib.std.state.State Int) | e]`).
     pub(crate) fn short_row_text(&self, text: &str) -> String {
-        match alang_syntax::parse_type(&format!("(! {text} Unit)")).map(|t| self.short_type(&t)) {
-            Ok(Type::Eff(row, _)) => row.to_sexpr().to_string(),
-            _ => text.to_string(),
+        // Rows have no reader of their own: one is read as the row of an effectful type.
+        match alang_syntax::parse_type(&format!("(! {text} Unit)")) {
+            Ok(Type::Eff(row, _)) => map_row(&row, &mut |_, n, _| Ok(self.short_type_name(n)))
+                .expect("shortening never fails")
+                .to_sexpr()
+                .to_string(),
+            other => {
+                debug_assert!(
+                    false,
+                    "a reported row does not read back: {text}: {other:?}"
+                );
+                text.to_string()
+            }
         }
     }
 
-    /// `t` with each name shortened as `shorten_form` shortens a type's.
-    fn short_type(&self, t: &Type) -> Type {
-        let hole = Expr::Hole(alang_syntax::Hole {
-            name: None,
-            index: 0,
-        });
-        let e = map_expr(
-            &Expr::The(Box::new(t.clone()), Box::new(hole)),
-            &mut |site, n, _| {
-                Ok(match site {
-                    Site::Type => self
-                        .shortest(NameKind::Type, n, &[])
-                        .unwrap_or_else(|| n.to_string()),
-                    _ => n.to_string(),
-                })
-            },
-        )
-        .expect("shortening never fails");
-        match e {
-            Expr::The(t, _) => *t,
-            _ => unreachable!("map_expr keeps the expression's shape"),
-        }
+    /// The data type or user effect `full` as written here (types have no local binders).
+    fn short_type_name(&self, full: &str) -> String {
+        self.shortest(NameKind::Type, full, &[])
+            .unwrap_or_else(|| full.to_string())
     }
 }
 
-/// The resolver `view`'s `text` for `name` is written in: `name`'s namespace when the text has
-/// its `(namespace …)` header, the root otherwise (`display_source`).
-pub(crate) fn display_resolver<'a>(scope: &'a Scope, name: &str, text: &str) -> Resolver<'a> {
-    let ns = namespace_of(name);
-    if !ns.is_empty() && text.starts_with(&format!("(namespace {ns})")) {
+/// The resolver for code in namespace `ns` (`""` for the root) with no `use`s, or the root's
+/// when `ns` has none.
+pub(crate) fn resolver_in<'a>(scope: &'a Scope, ns: &str) -> Resolver<'a> {
+    if !ns.is_empty() {
         let d = Directives {
             namespace: Some(ns.to_string()),
             uses: Vec::new(),
@@ -1013,6 +1010,12 @@ pub(crate) fn read_back(
 /// that needs both its namespace's `internal` names and such a hidden root name has no spelling;
 /// it is printed at the root, and reading it back fails with `resolve.private`.
 pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
+    display_source_in(scope, name, form).0
+}
+
+/// `display_source`, with the namespace the text is written in: `name`'s when the text has its
+/// header, `""` (the root) otherwise.
+pub(crate) fn display_source_in(scope: &Scope, name: &str, form: &Form) -> (String, String) {
     let mut own = Vec::new();
     form_binders(form, &mut own);
     // `view` and export print current names, whose binders are already in `scope`; cloning it
@@ -1037,7 +1040,10 @@ pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
         if let Ok(r) = Resolver::new(scope, &d) {
             let (short, ok) = r.shorten_form(form);
             if ok {
-                return format!("(namespace {ns})\n{}", short.to_sexpr());
+                return (
+                    format!("(namespace {ns})\n{}", short.to_sexpr()),
+                    ns.to_string(),
+                );
             }
         }
     }
@@ -1046,7 +1052,10 @@ pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
         ns: String::new(),
         uses: Vec::new(),
     };
-    root.shorten_form(form).0.to_sexpr().to_string()
+    (
+        root.shorten_form(form).0.to_sexpr().to_string(),
+        String::new(),
+    )
 }
 
 /// Where std is mounted in every image. Hints are only given for std there: a std mounted

@@ -14,7 +14,9 @@
 //! A known limit: a data type is stored before the terms of its own batch, so one whose via
 //! function (in the same batch) holds holes gets no row, and neither do its users through it.
 
-use alang_syntax::{Diagnostic, TopLevel};
+use std::collections::HashMap;
+
+use alang_syntax::{Form, TopLevel};
 use alang_types::{CandidateHead, HoleReport};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -22,7 +24,7 @@ use crate::codebase::{TodoItem, prepare, stored_form};
 use crate::db::{
     DbResult, Kind, MemberRef, get_name, internal, set_todo, todo_entry_reason, todos,
 };
-use crate::resolve::{Resolver, Scope, display_resolver};
+use crate::resolve::{Resolver, Scope, display_source_in, resolver_in};
 
 pub(crate) const HOLE: &str = "type.hole";
 pub(crate) const HOLE_DEPENDENCY: &str = "type.hole_dependency";
@@ -54,65 +56,138 @@ pub struct Span {
     pub column: u32,
 }
 
-/// The reports of the current term `name`'s own holes, in number order; `text` is its source as
-/// `view` shows it, in `scope`. Empty when its member holds none.
+/// A current term's source as `view` shows it, and the namespace that text is written in.
+pub(crate) struct Shown<'a> {
+    pub text: &'a str,
+    pub ns: &'a str,
+}
+
+/// The reports of the current term `name`'s own holes, in number order, for `view`: `form` is
+/// its stored form and `shown` its source. Empty when its member holds none.
 ///
 /// Reports are not stored: the stored form is re-checked as propagation checks it. A form that
 /// no longer checks (in todo for another reason, against newer definitions) gets none.
-pub(crate) fn infos(
+pub(crate) fn view_infos(
     conn: &Connection,
     scope: &Scope,
     name: &str,
-    text: &str,
-) -> Result<Vec<HoleInfo>, Diagnostic> {
-    let Some(m) = get_name(conn, Kind::Term, name)? else {
-        return Ok(Vec::new());
-    };
-    if !row(conn, m)?.is_some_and(|own| own > 0) {
+    form: &TopLevel,
+    shown: Shown<'_>,
+) -> DbResult<Vec<HoleInfo>> {
+    if !holds_holes(conn, name)? {
         return Ok(Vec::new());
     }
-    let form = stored_form(conn, Kind::Term, name)?;
-    let TopLevel::Def(def) = &form else {
-        return Ok(Vec::new());
+    let mut reports = reports(conn, vec![form.clone()]);
+    let reports = reports.remove(name).unwrap_or_default();
+    Ok(render(scope, form, shown, &reports))
+}
+
+/// `view_infos` for each of `names` (terms with a `type.hole` todo entry), checked together.
+/// It never fails: a name whose form can't be read or shown gets no reports, and its todo entry
+/// still says what waits. The cost is one check of all of them, or, when they don't check
+/// together, one check each.
+pub(crate) fn todo_infos(
+    conn: &Connection,
+    scope: &Scope,
+    names: &[String],
+) -> HashMap<String, Vec<HoleInfo>> {
+    let mut shown = Vec::new();
+    for name in names {
+        if let Ok(true) = holds_holes(conn, name)
+            && let Ok(form) = stored_form(conn, Kind::Term, name)
+        {
+            let (text, ns) = display_source_in(scope, name, &Form::Top(form.clone()));
+            shown.push((name, form, text, ns));
+        }
+    }
+    let mut reports = reports(conn, shown.iter().map(|(_, f, ..)| f.clone()).collect());
+    shown
+        .iter()
+        .map(|(name, form, text, ns)| {
+            let r = reports.remove(*name).unwrap_or_default();
+            let infos = render(scope, form, Shown { text, ns }, &r);
+            ((*name).clone(), infos)
+        })
+        .collect()
+}
+
+/// Whether the current term `name` holds holes itself.
+fn holds_holes(conn: &Connection, name: &str) -> DbResult<bool> {
+    Ok(match get_name(conn, Kind::Term, name)? {
+        Some(m) => row(conn, m)?.is_some_and(|own| own > 0),
+        None => false,
+    })
+}
+
+/// The checker's reports for each of `forms` (stored term forms) by name: checked together, as
+/// one batch, or one at a time when they don't check together. A form that doesn't check on its
+/// own gets none.
+fn reports(conn: &Connection, forms: Vec<TopLevel>) -> HashMap<String, Vec<HoleReport>> {
+    let names: Vec<String> = forms.iter().map(|f| f.name().to_string()).collect();
+    match prepare(conn, forms.clone()) {
+        Ok(p) => p
+            .checked
+            .defs
+            .into_iter()
+            .filter(|d| names.contains(&d.name))
+            .map(|d| (d.name, d.holes))
+            .collect(),
+        Err(_) if forms.len() > 1 => forms
+            .into_iter()
+            .flat_map(|f| reports(conn, vec![f]))
+            .collect(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// `reports` of `form`'s holes as tools show them, with spans in `shown`'s text.
+fn render(
+    scope: &Scope,
+    form: &TopLevel,
+    shown: Shown<'_>,
+    reports: &[HoleReport],
+) -> Vec<HoleInfo> {
+    let TopLevel::Def(def) = form else {
+        return Vec::new();
     };
     // Every occurrence in pre-order, which is the text order of `view`'s source (TH1 D1): the
     // k-th span is occurrence k. A `(namespace …)` header holds no holes.
-    let occurrences: Vec<Option<String>> = alang_syntax::holes_in(&def.body)
+    let occurrences: Vec<Option<&str>> = alang_syntax::holes_in(&def.body)
         .into_iter()
-        .map(|h| h.name.clone())
+        .map(|h| h.name.as_deref())
         .collect();
-    let spans = alang_syntax::hole_spans(text)?;
-    debug_assert_eq!(spans.len(), occurrences.len(), "{text}");
-    let Ok(prepared) = prepare(conn, vec![form]) else {
-        return Ok(Vec::new());
-    };
-    let Some(checked) = prepared.checked.defs.iter().find(|d| d.name == name) else {
-        return Ok(Vec::new());
-    };
-    let shortener = display_resolver(scope, name, text);
-    Ok(checked
-        .holes
+    let spans = alang_syntax::hole_spans(shown.text).unwrap_or_default();
+    // Should the two ever disagree, no spans beat wrong ones.
+    let aligned = spans.len() == occurrences.len();
+    debug_assert!(aligned, "spans and holes disagree in {}", shown.text);
+    let short = resolver_in(scope, shown.ns);
+    reports
         .iter()
         .map(|r| {
             let at: Vec<usize> = match &r.name {
                 Some(n) => (0..occurrences.len())
-                    .filter(|&k| occurrences[k].as_ref() == Some(n))
+                    .filter(|&k| occurrences[k] == Some(n.as_str()))
                     .collect(),
                 None => vec![r.index as usize - 1],
             };
-            let spans = at
-                .iter()
-                .filter_map(|&k| spans.get(k))
-                .map(|s| Span {
-                    start: s.start,
-                    end: s.end,
-                    line: s.line,
-                    column: s.column,
-                })
-                .collect();
-            info(&shortener, r, spans)
+            let spans = if aligned {
+                at.iter()
+                    .map(|&k| {
+                        let s = &spans[k];
+                        Span {
+                            start: s.start,
+                            end: s.end,
+                            line: s.line,
+                            column: s.column,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            info(&short, r, spans)
         })
-        .collect())
+        .collect()
 }
 
 /// `r` as tools show it, with names written for `short`.
@@ -155,6 +230,11 @@ pub(crate) fn is_hole_reason(reason: &str) -> bool {
     reason
         .split_once(':')
         .is_some_and(|(code, _)| code == HOLE || code == HOLE_DEPENDENCY)
+}
+
+/// Whether a todo reason is a definition's own `type.hole` one, which lists its holes.
+pub(crate) fn is_own_hole_reason(reason: &str) -> bool {
+    reason.split_once(':').is_some_and(|(code, _)| code == HOLE)
 }
 
 /// `m`'s row: its own hole occurrence count, if it holds or reaches holes.
@@ -334,5 +414,9 @@ mod tests {
         ));
         assert!(!is_hole_reason("type.holes_elsewhere: no"));
         assert!(!is_hole_reason("type.mismatch: expected Int"));
+        assert!(is_own_hole_reason("type.hole: `f` has 1 hole: ?1 : Int"));
+        assert!(!is_own_hole_reason(
+            "type.hole_dependency: depends on a definition with holes (`f`)"
+        ));
     }
 }

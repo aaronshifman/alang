@@ -451,6 +451,37 @@ pub(crate) fn map_expr(e: &Expr, f: &mut MapFn<'_>) -> Result<Expr, Vec<Diagnost
     }
 }
 
+/// `t` with every name replaced by `f` (data types and user effects, all `Site::Type`), or every
+/// diagnostic `f` returned.
+pub(crate) fn map_type(t: &Type, f: &mut MapFn<'_>) -> Result<Type, Vec<Diagnostic>> {
+    let mut w = Walk {
+        f,
+        locals: Vec::new(),
+        errs: Vec::new(),
+    };
+    let out = w.ty(t);
+    if w.errs.is_empty() {
+        Ok(out)
+    } else {
+        Err(w.errs)
+    }
+}
+
+/// `map_type` for an effect row.
+pub(crate) fn map_row(r: &EffRow, f: &mut MapFn<'_>) -> Result<EffRow, Vec<Diagnostic>> {
+    let mut w = Walk {
+        f,
+        locals: Vec::new(),
+        errs: Vec::new(),
+    };
+    let out = w.row(r);
+    if w.errs.is_empty() {
+        Ok(out)
+    } else {
+        Err(w.errs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

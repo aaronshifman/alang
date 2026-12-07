@@ -144,9 +144,11 @@ same bindings are equal and print as `(map-from-list …)`. It also makes those 
 type that holds a function: they judge its values by their view, which may not hold one. f and g
 are pure definitions in the
 type's namespace (or an `internal` one below it). A type with both options gets a law,
-`T/round-trip` (`(eq (f (g v)) v)`), that `check T` runs. `prove` does not attempt properties
-whose inputs hold an opaque type, or that use `eq`, `compare`, `hash` or `show` at a type holding
-a canonical-via type.
+`T/round-trip` (`(eq (f (g v)) v)`), that `check T` runs. `prove` attempts a property whose
+input is an opaque type T with `(generate-via f)` over f's input instead (for every `r`,
+`P (f r)`), when f is in the fragment; its counterexamples show as `(f r)`. An opaque type nested
+inside another input's type is still not attempted (`uses opaque type …`), nor is a property
+that uses `eq`, `compare`, `hash` or `show` at a type holding a canonical-via type.
 The debugger's locals and `finish` values show a value's representation; `debug_eval` results
 and a finished run's value are shown canonically, as `eval` shows them.
 

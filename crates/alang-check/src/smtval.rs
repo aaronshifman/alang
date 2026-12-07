@@ -25,6 +25,8 @@ pub(crate) fn env_ctors(cx: &EvalContext) -> impl Iterator<Item = ((Hash, u32), 
 #[doc(hidden)]
 pub struct CtorNames {
     names: HashMap<((Hash, u32), u32), String>,
+    /// Each data type's generate-via pseudo-constructor name (V5.1 item 2).
+    vias: HashMap<(Hash, u32), String>,
 }
 
 impl CtorNames {
@@ -49,7 +51,35 @@ impl CtorNames {
                 }
             }
         }
-        CtorNames { names }
+        // A twin's generate-via is the canonical twin's (A1.5), so every name of a member
+        // gives the same one; the most visible name decides regardless.
+        let mut vias: HashMap<(Hash, u32), (String, String)> = HashMap::new();
+        for n in cx.env().types.keys() {
+            let (Some(ty), Some(c)) = (
+                cx.resolver().data(n),
+                cx.env().data(n).and_then(|d| d.via_ctor.as_deref()),
+            ) else {
+                continue;
+            };
+            match vias.entry(ty) {
+                Entry::Vacant(e) => {
+                    e.insert((n.clone(), c.name.clone()));
+                }
+                Entry::Occupied(mut e) => {
+                    if visibility(n) < visibility(&e.get().0) {
+                        e.insert((n.clone(), c.name.clone()));
+                    }
+                }
+            }
+        }
+        let vias = vias.into_iter().map(|(ty, (_, f))| (ty, f)).collect();
+        CtorNames { names, vias }
+    }
+
+    /// V5.1 item 2: the generate-via pseudo-constructor of data member `ty`, which a decoded
+    /// representation of an opaque input is wrapped in, or None when it has none.
+    pub fn via(&self, ty: (Hash, u32)) -> Option<&str> {
+        self.vias.get(&ty).map(String::as_str)
     }
 
     /// `v` as a `Val`, naming constructors as the environment does (as `Harness` maps them).

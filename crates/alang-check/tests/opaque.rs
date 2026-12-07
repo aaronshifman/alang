@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use alang_check::prove::prove_one;
+use alang_check::prove::{attempt_one, prove_one};
 use alang_check::{CheckConfig, CheckResult, Evidence, ProofStatus, Scope, Status, check};
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_smt::mono;
@@ -20,6 +20,7 @@ const TYPES: &str = "(def mk-bag (fn (xs) (Bag xs)))
 (def same (fn (x y) (eq x y)))";
 
 const LAWS: &str = "(law in-bag (fn (b) (>= (length (bag-items b)) 0)))
+(law bag-again (fn (b) (eq (bag-items (mk-bag (bag-items b))) (bag-items b))))
 (law in-bags (fn (bs) (match bs ((Nil) true) ((Cons b _) (>= (length (bag-items b)) 0)))))
 (law eq-bags (fn (xs) (eq (mk-bag xs) (mk-bag xs))))
 (law size-only (fn (xs) (eq (length (bag-items (mk-bag xs))) (length xs))))
@@ -47,13 +48,14 @@ fn declined(c: &mut Codebase, name: &str) -> Option<String> {
     alang_smt::on_stack(move || mono::property(&*c, p.member, &p.name, None).err()).map(|n| n.0)
 }
 
-/// A4: an opaque input, or a structural builtin at a type that reaches canonical-via, is not
-/// attempted; mentioning such a type otherwise is.
+/// A4: an input holding an opaque type inside another type, or a structural builtin at a type
+/// that reaches canonical-via, is not attempted; mentioning such a type otherwise is, and so
+/// (V5.1 item 2) is a top-level opaque input, through its generate-via.
 #[test]
 fn opaque_inputs_and_canonical_eq_are_not_attempted() {
     let mut c = codebase();
+    assert_eq!(declined(&mut c, "in-bag"), None);
     let mut why = |n: &str| declined(&mut c, n).unwrap_or_else(|| panic!("{n} is attempted"));
-    assert_eq!(why("in-bag"), "uses opaque type Bag");
     // Through a container: the opaque type is named, not the container.
     assert_eq!(why("in-bags"), "uses opaque type Bag");
     assert_eq!(
@@ -280,13 +282,13 @@ fn complete_follows_the_representation() {
 }
 
 /// End to end: a property over an opaque input (`Bag`) runs through check, building each input
-/// with `mk-bag`, and the prover does not attempt it.
+/// with `mk-bag`, and the prover proves it over `mk-bag`'s input (V5.1 item 2).
 #[test]
-fn an_opaque_input_is_checked_and_not_proved() {
+fn an_opaque_input_is_checked_and_proved_through_generate_via() {
     let mut c = codebase();
     let r = check(
         &mut c,
-        &Scope::Named("in-bag".into()),
+        &Scope::Named("bag-again".into()),
         &CheckConfig::default(),
     )
     .unwrap();
@@ -295,9 +297,8 @@ fn an_opaque_input_is_checked_and_not_proved() {
     if alang_smt::test_solver().is_none() {
         return;
     }
-    let p = prove_one(&mut c, "in-bag", cfg());
-    assert_eq!(p.status, ProofStatus::NotAttempted, "{p:?}");
-    assert_eq!(p.reason.as_deref(), Some("uses opaque type Bag"), "{p:?}");
+    let p = prove_one(&mut c, "bag-again", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
 }
 
 /// A failing property over `Bag` shrinks to a pasteable `mk-bag` call.
@@ -581,4 +582,219 @@ fn a_fault_building_an_input_names_the_input() {
         fault.starts_with("eval.stack_overflow: building input 1 with `mk-deep`: "),
         "{fault}"
     );
+}
+
+/// V5.1 item 2: a bag, a count kept beside the list, built only by `bag-of`.
+const VIA_BAG: &str = "(def bag-of (fn (xs) (MkBag (length xs) xs)))
+(def bag-size (fn (b) (match b ((MkBag n _) n))))
+(def bag-items (fn (b) (match b ((MkBag _ xs) xs))))
+(data Bag (opaque) (generate-via bag-of) (MkBag Int (List Int)))
+(def ap (fn (f x) (f x)))";
+
+/// V5.1 item 2: a property over an opaque input is proved over its generate-via's input.
+#[test]
+fn a_property_over_an_opaque_type_is_proved_through_generate_via() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{VIA_BAG}\n(law size-is-length (fn (b) (eq (bag-size b) (length (bag-items b)))))"
+    ));
+    let p = prove_one(&mut c, "size-is-length", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+}
+
+/// V5.1 item 2: a generate-via outside the fragment declines the property with its own reason.
+#[test]
+fn a_generate_via_outside_the_fragment_names_itself() {
+    let mut c = cb("(def tag-of (fn (s) (MkTag (string-length s))))
+(def tag-n (fn (t) (match t ((MkTag n) n))))
+(data Tag (opaque) (generate-via tag-of) (MkTag Int))
+(law nonneg (fn (t) (>= (tag-n t) 0)))");
+    assert_eq!(
+        declined(&mut c, "nonneg").as_deref(),
+        Some("uses String in tag-of")
+    );
+}
+
+/// V5.1 item 2: a counterexample over the representation replays (and shows) as the
+/// generate-via call.
+#[test]
+fn a_refutation_through_generate_via_shows_the_via_call() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{VIA_BAG}\n(law small (fn (b) (< (bag-size b) 2)))"
+    ));
+    // The attempt alone: its model replays as a failure only if it is wrapped in `bag-of`.
+    let p = attempt_one(&mut c, "small", cfg());
+    assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
+    let rs = check(
+        &mut c,
+        &Scope::Named("small".into()),
+        &CheckConfig {
+            prove: Some(cfg()),
+            ..CheckConfig::default()
+        },
+    )
+    .unwrap();
+    let r = rs.iter().find(|r| r.property == "small").unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    assert!(
+        r.counterexample.as_ref().unwrap()[0].starts_with("(bag-of "),
+        "{r:?}"
+    );
+}
+
+/// V5.1 item 2: a lambda or a `letrec` member capturing an opaque input sees the generate-via
+/// applied to it (it is passed the representation, and applies the generate-via itself).
+#[test]
+fn a_captured_opaque_input_is_the_generate_via_call() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{VIA_BAG}
+(law in-lambda (fn (b) (eq (ap (fn (n) (+ n (bag-size b))) 0) (length (bag-items b)))))
+(law in-letrec (fn (b) (letrec ((go (fn (xs) (match xs ((Nil) (bag-size b)) ((Cons _ r) (go r))))))
+  (eq (go (Nil)) (length (bag-items b))))))
+(law lambda-small (fn (b) (< (ap (fn (n) (+ n (bag-size b))) 0) 2)))"
+    ));
+    for n in ["in-lambda", "in-letrec"] {
+        let p = attempt_one(&mut c, n, cfg());
+        assert_eq!(p.status, ProofStatus::Proved, "{n}: {p:?}");
+    }
+    let p = attempt_one(&mut c, "lambda-small", cfg());
+    assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
+}
+
+/// `Pos` through `pos-of`, which has a requires row and a prop. A generate-via is pure (no
+/// division), so its rows are never assumed in its own body; but once its prop is proved, a
+/// modular attempt abstracts it, and its calls must meet its rows.
+fn via_pos(row: &str, prop: &str, law: &str) -> Codebase {
+    cb(&format!(
+        "(def pos-of (fn (n) (MkPos n)))
+(spec pos-of : (-> Int Pos)
+  (requires {row})
+  (prop {prop}))
+(def pos-n (fn (p) (match p ((MkPos k) k))))
+(data Pos (opaque) (generate-via pos-of) (MkPos Int))
+(law {law})"
+    ))
+}
+
+/// V5.1 item 2 with item 3 (D3): applying a generate-via is a call like any other, so its
+/// requires rows are checked there. Any representation, 0 included, is an input, so the row
+/// may break, and the law, true only where it holds, is never proved.
+#[test]
+fn a_generate_via_whose_requires_an_input_may_break_is_not_proved() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = via_pos(
+        "pos (fn (n) (> n 0))",
+        "positive (fn (n) (> (pos-n (pos-of n)) 0))",
+        "positive (fn (p) (> (pos-n p) 0))",
+    );
+    let p = prove_one(&mut c, "pos-of/positive", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    // The modular program: `pos-of` abstracted, and the input's generate-via application is a
+    // call site in the law's body, checked against `pos`.
+    use alang_store::{Kind, MemberRef, PropInfo};
+    struct S(MemberRef, PropInfo, MemberRef);
+    impl mono::Specs for S {
+        fn interface(&mut self, m: MemberRef) -> Option<Vec<PropInfo>> {
+            (m == self.0).then(|| vec![self.1.clone()])
+        }
+        fn requires(&mut self, m: MemberRef) -> Vec<(String, MemberRef)> {
+            if m == self.0 {
+                vec![("pos".into(), self.2)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+    let props = c.props().unwrap();
+    let axiom = props.iter().find(|p| p.name == "pos-of/positive").unwrap();
+    let law = props.iter().find(|p| p.name == "positive").unwrap().clone();
+    let pos_of = c.current_member(Kind::Term, "pos-of").unwrap().unwrap();
+    let row = c.requires("pos-of").unwrap()[0].member;
+    let mut s = S(pos_of, axiom.clone(), row);
+    let cr = &mut c;
+    let prog =
+        alang_smt::on_stack(move || mono::property_with(&*cr, law.member, &law.name, None, &mut s))
+            .unwrap();
+    assert_eq!(prog.abstracted.len(), 1, "{prog:?}");
+    assert!(
+        prog.obligation_calls
+            .iter()
+            .any(|&s| prog.calls[s].callee == "pos-of" && prog.calls[s].fun.is_none()),
+        "{:?}",
+        prog.calls
+    );
+    let p = attempt_one(&mut c, "positive", cfg());
+    assert_eq!(p.status, ProofStatus::Refuted, "{p:?}");
+}
+
+/// V5.1 item 2 with item 3 (D3): a generate-via whose requires row every representation meets
+/// is abstracted (the proof goes through its prop), its calls (the input's included) checked
+/// against the row.
+#[test]
+fn a_generate_via_with_a_requires_every_input_meets_is_proved() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = via_pos(
+        "any (fn (n) (if (> n 0) true (<= n 0)))",
+        "back (fn (n) (eq (pos-n (pos-of n)) n))",
+        "round (fn (p) (eq (pos-of (pos-n p)) p))",
+    );
+    let p = prove_one(&mut c, "pos-of/back", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    let p = attempt_one(&mut c, "round", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(p.callees, ["pos-of"], "{p:?}");
+}
+
+/// V5.1 item 2: a proof through a generate-via rests on that function, which the type names
+/// only by name: rebinding the name drops the proofs of what depends on the type, as it drops
+/// their check results (A1.4).
+#[test]
+fn a_proof_through_generate_via_goes_when_the_generate_via_changes() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb(&format!(
+        "{VIA_BAG}\n(law size-is-length (fn (b) (eq (bag-size b) (length (bag-items b)))))"
+    ));
+    let p = prove_one(&mut c, "size-is-length", cfg());
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    let checked = |c: &mut Codebase| {
+        let r = check(
+            c,
+            &Scope::Named("size-is-length".into()),
+            &CheckConfig::default(),
+        )
+        .unwrap();
+        r.into_iter().next().unwrap()
+    };
+    // Still cached while nothing changed.
+    let r = checked(&mut c);
+    assert_eq!(r.proof.map(|p| p.status), Some(ProofStatus::Proved));
+    // The law still holds of the new generate-via, but the proof was of the old one.
+    c.update(
+        "bag-of",
+        "(def bag-of (fn (xs) (MkBag (length (append xs (Nil))) xs)))",
+    )
+    .unwrap_or_else(|d| panic!("{d:?}"));
+    let r = checked(&mut c);
+    assert_eq!(r.status, Status::Passed, "{r:?}");
+    assert!(r.proof.is_none(), "{r:?}");
+    // One under which it fails is never shown proved.
+    c.update("bag-of", "(def bag-of (fn (xs) (MkBag 0 xs)))")
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    let r = checked(&mut c);
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    assert!(r.proof.is_none(), "{r:?}");
 }

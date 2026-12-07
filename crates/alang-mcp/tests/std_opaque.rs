@@ -92,8 +92,9 @@ fn counterexamples_are_generate_via_source_and_paste_back() {
     assert_eq!(e.outcome, EvalOutcome::Value("false".into()));
 }
 
-// A4 (Task 11) over std's Map: an opaque input and eq at Map are not attempted; mentioning Map
-// otherwise is. Skipped without a solver.
+// A4 (Task 11) over std's Map: an input holding a Map inside another type and eq at Map are not
+// attempted; mentioning Map otherwise is, and so (V5.1 item 2) is a Map input, through
+// map-from-list (`std_prove_hof.rs`). Skipped without a solver.
 #[test]
 fn opaque_inputs_and_canonical_eq_are_not_attempted() {
     if alang_smt::test_solver().is_none() {
@@ -102,7 +103,7 @@ fn opaque_inputs_and_canonical_eq_are_not_attempted() {
     let mut c = std_image();
     c.define(
         "(use std.map)
-(law in-map (fn (m) (>= (map-size m) 0)))
+(law in-map (fn (ms) (match ms ((Nil) true) ((Cons m _) (>= (map-size m) 0)))))
 (law eq-maps (fn (k) (eq (map-put k 1 map-empty) (map-put k 1 map-empty))))
 (law size-only (fn (k) (eq (+ k (map-size map-empty)) k)))",
     )

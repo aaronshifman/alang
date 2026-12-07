@@ -253,7 +253,8 @@ pub struct CallSite {
 pub struct Program {
     pub datas: Vec<MData>,
     pub funs: Vec<MFun>,
-    /// The property's inputs (or none, for `closed`) and its body, of type `ret`.
+    /// The property's inputs (or none, for `closed`) and its body, of type `ret`. An opaque
+    /// input's is its representation (V5.1 item 2, [`Self::vias`]).
     pub params: Vec<MTy>,
     pub ret: MTy,
     pub body: MExpr,
@@ -288,6 +289,19 @@ pub struct Program {
     /// condition `C` of its body `(if C BODY true)`. A proof of it means nothing when `C` can
     /// never hold. `None` for an unguarded property, a definition and a closed expression.
     pub guard: Option<MExpr>,
+    /// V5.1 item 2: for each of [`Self::params`], the opaque type it stands for when it is an
+    /// opaque input's representation (the input is its generate-via applied to it), else
+    /// None. Empty for a definition and a closed expression.
+    pub vias: Vec<Option<Via>>,
+}
+
+/// V5.1 item 2: a property input of an opaque type with a generate-via, quantified over the
+/// generate-via's input (its representation) instead: for every `r`, `P (f r)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via {
+    /// The opaque data member, whose pseudo-constructor (the generate-via's name) a decoded
+    /// representation is wrapped in to replay it.
+    pub data: (Hash, u32),
 }
 
 /// Why a property is not attempted: the reason text, e.g. `uses String in lib.std.string.split`.
@@ -513,6 +527,17 @@ enum Entry {
     },
     /// An outer value a lifted member's body does not capture (LR1): never used.
     Hidden,
+    /// V5.1 item 2: a property's opaque input, bound to its representation `repr`: a value
+    /// binder whose value in the encoding is the representation, and whose every use is the
+    /// call of generate-via `fun` (at `inst`) on it, of the opaque type `ty`. A lambda or a
+    /// `letrec` member that captures it is passed the representation and keeps the entry, so
+    /// its uses there are that call too.
+    Via {
+        repr: MTy,
+        ty: MTy,
+        fun: MemberRef,
+        inst: Vec<MTy>,
+    },
 }
 
 /// One walk of a `letrec` (LR1): what lifting its members needs. A `letrec` is walked once per
@@ -549,7 +574,16 @@ struct RecGroup {
 
 /// Whether `e` is a value binder, one the de Bruijn value indices count.
 fn is_value(e: &Entry) -> bool {
-    matches!(e, Entry::Val(_))
+    value_ty(e).is_some()
+}
+
+/// The type of the value a value binder holds in the encoding: an opaque input's (V5.1 item 2)
+/// is its representation's. What a capture of it passes. None for any other entry.
+fn value_ty(e: &Entry) -> Option<&MTy> {
+    match e {
+        Entry::Val(t) | Entry::Via { repr: t, .. } => Some(t),
+        _ => None,
+    }
 }
 
 /// The de Bruijn value index of the value binder at absolute scope position `pos`.
@@ -732,6 +766,15 @@ fn user_label(def: &HDef) -> Option<Hash> {
     None
 }
 
+/// A data instance's type options (L1).
+#[derive(Debug, Clone)]
+struct DataOpts {
+    opaque: bool,
+    canonical: bool,
+    /// Its generate-via, relative to the type's namespace (V5.1 item 2).
+    generate_via: Option<String>,
+}
+
 /// The number of leading `Lam`s.
 fn arity(e: &HCore) -> usize {
     let mut n = 0;
@@ -762,9 +805,8 @@ struct Mono<'a, 'p> {
     data_ix: HashMap<(Hash, u32, Vec<MTy>), DataId>,
     /// Data instances established as value sorts (A4: constructors and finite values).
     sorts: Vec<bool>,
-    /// Each data instance's type options (L1): whether it is opaque, and whether it has
-    /// canonical-via.
-    opts: Vec<(bool, bool)>,
+    /// Each data instance's type options (L1).
+    opts: Vec<DataOpts>,
     /// L1 A4: the first instance reachable from a data instance (itself, then its
     /// constructors' fields, transitively) that is opaque (`false`) or has canonical-via
     /// (`true`), or None.
@@ -824,6 +866,9 @@ struct Mono<'a, 'p> {
     rows_ok: HashMap<MemberRef, bool>,
     /// The property's requires guard (V5.1 R8), set by `prop_body` (never for an axiom).
     guard: Option<MExpr>,
+    /// The property's inputs' vias (V5.1 item 2), as [`Program::vias`], set by `prop_body`
+    /// (never for an axiom).
+    vias: Vec<Option<Via>>,
 }
 
 impl<'a, 'p> Mono<'a, 'p> {
@@ -875,6 +920,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             rows_done: HashSet::new(),
             rows_ok: HashMap::new(),
             guard: None,
+            vias: Vec::new(),
         })
     }
 
@@ -1041,10 +1087,32 @@ impl<'a, 'p> Mono<'a, 'p> {
             match e {
                 HCore::Lam { param_ty, body } => {
                     let t = self.ty(param_ty, &b.subst, None, name)?;
-                    self.transparent(&t)?;
-                    self.sort(&t, name)?;
-                    scope.push(Entry::Val(t.clone()));
-                    params.push(t);
+                    // V5.1 item 2: a top-level opaque input is quantified over its
+                    // generate-via's input. An axiom's inputs stay as they were: one over an
+                    // opaque type declines (V6 A7).
+                    let via = if axiom {
+                        None
+                    } else {
+                        self.via_input(&t, name)?
+                    };
+                    if let Some((entry, via)) = via {
+                        let repr = value_ty(&entry)
+                            .cloned()
+                            .ok_or_else(|| cannot_follow(name))?;
+                        self.transparent(&repr)?;
+                        self.sort(&repr, name)?;
+                        scope.push(entry);
+                        params.push(repr);
+                        self.vias.push(Some(via));
+                    } else {
+                        self.transparent(&t)?;
+                        self.sort(&t, name)?;
+                        scope.push(Entry::Val(t.clone()));
+                        params.push(t);
+                        if !axiom {
+                            self.vias.push(None);
+                        }
+                    }
                     e = body;
                 }
                 // The spec wrapper binds the subject again before the inputs (`with_self`).
@@ -1238,6 +1306,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             obligation_calls,
             assumed_rows,
             guard: self.guard,
+            vias: self.vias,
         })
     }
 
@@ -1504,8 +1573,11 @@ impl<'a, 'p> Mono<'a, 'p> {
         });
         self.data_ix.insert((h, i, args.clone()), id);
         self.sorts.push(false);
-        self.opts
-            .push((hd.options.opaque, hd.options.canonical_via.is_some()));
+        self.opts.push(DataOpts {
+            opaque: hd.options.opaque,
+            canonical: hd.options.canonical_via.is_some(),
+            generate_via: hd.options.generate_via.clone(),
+        });
         self.datas[id].ctors = self.ctors(h, hd, &args, who)?;
         Ok(id)
     }
@@ -1619,8 +1691,8 @@ impl<'a, 'p> Mono<'a, 'p> {
             return *r;
         }
         let flag = |m: &Self, d: DataId| {
-            let (o, c) = m.opts[d];
-            if canonical { c } else { o }
+            let o = &m.opts[d];
+            if canonical { o.canonical } else { o.opaque }
         };
         let mut seen = vec![*root];
         let mut i = 0;
@@ -1659,6 +1731,90 @@ impl<'a, 'p> Mono<'a, 'p> {
             Some(d) => Err(no(format!("uses opaque type {}", self.datas[d].display))),
             None => Ok(()),
         }
+    }
+
+    /// V5.1 item 2: when property input type `t` is an opaque type with a generate-via `f`
+    /// that is a one-argument definition, the input's scope entry ([`Entry::Via`], whose
+    /// representation type is `f`'s parameter, with `f`'s type variables bound by matching its
+    /// result against `t` and the rest at `Unit`), and its [`Via`]. `f` itself is
+    /// walked at the input's first use, so one outside the fragment declines the property with
+    /// its own reason. None for any other type (an opaque type inside another one included:
+    /// `transparent` names it). `name` names the property in reasons.
+    fn via_input(&mut self, t: &MTy, name: &str) -> R<Option<(Entry, Via)>> {
+        let MTy::Data(d) = t else { return Ok(None) };
+        let (true, Some(rel)) = (self.opts[*d].opaque, self.opts[*d].generate_via.clone()) else {
+            return Ok(None);
+        };
+        let (h, i) = self.datas[*d].member;
+        let ty_name = self.cb.data_name(&h, i).map_err(internal)?;
+        let full = alang_syntax::qualify(alang_syntax::namespace_of(&ty_name), &rel);
+        let data = MemberRef { hash: h, idx: i };
+        let Some(fun) = self
+            .cb
+            .via_member_for(&full, data, alang_store::ViaRole::Generate)
+            .map_err(internal)?
+        else {
+            return Err(no(format!(
+                "uses opaque type {} (its generate-via {full} is not defined)",
+                self.datas[*d].display
+            )));
+        };
+        let (g, k) = self.def(fun)?;
+        let def = &g[k];
+        let HTy::Fun(param, _, res) = &def.scheme.ty else {
+            return Err(cannot_follow(name));
+        };
+        let mut binds = vec![None; def.scheme.first_order.len()];
+        if arity(&def.body) != 1 || !self.unify(res, t, &mut binds, None, name)? {
+            return Err(cannot_follow(name));
+        }
+        let inst: Vec<MTy> = binds.into_iter().map(|b| b.unwrap_or(MTy::Unit)).collect();
+        let who = self.term_name(fun)?;
+        let repr = self.ty(param, &inst, None, &who)?;
+        let entry = Entry::Via {
+            repr,
+            ty: t.clone(),
+            fun,
+            inst,
+        };
+        Ok(Some((entry, Via { data: (h, i) })))
+    }
+
+    /// V5.1 item 2: a use of the opaque input at `index` (an [`Entry::Via`]), at node `node` of
+    /// body `b`: its generate-via applied to its representation, walked as a call (A3) of the
+    /// representation's variable. So it is a call like any other: a generate-via with requires
+    /// rows gets a call site, checked against them (V5.1 item 3, D3), and one with an
+    /// interface may be abstracted (V6 A6).
+    fn via_use(
+        &mut self,
+        b: &mut Body,
+        node: &HCore,
+        index: u32,
+        scope: &mut Vec<Entry>,
+    ) -> R<(MExpr, MTy)> {
+        let pos = scope.len() - 1 - index as usize;
+        let Entry::Via {
+            repr,
+            ty,
+            fun,
+            inst,
+        } = scope[pos].clone()
+        else {
+            return Err(cannot_follow(&b.who));
+        };
+        // The call's argument is the same variable, bound to the representation for the walk.
+        let saved = std::mem::replace(&mut scope[pos], Entry::Val(repr));
+        let arg = HCore::Var {
+            index,
+            inst: Vec::new(),
+        };
+        let r = self.call(b, node, fun, Inst::Mono(inst), &[&arg], scope);
+        scope[pos] = saved;
+        let (e, t) = r?;
+        if t != ty {
+            return Err(cannot_follow(&b.who));
+        }
+        Ok((e, t))
     }
 
     /// A4 for a type used as a value sort (an input, parameter, result, let, scrutinee or
@@ -1767,6 +1923,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             HCore::Lit(l) => self.lit(l, &b.who),
             HCore::Var { index, .. } => match self.lookup(scope, *index, &b.who)? {
                 (Entry::Val(t), k) => Ok((MExpr::Var(k), t.clone())),
+                (Entry::Via { .. }, _) => self.via_use(b, e, *index, scope),
                 // V5.1 P-1: a known function is only called or passed on, never a value.
                 (Entry::Alias(..) | Entry::Fn(_) | Entry::Rec { .. }, _) => Err(fn_value(&b.who)),
                 (Entry::Hole | Entry::Hidden, _) => Err(cannot_follow(&b.who)),
@@ -2017,7 +2174,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                     let fv = fv.clone();
                     self.call_fn(b, node, &fv, args, scope)
                 }
-                (Entry::Val(_), _) => Err(fn_value(&b.who)),
+                (Entry::Val(_) | Entry::Via { .. }, _) => Err(fn_value(&b.who)),
                 (Entry::Hole | Entry::Hidden, _) => Err(cannot_follow(&b.who)),
             },
             // Performing an operation, or applying a handler's result.
@@ -2221,7 +2378,8 @@ impl<'a, 'p> Mono<'a, 'p> {
             let mut caps = Vec::new();
             let mut cap_tys = Vec::new();
             for &p in fns.iter().flat_map(|(_, fv)| &fv.captures) {
-                let Some(Entry::Val(t)) = scope.get(p) else {
+                // An opaque input (V5.1 item 2) is passed as its representation.
+                let Some(t) = scope.get(p).and_then(value_ty) else {
                     return Err(cannot_follow(&b.who));
                 };
                 cap_tys.push(t.clone());
@@ -2397,7 +2555,9 @@ impl<'a, 'p> Mono<'a, 'p> {
                 continue;
             };
             match &scope[pos] {
-                Entry::Val(_) => {
+                // An opaque input (V5.1 item 2) is captured as its representation, and the
+                // members' uses of it apply its generate-via there.
+                Entry::Val(_) | Entry::Via { .. } => {
                     caps.insert(pos);
                 }
                 Entry::Rec { group, .. } => caps.extend(self.groups[*group].caps.iter().copied()),
@@ -2412,7 +2572,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             .iter()
             .enumerate()
             .map(|(i, e)| match e {
-                Entry::Val(_) if !caps.contains(&i) => Entry::Hidden,
+                e if is_value(e) && !caps.contains(&i) => Entry::Hidden,
                 e => e.clone(),
             })
             .collect();
@@ -2500,7 +2660,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         };
         let mut all = Vec::with_capacity(g.caps.len() + es.len());
         for &p in &g.caps {
-            if !matches!(scope.get(p), Some(Entry::Val(_))) {
+            if !scope.get(p).is_some_and(is_value) {
                 return Err(cannot_follow(&b.who));
             }
             all.push(var_at(scope, p));
@@ -2529,7 +2689,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         let g = self.groups[gid].clone();
         let mut params = Vec::new();
         for &p in &g.caps {
-            let Entry::Val(t) = &g.scope[p] else {
+            let Some(t) = value_ty(&g.scope[p]) else {
                 return Err(cannot_follow(&g.who));
             };
             params.push(t.clone());

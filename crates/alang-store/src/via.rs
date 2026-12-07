@@ -436,8 +436,10 @@ impl Watch {
     }
 }
 
-/// Deletes the `checks` and `adequacy` rows of every member that depends on one of `types`,
-/// transitively: their properties ran with the old via functions.
+/// Deletes the `checks`, `proofs` and `adequacy` rows of every member that depends on one of
+/// `types`, transitively: their properties ran with the old via functions, and (V5.1 item 2)
+/// a proof over an opaque input went through the old generate-via. A modular proof needs
+/// nothing: its key is its query's text, which holds the generate-via's body.
 ///
 /// An adequacy row is keyed by its subject and its properties' [`spec_key`]. A row
 /// goes when its subject is stale; when a stale spec row's target is its subject (the spec's
@@ -476,11 +478,13 @@ pub(crate) fn invalidate(conn: &Connection, types: &[MemberRef]) -> DbResult<()>
     // The property side is the key's prefix; the implementation side is not indexed, so
     // each table is scanned once.
     for m in &stale {
-        conn.execute(
-            "DELETE FROM checks WHERE prop_hash = ?1 AND prop_idx = ?2",
-            params![&m.hash.0[..], m.idx],
-        )
-        .map_err(internal)?;
+        for table in ["checks", "proofs"] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE prop_hash = ?1 AND prop_idx = ?2"),
+                params![&m.hash.0[..], m.idx],
+            )
+            .map_err(internal)?;
+        }
     }
     let key = |h: Vec<u8>, i: u32| -> Option<MemberRef> {
         Some(MemberRef {
@@ -505,6 +509,9 @@ pub(crate) fn invalidate(conn: &Connection, types: &[MemberRef]) -> DbResult<()>
     let checks = rowids("SELECT rowid, impl_hash, impl_idx FROM checks", &|r| {
         Ok(key(r.get(1)?, r.get(2)?).is_some_and(|m| stale.contains(&m)))
     })?;
+    let proofs = rowids("SELECT rowid, impl_hash, impl_idx FROM proofs", &|r| {
+        Ok(key(r.get(1)?, r.get(2)?).is_some_and(|m| stale.contains(&m)))
+    })?;
     let adequacy = rowids(
         "SELECT rowid, impl_hash, impl_idx, spec_key FROM adequacy",
         &|r| {
@@ -514,7 +521,11 @@ pub(crate) fn invalidate(conn: &Connection, types: &[MemberRef]) -> DbResult<()>
             Ok(subject || law)
         },
     )?;
-    for (table, ids) in [("checks", checks), ("adequacy", adequacy)] {
+    for (table, ids) in [
+        ("checks", checks),
+        ("proofs", proofs),
+        ("adequacy", adequacy),
+    ] {
         for id in ids {
             conn.execute(&format!("DELETE FROM {table} WHERE rowid = ?1"), [id])
                 .map_err(internal)?;

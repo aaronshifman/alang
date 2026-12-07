@@ -852,6 +852,26 @@ impl Job<'_> {
         }
     }
 
+    /// The `i`th input of a decoded model, `s`, as the harness takes it: an opaque input's
+    /// representation (V5.1 item 2) wrapped in its generate-via pseudo-constructor.
+    fn input(&self, i: usize, s: &SVal) -> Result<Val, String> {
+        let val = self.names.to_val(s)?;
+        let Some(Some(v)) = self.prog.vias.get(i) else {
+            return Ok(val);
+        };
+        let name = self.names.via(v.data).ok_or_else(|| {
+            format!(
+                "internal: no generate-via name for data {}#{}",
+                v.data.0, v.data.1
+            )
+        })?;
+        Ok(Val::Ctor {
+            ty: v.data,
+            name: name.to_string(),
+            args: vec![val],
+        })
+    }
+
     /// Replays a `sat` model in the interpreter (spec §5.1): a real failure refutes the
     /// property; a pass means the encoding is wrong (A18).
     fn replay(&self, cfg: &ProveConfig, values: &[Sexp]) -> Attempt {
@@ -871,7 +891,8 @@ impl Job<'_> {
             .and_then(|svals| {
                 let args = svals
                     .iter()
-                    .map(|s| self.names.to_val(s))
+                    .enumerate()
+                    .map(|(i, s)| self.input(i, s))
                     .collect::<Result<Vec<Val>, String>>()?;
                 Ok((svals, args))
             });

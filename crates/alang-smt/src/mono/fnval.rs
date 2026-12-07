@@ -71,7 +71,9 @@ fn synthetic_scope(scope: &[Entry], keep: &[bool]) -> (Vec<Entry>, Vec<MTy>) {
             syn.push(Entry::Hole);
             continue;
         }
-        if let Entry::Val(t) = e {
+        // An opaque input (V5.1 item 2) is passed as its representation and keeps its entry,
+        // so the body's uses of it apply its generate-via.
+        if let Some(t) = value_ty(e) {
             caps.push(t.clone());
         }
         syn.push(e.clone());
@@ -112,7 +114,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                 Entry::Rec { group, .. } => todo.extend(&self.groups[*group].caps),
                 // A value no member of an enclosing `letrec` uses (LR1) is free in none of them.
                 Entry::Hidden => return Err(cannot_follow(who)),
-                Entry::Val(_) | Entry::Alias(..) => {}
+                Entry::Val(_) | Entry::Via { .. } | Entry::Alias(..) => {}
             }
         }
         Ok(keep)

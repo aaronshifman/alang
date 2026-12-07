@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use alang_syntax::{AstPath, last_segment, namespace_of, segments};
 
-use crate::builtins::HEAP_READS;
+use crate::builtins::{HEAP_READS, TASK_ROWS};
 use crate::effects::Labels;
 use crate::env::Env;
 use crate::infer::{Checker, Owner, TvRef, heap_safe};
@@ -184,7 +184,9 @@ impl Trials<'_, '_> {
                 // scheme. A fill may not narrow it, so it comes in rigid. The checker's own
                 // record of what each binding quantified (`owners`, `row_owners`) says which;
                 // the definition's top-level quantifiers (`Owner::Global`) stay flexible, as
-                // the fill decides the definition's type.
+                // the fill decides the definition's type. Known limitation: a hole in a let- or
+                // letrec-bound lambda gets no fill that adds effects, as its row was generalized
+                // (`(let ((t (fn () ?println))) (t))` offers no `println`).
                 let key = TvRef::Var(*v);
                 let local = |m: &HashMap<TvRef, Vec<(Owner, u32)>>| {
                     m.get(&key)
@@ -213,13 +215,17 @@ impl Trials<'_, '_> {
                 });
                 self.map.insert(*v, Ty::Var(n));
                 // A task row's links (H23): what the thunk does must fit the starting call's
-                // row, so a trial adding to the thunk's row is held to it.
+                // row, so a trial adding to the thunk's row is held to it. A link's target is
+                // only the call row's tail, which was open when the thunk was checked but is
+                // closed by now; the call row also holds the built-in's own labels, which the
+                // thunk's may share (`[exn async | e]`), so they are put back.
                 let links: Vec<Link> = old.links.clone();
                 if !links.is_empty() {
+                    let fixed = task_call_labels(self.ck.env);
                     let links = links
                         .iter()
                         .map(|l| Link {
-                            target: self.import(&l.target),
+                            target: Ty::open_row(fixed, self.import(&l.target)),
                             at: l.at.clone(),
                         })
                         .collect();
@@ -273,6 +279,30 @@ impl Trials<'_, '_> {
             Cow::Borrowed(s)
         }
     }
+}
+
+/// The labels every `TASK_ROWS` built-in's call row holds besides its task row's tail (the
+/// `exn async` of `[exn async | e]`): what a thunk may do that its link's target need not hold.
+/// Read from the schemes, keeping only labels all of them share.
+fn task_call_labels(env: &Env) -> Labels {
+    let mut out = Labels::ALL;
+    for (name, _) in TASK_ROWS {
+        let Some(s) = env.builtins.get(*name) else {
+            return Labels::EMPTY;
+        };
+        let mut found = Labels::EMPTY;
+        let mut cur = &s.ty;
+        while let Ty::Fun(_, e, r) = cur {
+            if let Ty::Row(l, _, Some(tail)) = &**e
+                && matches!(**tail, Ty::RowGen(j) if s.task_rows.contains(&j))
+            {
+                found = *l;
+            }
+            cur = r;
+        }
+        out = out.minus(out.minus(found));
+    }
+    out
 }
 
 /// Whether `t` mentions a variable or skolem of a store.

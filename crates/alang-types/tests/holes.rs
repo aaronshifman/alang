@@ -669,3 +669,23 @@ fn a_named_hole_in_a_refining_arm() {
     let src = src.replace("?h", "?");
     assert_eq!(reports(&src, "f")[0].expected, "Int");
 }
+
+#[test]
+fn a_spawned_thunk_may_do_what_the_call_may() {
+    let printers = |src: &str| {
+        let t = texts(&checked(src).defs[0].holes[0]);
+        t.iter().any(|c| PRINTERS.contains(&c.as_str()))
+    };
+    // The call's row allows io: the thunk may print.
+    let src = "(def f : (-> Scope String (! [io exn async] (Task Unit))) (fn (sc s) (spawn (fn () ?h) sc)))";
+    assert!(printers(src), "{src}");
+    assert_fills_check(src);
+    // It doesn't: no printer.
+    let src =
+        "(def f : (-> Scope String (! [exn async] (Task Unit))) (fn (sc s) (spawn (fn () ?h) sc)))";
+    assert!(!printers(src), "{src}");
+    // Unannotated, the row is open (the hole is made a Unit, or exact fills crowd the printers out).
+    let src = "(def b (fn (sc s) (spawn (fn () (the Unit ?println)) sc)))";
+    assert!(printers(src), "{src}");
+    assert_fills_check(src);
+}

@@ -528,3 +528,21 @@ fn a_local_groups_div_stays_where_it_was_when_nothing_absorbs_it() {
         ])
     );
 }
+
+#[test]
+fn a_returned_member_costs_its_owner_div() {
+    // `a`'s own arrow loses `b`'s `div` to `h` inside the group, so only the owner can carry
+    // it: returning `a` costs the function's outer arrow, or a value definition's evaluation.
+    let group = "(letrec ((a (fn (x) (h (fn (y) (b y)) x))) (b (fn (n) (+ 1 (b n))))) a)";
+    assert_eq!(
+        after_assumed_h(&format!("(def pa (fn (k) {group}))")),
+        pairs(&[("pa", "(forall (a) (-> a (! [div] (-> Int Int))))")])
+    );
+    let mut env = Env::new();
+    env.assumed.insert("h".into());
+    let env = check_program(&env, &parse_program(H).unwrap()).unwrap().env;
+    let c = check_program(&env, &parse_program(&format!("(def pc {group})")).unwrap())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(type_text(&c.defs[0].scheme.to_surface()), "(-> Int Int)");
+    assert!(c.defs[0].effects.contains(Labels::DIV));
+}

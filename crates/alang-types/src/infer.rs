@@ -126,13 +126,13 @@ pub(crate) struct Checker<'e> {
     /// The row that owns a `letrec` group's `div` (LR1): the body row of the innermost `fn` on
     /// the definition's result spine (`spine_fns`) around the expression being checked, or the
     /// row the definition's body was started with (`begin_body`); a quote's body is one too.
-    pub owner_eff: Option<Ty>,
+    owner_eff: Option<Ty>,
     /// The owners' `div`s still to add, from `owner_div`: `(owner, member, reference)`.
     owner_divs: Vec<(Ty, String, AstPath)>,
     /// The `owner_eff`s of enclosing stages, as `outer_effs`.
     outer_owners: Vec<Option<Ty>>,
-    /// The current definition's `spine_fns`.
-    pub spine_fns: HashSet<String>,
+    /// The current definition's `spine_fns`, and those of the quotes in it so far.
+    spine_fns: HashSet<String>,
     /// The members of the `letrec` groups whose values are being checked: a reference to one
     /// of them is inside its own group.
     in_group: HashSet<LocalId>,
@@ -286,6 +286,9 @@ impl<'e> Checker<'e> {
     /// own row does. The member's `div` at the reference itself may sit in a lambda's row that
     /// an assumed-total callee absorbs, and `assume-total` does not cover a local group.
     /// Applied by `finish_body`, so a refused call into the group is reported at the call first.
+    /// Every such reference counts, a bare one too: a member's own arrow may have lost its `div`
+    /// to an absorbing callee inside the group, so returning the member (or a closure over it)
+    /// costs the owner `div`, an evaluation `div` for a value definition.
     fn owner_div(&mut self, name: &str, path: &AstPath) {
         if let Some(owner) = self.owner_eff.clone() {
             self.owner_divs
@@ -1081,10 +1084,7 @@ impl<'e> Checker<'e> {
         }
         // A lambda on the definition's result spine owns the `div` of the groups used inside it.
         let owner = if self.spine_fns.contains(&path.to_string()) {
-            Some(std::mem::replace(
-                &mut self.owner_eff,
-                Some(body_eff.clone()),
-            ))
+            Some(self.owner_eff.replace(body_eff.clone()))
         } else {
             None
         };

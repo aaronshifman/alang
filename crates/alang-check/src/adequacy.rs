@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::generate::GENERATOR_VERSION;
 use crate::mutate::{OPERATORS_VERSION, mutants};
-use crate::run::{CheckConfig, Scope, Seed, Status, check, halted, stopped};
+use crate::run::{CheckConfig, HAS_HOLES, Scope, Seed, Status, check, halted, stopped, unready};
 
 #[derive(Debug, Clone)]
 pub struct AdequacyConfig {
@@ -121,14 +121,15 @@ fn no_target(msg: String, hint: &str) -> Diagnostic {
 /// entry: every check of a mutant would then be `Unchecked`, and the result would be empty
 /// rather than a score.
 fn healthy(cb: &Codebase, props: &[PropInfo], subject: &str) -> Result<(), Diagnostic> {
-    let mut holed = Vec::new();
-    if cb.reaches_holes(Kind::Term, subject)? {
-        holed.push(subject.to_string());
-    }
+    let (mut holed, mut stale) = (Vec::new(), Vec::new());
+    let mut sort = |name: &str, note| match note {
+        Some(HAS_HOLES) => holed.push(name.to_string()),
+        Some(_) => stale.push(name.to_string()),
+        None => {}
+    };
+    sort(subject, unready(cb, Some(subject), None)?);
     for p in props {
-        if cb.member_reaches_holes(p.member)? {
-            holed.push(p.name.clone());
-        }
+        sort(&p.name, unready(cb, None, Some(p))?);
     }
     if !holed.is_empty() {
         return Err(Diagnostic::new(
@@ -139,15 +140,6 @@ fn healthy(cb: &Codebase, props: &[PropInfo], subject: &str) -> Result<(), Diagn
             ),
         )
         .hint("fill them first (`todo` lists each hole with its type and candidates)"));
-    }
-    let mut stale = Vec::new();
-    if cb.in_stored_todo(Kind::Term, subject)? {
-        stale.push(subject.to_string());
-    }
-    for p in props {
-        if cb.in_stored_todo(p.kind, &p.name)? {
-            stale.push(p.name.clone());
-        }
     }
     if stale.is_empty() {
         return Ok(());

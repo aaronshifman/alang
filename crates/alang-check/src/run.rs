@@ -360,25 +360,44 @@ pub(crate) fn stale_sampled_pass(r: &CheckRecord) -> bool {
 /// through its own dependencies, a spec's property through its target), else [`NEEDS_WORK`]
 /// when its owner (a spec's target, or the law) or `p` itself has a stored todo entry, so its
 /// member is stale. Holes come first: they are in todo too, and the note says what to do.
-fn needs_work(cb: &Codebase, p: &PropInfo) -> Result<Option<&'static str>, Diagnostic> {
-    let target = |f: &dyn Fn(&str) -> Result<bool, Diagnostic>| match &p.target {
-        Some(t) => f(t),
-        None => Ok(false),
-    };
-    if target(&|t| cb.reaches_holes(Kind::Term, t))? || cb.member_reaches_holes(p.member)? {
+fn unready_note(cb: &Codebase, p: &PropInfo) -> Result<Option<&'static str>, Diagnostic> {
+    unready(cb, p.target.as_deref(), Some(p))
+}
+
+/// [`unready_note`]'s rule over its two halves, each optional: the term `target` (a spec's
+/// target, or an adequacy subject) and the property `own` (its member and its todo entry).
+pub(crate) fn unready(
+    cb: &Codebase,
+    target: Option<&str>,
+    own: Option<&PropInfo>,
+) -> Result<Option<&'static str>, Diagnostic> {
+    if target
+        .map(|t| cb.reaches_holes(Kind::Term, t))
+        .transpose()?
+        == Some(true)
+        || own.map(|p| cb.member_reaches_holes(p.member)).transpose()? == Some(true)
+    {
         return Ok(Some(HAS_HOLES));
     }
-    if target(&|t| cb.in_stored_todo(Kind::Term, t))? || cb.in_stored_todo(p.kind, &p.name)? {
+    if target
+        .map(|t| cb.in_stored_todo(Kind::Term, t))
+        .transpose()?
+        == Some(true)
+        || own
+            .map(|p| cb.in_stored_todo(p.kind, &p.name))
+            .transpose()?
+            == Some(true)
+    {
         return Ok(Some(NEEDS_WORK));
     }
     Ok(None)
 }
 
-/// What a property is checked against, or its `Unchecked` note (see [`needs_work`]).
+/// What a property is checked against, or its `Unchecked` note (see [`unready_note`]).
 type Ready = Result<Implementation, &'static str>;
 
 /// Each property with what it is checked against, or why it is not checked yet (see
-/// [`needs_work`]). The view is loaded once for them all.
+/// [`unready_note`]). The view is loaded once for them all.
 fn with_implementations<'a>(
     cb: &Codebase,
     props: &'a [PropInfo],
@@ -386,7 +405,7 @@ fn with_implementations<'a>(
     let mut ready = Vec::new();
     let mut notes = Vec::new();
     for p in props {
-        let note = needs_work(cb, p)?;
+        let note = unready_note(cb, p)?;
         if note.is_none() {
             ready.push(p.clone());
         }
@@ -657,7 +676,7 @@ fn reports_known(scope: &Scope, p: &PropInfo) -> bool {
 const NEEDS_WORK: &str = "it needs work first; see todo";
 
 /// The note on a property over code with holes (TH1): never run, proved or recorded.
-const HAS_HOLES: &str = "has holes";
+pub(crate) const HAS_HOLES: &str = "has holes";
 
 /// Whether the trial `t` reached a typed hole (`eval.hole`, TH1): a via function the hole rows
 /// don't follow (a data type has no deps edge to it). It says nothing about the property.

@@ -187,6 +187,12 @@ fn prove_skips_code_with_holes_without_a_solver() {
         !marker.exists(),
         "prove started the solver for code with holes"
     );
+    // The control: the same config over a hole-free spec does start it.
+    let mut whole = cb(
+        "(spec g : (-> Int Int) (prop p (fn (x) (eq (g x) x)))) (def g : (-> Int Int) (fn (x) x))",
+    );
+    check(&mut whole, &Scope::All, &cfg).unwrap();
+    assert!(marker.exists(), "prove never started the solver");
 }
 
 #[test]

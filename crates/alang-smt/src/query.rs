@@ -511,10 +511,12 @@ pub struct Case {
     pub label: String,
     /// No hypotheses: no fresh constant has the input's own instance.
     pub base: bool,
-    /// [`Encoded::decls`], the other inputs and the fresh fields declared valid, the
-    /// hypotheses, and the negated property at the case's term; no values (a `sat` is never a
-    /// counterexample, spec §5.2).
-    pub query: Query,
+    /// The case's queries, tried in order until one is `unsat` (V5.1): each is
+    /// [`Encoded::decls`], the other inputs and the fresh fields declared valid, hypotheses, and
+    /// the negated property at the case's term; no values (a `sat` is never a counterexample,
+    /// spec §5.2). With other inputs, the first has only the ground hypotheses and the second
+    /// adds the generalised ones; otherwise there is one query.
+    pub queries: Vec<Query>,
 }
 
 /// One query per case of induction on input `i` (A19), in constructor order; empty unless `i`
@@ -527,7 +529,9 @@ pub struct Case {
 /// order); otherwise it stays a free constant. Each fresh constant `h` of exactly input `i`'s
 /// instance gets the ground hypothesis `(|prop| x_0 … h … x_n)` and, when there are other
 /// inputs, `(forall ((|y_j| S_j)…) (=> (and (valid y_j)…) (|prop| y_0 … h … y_n)))`, the
-/// hypothesis as general as possible.
+/// hypothesis as general as possible. A case with such a `forall` is asked first without it
+/// (V5.1, Task 10): z3 can loop instantiating it where the ground hypotheses alone suffice
+/// (`(len (insert x xs))` times out with it and is proved in about a second without).
 pub fn induction(p: &Program, e: &Encoded, i: usize) -> Vec<Case> {
     let Some(MTy::Data(d)) = p.params.get(i).cloned() else {
         return Vec::new();
@@ -687,9 +691,13 @@ impl Cx<'_> {
             .filter_map(|j| e.inputs[j].1.as_ref().map(|v| format!("({v} {})", ys[j])))
             .collect();
         let mut base = true;
+        // `script` also gets the generalised hypotheses, `ground` only the ground ones.
+        let mut ground = script.clone();
         for (h, _) in fresh.iter().filter(|(_, t)| *t == MTy::Data(d)) {
             base = false;
-            let _ = writeln!(script, "(assert {})", call(h, xs));
+            for s in [&mut script, &mut ground] {
+                let _ = writeln!(s, "(assert {})", call(h, xs));
+            }
             if !bound.is_empty() {
                 let body = call(h, &ys);
                 let body = match guards.len() {
@@ -700,15 +708,23 @@ impl Cx<'_> {
                 let _ = writeln!(script, "(assert (forall ({}) {body}))", bound.join(" "));
             }
         }
-        let _ = writeln!(script, "(assert (not {}))", call(&term, xs));
+        let negated = format!("(assert (not {}))\n", call(&term, xs));
+        let mut scripts = Vec::new();
+        if script != ground {
+            scripts.push(ground + &negated);
+        }
+        scripts.push(script + &negated);
         Case {
             ctor: c.name.clone(),
             label: pattern(&c.name, &shape),
             base,
-            query: Query {
-                script,
-                values: Vec::new(),
-            },
+            queries: scripts
+                .into_iter()
+                .map(|script| Query {
+                    script,
+                    values: Vec::new(),
+                })
+                .collect(),
         }
     }
 }
@@ -908,10 +924,15 @@ mod tests {
         (enc, cases)
     }
 
-    /// The case script's lines after `e`'s declarations.
+    /// The case's last (most general) script's lines after `e`'s declarations.
     fn tail<'c>(e: &Encoded, c: &'c Case) -> Vec<&'c str> {
-        assert!(c.query.script.starts_with(&e.decls));
-        c.query.script[e.decls.len()..].lines().collect()
+        tail_of(e, c.queries.last().unwrap())
+    }
+
+    /// The query's script's lines after `e`'s declarations.
+    fn tail_of<'q>(e: &Encoded, q: &'q Query) -> Vec<&'q str> {
+        assert!(q.script.starts_with(&e.decls));
+        q.script[e.decls.len()..].lines().collect()
     }
 
     fn labels(cs: &[Case]) -> Vec<&str> {
@@ -941,9 +962,22 @@ mod tests {
         assert_eq!(labels(&cs), ["(Nil)", "(Cons _ _)"]);
         assert_eq!((cs[0].ctor.as_str(), cs[0].base), ("Nil", true));
         assert_eq!((cs[1].ctor.as_str(), cs[1].base), ("Cons", false));
-        for c in &cs {
-            assert!(c.query.values.is_empty(), "a sat is never decoded");
+        for q in cs.iter().flat_map(|c| &c.queries) {
+            assert!(q.values.is_empty(), "a sat is never decoded");
         }
+        // The base case has no hypotheses to generalise; the step is asked with the ground
+        // hypothesis alone first.
+        assert_eq!((cs[0].queries.len(), cs[1].queries.len()), (1, 2));
+        assert_eq!(
+            tail_of(&enc, &cs[1].queries[0]),
+            [
+                "(declare-const |x1| |T:List<Int>|)",
+                "(declare-const |c1f0| (_ BitVec 63))",
+                "(declare-const |c1f1| |T:List<Int>|)",
+                "(assert (|prop| |c1f1| |x1|))",
+                "(assert (not (|prop| (|T:List<Int>.Cons| |c1f0| |c1f1|) |x1|)))",
+            ]
+        );
         assert_eq!(
             tail(&enc, &cs[0]),
             [
@@ -998,7 +1032,12 @@ mod tests {
             0,
         );
         assert_eq!(labels(&cs), ["(FNil)", "(FCons (Node _ _) _)"]);
-        let s = &cs[1].query.script;
+        assert_eq!(
+            cs[1].queries.len(),
+            1,
+            "no other inputs, nothing to generalise"
+        );
+        let s = &cs[1].queries[0].script;
         // The Tree field is split into its one constructor; both Forests get hypotheses.
         assert!(
             s.ends_with(
@@ -1037,11 +1076,11 @@ mod tests {
         for (n, c) in cs.iter().enumerate().skip(1) {
             let j = n - 1;
             assert!(
-                c.query.script.ends_with(&format!(
+                c.queries[0].script.ends_with(&format!(
                     "(assert (|prop| |c{n}f0|))\n(assert (not (|prop| (|T:A.A1| (|T:B.B{j}| |c{n}f0|) |c{n}f1|))))\n"
                 )),
                 "{}",
-                c.query.script
+                c.queries[0].script
             );
         }
     }
@@ -1073,7 +1112,10 @@ mod tests {
         cs.iter()
             .take(n)
             .map(|c| {
-                let r = s.query(&c.query, std::time::Duration::from_secs(20));
+                let r = s.query(
+                    c.queries.last().unwrap(),
+                    std::time::Duration::from_secs(20),
+                );
                 assert_eq!(r.values, None, "no model is asked for");
                 (c.label.clone(), r.answer)
             })

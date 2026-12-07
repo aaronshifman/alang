@@ -42,7 +42,10 @@ const CORPUS_LAWS: &str = "(data Tree (Node Int Forest))
 (law chars (fn (n) (eq (compare (classify n) (classify n)) 0)))
 (def cmp-tree : (-> Tree Tree Int) (fn (a b) (compare a b)))
 (law tree-cmp (fn (s t) (eq (cmp-tree s t) (- 0 (cmp-tree t s)))))
-(law tree-typed (fn (t) (eq (tsize t) (tsize t))))";
+(law tree-typed (fn (t) (eq (tsize t) (tsize t))))
+(def len (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (len r))))))
+(def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))
+(law ilen (fn (x xs) (eq (len (insert x xs)) (+ 1 (len xs)))))";
 
 fn cb(extra: &str) -> Codebase {
     let mut c = Codebase::open_in_memory().unwrap();

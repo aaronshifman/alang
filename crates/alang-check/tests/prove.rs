@@ -441,6 +441,27 @@ fn induction_over_a_gadt_uses_only_its_possible_constructors() {
 }
 
 #[test]
+fn the_length_of_an_insert_is_proved_with_the_ground_hypothesis() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    // V5.1 Task 10: with the generalised hypothesis `(forall ((y Int)) (prop y r))` z3 loops on
+    // ilen's Cons case (no answer in 30 s); the ground `(prop x r)` alone proves it in about a
+    // second, unloaded. icount was always proved, and still is. The budget is generous because
+    // the machine may be loaded: without the ground query no budget suffices.
+    let mut c = cb("(def len (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ 1 (len r))))))
+(def count-of (fn (v xs) (match xs ((Nil) 0) ((Cons y r) (+ (if (eq v y) 1 0) (count-of v r))))))
+(def insert (fn (x xs) (match xs ((Nil) (Cons x (Nil))) ((Cons y r) (if (<= x y) (Cons x xs) (Cons y (insert x r)))))))
+(law ilen (fn (x xs) (eq (len (insert x xs)) (+ 1 (len xs)))))
+(law icount (fn (v x xs) (eq (count-of v (insert x xs)) (+ (if (eq v x) 1 0) (count-of v xs)))))");
+    for l in ["ilen", "icount"] {
+        let p = prove_one(&mut c, l, cfg());
+        assert_eq!(p.status, ProofStatus::Proved, "{l}: {p:?}");
+        assert_eq!(p.method.as_deref(), Some("induction on xs"), "{l}");
+    }
+}
+
+#[test]
 fn a_true_law_needing_a_lemma_is_unknown_not_refuted() {
     if alang_smt::test_solver().is_none() {
         return;

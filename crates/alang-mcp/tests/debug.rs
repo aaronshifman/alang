@@ -1270,3 +1270,191 @@ fn a_pooled_step_types_its_condition_on_the_worker() {
         .unwrap();
     assert_eq!(v["value"], "11");
 }
+
+/// The bound on every wait in the typer tests: they fail rather than hang.
+const WAIT: Duration = Duration::from_secs(180);
+
+/// `h`'s value, or a panic if it takes longer than [`WAIT`].
+fn join_within<T>(what: &str, h: std::thread::JoinHandle<T>) -> T {
+    let deadline = Instant::now() + WAIT;
+    while !h.is_finished() {
+        assert!(Instant::now() < deadline, "{what} never finished");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.join().unwrap()
+}
+
+/// A pooled step waiting on the worker to type its breakpoint's condition (B5), and what the
+/// test needs to finish it.
+struct Typing {
+    /// The test's worker job, which holds the worker until `release`.
+    job: std::thread::JoinHandle<Reply>,
+    /// The step's reply.
+    done: std::sync::mpsc::Receiver<Reply>,
+    /// Runs each closure in the job, on the worker; `None` releases it.
+    on_worker: std::sync::mpsc::Sender<Option<OnWorker>>,
+    /// The eval that held the only slot. Its cancelled reply is made on the worker (it locates
+    /// the halt), so it is joined only after `release`.
+    holder: std::thread::JoinHandle<Reply>,
+    session: Value,
+}
+
+/// Work for the test's worker job.
+type OnWorker = Box<dyn FnOnce(&mut alang_mcp::State) + Send>;
+
+impl Typing {
+    /// `tool` routed on the worker by the test's job, which still holds it: before anything
+    /// queued behind the job (the step's typing). Only for a tool answered on the worker.
+    fn route_now(&self, tool: &'static str, input: Value) -> Reply {
+        use alang_mcp::worker::Answer;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.on_worker
+            .send(Some(Box::new(move |st| {
+                let r = match tools::route(st, tool, input, Halt::new()) {
+                    Answer::Now(r) => r,
+                    Answer::Later(_) => panic!("{tool} is answered on the worker"),
+                };
+                let _ = tx.send(r);
+            })))
+            .unwrap();
+        rx.recv_timeout(WAIT).expect("the job never ran it")
+    }
+
+    /// Releases the worker; the step's reply.
+    fn finish(self) -> Value {
+        self.on_worker.send(None).unwrap();
+        let r = self
+            .done
+            .recv_timeout(WAIT)
+            .expect("the step never replied");
+        join_within("the worker job", self.job).unwrap();
+        assert_eq!(
+            join_within("the holding eval", self.holder).unwrap_err()[0].code,
+            "eval.cancelled"
+        );
+        r.unwrap()
+    }
+}
+
+/// A pooled `continue` waiting on the worker to type its breakpoint's condition (B5), with the
+/// worker held by a job of the test's: the `debug_step` is routed in that job, and its pooled
+/// work run on a thread of the test's. The only eval slot is first held by a sleeping eval, so
+/// the step is seen to queue for it, get it and give it back: it is then typing.
+fn step_waiting_on_the_typer(f: &PoolFx, halt: Halt) -> Typing {
+    use alang_mcp::worker::{Answer, Done};
+    use std::sync::mpsc::channel;
+    f.call(
+        "define",
+        json!({ "source": "(def id (fn (x) x))\n(def run (fn (k) (+ (id k) (id (+ k 10)))))" }),
+    )
+    .unwrap();
+    f.call("debug_break", json!({ "path": "id", "when": "(> x 5)" }))
+        .unwrap();
+    let r = f.call("debug_start", json!({ "expr": "(run 1)" })).unwrap();
+    let session = r["session"].clone();
+    let (stx, srx) = channel();
+    f.w.call_blocking(move |st| {
+        stx.send(st.pool.slots().clone()).unwrap();
+        Ok(Value::Null)
+    })
+    .unwrap();
+    let slots: alang_interp::Slots = srx.recv_timeout(WAIT).unwrap();
+    // Holds the only slot until halted.
+    let hold = Halt::new();
+    let holder = f.spawn(
+        "eval",
+        json!({ "expr": "(let ((u (sleep 60000))) 1)", "clock": "real", "timeout_ms": 120000 }),
+        hold.clone(),
+    );
+    f.until_running(1);
+    let (done_tx, done) = channel();
+    let (on_worker, jobs) = channel::<Option<OnWorker>>();
+    let (w, input) = (
+        f.w.clone(),
+        json!({ "session": session, "mode": "continue" }),
+    );
+    let job = std::thread::spawn(move || {
+        w.request_blocking(move |st| {
+            match tools::route(st, "debug_step", input, halt) {
+                Answer::Now(r) => {
+                    let _ = done_tx.send(r);
+                }
+                Answer::Later(work) => {
+                    std::thread::spawn(move || {
+                        let r = match work() {
+                            Done::Reply(r) => r,
+                            Done::OnWorker(_) => panic!("a step's reply is made off the worker"),
+                        };
+                        let _ = done_tx.send(r);
+                    });
+                }
+            }
+            // The worker serves nothing else (the step's typing) until released, or the test
+            // gave up (`on_worker` dropped).
+            while let Ok(Some(job)) = jobs.recv_timeout(WAIT) {
+                job(st);
+            }
+            Answer::Now(Ok(Value::Null))
+        })
+    });
+    let until = |what: &str, ok: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + WAIT;
+        while !ok() {
+            assert!(Instant::now() < deadline, "never {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until("queued", &|| slots.queued() == 1);
+    hold.request();
+    // The step got the slot and gave it back: it waits on the typer.
+    until("typing", &|| slots.queued() == 0 && slots.running() == 0);
+    Typing {
+        job,
+        done,
+        on_worker,
+        holder,
+        session,
+    }
+}
+
+/// Cancelling a pooled step while its condition is being typed: the cancel takes effect once
+/// the worker has typed it (after the worker's current job), as an interrupt, not a condition
+/// error; the session is then free, and the next step is not interrupted.
+#[test]
+fn a_step_cancelled_while_its_condition_is_typed_is_interrupted() {
+    let f = pool_fx(1);
+    let h = Halt::new();
+    let t = step_waiting_on_the_typer(&f, h.clone());
+    let id = t.session.clone();
+    h.request();
+    let r = t.finish();
+    assert_eq!(r["interrupted"], true, "{r}");
+    assert!(
+        r.get("breakpoint")
+            .is_none_or(|b| b.get("errors").is_none()),
+        "{r}"
+    );
+    f.call("debug_frames", json!({ "session": id })).unwrap();
+    let r = f
+        .call("debug_step", json!({ "session": id, "mode": "continue" }))
+        .unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
+    assert!(r.get("interrupted").is_none(), "{r}");
+}
+
+/// `debug_end` while a pooled step's condition is being typed: the step's reply says the
+/// session ended, and it has.
+#[test]
+fn ending_a_session_while_its_condition_is_typed() {
+    let f = pool_fx(1);
+    let t = step_waiting_on_the_typer(&f, Halt::new());
+    let id = t.session.clone();
+    let end = t.route_now("debug_end", json!({ "session": id })).unwrap();
+    assert_eq!(end["ended"], true);
+    let r = t.finish();
+    assert_eq!(r["ended"], true, "{r}");
+    assert_eq!(
+        f.code("debug_frames", json!({ "session": id })),
+        "debug.ended"
+    );
+}

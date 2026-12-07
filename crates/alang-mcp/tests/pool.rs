@@ -185,8 +185,9 @@ fn log_lines_carry_seq_and_are_written_on_completion() {
 }
 
 #[test]
-fn inline_dispatch_still_runs_everything_in_place() {
-    // Tests and the CLI call `tools::dispatch` from inside a worker job.
+fn dispatch_from_a_worker_job_runs_pooled_work_and_replies() {
+    // Tests and the CLI call `tools::dispatch` from inside a worker job: the pooled run goes
+    // to a thread of its own, and its reply comes back here.
     let f = fx(1);
     let r =
         f.w.call_blocking(|st| tools::dispatch(st, "eval", json!({"expr": "(+ 1 2)"})));

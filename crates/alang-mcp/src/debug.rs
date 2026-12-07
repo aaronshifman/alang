@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alang_interp::debug::{
-    BreakHit, Change, DebugError, IDLE, Location, Maps, Mode, Report, Session, Start, Stop,
-    TaskFrames, TypeRequest, compile_condition,
+    BreakHit, Change, Condition, DebugError, IDLE, Location, Maps, Mode, Report, Session, Start,
+    Stop, TaskFrames, TypeRequest, compile_condition,
 };
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
@@ -773,11 +773,12 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
 /// A pooled step's typer of breakpoint conditions (B5): each request is typed on the worker
 /// (`State::back`), at the image the session started at; a session the image changed under
 /// gets `debug.stale` for that stop. It never touches the session's cell, which the step holds.
+/// The session waits for the answer: a cancel or `debug_end` meanwhile takes effect once it
+/// comes, after the worker's current job and the typing (the condition is then not run).
 fn condition_typer(
     st: &State,
     config: Config,
-) -> impl FnMut(&TypeRequest) -> Result<alang_interp::debug::Condition, Vec<Diagnostic>> + Send + 'static
-{
+) -> impl FnMut(&TypeRequest) -> Result<Condition, Vec<Diagnostic>> + Send + 'static {
     let (back, generation) = (st.back.clone(), st.generation);
     move |req: &TypeRequest| {
         let (req, config) = (req.clone(), config.clone());

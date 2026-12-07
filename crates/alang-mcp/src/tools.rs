@@ -2146,8 +2146,15 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
 pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
     let (tx, rx) = std::sync::mpsc::channel();
     let outer = std::mem::replace(&mut st.back, Back::new(tx.clone()));
-    let answer = route(st, tool, input, Halt::new());
-    st.back = outer;
+    let answer = {
+        // The worker's own `Back` comes back even if `route` panics past its catch: one left
+        // here would send to a queue nothing serves.
+        let guard = RestoreBack {
+            st: &mut *st,
+            outer: Some(outer),
+        };
+        route(guard.st, tool, input, Halt::new())
+    };
     let work = match answer {
         Answer::Now(r) => return r,
         Answer::Later(work) => work,
@@ -2157,9 +2164,9 @@ pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
             .name("alang-run".into())
             .stack_size(crate::worker::STACK)
             .spawn_scoped(scope, move || {
-                let done = work();
-                let _ = tx.send(Msg::Stop);
-                done
+                // Sent however `work` ends, a panic too, so the loop below stops serving.
+                let _stop = StopOnDrop(tx);
+                work()
             });
         let thread = match thread {
             Ok(t) => t,
@@ -2186,6 +2193,29 @@ pub fn dispatch(st: &mut State, tool: &str, input: Value) -> Reply {
     match done {
         Done::Reply(r) => r,
         Done::OnWorker(last) => last(st),
+    }
+}
+
+/// Puts `outer` back as `st`'s `Back` when dropped (`dispatch`).
+struct RestoreBack<'a> {
+    st: &'a mut State,
+    outer: Option<Back>,
+}
+
+impl Drop for RestoreBack<'_> {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            self.st.back = outer;
+        }
+    }
+}
+
+/// Sends `Msg::Stop` when dropped (`dispatch`'s pooled work ending, or panicking).
+struct StopOnDrop(std::sync::mpsc::Sender<Msg>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(Msg::Stop);
     }
 }
 

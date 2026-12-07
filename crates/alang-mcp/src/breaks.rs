@@ -175,6 +175,11 @@ impl Breaks {
 
 /// `Breaks::refresh` for one breakpoint; whether it changed.
 fn refresh_one(cb: &Codebase, cx: &EvalContext, b: &mut Break) -> bool {
+    // Its name still names its member: unchanged. (A member can have several names, aliases
+    // with one body; `term_name` gives one of them, which need not be the one it was set by.)
+    if b.orphaned.is_none() && cx.resolver().term(&b.name) == Some(b.target.member) {
+        return false;
+    }
     let (h, i) = b.target.member;
     // The member's current name, if it still has one (a definition's: a property or law
     // keeps its path, below).
@@ -265,9 +270,56 @@ mod tests {
         assert_eq!(bs.version(), 3);
         // Ids are never reused.
         assert_eq!(bs.add(&cb, "g", None).unwrap().id, 3);
-        // Nothing changed in the image: a refresh changes nothing.
+        assert_eq!(bs.version(), 4);
+        // A new generation with nothing changed in the image: the refresh changes nothing, so
+        // the version stays at the add's.
         bs.refresh(&cb, 1);
         assert_eq!(bs.version(), 4);
+    }
+
+    #[test]
+    fn a_breakpoint_set_through_an_alias_keeps_its_name() {
+        // Identical bodies share a hash: `a` and `b` name one member.
+        let cb = codebase("(def a (fn (n) (* n 2)))\n(def b (fn (n) (* n 2)))");
+        let cx = cb.eval_context().unwrap();
+        assert_eq!(cx.resolver().term("a"), cx.resolver().term("b"));
+        let mut bs = Breaks::default();
+        // (A deeper path is spelt with the name the member's source map uses, one of them.)
+        bs.add(&cb, "a", None).unwrap();
+        bs.add(&cb, "b", None).unwrap();
+        bs.refresh(&cb, 1);
+        assert_eq!(bs.version(), 2);
+        let paths: Vec<String> = bs.list().map(Break::path).collect();
+        assert_eq!(paths, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_when_that_no_longer_types_orphans_and_an_update_back_revives() {
+        let mut cb = codebase("(def g (fn (n) (* n 2)))");
+        let mut bs = Breaks::default();
+        bs.refresh(&cb, 0);
+        let old = bs
+            .add(&cb, "g/body/fn-body", Some("(> n 1)".into()))
+            .unwrap()
+            .target
+            .clone();
+        // `n` is a Bool now: the path is there, but the `when` does not type.
+        cb.update("g", "(def g (fn (n) (if n 1 2)))").unwrap();
+        bs.refresh(&cb, 1);
+        let b = bs.list().next().unwrap();
+        assert!(
+            b.orphaned.as_deref().unwrap().contains("no longer types"),
+            "{:?}",
+            b.orphaned
+        );
+        assert_eq!(b.target, old);
+        assert_eq!(bs.specs(), []);
+        // The old definition back (its hash again): the breakpoint applies again.
+        cb.update("g", "(def g (fn (n) (* n 2)))").unwrap();
+        bs.refresh(&cb, 2);
+        let b = bs.list().next().unwrap();
+        assert_eq!((&b.orphaned, &b.target), (&None, &old));
+        assert_eq!(bs.specs().len(), 1);
     }
 
     #[test]

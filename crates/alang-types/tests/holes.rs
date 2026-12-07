@@ -412,17 +412,43 @@ fn candidates_never_change_the_definitions_type() {
 
 #[test]
 fn exact_fills_rank_before_ones_that_narrow_the_hole() {
-    // The hole is any `b`: `(abyss s)` leaves it so (and sorts first); `x` would make it `a`, and
+    // The hole is any `b`: `(abyss x)` leaves it so (and sorts first), making `x` a `Ref`;
     // `(string-length s)` would make it Int.
     let r = reports(
-        "(def abyss : (forall (a) (-> String (! [exn] a))) (fn (s) (panic s)))
+        "(def abyss : (forall (a) (-> (Ref a) a)) (fn (r) (ref-get r)))
          (def f (fn (x s) (do (string-length s) ?)))",
         "f",
     );
     let t = texts(&r[0]);
     let pos = |s: &str| t.iter().position(|c| c == s);
-    assert!(pos("(abyss s)").is_some(), "{t:?}");
-    assert!(pos("(abyss s)") < pos("x").or(Some(usize::MAX)), "{t:?}");
+    assert!(pos("(abyss x)").is_some(), "{t:?}");
+    assert!(
+        pos("(abyss x)") < pos("(string-length s)").or(Some(usize::MAX)),
+        "{t:?}"
+    );
+}
+
+#[test]
+fn functions_that_never_return_are_no_fills() {
+    // `panic`'s result `a` is in none of its arguments: it fits anything by never returning.
+    let r = reports("(def f (fn (x s) (do (string-length s) ?)))", "f");
+    let t = texts(&r[0]);
+    assert!(t.contains(&"x".to_string()), "{t:?}");
+    assert!(!t.iter().any(|c| c.starts_with("(panic ")), "{t:?}");
+    assert!(!t.iter().any(|c| c.starts_with("(exit ")), "{t:?}");
+    // Not even where its effect is allowed and the hole's type is known.
+    let r = reports("(def g : (-> String (! [io exn] Int)) (fn (s) ?))", "g");
+    let t = texts(&r[0]);
+    assert!(!t.iter().any(|c| c.starts_with("(panic ")), "{t:?}");
+    // A user helper of the same shape is left out too; `await`'s `a` is in its argument.
+    let r = reports(
+        "(def absurd : (forall (a) (-> String (! [exn] a))) (fn (s) (panic s)))
+         (def h (fn (x s) (do (string-length s) ?absurd)))",
+        "h",
+    );
+    let t = texts(&r[0]);
+    assert!(!t.iter().any(|c| c.starts_with("(absurd ")), "{t:?}");
+    assert!(t.contains(&"(await x)".to_string()), "{t:?}");
 }
 
 #[test]

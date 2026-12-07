@@ -332,7 +332,7 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
             let Some(res) = peel(&tr.base, &scheme.ty, n) else {
                 break;
             };
-            if !compatible(&tr.base, &res, &want.ty) {
+            if !compatible(&tr.base, &res, &want.ty) || never_returns(&tr.base, &scheme.ty, n) {
                 continue;
             }
             match apply(env, &tr.base, &want, &scheme, n, level, &mut budget) {
@@ -480,6 +480,41 @@ fn peel(tvs: &Tvs, t: &Ty, n: usize) -> Option<Ty> {
         cur = tvs.resolve(&r);
     }
     Some(cur)
+}
+
+/// Whether `t` (a scheme's type) applied to `n` arguments has a quantified variable for its
+/// result that is in none of the arguments or rows: by parametricity the call never returns
+/// (`panic`, `exit`), so it "fits" any hole without being an answer. `await`'s `a` is in its
+/// argument, so it stays.
+fn never_returns(tvs: &Tvs, t: &Ty, n: usize) -> bool {
+    let mut parts = Vec::new();
+    let mut cur = tvs.resolve(t);
+    for _ in 0..n {
+        let Ty::Fun(a, e, r) = cur else {
+            return false;
+        };
+        parts.push(*a);
+        parts.push(*e);
+        cur = tvs.resolve(&r);
+    }
+    match cur {
+        Ty::Gen(i) => !parts.iter().any(|p| mentions_gen(tvs, p, i)),
+        _ => false,
+    }
+}
+
+fn mentions_gen(tvs: &Tvs, t: &Ty, i: u32) -> bool {
+    match &*tvs.head(t) {
+        Ty::Gen(j) => *j == i,
+        Ty::Con(_, xs) => xs.iter().any(|x| mentions_gen(tvs, x, i)),
+        Ty::Fun(a, e, r) => {
+            mentions_gen(tvs, a, i) || mentions_gen(tvs, e, i) || mentions_gen(tvs, r, i)
+        }
+        Ty::Row(_, u, _) => u
+            .iter()
+            .any(|x| x.args.iter().any(|y| mentions_gen(tvs, y, i))),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::RowGen(_) => false,
+    }
 }
 
 /// A cheap look at the outermost constructors of `a` and `b` (either may be a scheme's type):

@@ -193,6 +193,8 @@ fn an_agent_session_over_stdio() {
         "debug_start",
         "debug_step",
         "debug_unbreak",
+        "debug_watch",
+        "debug_unwatch",
         "define",
         "dependencies",
         "dependents",

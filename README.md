@@ -146,9 +146,9 @@ are pure definitions in the
 type's namespace (or an `internal` one below it). A type with both options gets a law,
 `T/round-trip` (`(eq (f (g v)) v)`), that `check T` runs. `prove` attempts a property whose
 input is an opaque type T with `(generate-via f)` by quantifying over f's input instead (for
-every `r`, `P (f r)`), when f is in the fragment; its counterexamples show as `(f r)`. An opaque type nested
-inside another input's type is still not attempted (`uses opaque type …`), nor is a property
-that uses `eq`, `compare`, `hash` or `show` at a type holding a canonical-via type.
+every `r`, `P (f r)`), when f is in the fragment; its counterexamples show as `(f r)`. An opaque
+type nested inside another input's type is still not attempted (`uses opaque type …`), nor is a
+property that uses `eq`, `compare`, `hash` or `show` at a type holding a canonical-via type.
 The debugger's locals and `finish` values show a value's representation; `debug_eval` results
 and a finished run's value are shown canonically, as `eval` shows them.
 
@@ -738,10 +738,18 @@ solver every property says `no_solver` and keeps its sampled (or exhaustive) evi
 **What can be proved.** Everything the property reaches (its callees, transitively) must be:
 - pure: no io, `st`, async or user effects or handlers (but see Handlers below), and
   terminating, unless the function is claimed with `(assume-total NAME)`;
-- first-order: no lambdas or closures, no partial application, no function-typed parameter,
-  field or `let`;
+- first-order, except for function arguments the call site makes known: a named function, a
+  builtin such as `+`, or a lambda (its captured variables become extra parameters). The callee
+  is copied once per such argument (`fold` with `+`; identical lambdas share one copy), through
+  its own recursion, at most 4 levels deep (`specialises function arguments too deeply in
+  NAME`). A function computed at run time, stored in data, bound with `let` or partially applied
+  is still out (`uses a function value in NAME (argument K of CALLEE is not a known function)`).
+  A lambda passed for a parameter that may already diverge (an assumed-total callee's) may not
+  define a `letrec` or call back into a recursive group, its enclosing function's or an outer
+  `letrec`'s: the claim would hide that it may not terminate (`may not terminate: …`);
 - over Int, Bool, Char and Unit, and data types and GADTs built from them (no String, Float,
-  Bytes, Array, Ref, …; no existential constructors);
+  Bytes, Array, Ref, …; no existential constructors); an opaque input with `(generate-via f)`
+  is taken over f's input (see Data types);
 - built from literals, variables, calls, constructors, `let`, `if`, `match` and the builtins
   `+ - * / % < <= > >= not eq compare char->int int->char`. Int is 63-bit and wraps, as at run
   time.
@@ -749,16 +757,16 @@ solver every property says `no_solver` and keeps its sampled (or exhaustive) evi
 `/` and `%` are allowed only where the solver shows the divisor can't be zero on that path,
 given the `if`/`match` conditions inside the function that divides. Each function's check is
 over its own parameters: a guard in a caller or in the property doesn't count, and recursive
-callees are left uninterpreted. A function with `requires` rows is checked assuming them; then
-every call of it in what the property reaches (its own recursive calls included) must meet them,
-or the property is not attempted, with `a call may break NAME/ROW at PATH`. A cached proof that
-assumed a function's rows holds only while they are still its rows. Otherwise, or when the
-solver can't decide (`unknown` or out of time), the property is not attempted, with `possible
-division by zero at PATH`. `int->char` is allowed only where the solver shows the Int is a
-Unicode scalar value (0–0x10FFFF, not a surrogate), with `possible invalid int->char at PATH`
-otherwise. Anything else outside the fragment is not attempted, and the reason
-names the first offender: `uses String in NAME`, `may not terminate: NAME`, `uses a function
-value in NAME`. Higher-order laws (over `map` or `fold` with a lambda) are out.
+callees are left uninterpreted. Otherwise, or when the solver can't decide (`unknown` or out of
+time), the property is not attempted, with `possible division by zero at PATH`. `int->char` is
+allowed only where the solver shows the Int is a Unicode scalar value (0–0x10FFFF, not a
+surrogate), with `possible invalid int->char at PATH` otherwise. A function with `requires` rows
+is checked assuming them; then every call of it in what the property reaches (its own recursive
+calls, and calls in `letrec` members and lambdas, included) must meet them, or the property is
+not attempted, with `a call may break NAME/ROW at PATH`. A cached proof that assumed a
+function's rows holds only while they are still its rows. Anything else outside the fragment is
+not attempted, and the reason names the first offender: `uses String in NAME`, `may not
+terminate: NAME`, `uses a function value in NAME`.
 
 **How.** First a plain query: the negated property over its inputs. `unsat` is a proof. A
 counterexample from the solver is replayed in the interpreter: if it fails, it's an ordinary
@@ -766,11 +774,11 @@ counterexample (shrunk, shown as source; the property fails, `proof: refuted`). 
 the encoding is wrong (an alang bug): the result gets a `check.smt_mismatch` warning and keeps
 its sampled (or exhaustive) evidence; set `ALANG_SMT_DUMP=DIR` to save the query. If the plain
 query is undecided, structural induction is tried on each input of a recursive data type, in
-parameter order, one case per constructor, with the hypothesis over the other inputs left
-general. That reads `passed (proved by induction on xs)`. There is no lemma discovery: a law
-that needs one stays `unknown`. Each property's attempt gets 2000 ms of wall-clock time
-(`ALANG_SMT_TIME_MS`), the division checks included, capped by what is left of the call's time
-budget.
+parameter order, one case per constructor. Each case tries the hypothesis at the other inputs
+as given first, then with them left general. That reads `passed (proved by induction on xs)`.
+There is no lemma discovery: a law that needs one stays `unknown`. Each property's attempt gets
+2000 ms of wall-clock time (`ALANG_SMT_TIME_MS`), the division checks included, capped by what
+is left of the call's time budget.
 
 **Handlers.** A property shaped `(fn (x …) (H (fn () BODY)))`, as a conformance row is, can be
 proved when H is a stored handler whose clauses are tail-resumptive: each one resumes once, as
@@ -864,9 +872,10 @@ doesn't confirm is a `check.smt_mismatch` warning instead. Results are cached by
 its callees' requires rows. Laws and definitions without a spec are not callers. A call in a
 `letrec` member is checked for every argument the member accepts, not only those the caller
 passes, and without the caller's requires rows. When some argument could break the row, no
-caller input replays it, so the caller is listed as unchecked rather than given a warning. A
-caller whose calls couldn't be checked (outside the fragment, or undecided) is named in one
-`check.preconditions_unchecked` note (info):
+caller input replays it, so the caller is listed as unchecked rather than given a warning. So is
+a caller that calls a callee with requires rows inside a lambda, or passes one as a function
+argument. A caller whose calls couldn't be checked (outside the fragment, or undecided) is named
+in one `check.preconditions_unchecked` note (info):
 
 ```
 note check.preconditions_unchecked: `shout` (uses String in shout)

@@ -39,7 +39,7 @@ pub use alang_types::ViaRole;
 pub use assume::Assumption;
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};
 pub use codebase::{Codebase, Defined, Item, Moved, Refinement, Source, TodoItem, Updated, Viewed};
-pub use context::EvalContext;
+pub use context::{EvalContext, edge_wrap};
 pub use db::{
     CheckRecord, IMAGE_VERSION, KEYWORDS_SINCE, Kind, LETREC_SINCE, LogEntry, MemberRef,
     OLDER_ALANG_HINT, REWRITE_HINT, UNPRINTABLE_HINT, UNPRINTABLE_MIGRATE_HINT, spec_key,
@@ -66,6 +66,7 @@ pub use requires::{calls_subject_on_inputs, is_guard_condition};
 pub use rows::{AdequacyRow, CacheDelta, CacheRows, UnnamedLaw, Written};
 pub use srcmap::{EffectOps, SourceMap, abbreviate};
 pub use via::RoundTrip;
+pub use view::EDGE_HANDLER;
 pub use view::ctor_namer;
 
 /// A "did you mean" hint for `name`: the current names ending in `.name` (a short name written

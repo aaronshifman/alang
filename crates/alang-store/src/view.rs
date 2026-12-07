@@ -64,6 +64,21 @@ impl View {
     }
 }
 
+/// Where std, when mounted, binds its file effect (V8 Q1).
+const STD_FS: &str = "lib.std.fs.Fs";
+/// Where std, when mounted, binds the handler that performs `STD_FS` on the real file system.
+pub const EDGE_HANDLER: &str = "lib.std.fs.with-real-fs";
+
+/// The handler a program edge (an evaluated expression, a built `main`) runs inside when
+/// `labels`, the user effects it leaves unhandled, are exactly std's Fs (the effect bound at
+/// `lib.std.fs.Fs`, each label compared by hash): its full name. `None` when std is not mounted,
+/// when `labels` is empty, or when any label is another effect (V8 Q1 = A).
+pub(crate) fn edge_handler(view: &View, labels: &[String]) -> Option<String> {
+    let fs = view.effects.get(STD_FS)?;
+    let only_fs = !labels.is_empty() && labels.iter().all(|l| view.effects.get(l) == Some(fs));
+    (only_fs && view.terms.contains_key(EDGE_HANDLER)).then(|| EDGE_HANDLER.to_string())
+}
+
 pub(crate) fn load_data_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HData>> {
     let (kind, bytes) = load_bytes(conn, hash)?;
     if kind != Kind::Data {

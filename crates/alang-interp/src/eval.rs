@@ -84,7 +84,8 @@ pub fn prepare_eval(
     let (directives, e) = parse_eval(src).map_err(|d| vec![d])?;
     let cx = cb.eval_context().map_err(|d| vec![d])?;
     let e = cx.resolve_expr(&directives, &e)?;
-    let checked = cx.check_expr(&e)?;
+    // A program edge: leaving only std's Fs, it runs inside with-real-fs (V8 Q1 = A).
+    let checked = cx.check_edge_expr(&e)?;
     let type_text = type_text(&checked.scheme.to_surface());
     let def = cx.convert(&checked).map_err(|d| vec![d])?;
     // One budget for everything: expanding splices, running the program and showing its value.

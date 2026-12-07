@@ -7,7 +7,7 @@ mod emit;
 use std::path::{Path, PathBuf};
 
 use alang_interp::{Budget, CapturedIo, Config, Expansions, Phase, prepare};
-use alang_store::Codebase;
+use alang_store::{Codebase, edge_wrap};
 use alang_syntax::{AstPath, Diagnostic, Expr, Lit, Type};
 use alang_types::{check_expr, type_text, user_spine_labels};
 
@@ -79,9 +79,11 @@ fn build_inner(
             .actual(ty),
         ]);
     }
-    // Nothing outside `main` handles a user effect (H8).
+    // Nothing outside `main` handles a user effect (H8), except std's Fs: a `main` leaving
+    // only that runs inside std's with-real-fs (V8 Q1 = A).
     let user = user_spine_labels(&m.scheme);
-    if !user.is_empty() {
+    let handler = cx.edge_handler(&user);
+    if !user.is_empty() && handler.is_none() {
         return Err(vec![
             Diagnostic::new(
                 "type.unhandled_effect",
@@ -95,10 +97,13 @@ fn build_inner(
             .hint("wrap main's body in (handle …), with a clause for each operation"),
         ]);
     }
-    let call = Expr::App(
+    let mut call = Expr::App(
         Box::new(Expr::Var(main.to_string())),
         vec![Expr::Lit(Lit::Unit)],
     );
+    if let Some(h) = handler {
+        call = edge_wrap(&h, &call);
+    }
     let checked = check_expr(cx.env(), &call)?;
     let def = cx.convert(&checked).map_err(|d| vec![d])?;
     let config = Config::default();

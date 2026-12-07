@@ -438,3 +438,52 @@ fn std_json_matches_natively() {
         "reports name their document"
     );
 }
+
+/// A `main` that leaves only std's Fs unhandled builds: the binary runs it under `with-real-fs`
+/// (V8 Task 11), and writes the file. Skipped, with a warning, when clang is missing.
+#[test]
+fn a_main_that_writes_lines_builds_and_runs() {
+    if alang_llvm::find_clang().is_none() {
+        eprintln!("warning: clang not found; skipping a_main_that_writes_lines_builds_and_runs");
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("alang-std-native-")
+        .tempdir()
+        .unwrap();
+    let f = dir.path().join("out.txt");
+    let f = f.to_str().unwrap();
+    assert!(!f.contains(['\\', '"']), "temp dir needs escaping: {f}");
+    let c = image(&format!(
+        "(use std.fs) (use std.list)\n\
+         (def main (fn (u) (let ((r (write-lines (Cons \"x\" (Nil)) \"{f}\"))) unit)))"
+    ));
+    let out = dir.path().join("prog");
+    alang_llvm::build(&c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let o = Command::new(&out)
+        .env("ALANG_CHECK_LEAKS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "");
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(std::fs::read_to_string(f).unwrap(), "x\n");
+}
+
+/// A `main` that leaves std's Fs and another effect unhandled is still refused.
+#[test]
+fn a_main_leaving_fs_and_ask_unhandled_is_refused() {
+    let c = image(
+        "(use std.fs)\n(effect Ask (ask : (-> Int)))\n\
+         (def main (fn (u) (let ((n (ask)) (r (read-lines \"x\"))) unit)))",
+    );
+    let dir = tempfile::Builder::new()
+        .prefix("alang-std-native-")
+        .tempdir()
+        .unwrap();
+    let ds = alang_llvm::build(&c, "main", &dir.path().join("prog")).unwrap_err();
+    assert_eq!(ds[0].code, "type.unhandled_effect", "{ds:#?}");
+    assert!(
+        ds[0].message.contains("Ask") && ds[0].message.contains("Fs"),
+        "{ds:#?}"
+    );
+}

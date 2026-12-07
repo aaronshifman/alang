@@ -57,6 +57,38 @@ impl EvalContext {
             .map_err(|ds| crate::resolve::with_std_hints(self.env(), ds))
     }
 
+    /// The handler a program edge leaving the user effects `labels` unhandled runs inside: std's
+    /// `with-real-fs` when they are exactly std's Fs, else `None` (V8 Q1 = A). Eval and typeof
+    /// apply it through `check_edge_expr`, build to `(main unit)`, and define-time warnings
+    /// about `main` skip what it handles.
+    pub fn edge_handler(&self, labels: &[String]) -> Option<String> {
+        crate::view::edge_handler(&self.view, labels)
+    }
+
+    /// `check_expr` for an evaluated expression, a program edge: when `e` is refused only for
+    /// leaving std's Fs unhandled, it is checked again as `(with-real-fs (fn () e))`, which is
+    /// what then runs (V8 Q1 = A). Any other refusal, or Fs with another unhandled effect, is
+    /// `check_expr`'s. The wrapped expression's nodes map back to `e`'s source
+    /// (`SourceMap::for_expr`).
+    pub fn check_edge_expr(&self, e: &Expr) -> Result<CheckedDef, Vec<Diagnostic>> {
+        let ds = match self.check_expr(e) {
+            Ok(c) => return Ok(c),
+            Err(ds) => ds,
+        };
+        if !ds.iter().any(|d| d.code == "type.unhandled_effect") {
+            return Err(ds);
+        }
+        // As a thunk, `e` is never refused for its effects: they are the thunk's row.
+        let thunk = Expr::Fn(Vec::new(), Box::new(e.clone()));
+        let Ok(t) = alang_types::check_expr(self.env(), &thunk) else {
+            return Err(ds);
+        };
+        match self.edge_handler(&alang_types::user_spine_labels(&t.scheme)) {
+            Some(h) => self.check_expr(&edge_wrap(&h, e)),
+            None => Err(ds),
+        }
+    }
+
     /// Converts an expression checked against `env()` (an anonymous, non-recursive definition)
     /// to the hashed IR.
     pub fn convert(&self, d: &CheckedDef) -> Result<HDef, Diagnostic> {
@@ -97,4 +129,12 @@ impl EvalContext {
     pub fn scheme_of(&self, def: &HDef, group: Hash) -> Option<Scheme> {
         def_scheme(def, group, self.view.ty_names()).ok()
     }
+}
+
+/// `(handler (fn () e))`: a program edge `e` run inside `handler` (`EvalContext::edge_handler`).
+pub fn edge_wrap(handler: &str, e: &Expr) -> Expr {
+    Expr::App(
+        Box::new(Expr::Var(handler.to_string())),
+        vec![Expr::Fn(Vec::new(), Box::new(e.clone()))],
+    )
 }

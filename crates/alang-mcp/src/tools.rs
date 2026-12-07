@@ -1294,13 +1294,14 @@ fn eval_json(e: &Evaluated, seed: Option<u64>) -> Value {
     out
 }
 
-/// The type of `p.expr`, as surface text.
+/// The type of `p.expr`, as surface text: as eval checks it (`check_edge_expr`).
 pub fn type_of_report(st: &mut State, p: TypeofParams) -> Result<String, Vec<Diagnostic>> {
     bounded("expr", &p.expr)?;
     let (d, e) = parse_eval(&p.expr).map_err(one)?;
     let cx = st.cb.eval_context().map_err(one)?;
     let e = cx.resolve_expr(&d, &e)?;
-    let checked = cx.check_expr(&e)?;
+    // The type eval runs: an expression leaving only std's Fs is typed inside with-real-fs.
+    let checked = cx.check_edge_expr(&e)?;
     Ok(type_text(&checked.scheme.to_surface()))
 }
 

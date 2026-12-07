@@ -2838,7 +2838,9 @@ fn scratch(tag: &str) -> tempfile::TempDir {
 }
 
 /// The std.fs shells against a real directory under `with-real-fs`, through the MCP worker as an
-/// agent calls them (their specs run them under `with-memory-fs`).
+/// agent calls them (their specs run them under `with-memory-fs`). Eval wraps an expression that
+/// leaves only std's Fs unhandled in `with-real-fs` itself (V8 Task 11), so all but the first
+/// call are bare.
 #[test]
 fn fs_shells_work() {
     let tmp = scratch("fs_shells_work");
@@ -2852,7 +2854,7 @@ fn fs_shells_work() {
     std::os::unix::fs::symlink("nowhere", dir.join("tree/b/dangling")).unwrap();
     let w = Worker::open(dir.join("code.db")).unwrap();
     let eval = |expr: String| -> Value {
-        let input = json!({"expr": format!("(use std.fs) (with-real-fs (fn () {expr}))")});
+        let input = json!({"expr": format!("(use std.fs) {expr}")});
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
@@ -2861,16 +2863,57 @@ fn fs_shells_work() {
     assert!(!d.contains(['\\', '"']), "temp dir needs escaping: {d}");
     let f = format!("{d}/lines.txt");
     let r = eval(format!(
-        "(match (write-lines (Cons \"one\" (Cons \"two\" (Nil))) \"{f}\") \
-           ((Ok _) (match (append-lines (Cons \"three\" (Nil)) \"{f}\") \
-             ((Ok _) (read-lines \"{f}\")) ((Err e) (Err e)))) \
-           ((Err e) (Err e)))"
+        "(with-real-fs (fn () \
+           (match (write-lines (Cons \"one\" (Cons \"two\" (Nil))) \"{f}\") \
+             ((Ok _) (match (append-lines (Cons \"three\" (Nil)) \"{f}\") \
+               ((Ok _) (read-lines \"{f}\")) ((Err e) (Err e)))) \
+             ((Err e) (Err e)))))"
     ));
     assert_eq!(
         r["value"], "(Ok (Cons \"one\" (Cons \"two\" (Cons \"three\" (Nil)))))",
         "{r}"
     );
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\ntwo\nthree\n");
+    let r = eval(format!("(read-lines \"{f}\")"));
+    assert_eq!(
+        r["value"], "(Ok (Cons \"one\" (Cons \"two\" (Cons \"three\" (Nil)))))",
+        "{r}"
+    );
+    // typeof shows the type eval runs: the wrapped expression's.
+    let input = json!({"expr": format!("(use std.fs) (read-lines \"{f}\")")});
+    let t = w
+        .call_blocking(move |st| tools::dispatch(st, "typeof", input))
+        .unwrap_or_else(|ds| panic!("typeof: {ds:#?}"));
+    assert_eq!(
+        t["type"], "(Result (lib.std.list.List String) IoError)",
+        "{t}"
+    );
+    // A fault in a wrapped expression is located at the expression's own paths.
+    let input = json!({"expr": format!("(use std.fs) (let ((r (read-lines \"{f}\"))) (/ 1 0))")});
+    let ds = w
+        .call_blocking(move |st| tools::dispatch(st, "eval", input))
+        .unwrap_err();
+    assert_eq!(ds[0].code, "eval.div_by_zero", "{ds:#?}");
+    assert_eq!(
+        ds[0].path.as_ref().map(|p| p.to_string()).as_deref(),
+        Some("expr/let-body"),
+        "{ds:#?}"
+    );
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    assert!(!hint.contains("no source map"), "{hint}");
+    // Fs with another unhandled effect is refused, naming both.
+    let input = json!({"source": "(effect Ask (ask : (-> Int)))"});
+    w.call_blocking(move |st| tools::dispatch(st, "define", input))
+        .unwrap_or_else(|ds| panic!("define: {ds:#?}"));
+    let input = json!({"expr": format!("(use std.fs) (let ((n (ask))) (read-lines \"{f}\"))")});
+    let ds = w
+        .call_blocking(move |st| tools::dispatch(st, "eval", input))
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.unhandled_effect", "{ds:#?}");
+    assert!(
+        ds[0].message.contains("Ask") && ds[0].message.contains("Fs"),
+        "{ds:#?}"
+    );
     let r = eval(format!("(read-file-string \"{f}\")"));
     assert_eq!(r["value"], "(Ok \"one\\ntwo\\nthree\\n\")", "{r}");
     let r = eval(format!("(read-file-string \"{d}/missing\")"));
@@ -3324,7 +3367,8 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
 /// An image made with a std from before 0.10.0, whose std.fs did io, upgrades to std.fs over Fs
 /// (V8 plan Task 10). The old std is built here: 0.9.0's `write-lines`, with the `unlines` it
 /// calls and std.list's List. A caller's row moves from `[io exn]` to `[Fs]` (nothing goes to todo), and it runs under
-/// `with-real-fs`. A `main` that calls it leaves Fs unhandled, so it is warned about.
+/// `with-real-fs`. A `main` that calls it leaves only Fs unhandled, which build handles, so it is
+/// not warned about.
 #[test]
 fn an_image_with_std_0_9_0_upgrades_to_fs_over_an_effect() {
     let tmp = scratch("an_image_with_std_0_9_0_upgrades");
@@ -3364,13 +3408,12 @@ fn an_image_with_std_0_9_0_upgrades_to_fs_over_an_effect() {
         let after = c.ls("save").unwrap();
         let t = &after[0].type_text;
         assert!(has_label(t, "Fs") && !has_label(t, "io"), "{t}");
-        // A main that calls it performs Fs, which nothing handles (until program edges handle
-        // it with with-real-fs, V8 Task 11).
+        // A main that calls it performs only Fs, which build and eval handle with with-real-fs
+        // (V8 Task 11), so it is not warned about.
         let d = c
             .define("(use std.list) (def main (fn () (save (Cons \"a\" (Nil)) \"out\")))")
             .unwrap();
-        let codes: Vec<&str> = d.warnings.iter().map(|w| w.code.as_str()).collect();
-        assert_eq!(codes, ["effect.main_unhandled"], "{:?}", d.warnings);
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
         // Under with-real-fs it writes the file.
         let out = dir.join("out.txt");
         let out = out.to_str().unwrap();

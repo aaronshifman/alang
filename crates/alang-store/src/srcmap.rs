@@ -88,6 +88,8 @@ const NO_PARENT: u32 = u32::MAX;
 
 /// The steps from `with_self`'s wrapper to the property body it wraps.
 const WRAPPED_BODY: [Seg; 2] = [Seg::FnBody, Seg::LetBody];
+/// The steps from a program edge's `(handler (fn () e))` to `e` (`EvalContext::check_edge_expr`).
+const EDGE_BODY: [Seg; 2] = [Seg::Arg(0), Seg::FnBody];
 
 #[derive(Debug, Clone)]
 struct NodeInfo {
@@ -105,8 +107,10 @@ struct NodeInfo {
 pub struct SourceMap {
     /// Who the nodes belong to, for `location`: a term name, `Name#short`, or `expr`.
     name: String,
-    /// Whether `root` is a spec property wrapped by `with_self` (see `build_property`).
-    wrapped: bool,
+    /// The steps from `root` to the user's expression when `root` wraps it: a spec property
+    /// wrapped by `with_self` (`WRAPPED_BODY`, see `build_property`) or an evaluated expression
+    /// run inside an edge handler (`EDGE_BODY`, see `for_expr`).
+    wrapped: Option<&'static [Seg]>,
     /// For a guarded property (V6 A3), the surface entry its guard's nodes have: a twin of
     /// BODY's (the same steps, so they navigate and probe as BODY), reported at the root.
     guard: Option<u32>,
@@ -724,7 +728,7 @@ impl SourceMap {
         Ok(SourceMap {
             name: name.to_string(),
             root_path,
-            wrapped: false,
+            wrapped: None,
             guard: None,
             root,
             surf,
@@ -743,16 +747,22 @@ impl SourceMap {
         hir: &HCore,
         effects: &dyn EffectOps,
     ) -> Result<SourceMap, String> {
-        let mut m = SourceMap::build(name, root_path, root, hir, effects)?;
-        m.wrapped = true;
+        let m = SourceMap::build(name, root_path, root, hir, effects)?;
         // The wrapper's nodes come first in preorder (the let's value precedes its body).
-        for n in 0..m.nodes.len() {
-            if steps_to(&m.surf, m.nodes[n].surf).starts_with(&WRAPPED_BODY) {
+        Ok(m.wrapping(&WRAPPED_BODY))
+    }
+
+    /// `self`, whose root wraps the user's expression at `body`: the wrapper's nodes, which
+    /// come first in preorder, are at the root path and are not stops.
+    fn wrapping(mut self, body: &'static [Seg]) -> SourceMap {
+        self.wrapped = Some(body);
+        for n in 0..self.nodes.len() {
+            if steps_to(&self.surf, self.nodes[n].surf).starts_with(body) {
                 break;
             }
-            m.nodes[n].stop = false;
+            self.nodes[n].stop = false;
         }
-        Ok(m)
+        self
     }
 
     /// `self` (the map of a guarded property's unguarded HIR, `build_property`) with the guard
@@ -807,15 +817,24 @@ impl SourceMap {
         self
     }
 
-    /// The map of an evaluated expression `src` (an `eval` source) checked to `def`.
+    /// The map of an evaluated expression `src` (an `eval` source) checked to `def`. When `def`
+    /// is `src` run inside std's edge handler (`EvalContext::check_edge_expr`), the handler's
+    /// nodes are at `expr` and the rest at `src`'s own paths.
     pub fn for_expr(
         src: &str,
         def: &HDef,
         effects: &dyn EffectOps,
     ) -> Result<SourceMap, Diagnostic> {
         let (_, e) = parse_eval(src)?;
-        SourceMap::build("expr", AstPath::root("expr"), e, &def.body, effects)
-            .map_err(|why| no_map("expr", why))
+        let wrapped = crate::context::edge_wrap(crate::view::EDGE_HANDLER, &e);
+        match SourceMap::build("expr", AstPath::root("expr"), e, &def.body, effects) {
+            Ok(m) => Ok(m),
+            Err(why) => {
+                SourceMap::build("expr", AstPath::root("expr"), wrapped, &def.body, effects)
+                    .map(|m| m.wrapping(&EDGE_BODY))
+                    .map_err(|_| no_map("expr", why))
+            }
+        }
     }
 
     /// The number of nodes (the body's `preorder().len()`).
@@ -836,11 +855,11 @@ impl SourceMap {
         if self.guard == Some(self.nodes[n as usize].surf) {
             return self.root_path.clone();
         }
-        if !self.wrapped {
+        let Some(body) = self.wrapped else {
             return path_of(&self.root_path, &self.surf, self.nodes[n as usize].surf);
-        }
+        };
         let steps = steps_to(&self.surf, self.nodes[n as usize].surf);
-        match steps.strip_prefix(&WRAPPED_BODY) {
+        match steps.strip_prefix(body) {
             Some(rest) => rest
                 .iter()
                 .fold(self.root_path.clone(), |p, s| apply(p, *s)),

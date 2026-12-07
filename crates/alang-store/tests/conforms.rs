@@ -902,3 +902,62 @@ fn a_library_carries_effect_laws_and_conformances() {
     );
     assert!(cb.todo().unwrap().is_empty());
 }
+
+/// A std stand-in mounted at `lib.std`: an `Fs` effect in `std.fs` and its `with-real-fs`.
+fn with_mini_std() -> Codebase {
+    let mut dev = Codebase::open_in_memory().unwrap();
+    dev.define(
+        "(namespace std.fs)\n(effect Fs (fs-read : (-> String String)))\n\
+         (def with-real-fs (fn (th) (handle (th unit) (fs-read (p k) (k p)))))",
+    )
+    .unwrap();
+    let b = dev.pack("std", Some("std"), Some("0.10.0")).unwrap();
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.install(&b, None, "test").unwrap();
+    cb
+}
+
+#[test]
+fn a_main_leaving_only_std_fs_unhandled_is_not_warned_about() {
+    let mut cb = with_mini_std();
+    let d = cb
+        .define("(def main (fn () (let ((s (lib.std.fs.fs-read \"p\"))) unit)))")
+        .unwrap();
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+    assert_eq!(
+        cb.eval_context()
+            .unwrap()
+            .edge_handler(&["lib.std.fs.Fs".to_string()]),
+        Some("lib.std.fs.with-real-fs".to_string())
+    );
+}
+
+#[test]
+fn a_main_leaving_std_fs_and_another_effect_unhandled_is_warned_about() {
+    let mut cb = with_mini_std();
+    let d = cb
+        .define(
+            "(effect Ask (ask : (-> Int)))\n\
+             (def main (fn () (let ((s (lib.std.fs.fs-read \"p\")) (n (ask))) unit)))",
+        )
+        .unwrap();
+    let codes: Vec<&str> = d.warnings.iter().map(|w| w.code.as_str()).collect();
+    assert_eq!(codes, ["effect.main_unhandled"], "{:?}", d.warnings);
+    assert!(d.warnings[0].message.contains("Ask"), "{:?}", d.warnings);
+}
+
+#[test]
+fn an_fs_effect_outside_std_is_not_handled_at_the_edge() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    let d = cb
+        .define(
+            "(namespace std.fs)\n(effect Fs (fs-read : (-> String String)))\n\
+             (def with-real-fs (fn (th) (handle (th unit) (fs-read (p k) (k p)))))\n\
+             (def main (fn () (let ((s (fs-read \"p\"))) unit)))",
+        )
+        .unwrap();
+    let codes: Vec<&str> = d.warnings.iter().map(|w| w.code.as_str()).collect();
+    assert_eq!(codes, ["effect.main_unhandled"], "{:?}", d.warnings);
+    let cx = cb.eval_context().unwrap();
+    assert_eq!(cx.edge_handler(&["std.fs.Fs".to_string()]), None);
+}

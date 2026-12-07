@@ -464,9 +464,10 @@ pub struct Fun {
     /// Which binding site each variable holds; one variable may hold several
     /// (`(let ((y x)) …)`). Debug information only.
     pub binders: Vec<(Var, Binder)>,
-    /// `letrec` member binding sites (LR1), which no variable holds: `(var, site, f)` says
-    /// `var` holds a closure of the member's group, and the member's value is the closure of
-    /// `f` over that closure's captures (the debugger re-makes it). Debug information only.
+    /// `letrec` member binding sites (LR1), whose value no variable holds directly:
+    /// `(var, site, f)` says `var` holds a closure of the member's group, and the member's
+    /// value is the closure of `f` over that closure's captures (the debugger re-makes it).
+    /// Debug information only.
     pub members: Vec<(Var, Binder, FunId)>,
 }
 

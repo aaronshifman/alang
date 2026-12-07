@@ -906,8 +906,14 @@ impl<'e> Checker<'e> {
             .filter(|b| b.stage == self.stage && b.name != "_" && seen.insert(b.name.as_str()))
             .map(|b| (b.name.clone(), self.local_schemes[b.id as usize].clone()))
             .collect();
+        // An unannotated definition's batch scheme is a bare variable while it is inferred.
+        let def_inferred = matches!(
+            self.batch.get(&self.current_def).map(|s| &s.ty),
+            Some(Ty::Var(_))
+        );
         self.holes.push(crate::holes::HoleSite {
             def: self.current_def.clone(),
+            def_inferred,
             name: h.name.clone(),
             index: h.index,
             path: path.clone(),

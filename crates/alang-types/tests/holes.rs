@@ -35,7 +35,7 @@ fn a_hole_takes_its_contexts_type() {
     assert_eq!(r[0].paths, vec!["f/body/fn-body/arg[1]".to_string()]);
     assert_eq!(r[0].locals, locals(&[("x", "Int")]));
     assert_eq!(r[0].label(), "?1");
-    assert!(r[0].candidates.is_empty());
+    assert_eq!(texts(&r[0])[0], "x");
 }
 
 #[test]
@@ -324,4 +324,181 @@ fn a_local_never_takes_a_skolems_name() {
         locals(&[("id", "(forall (b) (-> b b))"), ("x", "a")])
     );
     assert_eq!(r[0].expected, "a");
+}
+
+fn texts(r: &HoleReport) -> Vec<String> {
+    r.candidates
+        .iter()
+        .map(|c| {
+            let head = match &c.head {
+                CandidateHead::Local(n) | CandidateHead::Global(n) | CandidateHead::Builtin(n) => {
+                    n.clone()
+                }
+            };
+            if c.args.is_empty() {
+                head
+            } else {
+                format!("({head} {})", c.args.join(" "))
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn an_int_local_is_the_first_candidate_for_an_int_hole() {
+    let r = reports("(def f : (-> Int String Int) (fn (n s) (+ 1 ?)))", "f");
+    let t = texts(&r[0]);
+    assert_eq!(t[0], "n");
+    assert!(!t.contains(&"s".to_string()));
+    assert!(t.len() <= 5);
+}
+
+#[test]
+fn functions_applied_to_locals_are_candidates() {
+    let r = reports(
+        "(def len2 : (-> String Int) (fn (s) (string-length s)))
+         (def f : (-> String Int) (fn (s) ?))",
+        "f",
+    );
+    let t = texts(&r[0]);
+    assert!(
+        t.contains(&"(len2 s)".to_string()) || t.contains(&"(string-length s)".to_string()),
+        "{t:?}"
+    );
+}
+
+const PRINTERS: [&str; 4] = ["(print s)", "(println s)", "(eprint s)", "(eprintln s)"];
+
+#[test]
+fn effectful_functions_need_the_effects_at_the_hole() {
+    // A row left out of an annotation is inferred: `(! [])` makes the body pure.
+    let r = reports("(def f : (-> String (! [] Unit)) (fn (s) ?))", "f");
+    let t = texts(&r[0]);
+    assert!(!t.iter().any(|c| PRINTERS.contains(&c.as_str())), "{t:?}");
+    // More than 5 one-argument fills fit here, in text order: any printer will do.
+    let r = reports("(def g : (-> String (! [io exn] Unit)) (fn (s) ?))", "g");
+    let t = texts(&r[0]);
+    assert!(t.iter().any(|c| PRINTERS.contains(&c.as_str())), "{t:?}");
+    let r = reports(
+        "(def g : (-> String (! [io exn] Unit)) (fn (s) ?println))",
+        "g",
+    );
+    assert_eq!(texts(&r[0])[0], "(println s)");
+}
+
+#[test]
+fn names_close_to_the_holes_name_rank_first() {
+    let r = reports(
+        "(def total : (-> Int Int) (fn (x) x))
+         (def other : (-> Int Int) (fn (x) x))
+         (def f : (-> Int Int) (fn (n) (+ 0 ?totl)))",
+        "f",
+    );
+    let t = texts(&r[0]);
+    let pos = |s: &str| t.iter().position(|c| c == s);
+    assert!(pos("(total n)").is_some(), "{t:?}");
+    assert!(
+        pos("(total n)") < pos("(other n)").or(Some(usize::MAX)),
+        "{t:?}"
+    );
+}
+
+#[test]
+fn candidates_never_change_the_definitions_type() {
+    let c = checked("(def f (fn (x) (+ x ?)))");
+    assert_eq!(type_text(&c.defs[0].scheme.to_surface()), "(-> Int Int)");
+    assert_eq!(texts(&c.defs[0].holes[0])[0], "x");
+}
+
+#[test]
+fn exact_fills_rank_before_ones_that_narrow_the_hole() {
+    // The hole is any `b`: `(abyss s)` leaves it so (and sorts first); `x` would make it `a`, and
+    // `(string-length s)` would make it Int.
+    let r = reports(
+        "(def abyss : (forall (a) (-> String (! [exn] a))) (fn (s) (panic s)))
+         (def f (fn (x s) (do (string-length s) ?)))",
+        "f",
+    );
+    let t = texts(&r[0]);
+    let pos = |s: &str| t.iter().position(|c| c == s);
+    assert!(pos("(abyss s)").is_some(), "{t:?}");
+    assert!(pos("(abyss s)") < pos("x").or(Some(usize::MAX)), "{t:?}");
+}
+
+#[test]
+fn an_unannotated_definition_is_not_its_own_candidate() {
+    let r = reports("(def f (fn (n) (+ 1 ?)))", "f");
+    let t = texts(&r[0]);
+    assert!(!t.contains(&"(f n)".to_string()), "{t:?}");
+    // An annotated one may recurse.
+    let r = reports("(def f : (-> Int Int) (fn (n) (+ 1 ?)))", "f");
+    let t = texts(&r[0]);
+    assert!(t.contains(&"(f n)".to_string()), "{t:?}");
+}
+
+fn int_fun() -> Scheme {
+    Scheme::mono(Ty::fun(Ty::int(), Ty::int()))
+}
+
+#[test]
+fn candidates_are_only_names_the_definition_can_use() {
+    let mut env = test_env();
+    for n in [
+        "a.pub",
+        "a.internal.secret",
+        "a.pub#abc123",
+        "lib.x.lib.y.dep",
+    ] {
+        env.globals.insert(n.to_string(), int_fun());
+    }
+    let forms = parse_program("(def f : (-> Int Int) (fn (n) (+ 0 ?)))").unwrap();
+    let c = check_program(&env, &forms).unwrap();
+    let t = texts(&c.defs[0].holes[0]);
+    assert!(t.contains(&"(a.pub n)".to_string()), "{t:?}");
+    for bad in ["a.internal.secret", "a.pub#abc123", "lib.x.lib.y.dep"] {
+        assert!(!t.iter().any(|c| c.contains(bad)), "{bad} in {t:?}");
+    }
+    // `a`'s own code sees its internal names.
+    let forms = parse_program("(def a.g : (-> Int Int) (fn (n) (+ 0 ?secret)))").unwrap();
+    let c = check_program(&env, &forms).unwrap();
+    let t = texts(&c.defs[0].holes[0]);
+    assert!(t.contains(&"(a.internal.secret n)".to_string()), "{t:?}");
+}
+
+#[test]
+fn candidates_stay_fast_in_a_big_environment() {
+    let mut env = test_env();
+    for i in 0..2000 {
+        env.globals.insert(format!("m{}.f{i}", i % 40), int_fun());
+        env.globals.insert(
+            format!("m{}.s{i}", i % 40),
+            Scheme::mono(Ty::fun(Ty::string(), Ty::string())),
+        );
+    }
+    // A big batch makes a big variable store, which every trial copies.
+    let mut src: String = (0..300)
+        .map(|i| format!("(def g{i} (fn (x z) (let ((y (+ x {i}))) (if z (* y y) (- y 1)))))\n"))
+        .collect();
+    src.push_str(
+        "(def f : (-> Int String Bool Float Int) \
+           (fn (n s b r) (let ((m (* n 2)) (t (string-append s s))) \
+             (+ (string-length ?a) (+ ?b ?)))))",
+    );
+    let forms = parse_program(&src).unwrap();
+    let start = std::time::Instant::now();
+    let c = check_program(&env, &forms).unwrap();
+    let took = start.elapsed();
+    let f = c.defs.iter().find(|d| d.name == "f").unwrap();
+    assert_eq!(f.holes.len(), 3);
+    assert!(f.holes.iter().all(|h| h.candidates.len() == 5));
+    // The limit is 2 s in a debug build; keep a wide margin.
+    assert!(took < std::time::Duration::from_millis(1000), "{took:?}");
+}
+
+#[test]
+fn a_skolem_hole_takes_only_its_own_type() {
+    let r = reports("(def f : (forall (a) (-> a Int a)) (fn (x n) ?))", "f");
+    let t = texts(&r[0]);
+    assert_eq!(t[0], "x", "{t:?}");
+    assert!(!t.contains(&"n".to_string()), "{t:?}");
 }

@@ -1,18 +1,23 @@
 //! Typed holes (TH1): what the checker records at each hole, and the report built from it once
 //! the definition's types are final.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use alang_syntax::AstPath;
+use alang_syntax::{AstPath, last_segment, namespace_of, segments};
 
+use crate::env::Env;
 use crate::infer::Checker;
 use crate::print::{Namer, type_text};
-use crate::ty::{Scheme, Ty};
+use crate::suggest::edit_distance;
+use crate::ty::{Scheme, SkolemSlot, TvId, Tvs, Ty, ULabel, VarSlot};
 
 /// One hole occurrence, as the checker met it.
 #[derive(Debug)]
 pub(crate) struct HoleSite {
     pub def: String,
+    /// `def` has no annotation: its type was being inferred at the hole, so it is no fill.
+    pub def_inferred: bool,
     pub name: Option<String>,
     pub index: u32,
     pub path: AstPath,
@@ -124,10 +129,386 @@ pub(crate) fn reports(ck: &Checker, def: &str) -> Vec<HoleReport> {
                 expected,
                 effects,
                 locals,
-                candidates: Vec::new(),
+                candidates: candidates(ck, first),
             }
         })
         .collect();
     out.sort_by_key(|r| r.index);
     out
+}
+
+/// At most this many fills per hole.
+const MAX_CANDIDATES: usize = 5;
+/// A function head is applied to at most this many locals.
+const MAX_ARGS: usize = 3;
+/// The work budget per hole, in trials (a copy of the store and a unification). It keeps a
+/// hole in a big environment (std) fast; once spent, no more heads are tried.
+const MAX_TRIALS: usize = 4000;
+
+struct Scored {
+    cand: Candidate,
+    exact: bool,
+    distance: usize,
+    text: String,
+}
+
+/// The hole's types, copied out of the checker's store into a small one of their own, so that
+/// a trial copies only what it can touch (a whole batch's store is far bigger). Variables are
+/// renumbered, and so are skolems (their names stay).
+struct Trials<'c, 'e> {
+    ck: &'c Checker<'e>,
+    base: Tvs,
+    map: HashMap<TvId, TvId>,
+    skolems: HashMap<u32, u32>,
+}
+
+impl Trials<'_, '_> {
+    /// `t` (which may be a scheme's type) in the small store.
+    fn import(&mut self, t: &Ty) -> Ty {
+        let z = self.ck.tvs.zonk(t);
+        self.rename(&z)
+    }
+
+    fn rename(&mut self, t: &Ty) -> Ty {
+        match t {
+            Ty::Var(v) => {
+                if let Some(n) = self.map.get(v) {
+                    return Ty::Var(*n);
+                }
+                let n = TvId(self.base.vars.len() as u32);
+                let old = &self.ck.tvs.vars[v.0 as usize];
+                self.base.vars.push(VarSlot {
+                    binding: None,
+                    links: Vec::new(),
+                    ..old.clone()
+                });
+                self.map.insert(*v, n);
+                Ty::Var(n)
+            }
+            Ty::Con(n, xs) => Ty::Con(n.clone(), xs.iter().map(|x| self.rename(x)).collect()),
+            Ty::Fun(a, e, r) => Ty::arrow(self.rename(a), self.rename(e), self.rename(r)),
+            Ty::Row(l, u, tail) => Ty::Row(
+                *l,
+                u.iter()
+                    .map(|x| ULabel {
+                        name: x.name.clone(),
+                        args: x.args.iter().map(|a| self.rename(a)).collect(),
+                    })
+                    .collect(),
+                tail.as_ref().map(|x| Box::new(self.rename(x))),
+            ),
+            Ty::Skolem(id, name) => {
+                let n = match self.skolems.get(id) {
+                    Some(n) => *n,
+                    None => {
+                        let n = self.base.skolems.len() as u32;
+                        let old = &self.ck.tvs.skolems[*id as usize];
+                        // Zonking applied any local equation.
+                        self.base.skolems.push(SkolemSlot {
+                            binding: None,
+                            ..old.clone()
+                        });
+                        self.skolems.insert(*id, n);
+                        n
+                    }
+                };
+                Ty::Skolem(n, name.clone())
+            }
+            Ty::Gen(_) | Ty::RowGen(_) => t.clone(),
+        }
+    }
+
+    /// `s` in the small store: a global's scheme is closed, so only a scheme that mentions the
+    /// checker's store (a batch scheme with variables left) is copied.
+    fn scheme<'s>(&mut self, s: &'s Scheme) -> Cow<'s, Scheme> {
+        if in_store(&s.ty) {
+            Cow::Owned(Scheme {
+                ty: self.import(&s.ty),
+                ..s.clone()
+            })
+        } else {
+            Cow::Borrowed(s)
+        }
+    }
+}
+
+/// Whether `t` mentions a variable or skolem of a store.
+fn in_store(t: &Ty) -> bool {
+    match t {
+        Ty::Var(_) | Ty::Skolem(..) => true,
+        Ty::Con(_, xs) => xs.iter().any(in_store),
+        Ty::Fun(a, e, r) => in_store(a) || in_store(e) || in_store(r),
+        Ty::Row(_, u, tail) => {
+            u.iter().any(|x| x.args.iter().any(in_store)) || tail.as_deref().is_some_and(in_store)
+        }
+        Ty::Gen(_) | Ty::RowGen(_) => false,
+    }
+}
+
+/// The hole as the trials see it: its type, its context row and its locals, in the small store.
+struct Want {
+    ty: Ty,
+    eff: Ty,
+    locals: Vec<(String, Scheme)>,
+}
+
+/// Up to 5 fills for `site`, best first (TH1 spec §2): locals, then globals and builtins
+/// applied to 1..=3 locals. Every trial unifies in a copy of a store, thrown away.
+pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
+    let env = ck.env;
+    let mut tr = Trials {
+        ck,
+        base: Tvs::default(),
+        map: HashMap::new(),
+        skolems: HashMap::new(),
+    };
+    let want = Want {
+        ty: tr.import(&site.ty),
+        eff: tr.import(&site.eff),
+        locals: site
+            .locals
+            .iter()
+            .map(|(n, s)| (n.clone(), tr.scheme(s).into_owned()))
+            .collect(),
+    };
+    let hole_name = site.name.as_deref().unwrap_or("");
+    let distance = |n: &str| {
+        if hole_name.is_empty() {
+            0
+        } else {
+            edit_distance(last_segment(n), hole_name)
+        }
+    };
+    // Trial variables are deeper than every imported one, and are dropped with the copy.
+    let level = ck.level.max(ck.def_level) + 1;
+    let mut budget = MAX_TRIALS;
+    let mut out: Vec<Scored> = Vec::new();
+
+    // Locals, alone.
+    for (n, s) in &want.locals {
+        if budget == 0 {
+            break;
+        }
+        if !compatible(&tr.base, &s.ty, &want.ty) {
+            continue;
+        }
+        budget -= 1;
+        let mut tvs = tr.base.clone();
+        let (t, _) = tvs.instantiate(s, level);
+        if tvs.unify(env, &want.ty, &t).is_ok() {
+            let cand = Candidate {
+                head: CandidateHead::Local(n.clone()),
+                args: vec![],
+            };
+            out.push(scored(&tr.base, &tvs, &want.ty, cand, distance(n)));
+        }
+    }
+
+    // Globals (the batch's, then the environment's) and builtins, applied to locals; the ones
+    // nearest the hole's name first, so that the budget goes to them.
+    let ns = namespace_of(&site.def);
+    let mut heads: Vec<(usize, CandidateHead, &Scheme)> = Vec::new();
+    for (n, s) in &ck.batch {
+        if !(site.def_inferred && *n == site.def) && usable(n, ns) {
+            heads.push((distance(n), CandidateHead::Global(n.clone()), s));
+        }
+    }
+    for (n, s) in &env.globals {
+        if !ck.batch.contains_key(n) && usable(n, ns) {
+            heads.push((distance(n), CandidateHead::Global(n.clone()), s));
+        }
+    }
+    for (n, s) in &env.builtins {
+        heads.push((distance(n), CandidateHead::Builtin(n.clone()), s));
+    }
+    heads.sort_by(|a, b| (a.0, head_name(&a.1)).cmp(&(b.0, head_name(&b.1))));
+    for (dist, head, scheme) in heads {
+        if budget == 0 {
+            break;
+        }
+        let scheme = tr.scheme(scheme);
+        // The fewest arguments that fit; a cheap look at the scheme skips most heads.
+        for n in 1..=MAX_ARGS {
+            let Some(res) = peel(&tr.base, &scheme.ty, n) else {
+                break;
+            };
+            if !compatible(&tr.base, &res, &want.ty) {
+                continue;
+            }
+            match apply(env, &tr.base, &want, &scheme, n, level, &mut budget) {
+                Some((tvs, args)) => {
+                    let cand = Candidate {
+                        head: head.clone(),
+                        args,
+                    };
+                    out.push(scored(&tr.base, &tvs, &want.ty, cand, dist));
+                    break;
+                }
+                None if budget == 0 => break,
+                None => {}
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        (!a.exact, a.cand.args.len(), a.distance, &a.text).cmp(&(
+            !b.exact,
+            b.cand.args.len(),
+            b.distance,
+            &b.text,
+        ))
+    });
+    out.into_iter()
+        .take(MAX_CANDIDATES)
+        .map(|s| s.cand)
+        .collect()
+}
+
+/// `scheme` applied to `n` locals with a result of the hole's type, in a copy of `base`: the
+/// copy and the locals' names. Each applied arrow's row must fit the hole's context row, since
+/// the call performs it.
+fn apply(
+    env: &Env,
+    base: &Tvs,
+    want: &Want,
+    scheme: &Scheme,
+    n: usize,
+    level: u32,
+    budget: &mut usize,
+) -> Option<(Tvs, Vec<String>)> {
+    *budget = budget.checked_sub(1)?;
+    let mut tvs = base.clone();
+    let (mut t, _) = tvs.instantiate(scheme, level);
+    let mut args = Vec::new();
+    for _ in 0..n {
+        let Ty::Fun(a, row, r) = tvs.resolve(&t) else {
+            return None;
+        };
+        *budget = budget.checked_sub(1)?;
+        tvs.unify(env, &want.eff, &row).ok()?;
+        let mut found = None;
+        for (ln, ls) in &want.locals {
+            if !compatible(&tvs, &ls.ty, &a) {
+                continue;
+            }
+            *budget = budget.checked_sub(1)?;
+            let mut trial = tvs.clone();
+            let (lt, _) = trial.instantiate(ls, level);
+            if trial.unify(env, &a, &lt).is_ok() {
+                found = Some((ln.clone(), trial));
+                break;
+            }
+        }
+        let (ln, trial) = found?;
+        args.push(ln);
+        tvs = trial;
+        t = *r;
+    }
+    *budget = budget.checked_sub(1)?;
+    tvs.unify(env, &want.ty, &t).ok()?;
+    Some((tvs, args))
+}
+
+fn head_name(h: &CandidateHead) -> &str {
+    match h {
+        CandidateHead::Local(n) | CandidateHead::Global(n) | CandidateHead::Builtin(n) => n,
+    }
+}
+
+fn scored(base: &Tvs, after: &Tvs, want: &Ty, cand: Candidate, distance: usize) -> Scored {
+    let name = head_name(&cand.head);
+    let text = if cand.args.is_empty() {
+        name.to_string()
+    } else {
+        format!("({name} {})", cand.args.join(" "))
+    };
+    let fresh = base.vars.len() as u32;
+    Scored {
+        exact: renamed(&after.zonk(want), want, fresh, &mut HashMap::new()),
+        distance,
+        text,
+        cand,
+    }
+}
+
+/// Whether `got` is `want` with some of its variables renamed, one to one, to variables made
+/// by the trial (numbered from `fresh`): the fill takes the hole's type as it is, narrowing
+/// none of its variables (to a type, or to another variable of the definition).
+fn renamed(got: &Ty, want: &Ty, fresh: u32, map: &mut HashMap<TvId, TvId>) -> bool {
+    match (got, want) {
+        (Ty::Var(g), Ty::Var(w)) if g == w => true,
+        (Ty::Var(g), Ty::Var(w)) if g.0 >= fresh => {
+            *map.entry(*g).or_insert(*w) == *w && map.iter().all(|(k, v)| k == g || v != w)
+        }
+        (Ty::Con(n, xs), Ty::Con(m, ys)) => {
+            n == m
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| renamed(x, y, fresh, map))
+        }
+        (Ty::Fun(a1, e1, r1), Ty::Fun(a2, e2, r2)) => {
+            renamed(a1, a2, fresh, map)
+                && renamed(e1, e2, fresh, map)
+                && renamed(r1, r2, fresh, map)
+        }
+        (Ty::Row(l1, u1, t1), Ty::Row(l2, u2, t2)) => {
+            l1 == l2
+                && u1.len() == u2.len()
+                && u1.iter().zip(u2).all(|(x, y)| {
+                    x.name == y.name
+                        && x.args.len() == y.args.len()
+                        && x.args
+                            .iter()
+                            .zip(&y.args)
+                            .all(|(p, q)| renamed(p, q, fresh, map))
+                })
+                && match (t1, t2) {
+                    (Some(x), Some(y)) => renamed(x, y, fresh, map),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        _ => got == want,
+    }
+}
+
+/// The result of `t` (a scheme's type) after `n` arrows, if it has that many.
+fn peel(tvs: &Tvs, t: &Ty, n: usize) -> Option<Ty> {
+    let mut cur = tvs.resolve(t);
+    for _ in 0..n {
+        let Ty::Fun(_, _, r) = cur else {
+            return None;
+        };
+        cur = tvs.resolve(&r);
+    }
+    Some(cur)
+}
+
+/// A cheap look at the outermost constructors of `a` and `b` (either may be a scheme's type):
+/// false when they can never unify, so the trial is skipped.
+fn compatible(tvs: &Tvs, a: &Ty, b: &Ty) -> bool {
+    match (&*tvs.head(a), &*tvs.head(b)) {
+        (Ty::Var(_) | Ty::Gen(_), _) | (_, Ty::Var(_) | Ty::Gen(_)) => true,
+        (Ty::Con(n, xs), Ty::Con(m, ys)) => n == m && xs.len() == ys.len(),
+        (Ty::Fun(..), Ty::Fun(..)) => true,
+        (Ty::Skolem(i, _), Ty::Skolem(j, _)) => i == j,
+        _ => false,
+    }
+}
+
+/// Whether code in namespace `ns` may name the global `name`: not an old version
+/// (`Name#hash`), another namespace's `internal` name, or a library's own dependency. The
+/// environment holds them all; this mirrors the store's resolver.
+fn usable(name: &str, ns: &str) -> bool {
+    if name.contains('#') {
+        return false;
+    }
+    let under =
+        |owner: &str| owner.is_empty() || ns == owner || ns.starts_with(&format!("{owner}."));
+    let s = segments(name);
+    if s.len() >= 4 && s[0] == "lib" && s[2] == "lib" && !under(&s[..2].join(".")) {
+        return false;
+    }
+    match s[..s.len() - 1].iter().position(|x| *x == "internal") {
+        Some(i) => under(&s[..i].join(".")),
+        None => true,
+    }
 }

@@ -257,8 +257,8 @@ fn a_claim_that_removes_nothing_says_so_when_refused() {
         ds[0].hint.as_deref(),
         Some(
             "`h3` is assumed total, but the claim removes nothing: a parameter's row has `div` \
-             that no row variable carries to the result (a closed row, or one inside a type or \
-             effect argument); write that row as [div | e], with e also on the result's row"
+             (a closed row, or one inside a type or effect argument); write that row without div, \
+             as a row variable e that is also on the result's row"
         )
     );
 }

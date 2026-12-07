@@ -857,9 +857,9 @@ impl<'e> Checker<'e> {
                     if scheme.is_some_and(|s| spine_labels(&s.ty).contains(Labels::DIV)) {
                         format!(
                             "`{name}` is assumed total, but the claim removes nothing: a parameter's \
-                         row has `div` that no row variable carries to the result (a closed \
-                         row, or one inside a type or effect argument); write that row as \
-                         [div | e], with e also on the result's row"
+                         row has `div` (a closed row, or one inside a type or effect \
+                         argument); write that row without div, as a row variable e that is \
+                         also on the result's row"
                         )
                     } else {
                         format!(

@@ -961,3 +961,85 @@ fn an_fs_effect_outside_std_is_not_handled_at_the_edge() {
     let cx = cb.eval_context().unwrap();
     assert_eq!(cx.edge_handler(&["std.fs.Fs".to_string()]), None);
 }
+
+/// `check_edge_expr` of `src` (resolved with no directives) in `cb`.
+fn check_edge(cb: &Codebase, src: &str) -> Result<(), Vec<alang_syntax::Diagnostic>> {
+    let cx = cb.eval_context().unwrap();
+    let e = alang_syntax::parse_expr(src).unwrap();
+    let e = cx.resolve_expr(&Default::default(), &e)?;
+    cx.check_edge_expr(&e).map(|_| ())
+}
+
+#[test]
+fn an_expression_leaving_only_std_fs_checks_at_the_edge() {
+    let cb = with_mini_std();
+    check_edge(&cb, "(lib.std.fs.fs-read \"p\")").unwrap();
+}
+
+#[test]
+fn std_fs_with_another_effect_is_refused_with_a_hint_about_with_real_fs() {
+    let mut cb = with_mini_std();
+    cb.define("(effect Ask (ask : (-> Int)))").unwrap();
+    let ds = check_edge(&cb, "(let ((n (ask))) (lib.std.fs.fs-read \"p\"))").unwrap_err();
+    assert_eq!(ds[0].code, "type.unhandled_effect", "{ds:#?}");
+    let hint = ds[0].hint.as_deref().unwrap();
+    assert!(
+        hint.starts_with("wrap the expression in (handle …)")
+            && hint.contains("Fs alone is handled here by with-real-fs")
+            && hint.contains("(with-real-fs (fn () …)) yourself"),
+        "{hint}"
+    );
+    // Without Fs, the hint is the checker's alone.
+    let ds = check_edge(&cb, "(ask)").unwrap_err();
+    assert!(
+        !ds[0].hint.as_deref().unwrap().contains("with-real-fs"),
+        "{ds:#?}"
+    );
+}
+
+#[test]
+fn a_user_effect_with_std_fs_operations_is_not_handled_at_the_edge() {
+    let mut cb = with_mini_std();
+    cb.define("(namespace my)\n(effect MyFs (fs-read : (-> String String)))")
+        .unwrap();
+    // The same operations make the same effect: std's Fs now shows under the user's name.
+    assert_eq!(
+        cb.view("my.MyFs").unwrap().item.hash,
+        cb.view("lib.std.fs.Fs").unwrap().item.hash
+    );
+    let cx = cb.eval_context().unwrap();
+    assert_eq!(cx.edge_handler(&["my.MyFs".to_string()]), None);
+    let ds = check_edge(&cb, "(let ((s (my.fs-read \"p\"))) s)").unwrap_err();
+    assert_eq!(ds[0].code, "type.unhandled_effect", "{ds:#?}");
+    assert_eq!(
+        ds[0].path.as_ref().map(|p| p.to_string()).as_deref(),
+        Some("expr"),
+        "{ds:#?}"
+    );
+    let d = cb
+        .define("(def main (fn () (let ((s (my.fs-read \"p\"))) unit)))")
+        .unwrap();
+    let codes: Vec<&str> = d.warnings.iter().map(|w| w.code.as_str()).collect();
+    assert_eq!(codes, ["effect.main_unhandled"], "{:?}", d.warnings);
+}
+
+#[test]
+fn a_caf_leaving_only_std_fs_is_still_refused() {
+    let mut cb = with_mini_std();
+    let ds = cb
+        .define("(def contents (lib.std.fs.fs-read \"p\"))")
+        .unwrap_err();
+    assert!(
+        ds.iter().any(|d| d.code == "type.unhandled_effect"),
+        "{ds:#?}"
+    );
+}
+
+#[test]
+fn a_property_leaving_only_std_fs_is_still_refused() {
+    let mut cb = with_mini_std();
+    let ds = cb
+        .define("(law reads (fn (s) (eq (lib.std.fs.fs-read s) s)))")
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.unhandled_effect", "{ds:#?}");
+}

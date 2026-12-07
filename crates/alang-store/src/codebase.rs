@@ -2351,9 +2351,10 @@ impl Codebase {
 
     /// `effect.main_unhandled` for each of the term names `terms` named `main` (last segment)
     /// whose result spine performs a user effect: what `build` refuses as
-    /// `type.unhandled_effect`, and `eval` of a call to it too (H8); exactly std's Fs is
-    /// handled there (`EvalContext::edge_handler`), so it is not warned about. Runs after the define or
-    /// update committed; any error here is ignored, since a warning must never fail either.
+    /// `type.unhandled_effect`, and `eval` of a call to it too (H8). Exactly std's Fs is
+    /// handled there (`EvalContext::edge_handler`), so it is not warned about. Runs after the
+    /// define or update committed; any error here is ignored, since a warning must never fail
+    /// either.
     fn main_warnings<'a>(&self, terms: impl IntoIterator<Item = &'a str>) -> Vec<Diagnostic> {
         let mut mains: Vec<&str> = terms
             .into_iter()

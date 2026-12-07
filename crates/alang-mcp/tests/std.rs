@@ -2914,6 +2914,22 @@ fn fs_shells_work() {
         ds[0].message.contains("Ask") && ds[0].message.contains("Fs"),
         "{ds:#?}"
     );
+    let hint = ds[0].hint.as_deref().unwrap();
+    assert!(
+        hint.contains("Fs alone is handled here by with-real-fs"),
+        "{hint}"
+    );
+    // debug_start runs the expression as written, so it says to write with-real-fs.
+    let input = json!({"expr": format!("(use std.fs) (read-lines \"{f}\")")});
+    let ds = w
+        .call_blocking(move |st| tools::dispatch(st, "debug_start", input))
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.unhandled_effect", "{ds:#?}");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some("debug_start does not add with-real-fs: write (with-real-fs (fn () EXPR))"),
+        "{ds:#?}"
+    );
     let r = eval(format!("(read-file-string \"{f}\")"));
     assert_eq!(r["value"], "(Ok \"one\\ntwo\\nthree\\n\")", "{r}");
     let r = eval(format!("(read-file-string \"{d}/missing\")"));

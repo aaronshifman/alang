@@ -178,7 +178,9 @@ The rules:
   task, out of reach of the caller's handlers, so they may not perform a user effect; handle it
   inside the thunk. `scope` and `with-mutex` callbacks run on the current task and may.
 - **What runs must handle everything.** `main`, an evaluated expression (`eval`, `debug_start`),
-  a property and a top-level value (a CAF) may not leave a user effect unhandled.
+  a property and a top-level value (a CAF) may not leave a user effect unhandled. One exception:
+  `eval` and a built `main` that leave only std's `Fs` run it under `with-real-fs` by
+  themselves; `debug_start`, properties, CAFs and task thunks do not.
 
 Only declared effects can be handled; `io`, `st`, `exn`, `div` and `async` can't. `debug_eval`
 refuses an expression that performs one it doesn't handle itself, because it runs apart
@@ -188,7 +190,7 @@ The new error codes:
 
 | Code | Meaning |
 | --- | --- |
-| `type.unhandled_effect` | `main`, an evaluated expression, a property, a CAF or a task thunk has a user effect left in its row. |
+| `type.unhandled_effect` | `main`, an evaluated expression, a property, a CAF or a task thunk has a user effect left in its row (`eval` and a built `main` handle std's `Fs` alone with `with-real-fs`; `debug_start`, properties, CAFs and task thunks don't). |
 | `type.handler_ops` | A `handle` is missing an operation, names one twice or names a foreign one, or an effect has no operations. After an `update` of the effect, its handlers go to `todo` with this code. |
 | `eval.resumed_twice` | A continuation was resumed a second time. |
 

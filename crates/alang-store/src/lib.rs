@@ -66,7 +66,6 @@ pub use requires::{calls_subject_on_inputs, is_guard_condition};
 pub use rows::{AdequacyRow, CacheDelta, CacheRows, UnnamedLaw, Written};
 pub use srcmap::{EffectOps, SourceMap, abbreviate};
 pub use via::RoundTrip;
-pub use view::EDGE_HANDLER;
 pub use view::ctor_namer;
 
 /// A "did you mean" hint for `name`: the current names ending in `.name` (a short name written

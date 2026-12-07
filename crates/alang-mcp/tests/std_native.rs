@@ -486,4 +486,10 @@ fn a_main_leaving_fs_and_ask_unhandled_is_refused() {
         ds[0].message.contains("Ask") && ds[0].message.contains("Fs"),
         "{ds:#?}"
     );
+    let hint = ds[0].hint.as_deref().unwrap();
+    assert!(
+        hint.starts_with("wrap main's body in (handle …)")
+            && hint.contains("Fs alone is handled here by with-real-fs"),
+        "{hint}"
+    );
 }

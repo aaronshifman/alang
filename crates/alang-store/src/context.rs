@@ -65,28 +65,57 @@ impl EvalContext {
         crate::view::edge_handler(&self.view, labels)
     }
 
+    /// Whether the user effects `labels` include std's Fs, which `edge_handler` matches.
+    pub fn leaves_std_fs(&self, labels: &[String]) -> bool {
+        crate::view::leaves_std_fs(&self.view, labels)
+    }
+
+    /// The hint of a program edge refused for leaving the user effects `labels` unhandled:
+    /// `hint`, and when they include std's Fs (with others, or `edge_handler` would have
+    /// taken them), how to handle the rest. Eval and build both give it.
+    pub fn edge_refusal_hint(&self, labels: &[String], hint: &str) -> String {
+        if self.edge_handler(labels).is_none() && self.leaves_std_fs(labels) {
+            format!(
+                "{hint}. Fs alone is handled here by with-real-fs; handle the others with \
+                 (handle …), or wrap in (with-real-fs (fn () …)) yourself"
+            )
+        } else {
+            hint.to_string()
+        }
+    }
+
+    /// The user effects evaluating `e` performs, as the labels of the thunk `(fn () e)`'s row
+    /// (a thunk is never refused for its effects); `None` when the thunk does not check.
+    pub fn edge_labels(&self, e: &Expr) -> Option<Vec<String>> {
+        let thunk = Expr::Fn(Vec::new(), Box::new(e.clone()));
+        let t = alang_types::check_expr(self.env(), &thunk).ok()?;
+        Some(alang_types::user_spine_labels(&t.scheme))
+    }
+
     /// `check_expr` for an evaluated expression, a program edge: when `e` is refused only for
     /// leaving std's Fs unhandled, it is checked again as `(with-real-fs (fn () e))`, which is
     /// what then runs (V8 Q1 = A). Any other refusal, or Fs with another unhandled effect, is
-    /// `check_expr`'s. The wrapped expression's nodes map back to `e`'s source
-    /// (`SourceMap::for_expr`).
+    /// `check_expr`'s, with `edge_refusal_hint`; so is a wrapped expression that fails to
+    /// check. The wrapped expression's nodes map back to `e`'s source (`SourceMap::for_expr`).
     pub fn check_edge_expr(&self, e: &Expr) -> Result<CheckedDef, Vec<Diagnostic>> {
-        let ds = match self.check_expr(e) {
+        let mut ds = match self.check_expr(e) {
             Ok(c) => return Ok(c),
             Err(ds) => ds,
         };
         if !ds.iter().any(|d| d.code == "type.unhandled_effect") {
             return Err(ds);
         }
-        // As a thunk, `e` is never refused for its effects: they are the thunk's row.
-        let thunk = Expr::Fn(Vec::new(), Box::new(e.clone()));
-        let Ok(t) = alang_types::check_expr(self.env(), &thunk) else {
+        let Some(labels) = self.edge_labels(e) else {
             return Err(ds);
         };
-        match self.edge_handler(&alang_types::user_spine_labels(&t.scheme)) {
-            Some(h) => self.check_expr(&edge_wrap(&h, e)),
-            None => Err(ds),
+        if let Some(h) = self.edge_handler(&labels) {
+            return self.check_expr(&edge_wrap(&h, e)).map_err(|_| ds);
         }
+        for d in ds.iter_mut().filter(|d| d.code == "type.unhandled_effect") {
+            let hint = d.hint.take().unwrap_or_default();
+            d.hint = Some(self.edge_refusal_hint(&labels, &hint));
+        }
+        Err(ds)
     }
 
     /// Converts an expression checked against `env()` (an anonymous, non-recursive definition)

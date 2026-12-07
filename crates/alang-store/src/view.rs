@@ -67,16 +67,31 @@ impl View {
 /// Where std, when mounted, binds its file effect (V8 Q1).
 const STD_FS: &str = "lib.std.fs.Fs";
 /// Where std, when mounted, binds the handler that performs `STD_FS` on the real file system.
-pub const EDGE_HANDLER: &str = "lib.std.fs.with-real-fs";
+pub(crate) const EDGE_HANDLER: &str = "lib.std.fs.with-real-fs";
+
+/// Whether the user effect label `label` is std's Fs: the effect bound at `lib.std.fs.Fs`,
+/// carried under that name. Both are checked: a user effect with the same operations has the
+/// same hash, and is then the canonical name of both, so the name decides.
+fn is_std_fs(view: &View, label: &str) -> bool {
+    label == STD_FS
+        && view
+            .effects
+            .get(STD_FS)
+            .is_some_and(|h| view.effect_names.get(h).is_some_and(|n| n == STD_FS))
+}
 
 /// The handler a program edge (an evaluated expression, a built `main`) runs inside when
-/// `labels`, the user effects it leaves unhandled, are exactly std's Fs (the effect bound at
-/// `lib.std.fs.Fs`, each label compared by hash): its full name. `None` when std is not mounted,
-/// when `labels` is empty, or when any label is another effect (V8 Q1 = A).
+/// `labels`, the user effects it leaves unhandled, are exactly std's Fs (`is_std_fs`): its full
+/// name. `None` when std is not mounted, when `labels` is empty, or when any label is another
+/// effect (V8 Q1 = A).
 pub(crate) fn edge_handler(view: &View, labels: &[String]) -> Option<String> {
-    let fs = view.effects.get(STD_FS)?;
-    let only_fs = !labels.is_empty() && labels.iter().all(|l| view.effects.get(l) == Some(fs));
+    let only_fs = !labels.is_empty() && labels.iter().all(|l| is_std_fs(view, l));
     (only_fs && view.terms.contains_key(EDGE_HANDLER)).then(|| EDGE_HANDLER.to_string())
+}
+
+/// Whether `labels` include std's Fs (`is_std_fs`).
+pub(crate) fn leaves_std_fs(view: &View, labels: &[String]) -> bool {
+    labels.iter().any(|l| is_std_fs(view, l))
 }
 
 pub(crate) fn load_data_group(conn: &Connection, hash: Hash) -> DbResult<Vec<HData>> {

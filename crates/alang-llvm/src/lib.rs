@@ -94,7 +94,10 @@ fn build_inner(
             )
             .at_path(&AstPath::root(main))
             .actual(ty)
-            .hint("wrap main's body in (handle …), with a clause for each operation"),
+            .hint(cx.edge_refusal_hint(
+                &user,
+                "wrap main's body in (handle …), with a clause for each operation",
+            )),
         ]);
     }
     let mut call = Expr::App(

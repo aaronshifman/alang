@@ -20,8 +20,8 @@ use alang_interp::debug::{
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
 };
-use alang_store::{HDef, Held, Polymorphic, ProbeAt};
-use alang_syntax::{Diagnostic, parse_eval};
+use alang_store::{EvalContext, HDef, Held, Polymorphic, ProbeAt};
+use alang_syntax::{Diagnostic, Expr, parse_eval};
 use alang_types::{Opacity, Shape};
 use serde_json::{Value, json};
 
@@ -487,6 +487,23 @@ fn frames_json(tasks: &[TaskFrames]) -> Value {
     json!({ "tasks": tasks })
 }
 
+/// `ds`, debug_start's refusal of `e`: a refusal for leaving std's Fs unhandled says to write the
+/// with-real-fs that eval would add itself (V8 Q1 = A), since a debug session runs `e` as
+/// written (its probes re-check that source).
+fn no_edge_handler(cx: &EvalContext, e: &Expr, mut ds: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    if !ds.iter().any(|d| d.code == "type.unhandled_effect") {
+        return ds;
+    }
+    if !cx.edge_labels(e).is_some_and(|l| cx.leaves_std_fs(&l)) {
+        return ds;
+    }
+    for d in ds.iter_mut().filter(|d| d.code == "type.unhandled_effect") {
+        d.hint =
+            Some("debug_start does not add with-real-fs: write (with-real-fs (fn () EXPR))".into());
+    }
+    ds
+}
+
 /// The session limits (eval's defaults, clamped as eval's are: A12), the seed if one was
 /// given, eval's network and file policies (N4 plan A3, F1 spec §7), and the session's
 /// `env_read` flag (F1 spec §6).
@@ -531,7 +548,9 @@ fn prepare_start(
             let (d, e) = parse_eval(expr).map_err(one)?;
             let cx = st.cb.eval_context().map_err(one)?;
             let e = cx.resolve_expr(&d, &e)?;
-            let checked = cx.check_expr(&e)?;
+            let checked = cx
+                .check_expr(&e)
+                .map_err(|ds| no_edge_handler(&cx, &e, ds))?;
             let def = cx.convert(&checked).map_err(one)?;
             // Splices expand as eval's do.
             let prog = prepare(

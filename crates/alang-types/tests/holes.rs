@@ -725,16 +725,15 @@ fn local_functions_are_applied_to_locals() {
     // After the plain local, before builtins applied to it.
     assert_eq!(t[..2], ["n".to_string(), "(k n)".to_string()], "{t:?}");
     assert_fills_check(src);
-    // A letrec-bound one may recurse: it is offered only where `div` is allowed. (In its own
-    // group's body, the body's row was generalized, so no fill adds an effect there at all.)
-    let src = "(def f : (-> Int (! [] Int)) (fn (m) (letrec ((go (fn (n) (+ 0 n)))) (+ 0 ?h))))";
-    let t = texts(&reports(src, "f")[0]);
-    assert!(!t.iter().any(|c| c.starts_with("(go ")), "{t:?}");
-    assert_fills_check(src);
-    let src = "(def f : (-> Int (! [div] Int)) (fn (m) (letrec ((go (fn (n) (+ 0 n)))) (+ 0 ?h))))";
-    let t = texts(&reports(src, "f")[0]);
-    assert!(t.contains(&"(go m)".to_string()), "{t:?}");
-    assert_fills_check(src);
+    // A letrec-bound one, in the letrec's body: calling it is no recursion, so no `div`.
+    for src in [
+        "(def f : (-> Int (! [] Int)) (fn (m) (letrec ((go (fn (n) (+ 0 n)))) (+ 0 ?h))))",
+        "(def f : (-> Int (! [] Int)) (fn (n) (letrec ((go (fn (y) y))) (+ 0 ?go))))",
+    ] {
+        let t = texts(&reports(src, "f")[0]);
+        assert!(t.iter().any(|c| c.starts_with("(go ")), "{t:?}");
+        assert_fills_check(src);
+    }
 }
 
 const GADT: &str = "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))))";
@@ -787,4 +786,31 @@ fn a_let_in_a_refining_arm_does_not_generalize_a_named_hole() {
         let errs = check_program(&test_env(), &forms).unwrap_err();
         assert_eq!(errs[0].code, "type.mismatch", "{errs:#?}");
     }
+}
+
+#[test]
+fn a_named_hole_leaving_a_refining_arm_is_shared_outside_it() {
+    // `?h` is first met in the arm, then used outside it under the `let`.
+    let src = format!(
+        "{GADT}
+         (def f : (forall (t) (-> (Expr t) Int))
+           (fn (e) (let ((z (the Int (match e ((Lit n) ?h) ((BoolE b) 0))))) (+ z ?h))))"
+    );
+    let r = reports(&src, "f");
+    assert_eq!(r[0].expected, "Int");
+    assert_eq!(r[0].paths.len(), 2);
+    assert_fills_check(&src);
+}
+
+#[test]
+fn a_named_holes_fills_use_locals_in_scope_at_every_occurrence() {
+    let src = "(def f : (-> Int Int) (fn (x) (+ ?h (let ((y 1)) ?h))))";
+    let t = texts(&reports(src, "f")[0]);
+    assert!(t.contains(&"x".to_string()), "{t:?}");
+    assert!(!t.iter().any(|c| c == "y" || c.contains(" y")), "{t:?}");
+    assert_fills_check(src);
+    // The same name, bound differently at the two occurrences: neither binding is offered.
+    let src = "(def f : (-> Int Int) (fn (x) (+ ?h (let ((x 1)) ?h))))";
+    let t = texts(&reports(src, "f")[0]);
+    assert!(!t.iter().any(|c| c == "x" || c.contains(" x")), "{t:?}");
 }

@@ -8,6 +8,7 @@ use alang_syntax::{last_segment, namespace_of, segments, transitive, visible};
 
 use super::{Candidate, CandidateHead, HoleSite};
 use crate::builtins::{TASK_ROWS, heap_read_var};
+use crate::core::LocalId;
 use crate::effects::Labels;
 use crate::env::Env;
 use crate::infer::{Checker, Owner, TvRef, heap_safe};
@@ -207,11 +208,17 @@ fn in_store(t: &Ty) -> bool {
     }
 }
 
-/// The hole as the trials see it: its type, its context row and its locals, in the small store.
+/// The hole as the trials see it, in the small store: its type, the context row at each
+/// occurrence, and the locals in scope at all of them. A fill goes in every occurrence of a
+/// named hole, so it must fit each.
 struct Want {
     ty: Ty,
-    eff: Ty,
+    effs: Vec<Ty>,
     locals: Vec<(String, Scheme)>,
+    /// The local names at any occurrence: a head of one of these names would mean the local.
+    shadow: HashSet<String>,
+    /// The `letrec`-bound locals whose group's values an occurrence is in (`HoleSite`).
+    rec: HashSet<String>,
 }
 
 /// A function to try applied to locals.
@@ -223,10 +230,11 @@ struct Head<'a> {
     distance: usize,
 }
 
-/// Up to `MAX_CANDIDATES` fills for `site`, best first (TH1 spec §2): locals, then locals,
-/// globals and builtins applied to 1..=`MAX_ARGS` locals. Every trial unifies in a copy of a
-/// store, thrown away.
-pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
+/// Up to `MAX_CANDIDATES` fills for a hole, given its occurrences (`sites`, first first), best
+/// first (TH1 spec §2): locals, then locals, globals and builtins applied to 1..=`MAX_ARGS`
+/// locals. Every trial unifies in a copy of a store, thrown away.
+pub(crate) fn candidates(ck: &Checker, sites: &[&HoleSite]) -> Vec<Candidate> {
+    let site = sites[0];
     let mut tr = Trials {
         ck,
         base: Tvs::default(),
@@ -234,13 +242,24 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
         skolems: HashMap::new(),
         task_call: task_call_labels(ck.env),
     };
+    let common = |id: &LocalId| sites.iter().all(|s| s.local_ids.contains(id));
     let want = Want {
         ty: tr.import(&site.ty),
-        eff: tr.import(&site.eff),
+        effs: sites.iter().map(|s| tr.import(&s.eff)).collect(),
         locals: site
             .locals
             .iter()
-            .map(|(n, s)| (n.clone(), tr.scheme(s).into_owned()))
+            .zip(&site.local_ids)
+            .filter(|(_, id)| common(id))
+            .map(|((n, s), _)| (n.clone(), tr.scheme(s).into_owned()))
+            .collect(),
+        shadow: sites
+            .iter()
+            .flat_map(|s| s.locals.iter().map(|(n, _)| n.clone()))
+            .collect(),
+        rec: sites
+            .iter()
+            .flat_map(|s| s.rec_locals.iter().cloned())
             .collect(),
     };
     let hole_name = site.name.as_deref().unwrap_or("");
@@ -292,7 +311,7 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
         } else {
             tr.scheme(h.scheme)
         };
-        let needs = needs_for(ck, site, &h.head, &scheme, &recursive);
+        let needs = needs_for(ck, &want, &h.head, &scheme, &recursive);
         // The fewest arguments that fit; a cheap look at the scheme skips most heads.
         for n in 1..=MAX_ARGS {
             let Some(res) = peel(&tr.base, &scheme.ty, n) else {
@@ -338,11 +357,7 @@ fn collect_heads<'a>(
     distance: &dyn Fn(&str) -> usize,
 ) -> Vec<Head<'a>> {
     let ns = namespace_of(&site.def);
-    let shadowed = |n: &str| {
-        site.locals
-            .iter()
-            .any(|(l, _)| l == n || l == last_segment(n))
-    };
+    let shadowed = |n: &str| want.shadow.contains(n) || want.shadow.contains(last_segment(n));
     let mut heads: Vec<Head> = Vec::new();
     for (n, s) in &want.locals {
         heads.push(Head {
@@ -391,11 +406,12 @@ struct Needs {
 }
 
 /// What using `head` adds to the context: a global's evaluation labels; `div` for a call that
-/// joins the definition's recursion (a batch definition reaching it, a `letrec`-bound local);
+/// joins the definition's recursion (a batch definition reaching it, a `letrec`-bound local in its
+/// group's values);
 /// a heap read's element variable.
 fn needs_for(
     ck: &Checker,
-    site: &HoleSite,
+    want: &Want,
     head: &CandidateHead,
     scheme: &Scheme,
     recursive: &HashSet<&str>,
@@ -403,7 +419,7 @@ fn needs_for(
     let div = |rec: bool| if rec { Labels::DIV } else { Labels::EMPTY };
     match head {
         CandidateHead::Local(n) => Needs {
-            labels: div(site.rec_locals.contains(n)),
+            labels: div(want.rec.contains(n)),
             heap_read: None,
         },
         CandidateHead::Global(n) => Needs {
@@ -467,48 +483,78 @@ impl Search<'_> {
         needs: &Needs,
         n: usize,
     ) -> Option<(Tvs, Vec<String>)> {
-        let (env, want, level) = (self.env, self.want, self.level);
+        let level = self.level;
         self.spend()?;
         let mut tvs = base.clone();
-        let (mut t, inst) = tvs.instantiate(scheme, level);
+        let (t, inst) = tvs.instantiate(scheme, level);
         if !needs.labels.is_empty() {
             let row = Ty::open_row(needs.labels, tvs.fresh_row(level));
-            tvs.unify(env, &want.eff, &row).ok()?;
+            self.fits(&mut tvs, &row)?;
         }
-        let mut args = Vec::new();
-        for _ in 0..n {
-            let Ty::Fun(a, row, r) = tvs.resolve(&t) else {
-                return None;
-            };
+        self.args(tvs, t, n, &inst, needs)
+    }
+
+    /// `t` applied to `n` more locals, each tried in turn (innermost first), backtracking when
+    /// a later step fails: `(go n)` when `go` itself would fit the first argument.
+    fn args(
+        &mut self,
+        mut tvs: Tvs,
+        t: Ty,
+        n: usize,
+        inst: &[Ty],
+        needs: &Needs,
+    ) -> Option<(Tvs, Vec<String>)> {
+        let (env, want, level) = (self.env, self.want, self.level);
+        if n == 0 {
             self.spend()?;
-            tvs.unify(env, &want.eff, &row).ok()?;
-            let mut found = None;
-            for (ln, ls) in &want.locals {
-                if !compatible(&tvs, &ls.ty, &a) {
-                    continue;
-                }
-                self.spend()?;
-                let mut trial = tvs.clone();
-                let (lt, _) = trial.instantiate(ls, level);
-                if trial.unify(env, &a, &lt).is_ok() {
-                    found = Some((ln.clone(), trial));
-                    break;
-                }
+            tvs.unify(env, &want.ty, &t).ok()?;
+            if let Some(i) = needs.heap_read
+                && !heap_safe(env, &tvs, &inst[i])
+            {
+                let row = Ty::open_row(Labels::DIV, tvs.fresh_row(level));
+                self.fits(&mut tvs, &row)?;
             }
-            let (ln, trial) = found?;
-            args.push(ln);
-            tvs = trial;
-            t = *r;
+            return Some((tvs, Vec::new()));
         }
+        let Ty::Fun(a, row, r) = tvs.resolve(&t) else {
+            return None;
+        };
         self.spend()?;
-        tvs.unify(env, &want.ty, &t).ok()?;
-        if let Some(i) = needs.heap_read
-            && !heap_safe(env, &tvs, &inst[i])
-        {
-            let row = Ty::open_row(Labels::DIV, tvs.fresh_row(level));
-            tvs.unify(env, &want.eff, &row).ok()?;
+        self.fits(&mut tvs, &row)?;
+        for (ln, ls) in &want.locals {
+            if !compatible(&tvs, &ls.ty, &a) {
+                continue;
+            }
+            self.spend()?;
+            let mut trial = tvs.clone();
+            let (lt, _) = trial.instantiate(ls, level);
+            if trial.unify(env, &a, &lt).is_err() {
+                continue;
+            }
+            if let Some((done, mut rest)) = self.args(trial, (*r).clone(), n - 1, inst, needs) {
+                rest.insert(0, ln.clone());
+                return Some((done, rest));
+            }
+            if self.budget == 0 {
+                return None;
+            }
         }
-        Some((tvs, args))
+        None
+    }
+
+    /// Requires `row` (performed at the hole) to fit the context at every occurrence: the
+    /// first takes `row` itself, the others its labels, each with a tail of its own.
+    fn fits(&mut self, tvs: &mut Tvs, row: &Ty) -> Option<()> {
+        let (env, want, level) = (self.env, self.want, self.level);
+        let (first, others) = want.effs.split_first()?;
+        // The labels `row` performs, before unifying binds its tail to the context's rest.
+        let (labels, user, _) = tvs.row_parts(row);
+        tvs.unify(env, first, row).ok()?;
+        for eff in others {
+            let copy = Ty::open_row_with(labels, user.clone(), tvs.fresh_row(level));
+            tvs.unify(env, eff, &copy).ok()?;
+        }
+        Some(())
     }
 
     /// One unit of work, if the budget has it.

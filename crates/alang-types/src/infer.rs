@@ -167,8 +167,9 @@ pub(crate) struct Checker<'e> {
     /// The batch definitions with a type annotation (TH1: an unannotated one is no fill in its
     /// own body, as its type is still being inferred).
     pub annotated: HashSet<String>,
-    /// Every `letrec`-bound local (TH1: a fill calling one may recurse).
-    pub letrec_bound: HashSet<LocalId>,
+    /// The `letrec`-bound locals whose group's values are being checked (TH1: a fill there
+    /// calling one recurses).
+    pub letrec_open: HashSet<LocalId>,
 }
 
 /// The lambda at path `at`, and once it is checked: the definition it is in, its type and its
@@ -293,7 +294,7 @@ impl<'e> Checker<'e> {
             named_holes: HashMap::new(),
             batch_refs: HashMap::new(),
             annotated: HashSet::new(),
-            letrec_bound: HashSet::new(),
+            letrec_open: HashSet::new(),
         }
     }
 
@@ -944,19 +945,21 @@ impl<'e> Checker<'e> {
             .collect();
         let rec_locals = visible
             .iter()
-            .filter(|b| self.letrec_bound.contains(&b.id))
+            .filter(|b| self.letrec_open.contains(&b.id))
             .map(|b| b.name.clone())
             .collect();
         let locals = visible
             .iter()
             .map(|b| (b.name.clone(), self.local_schemes[b.id as usize].clone()))
             .collect();
+        let local_ids = visible.iter().map(|b| b.id).collect();
         let def_inferred = self.batch.contains_key(&self.current_def)
             && !self.annotated.contains(&self.current_def);
         self.holes.push(crate::holes::HoleSite {
             def: self.current_def.clone(),
             def_inferred,
             rec_locals,
+            local_ids,
             name: h.name.clone(),
             index: h.index,
             path: path.clone(),
@@ -1487,7 +1490,7 @@ impl<'e> Checker<'e> {
                 None => self.tvs.fresh(self.level),
             };
             let id = self.new_local(&b.name, Scheme::mono(t.clone()));
-            self.letrec_bound.insert(id);
+            self.letrec_open.insert(id);
             if diverges {
                 self.letrec_locals.insert(id);
             }
@@ -1507,6 +1510,10 @@ impl<'e> Checker<'e> {
             });
         for id in &ids {
             self.in_group.remove(id);
+        }
+        // In the body, a call is no longer recursion.
+        for id in &ids {
+            self.letrec_open.remove(id);
         }
         r?;
         Ok((ids, tys, values))

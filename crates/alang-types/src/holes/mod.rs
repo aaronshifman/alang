@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use alang_syntax::AstPath;
 
+use crate::core::LocalId;
 use crate::infer::Checker;
 use crate::print::{Namer, type_text};
 use crate::ty::{Scheme, Ty};
@@ -27,7 +28,11 @@ pub(crate) struct HoleSite {
     /// The locals in scope at this stage, innermost first, one per name, with their schemes as
     /// they were at the hole.
     pub locals: Vec<(String, Scheme)>,
-    /// Those of `locals` bound by a `letrec`: a fill calling one may recurse.
+    /// Each of `locals`' binding, in the same order: a named hole's fill may use only the
+    /// bindings in scope at every occurrence.
+    pub local_ids: Vec<LocalId>,
+    /// Those of `locals` bound by a `letrec` whose values the hole is in: a fill calling one
+    /// recurses.
     pub rec_locals: HashSet<String>,
 }
 
@@ -131,7 +136,7 @@ pub(crate) fn reports(ck: &Checker, def: &str) -> Vec<HoleReport> {
                 expected,
                 effects,
                 locals,
-                candidates: candidates(ck, first),
+                candidates: candidates(ck, &sites),
             }
         })
         .collect();

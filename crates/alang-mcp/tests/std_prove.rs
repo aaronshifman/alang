@@ -236,11 +236,12 @@ fn std_proves_with_no_mismatches() {
         assert!(mismatches.is_empty(), "smt mismatches: {mismatches:#?}");
         assert!(refuted.is_empty(), "std properties refuted: {refuted:#?}");
         assert!(failed.is_empty(), "std properties failed: {failed:#?}");
-        // S1 (spec §8): reordering arguments must not lose proofs. Task 0's in-run count on main.
-        const PROVED_FLOOR: usize = 74;
+        // S1 (spec §8): reordering arguments must not lose proofs.
+        // V5.1 (Task 12): 181 proved in-run on std 0.9.0 (was 92 at Task 0); floor 5% below.
+        const PROVED_FLOOR: usize = 171;
         assert!(
             proved.len() >= PROVED_FLOOR,
-            "{} proved, below S1's floor {PROVED_FLOOR}",
+            "{} proved, below the floor {PROVED_FLOOR}",
             proved.len()
         );
     });

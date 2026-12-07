@@ -201,7 +201,8 @@ pub struct Env {
     /// Evaluation labels of non-value globals, only when non-empty.
     pub effects: BTreeMap<String, Labels>,
     /// Definitions assumed total (`assume-total`, plan A11) in the batch being checked: users
-    /// see their result spines, and what evaluating them does, without `div`.
+    /// see their result spines, and what evaluating them does, without `div` (`strip_div`: an
+    /// argument's `div` still reaches them).
     pub assumed: BTreeSet<String>,
     /// User effects by full name.
     pub effect_decls: BTreeMap<String, EffectInfo>,

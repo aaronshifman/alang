@@ -169,8 +169,10 @@ pub(crate) fn spine_user_labels(t: &Ty) -> Vec<ULabel> {
 ///
 /// The claim covers the definition's own recursion, not its arguments: `div` also leaves the
 /// rows of the functions the caller passes in (the rows in input positions), so an argument
-/// that may diverge puts `div` in their tail, which the result spine shares. A `div` in a
-/// closed input row has no tail to go through, so then nothing is removed.
+/// that may diverge puts `div` in their tail, which the result spine shares. Nothing is
+/// removed when an input holds a `div` that cannot go that way: in a closed row (no tail), or
+/// under a type constructor (whose parameters' variance is not followed here), or in an
+/// effect label's arguments anywhere (they flow both ways).
 pub fn strip_div(s: &Scheme) -> Scheme {
     fn without_div(e: &Ty) -> Ty {
         match e {
@@ -178,8 +180,18 @@ pub fn strip_div(s: &Scheme) -> Scheme {
             other => other.clone(),
         }
     }
+    fn has_div(t: &Ty) -> bool {
+        match t {
+            Ty::Fun(a, e, r) => has_div(a) || has_div(e) || has_div(r),
+            Ty::Con(_, args) => args.iter().any(has_div),
+            Ty::Row(l, u, _) => {
+                l.contains(Labels::DIV) || u.iter().any(|x| x.args.iter().any(has_div))
+            }
+            _ => false,
+        }
+    }
     // `t` in an input position when `input`: its own rows there lose `div`; None when one of
-    // them is closed.
+    // them cannot (see above).
     fn inputs(t: &Ty, input: bool) -> Option<Ty> {
         Some(match t {
             Ty::Fun(a, e, r) => {
@@ -190,12 +202,7 @@ pub fn strip_div(s: &Scheme) -> Scheme {
                 };
                 Ty::arrow(inputs(a, !input)?, e, inputs(r, input)?)
             }
-            Ty::Con(n, args) => Ty::Con(
-                n.clone(),
-                args.iter()
-                    .map(|a| inputs(a, input))
-                    .collect::<Option<_>>()?,
-            ),
+            Ty::Con(..) if input && has_div(t) => return None,
             other => other.clone(),
         })
     }
@@ -204,6 +211,17 @@ pub fn strip_div(s: &Scheme) -> Scheme {
             Ty::Fun(a, e, r) => Some(Ty::arrow(inputs(a, true)?, without_div(e), go(r)?)),
             other => Some(other.clone()),
         }
+    }
+    fn label_div(t: &Ty) -> bool {
+        match t {
+            Ty::Fun(a, e, r) => label_div(a) || label_div(e) || label_div(r),
+            Ty::Con(_, args) => args.iter().any(label_div),
+            Ty::Row(_, u, _) => u.iter().any(|x| x.args.iter().any(has_div)),
+            _ => false,
+        }
+    }
+    if label_div(&s.ty) {
+        return s.clone();
     }
     match go(&s.ty) {
         Some(ty) => Scheme { ty, ..s.clone() },

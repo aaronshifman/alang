@@ -7,7 +7,7 @@ use alang_syntax::{Arm, AstPath, Diagnostic, Expr, LetRec, Lit, Pattern, Type as
 use crate::annot::{VarKind, convert_type};
 use crate::builtins::{HEAP_READS, TASK_ROWS, split_spine};
 use crate::core::{CPat, Core, CoreArm, LocalId, RecBinding};
-use crate::effects::{Labels, RowLabels};
+use crate::effects::{Labels, RowLabels, spine_labels};
 use crate::env::Env;
 use crate::env::OPAQUE_TYPES;
 use crate::errors::{
@@ -283,8 +283,8 @@ impl<'e> Checker<'e> {
 
     /// A reference, from outside its group, to the member `name` of a `letrec` group that may
     /// recurse forever (LR1): the owner (`owner_eff`) gets `div`, as a top-level definition's
-    /// own row does. The member's `div` at the reference itself may sit in a lambda's row that
-    /// an assumed-total callee absorbs, and `assume-total` does not cover a local group.
+    /// own row does, and `assume-total` does not cover a local group. Since `strip_div` passes an
+    /// argument's `div` on, this is a second line of defence against a callee absorbing it.
     /// Applied by `finish_body`, so a refused call into the group is reported at the call first.
     /// Every such reference counts, a bare one too: a member's own arrow may have lost its `div`
     /// to an absorbing callee inside the group, so returning the member (or a closure over it)
@@ -847,12 +847,29 @@ impl<'e> Checker<'e> {
             (Core::Local { id, .. }, Expr::Var(name)) if self.letrec_locals.contains(id) => {
                 Some(letrec_div_why(name))
             }
-            (Core::Global { name, .. }, Expr::Var(_)) if self.env.assumed.contains(name) => {
-                Some(format!(
-                    "`{name}` is assumed total, which covers its own recursion but not the \
-                     functions passed to it: an argument here may diverge, so the call has \
-                     `div`; add div to the enclosing annotation's row, or pass a total function"
-                ))
+            // Not a member of the group being checked: the claim applies after it.
+            (Core::Global { name, .. }, Expr::Var(_))
+                if self.env.assumed.contains(name) && !self.eval_rows.contains_key(name) =>
+            {
+                // `strip_div` left `div` on the spine when it could not route an input's.
+                let scheme = self.batch.get(name).or_else(|| self.env.globals.get(name));
+                Some(
+                    if scheme.is_some_and(|s| spine_labels(&s.ty).contains(Labels::DIV)) {
+                        format!(
+                            "`{name}` is assumed total, but the claim removes nothing: a parameter's \
+                         row has `div` that no row variable carries to the result (a closed \
+                         row, or one inside a type or effect argument); write that row as \
+                         [div | e], with e also on the result's row"
+                        )
+                    } else {
+                        format!(
+                            "`{name}` is assumed total, which covers its own recursion but not the \
+                         functions passed to it: an argument here may diverge, so the call has \
+                         `div`; add div to the enclosing annotation's row, or pass a total \
+                         function"
+                        )
+                    },
+                )
             }
             _ => None,
         };

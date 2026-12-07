@@ -330,6 +330,29 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: bit-and is commutative",
     ),
     (
+        "fmt.internal.places",
+        "lib.std.fmt.internal.places/body/fn-body",
+        "- (lib.std.int.clamp 0 100 d)\n+ (lib.std.int.clamp 0 d 100)",
+        "equivalent: clamp lo hi x is (max lo (min x hi)) and min is commutative, so both are \
+         (max 0 (min d 100))",
+    ),
+    (
+        "fmt.internal.scale",
+        "lib.std.fmt.internal.scale/body/fn-body/cond",
+        "- (>= s 0)\n+ (> s 0)",
+        "equivalent: the arms differ only at s = 0, where the rounding arm keeps all \
+         (length ds) digits (take gives ds, nth gives None) and adds nothing, as appending \
+         no zeros does",
+    ),
+    (
+        "fmt.internal.scale",
+        "lib.std.fmt.internal.scale/body/fn-body/cond/arg[1]",
+        "- 0\n+ 1",
+        "equivalent: (>= s 1) differs from (>= s 0) only at s = 0, where the rounding arm keeps \
+         all (length ds) digits (take gives ds, nth gives None) and adds nothing, as appending \
+         no zeros does",
+    ),
+    (
         "fs.internal.below",
         "lib.std.fs.internal.below/body/fn-body/else/let-body/then",
         "- (if (eq k u) (None) (Some (substring (string-length u) (string-length k) k)))\n+ (if false (None) (Some (substring (string-length u) (string-length k) k)))",
@@ -3141,6 +3164,9 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("float.float-max", "exempt", "x y"),
     ("float.round-to", "already compliant", "digits x"),
     ("fmt.fmt-int-pad", "subject-last", "width n"),
+    ("fmt.fmt-float-fixed", "already compliant", "digits x"),
+    ("fmt.fmt-float-sci", "already compliant", "digits x"),
+    ("fmt.fmt-percent", "already compliant", "digits x"),
     ("fmt.fmt-pad-left", "subject-last", "width s"),
     ("fmt.fmt-pad-right", "subject-last", "width s"),
     ("fs.io-error-message", "already compliant", "p e"),
@@ -3608,7 +3634,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // laws memory-fs-examples, walk-lists-every-file and walk-reports-errors); less 1 in std
         // 0.11.0, array-to-list's assumption (it has div). Then 41 for N5b's std.fmt integers (the
         // FmtError type, 13 terms and 27 spec properties: specs on magnitude, drop-zeros, radix and
-        // signed besides the six exports).
+        // signed besides the six exports); then 56 for its floats (19 terms and 37 spec properties:
+        // specs on cut, strip, decimal, incr, scale, places, pad-digits, text, fixed-text and
+        // sci-text besides the three exports).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3617,7 +3645,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2046, 0, 1, 0),
+            (1, 2102, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");

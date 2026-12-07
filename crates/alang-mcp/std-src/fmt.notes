@@ -15,3 +15,12 @@ n in decimal with a comma every three digits from the right, after the sign: (fm
 
 == fmt.fmt-pad-right
 `(fmt-pad-right width s)`: s left-aligned, padded with spaces on the right to width. Width counts Unicode scalar values, not bytes and not display columns: (fmt-pad-right 3 "é") is "é  ". A string already at least width long is returned unchanged. std.string's pad-right pads with any char.
+
+== fmt.fmt-float-fixed
+`(fmt-float-fixed digits x)`: x with exactly digits digits after the point, and no point when digits is 0; digits is clamped to 0..100. What is rounded is the shortest decimal show prints, half away from zero, in exact decimal arithmetic: (fmt-float-fixed 2 2.675) is "2.68" and (fmt-float-fixed 0 2.5) is "3". This is the decimal show prints, not the binary value: printf/Rust round 2.675 to 2.67. A value that rounds to zero keeps its sign, and -0.0 is negative: (fmt-float-fixed 1 -0.04) is "-0.0". Large values print every digit, never an exponent: (fmt-float-fixed 0 1.0e21) is "1000000000000000000000". Non-finite values print as show does: #nan, #inf, #-inf.
+
+== fmt.fmt-float-sci
+`(fmt-float-sci digits x)`: x as one digit, a point and digits more digits (no point when digits is 0), then e and the exponent in show's style (no +, no padding): (fmt-float-sci 2 1234.5) is "1.23e3", (fmt-float-sci 1 0.00012) is "1.2e-4". digits is clamped to 0..100. Rounding is fmt-float-fixed's: the shortest decimal show prints, half away from zero, so (fmt-float-sci 2 2.675) is "2.68e0" where printf/Rust give 2.67e0. A carry raises the exponent: (fmt-float-sci 2 9.999) is "1.00e1". Zero is "0e0" (with digits zeros after a point, and the sign for -0.0). Non-finite values print as show does (#nan, #inf, #-inf), with no exponent.
+
+== fmt.fmt-percent
+`(fmt-percent digits x)`: x × 100 with digits digits after the point, then %: (fmt-percent 1 0.123) is "12.3%". The × 100 shifts the decimal exponent, exactly, with no Float multiply; rounding is fmt-float-fixed's (the shortest decimal show prints, half away from zero), so (fmt-percent 2 0.02675) is "2.68%" where printf/Rust round 2.675 to 2.67. digits is clamped to 0..100. Non-finite values print as show does (#nan, #inf, #-inf), with no %.

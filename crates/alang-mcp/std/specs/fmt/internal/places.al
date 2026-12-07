@@ -1,0 +1,2 @@
+(namespace fmt.internal)
+(spec places : (-> Int (! [] Int)) (prop clamps (fn (d) (eq (places d) (if (< d 0) 0 (if (> d 100) 100 d))))) (prop examples (fn () (all (fn (b) b) (Cons (eq (places -1) 0) (Cons (eq (places 0) 0) (Cons (eq (places 1) 1) (Cons (eq (places 100) 100) (Cons (eq (places 101) 100) (Cons (eq (places -4611686018427387904) 0) (Cons (eq (places 4611686018427387903) 100) (Nil))))))))))))

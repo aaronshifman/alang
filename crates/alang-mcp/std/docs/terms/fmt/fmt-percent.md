@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @b4553b66af44cbcefeae2ac86b6101c70f36690749736ab000a6eb535810a7ca.0
+`(fmt-percent digits x)`: x × 100 with digits digits after the point, then %: (fmt-percent 1 0.123) is "12.3%". The × 100 shifts the decimal exponent, exactly, with no Float multiply; rounding is fmt-float-fixed's (the shortest decimal show prints, half away from zero), so (fmt-percent 2 0.02675) is "2.68%" where printf/Rust round 2.675 to 2.67. digits is clamped to 0..100. Non-finite values print as show does (#nan, #inf, #-inf), with no %.

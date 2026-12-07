@@ -1,0 +1,2 @@
+(namespace fmt)
+(def fmt-float-sci : (-> Int Float (! [exn] String)) (fn (digits x) (if (is-finite x) (match (decimal x) ((Pair neg (Pair ds e)) (let ((f (places digits))) (match ds ((Nil) (sci-text neg f (Nil) 0)) ((Cons _ _) (let ((p (+ e (- (length ds) 1))) (m (scale (- f (- (length ds) 1)) ds))) (if (> (length m) (+ f 1)) (sci-text neg f (take (+ f 1) m) (+ p 1)) (sci-text neg f m p)))))))) (show x))))

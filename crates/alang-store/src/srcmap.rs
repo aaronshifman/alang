@@ -988,7 +988,11 @@ impl SourceMap {
     }
 
     /// Every surface expression's path as `path` prints it for its nodes, built in one forward
-    /// pass (a surface expression's parent precedes it), so each is spelt once.
+    /// pass (a surface expression's parent precedes it), so each is spelt once. Its only callers
+    /// (`nodes_at`, `paths_under`) serve `Codebase::debug_break_at`, which reads members' maps
+    /// (`Codebase::source_map`: a spec property's `WRAPPED_BODY` at most) and refuses `expr`;
+    /// an edge-wrapped map (`for_expr`'s `EDGE_BODY`) never reaches it, but it follows any
+    /// wrapper as `path` does.
     fn surf_paths(&self) -> SurfPaths {
         /// Where a surface expression is relative to the root's wrapper (`wrapped`: a spec
         /// property's `WRAPPED_BODY`, or an evaluated expression's edge handler).

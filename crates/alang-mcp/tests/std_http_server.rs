@@ -9,22 +9,37 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use alang_interp::{Config, EvalOutcome, Expansions, Io, eval, eval_with};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_store::Codebase;
 
+/// How long a wait that ends as soon as what it waits for arrives (a server's port, a response,
+/// an eval) may take before the test fails: long, as the machine may be loaded (parallel test
+/// runs). A wait that tests a timeout bounds it against the timeout it tests instead.
+const WAIT: Duration = Duration::from_secs(120);
+
+/// A fresh image with std installed: a snapshot of one installed once for the whole binary.
+/// Installing std takes seconds (15 to 30 under a loaded machine); with every test and every
+/// seed of `start` installing its own, the binary's 13 parallel installs were most of the load
+/// and made the waits for a server's port time out.
 fn image() -> Codebase {
-    let mut c = Codebase::open_in_memory().unwrap();
-    c.install(&std_bundle(), None, BUILTIN).unwrap();
-    c
+    static BASE: OnceLock<Mutex<Codebase>> = OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.install(&std_bundle(), None, BUILTIN).unwrap();
+        Mutex::new(c)
+    });
+    // A test that panicked while snapshotting leaves the base as it was: snapshot only reads.
+    let base = base.lock().unwrap_or_else(|e| e.into_inner());
+    base.snapshot().unwrap()
 }
 
 fn value(c: &Codebase, src: &str) -> String {
     let cfg = Config {
-        timeout: Duration::from_secs(20),
+        timeout: WAIT,
         ..Config::default()
     };
     match eval(c, src, &cfg)
@@ -323,7 +338,7 @@ const SEEDS: std::ops::Range<u64> = 0..3;
 
 fn server_cfg(seed: u64) -> Config {
     Config {
-        timeout: Duration::from_secs(30),
+        timeout: WAIT,
         max_steps: 200_000_000,
         seed,
         ..Config::default()
@@ -577,7 +592,7 @@ fn start(opts: &str, seed: u64) -> Live {
         }
     });
     let port = rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(WAIT)
         .expect("the server's port")
         .trim()
         .parse()
@@ -592,7 +607,7 @@ fn start(opts: &str, seed: u64) -> Live {
 impl Live {
     fn connect(&self) -> TcpStream {
         let s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
         s
     }
     /// Asks the eval to end (GET /quit), best-effort.
@@ -693,7 +708,7 @@ fn expect_100_continue_gets_an_interim_response() {
         let mut s = live.connect();
         s.write_all(b"POST /echo/1 HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
             .unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // Without the interim response, the 25 bytes read are the 408 at the request-timeout.
         let mut interim = [0u8; 25];
         s.read_exact(&mut interim).unwrap();
         assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n", "seed {seed}");
@@ -752,10 +767,12 @@ fn an_oversized_body_is_413_and_closes() {
     }
 }
 
+/// A request-timeout of 200 ms answers a head that stops arriving with a 408; the bound, far
+/// over 200 ms and far under the idle-timeout of 120 s, says it is the request-timeout's.
 #[test]
 fn a_slow_request_is_408() {
     for seed in SEEDS {
-        let live = start("(server-opts 16384 1048576 200 5000 8)", seed);
+        let live = start("(server-opts 16384 1048576 200 120000 8)", seed);
         let mut s = live.connect();
         let t0 = Instant::now();
         s.write_all(b"GET /say/a HTTP/1.1\r\nHo").unwrap();
@@ -765,17 +782,22 @@ fn a_slow_request_is_408() {
             "{head}"
         );
         assert!(at_eof(&mut s));
-        assert!(t0.elapsed() < Duration::from_secs(5), "seed {seed}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "seed {seed}: {:?}",
+            t0.elapsed()
+        );
         live.stop();
     }
 }
 
+/// A handler that outlasts the request-timeout (200 ms) by far (60 s) is answered with a 408.
 #[test]
 fn a_slow_handler_is_408() {
     for seed in SEEDS {
-        let live = start("(server-opts 16384 1048576 200 5000 8)", seed);
+        let live = start("(server-opts 16384 1048576 200 120000 8)", seed);
         let mut s = live.connect();
-        s.write_all(b"GET /sleep/2000 HTTP/1.1\r\nHost: h\r\n\r\n")
+        s.write_all(b"GET /sleep/60000 HTTP/1.1\r\nHost: h\r\n\r\n")
             .unwrap();
         let (head, body) = read_response(&mut s).unwrap();
         assert!(
@@ -788,14 +810,17 @@ fn a_slow_handler_is_408() {
     }
 }
 
+/// An idle-timeout of 100 ms closes a connection that sends nothing, and one kept alive after
+/// a request; the bounds, far over 100 ms and far under the request-timeout of 120 s, say it is
+/// the idle-timeout's close.
 #[test]
 fn idle_connections_close_after_idle_timeout() {
     for seed in SEEDS {
-        let live = start("(server-opts 16384 1048576 5000 100 8)", seed);
+        let live = start("(server-opts 16384 1048576 120000 100 8)", seed);
         let mut s = live.connect();
         let t0 = Instant::now();
         assert!(at_eof(&mut s), "seed {seed}");
-        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
         // After a request too.
         let mut s = live.connect();
         s.write_all(b"GET /say/a HTTP/1.1\r\nHost: h\r\n\r\n")
@@ -803,7 +828,7 @@ fn idle_connections_close_after_idle_timeout() {
         assert_eq!(read_response(&mut s).unwrap().1, b"a");
         let t0 = Instant::now();
         assert!(at_eof(&mut s));
-        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
         live.stop();
     }
 }
@@ -885,7 +910,7 @@ fn http_1_0_without_keep_alive_closes() {
 #[test]
 fn max_connections_makes_accept_wait() {
     for seed in SEEDS {
-        let live = start("(server-opts 16384 1048576 5000 5000 2)", seed);
+        let live = start("(server-opts 16384 1048576 120000 120000 2)", seed);
         // Two connections served and kept open take both slots.
         let mut held: Vec<TcpStream> = (0..2)
             .map(|_| {
@@ -908,9 +933,7 @@ fn max_connections_makes_accept_wait() {
         assert!(third.read(&mut b).is_err(), "seed {seed}: served too early");
         // One closes: its slot frees, and the third is answered.
         drop(held.remove(0));
-        third
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        third.set_read_timeout(Some(WAIT)).unwrap();
         assert_eq!(read_response(&mut third).unwrap().1, b"third");
         drop(held);
         drop(third);
@@ -956,8 +979,8 @@ fn server_run_ends_when_the_listener_closes_and_closes_done() {
                        (let ((v (listener-close l)))
                          (let ((r (await t)))
                            (let ((t0 (now-ms unit)))
-                             (let ((ok (server-stop 10000 srv)))
-                               (Pair r (Pair ok (< (- (now-ms unit) t0) 1000)))))))))))))))"
+                             (let ((ok (server-stop 120000 srv)))
+                               (Pair r (Pair ok (< (- (now-ms unit) t0) 30000)))))))))))))))"
         );
         assert_eq!(
             run(&c, &src, seed).0,
@@ -998,8 +1021,8 @@ fn get_task(path: &str) -> String {
 }
 
 /// A 200 ms handler that has started (it signals `entered`) before the stop is answered (whole,
-/// with Connection: close, as the server is stopping): the stop gives true well within its 1 s
-/// grace, and server-run gives (Ok unit).
+/// with Connection: close, as the server is stopping): the stop gives true within its grace (30 s,
+/// long so a loaded machine cannot outlast it), and server-run gives (Ok unit).
 #[test]
 fn server_stop_drains_in_flight_requests() {
     let c = image();
@@ -1010,9 +1033,9 @@ fn server_stop_drains_in_flight_requests() {
                 "(let ((c {}))
                    (let ((u (recv entered)))
                      (let ((t0 (now-ms unit)))
-                       (let ((ok (server-stop 1000 srv)))
+                       (let ((ok (server-stop 30000 srv)))
                          (let ((took (- (now-ms unit) t0)))
-                           (Pair ok (Pair (< took 1000) (Pair (await t) (await c)))))))))",
+                           (Pair ok (Pair (< took 30000) (Pair (await t) (await c)))))))))",
                 get_task("/hold/200")
             ),
         );
@@ -1024,8 +1047,9 @@ fn server_stop_drains_in_flight_requests() {
     }
 }
 
-/// A 3 s handler under a 300 ms grace: the stop cancels it and gives false within 1 s; its
-/// client reads EOF (an error, not a response), and server-run gives (Ok unit).
+/// A 120 s handler under a 300 ms grace: the stop cancels it and gives false well before the
+/// handler would end (within 30 s); its client reads EOF (an error, not a response), and
+/// server-run gives (Ok unit).
 #[test]
 fn server_stop_cancels_after_grace() {
     let c = image();
@@ -1038,8 +1062,8 @@ fn server_stop_cancels_after_grace() {
                      (let ((t0 (now-ms unit)))
                        (let ((ok (server-stop 300 srv)))
                          (let ((took (- (now-ms unit) t0)))
-                           (Pair ok (Pair (< took 1000) (Pair (await t) (match (await c) ((Left _) \"eof\") ((Right r) (show r)))))))))))",
-                get_task("/hold/3000")
+                           (Pair ok (Pair (< took 30000) (Pair (await t) (match (await c) ((Left _) \"eof\") ((Right r) (show r)))))))))))",
+                get_task("/hold/120000")
             ),
         );
         assert_eq!(
@@ -1050,26 +1074,26 @@ fn server_stop_cancels_after_grace() {
     }
 }
 
-/// Idle connections close at once at a stop, under an idle-timeout of 10 s: one kept alive
+/// Idle connections close at once at a stop, under an idle-timeout of 120 s: one kept alive
 /// after a request (the client's pool holds it) and one that never sent a byte, which reads EOF.
-/// The stop gives true well within its grace.
+/// The stop gives true well within its grace (120 s; at once is under 30 s).
 #[test]
 fn server_stop_closes_idle_keep_alive_connections_at_once() {
     let c = image();
     for seed in SEEDS {
         let src = stop_session(
-            "(server-opts 16384 1048576 30000 10000 8)",
+            "(server-opts 16384 1048576 120000 120000 8)",
             "(let ((cl (client-new unit)))
                (let ((r (match (get (string-append base \"/say/a\") cl) ((Ok (HttpResponse st _ _ b)) (Pair st b)) ((Err e) (panic (show e))))))
                  (match (tcp-connect \"127.0.0.1\" port)
                    ((Err e) (panic \"connect\"))
                    ((Ok raw) (let ((u (sleep 50))) ; lets the server park raw as idle; if the stop comes first, raw reads EOF all the same
                      (let ((t0 (now-ms unit)))
-                       (let ((ok (server-stop 5000 srv)))
+                       (let ((ok (server-stop 120000 srv)))
                          (let ((took (- (now-ms unit) t0)))
-                           (let ((eof (match (timeout 2000 (fn () (tcp-read 10 raw))) ((Some (Ok b)) (eq (bytes-length b) 0)) ((Some (Err _)) true) ((None) false))))
+                           (let ((eof (match (timeout 30000 (fn () (tcp-read 10 raw))) ((Some (Ok b)) (eq (bytes-length b) 0)) ((Some (Err _)) true) ((None) false))))
                              (let ((v (tcp-close raw)))
-                               (Pair r (Pair ok (Pair (< took 1000) (Pair eof (await t)))))))))))))))",
+                               (Pair r (Pair ok (Pair (< took 30000) (Pair eof (await t)))))))))))))))",
         );
         assert_eq!(
             run(&c, &src, seed).0,
@@ -1091,7 +1115,7 @@ fn a_request_in_flight_at_stop_gets_connection_close() {
                ((Err e) (panic \"connect\"))
                ((Ok raw) (let ((w (tcp-write (string->bytes \"GET /hold/200 HTTP/1.1\\r\\nHost: h\\r\\n\\r\\n\") raw)))
                  (let ((u (recv entered)))
-                   (let ((ok (server-stop 2000 srv)))
+                   (let ((ok (server-stop 30000 srv)))
                      (let ((got (fold (fn (acc i) (match acc ((Pair buf more) (if more (match (tcp-read 65536 raw)
                                   ((Ok b) (if (eq (bytes-length b) 0) (Pair buf false) (Pair (bytes-append buf b) true)))
                                   ((Err _) (Pair buf false))) acc)))) (Pair #x\"\" true) (range 0 50))))
@@ -1117,18 +1141,18 @@ fn server_stop_before_run_and_twice_is_harmless() {
          (let ((mk (fn () (match (tcp-listen \"127.0.0.1\" 0) ((Err e) (panic \"listen\")) ((Ok l) (http-serve server-defaults (fn (req) (text 200 \"x\")) l))))))
            (let ((a (mk unit)))
              (let ((t0 (now-ms unit)))
-               (let ((s1 (server-stop 1000 a)))
+               (let ((s1 (server-stop 120000 a)))
                  (let ((r (server-run a)))
-                   (let ((s2 (server-stop 1000 a)))
-                     (let ((quick (< (- (now-ms unit) t0) 1000)))
+                   (let ((s2 (server-stop 120000 a)))
+                     (let ((quick (< (- (now-ms unit) t0) 30000)))
                        (let ((b (mk unit)))
                          (scope (fn (s) (let ((t (spawn (fn () (server-run b)) s)))
                            (let ((u (sleep 50))) ; lets server-run start; a stop before it gives true all the same
                              (let ((t1 (now-ms unit)))
-                               (let ((s3 (server-stop 1000 b)))
-                                 (let ((s4 (server-stop 1000 b)))
+                               (let ((s3 (server-stop 120000 b)))
+                                 (let ((s4 (server-stop 120000 b)))
                                    (Pair (Pair s1 (Pair r (Pair s2 quick)))
-                                         (Pair s3 (Pair s4 (Pair (< (- (now-ms unit) t1) 1000) (await t))))))))))))))))))))";
+                                         (Pair s3 (Pair s4 (Pair (< (- (now-ms unit) t1) 30000) (await t))))))))))))))))))))";
         assert_eq!(
             run(&c, src, seed).0,
             "(Pair (Pair true (Pair (Ok unit) (Pair true true))) (Pair true (Pair true (Pair true (Ok unit)))))",
@@ -1333,19 +1357,19 @@ fn a_refused_body_is_drained_so_the_413_arrives_whole() {
 
 /// The lingering close's drain is bounded (internal.linger-ms, internal.linger-bytes): a client
 /// that sends 1 MiB of a refused body and reads nothing sees the connection closed (EOF or a
-/// reset) within about 2 s (the drain gives up after 500 ms or 256 KiB), and the slot frees:
-/// the next request on a server with one connection is answered.
+/// reset) soon (the drain gives up after 500 ms or 256 KiB; the bound, 30 s, is far under the
+/// server's timeouts of 120 s, which would end an unbounded drain), and the slot frees: the
+/// next request on a server with one connection is answered.
 #[test]
 fn a_lingering_close_drains_within_its_bounds() {
     for seed in SEEDS {
-        let live = start("(server-opts 16384 100 5000 5000 1)", seed);
+        let live = start("(server-opts 16384 100 120000 120000 1)", seed);
         let mut s = live.connect();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(b"POST /hit/x HTTP/1.1\r\nHost: h\r\nContent-Length: 10485760\r\n\r\n")
             .unwrap();
         let t0 = Instant::now();
         let mut w = s.try_clone().unwrap();
-        w.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        w.set_write_timeout(Some(WAIT)).unwrap();
         let writer = std::thread::spawn(move || {
             let _ = w.write_all(&vec![b'a'; 1 << 20]);
         });
@@ -1358,7 +1382,7 @@ fn a_lingering_close_drains_within_its_bounds() {
         };
         assert!(closed, "seed {seed}: not closed after {:?}", t0.elapsed());
         assert!(
-            t0.elapsed() < Duration::from_secs(2),
+            t0.elapsed() < Duration::from_secs(30),
             "seed {seed}: closed after {:?}",
             t0.elapsed()
         );
@@ -1378,7 +1402,7 @@ fn a_lingering_close_drains_within_its_bounds() {
 /// in one scope. Two keep-alive requests on one client, three pipelined ones over a raw
 /// connection (tcp-write; the last asks to close), a chunked stream, a 404, a 405 and a 500
 /// (logged to stderr), then a stop with one request in flight (a /hold handler that has
-/// signalled it started); then a second server whose 3 s /hold handler outlasts a 100 ms grace,
+/// signalled it started); then a second server whose 60 s /hold handler outlasts a 100 ms grace,
 /// so its stop cancels it and gives false. The transcript is printed once everything has been
 /// joined.
 const SESSION: &str = r#"(namespace t)
@@ -1419,7 +1443,7 @@ const SESSION: &str = r#"(namespace t)
           (let ((r7 (shown (get (string-append base "/boom") cl))))
           (let ((late (spawn (fn () (shown (get (string-append base "/hold/200") (client-new unit)))) s)))
             (let ((u (recv entered)))
-              (let ((stopped (server-stop 5000 srv)))
+              (let ((stopped (server-stop 30000 srv)))
                 (let ((r8 (await late)))
                   (let ((r9 (await t)))
                     (Cons r1 (Cons r2 (Cons r3 (Cons r4 (Cons r5 (Cons r6 (Cons r7 (Cons r8
@@ -1430,7 +1454,7 @@ const SESSION: &str = r#"(namespace t)
     (let ((srv (http-serve server-defaults (app entered) l)))
     (let ((t (spawn (fn () (server-run srv)) s)))
       (let ((port (match (server-addr srv) ((Pair _ p) p))))
-        (let ((late (spawn (fn () (match (get (string-append "http://127.0.0.1:" (string-append (from-int port) "/hold/3000")) (client-new unit))
+        (let ((late (spawn (fn () (match (get (string-append "http://127.0.0.1:" (string-append (from-int port) "/hold/60000")) (client-new unit))
                                     ((Ok _) "answered") ((Err _) "cut off"))) s)))
           (let ((u (recv entered)))
             (let ((stopped (server-stop 100 srv)))
@@ -1485,7 +1509,7 @@ fn native_and_interpreter_agree_on_a_server_session() {
     }
 }
 
-/// Runs `prog` with `ALANG_THREADS=threads` and the leak check, killing it after 60 s (so a
+/// Runs `prog` with `ALANG_THREADS=threads` and the leak check, killing it after WAIT (so a
 /// hang fails the test rather than the run).
 fn run_native(prog: &Path, threads: usize) -> std::process::Output {
     use std::process::{Command, Stdio};
@@ -1500,7 +1524,7 @@ fn run_native(prog: &Path, threads: usize) -> std::process::Output {
     let t0 = Instant::now();
     *WATCHED.lock().unwrap() = Some(pid);
     let watchdog = std::thread::spawn(move || {
-        while t0.elapsed() < Duration::from_secs(60) {
+        while t0.elapsed() < WAIT {
             std::thread::sleep(Duration::from_millis(50));
             if WATCHED.lock().unwrap().as_ref() != Some(&pid) {
                 return;

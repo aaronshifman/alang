@@ -174,6 +174,11 @@ impl<'a, 'p> Mono<'a, 'p> {
         def: &HDef,
         inst: Vec<MTy>,
     ) -> R<FnVal> {
+        // V5.1 P-1: the enclosing member's own group, passed from a div-absorbed body, may
+        // close a cycle whose `div` the callee's row absorbed, as a call of it would.
+        if b.div_absorbed && Some(m.hash) == b.group() {
+            return Err(recursive_absorbed(&b.who));
+        }
         self.unchecked_rows(m, |c| {
             format!(
                 "passes {c}, which has requires rows, as a function argument in {}",

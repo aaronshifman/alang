@@ -1229,6 +1229,10 @@ fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
 ///   still gives the law and `bad2` `div`, so they are not attempted before mono walks them.
 ///   Once `bad2` is assumed total, its call of itself in the lambda is refused all the same.
 /// - `own`: the lambda reaches `h` through `ap2`, whose parameter row carries `h`'s `div`.
+/// - `bad2a`, `bad8`: the same cycle, by a call of `bad2a` and by `bad8` passed to `h` as a
+///   function argument. Without `assume-total` they show that the type checker gives them `div`
+///   today. Once `bad8` is assumed total, its own group passed as a function argument in the
+///   lambda is refused too (defence in depth).
 #[test]
 fn a_recursive_call_in_an_absorbed_function_argument_is_not_attempted() {
     if alang_smt::test_solver().is_none() {
@@ -1246,11 +1250,15 @@ fn a_recursive_call_in_an_absorbed_function_argument_is_not_attempted() {
 (law r4 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (bad2 a) 0) true)))
 (def own (fn (k) (ap2 (fn (x) (own x)) k)))
 (assume-total own)
-(law r6 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (own a) 1) true)))");
+(law r6 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (own a) 1) true)))
+(def bad2a : (-> Int Int) (fn (k) (h (fn (x) (+ 1 (bad2a x))) k)))
+(law r7 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (bad2a a) 0) true)))
+(def bad8 : (-> Int Int) (fn (k) (h (fn (x) (+ 1 (h bad8 x))) k)))
+(law r9 (fn (a b c) (if (eq (+ (* a 1000003) b) (+ c 77777777777)) (eq (bad8 a) 0) true)))");
     let absorbed = |who: &str| {
         format!(
-            "may not terminate: a recursive call in a function argument of an assumed-total \
-             callee in {who}"
+            "may not terminate: a recursive call in a function argument whose div a callee's \
+             parameter absorbs, in {who}"
         )
     };
     let reason = |c: &mut alang_store::Codebase, l: &str| {
@@ -1264,4 +1272,9 @@ fn a_recursive_call_in_an_absorbed_function_argument_is_not_attempted() {
     assert_eq!(reason(&mut c, "r6"), absorbed("own"));
     c.define("(assume-total bad2)").unwrap();
     assert_eq!(reason(&mut c, "r4"), absorbed("bad2"));
+    // The type checker gives `bad2a` and `bad8` `div` today, so mono declines them on that.
+    assert_eq!(reason(&mut c, "r7"), "may not terminate: bad2a");
+    assert_eq!(reason(&mut c, "r9"), "may not terminate: bad8");
+    c.define("(assume-total bad8)").unwrap();
+    assert_eq!(reason(&mut c, "r9"), absorbed("bad8"));
 }

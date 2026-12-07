@@ -583,8 +583,11 @@ struct Body<'d> {
     /// sites, so they are not attempted.
     in_lambda: bool,
     /// V5.1 P-1 with LR1: a lambda (or one nested in it) passed for a parameter whose row
-    /// already has `div`, typically an assumed-total callee's own: a non-structural `letrec`
-    /// in it adds no `div` anywhere, so none is lifted.
+    /// already has `div`, typically an assumed-total callee's own: its own `div` leaves no
+    /// trace, so every `letrec` in it declines, even a structural one. So does a call of an
+    /// outer `letrec` member, a call into the enclosing member's group, or such a member passed
+    /// as a function argument ([`recursive_absorbed`]). The `letrec` call is conservative: it
+    /// declines a call of any outer member, not only one that closes a cycle.
     div_absorbed: bool,
 }
 
@@ -2857,8 +2860,8 @@ fn short_path(name: &str, path: &str) -> String {
 /// cycle: its `div` was absorbed too, so nothing says it terminates.
 fn recursive_absorbed(who: &str) -> NotAttempted {
     no(format!(
-        "may not terminate: a recursive call in a function argument of an assumed-total \
-         callee in {who}"
+        "may not terminate: a recursive call in a function argument whose div a callee's \
+         parameter absorbs, in {who}"
     ))
 }
 

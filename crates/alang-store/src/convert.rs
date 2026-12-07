@@ -336,6 +336,12 @@ impl Ctx<'_> {
             }
             Core::Quote(e) => HCore::Quote(bx(self.core(e, stack)?)),
             Core::Splice(e) => HCore::Splice(bx(self.core(e, stack)?)),
+            // TH1, temporary: holes are stored from Task 4.
+            Core::Hole { .. } => {
+                return Err(HashError::Inconsistent(
+                    "holes are stored from TH1 task 4".to_string(),
+                ));
+            }
             // Clauses and the return clause are lambda chains: they bind like `Core::Lam` (H6).
             Core::Handle {
                 effect,

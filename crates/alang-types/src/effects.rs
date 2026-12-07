@@ -463,7 +463,11 @@ pub fn core_reads_function(env: &Env, core: &Core, zonk: &dyn Fn(&Ty) -> Ty) -> 
             let inst: Vec<Ty> = inst.iter().map(zonk).collect();
             reads_function(env, name, &inst)
         }
-        Core::Lit(_) | Core::Local { .. } | Core::Global { .. } | Core::Op { .. } => false,
+        Core::Lit(_)
+        | Core::Local { .. }
+        | Core::Global { .. }
+        | Core::Op { .. }
+        | Core::Hole { .. } => false,
         Core::Ctor { args, .. } => args.iter().any(go),
         Core::App(f, a) => go(f) || go(a),
         Core::Lam { body, .. } | Core::Quote(body) | Core::Splice(body) => go(body),

@@ -109,6 +109,7 @@ impl<'a> Finalizer<'a> {
     fn core(&mut self, c: Core) -> Core {
         match c {
             Core::Lit(l) => Core::Lit(l),
+            Core::Hole { name, index } => Core::Hole { name, index },
             Core::Local { id, inst } => Core::Local {
                 id,
                 inst: self.tys(inst),

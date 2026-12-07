@@ -152,6 +152,10 @@ pub(crate) struct Checker<'e> {
     /// Each `handle`'s body row, with its effect, path and definition, still to be checked for
     /// one label per name once the context has grown (`check_handle_rows`).
     pub handle_rows: Vec<HandleRow>,
+    /// Every hole met so far (TH1), for `holes::reports`.
+    pub holes: Vec<crate::holes::HoleSite>,
+    /// The type of each named hole of the definition being checked: (definition, name).
+    pub named_holes: HashMap<(String, String), Ty>,
 }
 
 /// The lambda at path `at`, and once it is checked: the definition it is in, its type and its
@@ -186,10 +190,29 @@ pub(crate) fn lit_ty(l: &Lit) -> Ty {
     }
 }
 
+#[inline(never)]
+fn same_hole_hint(d: Diagnostic) -> Diagnostic {
+    if d.code == "type.mismatch" {
+        d.hint("holes with the same name are the same hole, so they need the same type: rename one")
+    } else {
+        d
+    }
+}
+
+#[inline(never)]
+fn hole_in_quote(h: &alang_syntax::Hole, path: &AstPath) -> Diagnostic {
+    Diagnostic::new(
+        "type.hole_in_quote",
+        format!("hole `{}` is inside a quote", h.label()),
+    )
+    .at_path(path)
+    .hint("holes go in code that runs, not in quoted code: fill it, or move it out of the quote")
+}
+
 /// Syntactic values: the expressions whose types may be generalized (the value restriction).
 pub(crate) fn is_value(e: &Expr) -> bool {
     match e {
-        Expr::Lit(_) | Expr::Var(_) | Expr::Fn(..) | Expr::Quote(_) => true,
+        Expr::Lit(_) | Expr::Var(_) | Expr::Fn(..) | Expr::Quote(_) | Expr::Hole(_) => true,
         Expr::Ctor(_, args) => args.iter().all(is_value),
         Expr::The(_, e) => is_value(e),
         // Binding lambdas has no effect (LR1 AM5).
@@ -237,6 +260,8 @@ impl<'e> Checker<'e> {
             heap_reads: Vec::new(),
             watch: None,
             handle_rows: Vec::new(),
+            holes: Vec::new(),
+            named_holes: HashMap::new(),
         }
     }
 
@@ -696,9 +721,16 @@ impl<'e> Checker<'e> {
         let top_splice = std::mem::take(&mut self.top_splice);
         match e {
             Expr::Lit(l) => self.done(Core::Lit(l.clone()), lit_ty(l), expected, path),
-            // TH1, temporary: holes parse but are not checked yet.
-            Expr::Hole(_) => {
-                Err(Diagnostic::new("type.hole", "typed holes are not checked yet").at_path(path))
+            Expr::Hole(h) => {
+                let (c, t) = self.hole(h, path)?;
+                // A named hole's type is shared: a clash is with one of its other occurrences.
+                self.done(c, t, expected, path).map_err(|d| {
+                    if h.name.is_some() {
+                        same_hole_hint(d)
+                    } else {
+                        d
+                    }
+                })
             }
             Expr::Var(n) => {
                 let (c, t) = self.lookup(n, path)?;
@@ -829,6 +861,52 @@ impl<'e> Checker<'e> {
             self.unify_at(exp, &actual, path)?;
         }
         Ok((c, actual))
+    }
+
+    /// A hole: a fresh type variable, shared by a definition's holes of one name, recorded with
+    /// its context for the report (TH1).
+    fn hole(&mut self, h: &alang_syntax::Hole, path: &AstPath) -> Result<(Core, Ty), Diagnostic> {
+        if self.stage > 0 {
+            return Err(hole_in_quote(h, path));
+        }
+        let ty = match &h.name {
+            Some(n) => {
+                let key = (self.current_def.clone(), n.clone());
+                match self.named_holes.get(&key) {
+                    Some(t) => t.clone(),
+                    None => {
+                        let t = self.tvs.fresh(self.level);
+                        self.named_holes.insert(key, t.clone());
+                        t
+                    }
+                }
+            }
+            None => self.tvs.fresh(self.level),
+        };
+        let mut seen = HashSet::new();
+        let locals = self
+            .locals
+            .iter()
+            .rev()
+            .filter(|b| b.stage == self.stage && b.name != "_" && seen.insert(b.name.clone()))
+            .map(|b| (b.name.clone(), b.id))
+            .collect();
+        self.holes.push(crate::holes::HoleSite {
+            def: self.current_def.clone(),
+            name: h.name.clone(),
+            index: h.index,
+            path: path.clone(),
+            ty: ty.clone(),
+            eff: self.eff.clone(),
+            locals,
+        });
+        Ok((
+            Core::Hole {
+                name: h.name.clone(),
+                index: h.index,
+            },
+            ty,
+        ))
     }
 
     fn annotation(&mut self, t: &SType, path: &AstPath) -> Result<Ty, Diagnostic> {

@@ -15,6 +15,7 @@ use crate::core::Core;
 use crate::effects::{Labels, RowLabels};
 use crate::env::{Env, TypeInfo};
 use crate::finalize::Finalizer;
+use crate::holes::HoleReport;
 use crate::infer::{Checker, Owner, TvRef, Watch, is_value};
 use crate::instance::Shape;
 use crate::ty::{Scheme, SchemeVar, TaskFlag, Ty, argument_rows, subst_gen, subst_scheme};
@@ -236,6 +237,7 @@ fn check_expr_watch(
         tyvars,
         effects,
         body,
+        holes: crate::holes::reports(&ck, root),
     };
     Ok((def, watched))
 }
@@ -252,6 +254,8 @@ pub struct CheckedDef {
     /// use, so a reference to it has these effects.
     pub effects: Labels,
     pub body: Core,
+    /// The definition's typed holes (TH1), in number order; empty without holes.
+    pub holes: Vec<HoleReport>,
 }
 
 /// The result of checking a batch: the environment extended with its data types and
@@ -629,6 +633,7 @@ fn check_batch(
         }
         .keep_argument_task_rows();
         let (body, tyvars, w) = finish_watched(&ck, fin, p.core, &p.name);
+        let holes = crate::holes::reports(&ck, &p.name);
         watched = watched.or(w);
         out_env.globals.insert(p.name.clone(), scheme.clone());
         if !p.effects.is_empty() {
@@ -647,6 +652,7 @@ fn check_batch(
             tyvars,
             effects: p.effects,
             body,
+            holes,
         });
     }
     check_options(&mut out_env, forms, &defs, via, &mut errs);
@@ -828,7 +834,13 @@ fn check_inferred(
                 let mut used = BTreeSet::new();
                 free_globals(&d.body, &mut Vec::new(), &mut used);
                 if !used.iter().any(|n| failed.contains(n)) {
-                    errs.push(value_restriction(ck, &d.name, v));
+                    let mut vr = value_restriction(ck, &d.name, v);
+                    if !alang_syntax::holes_in(&d.body).is_empty() {
+                        vr = vr.hint(
+                            "a hole leaves this type open; annotate the definition with its type",
+                        );
+                    }
+                    errs.push(vr);
                 }
                 fail(ck, failed, &d.name);
                 continue;

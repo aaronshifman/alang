@@ -951,7 +951,11 @@ fn calls_builtin(c: &Core, name: &str) -> bool {
     let any = |cs: &[Core]| cs.iter().any(|c| calls_builtin(c, name));
     match c {
         Core::Builtin { name: n, .. } => n == name,
-        Core::Lit(_) | Core::Local { .. } | Core::Global { .. } | Core::Op { .. } => false,
+        Core::Lit(_)
+        | Core::Local { .. }
+        | Core::Global { .. }
+        | Core::Op { .. }
+        | Core::Hole { .. } => false,
         Core::Ctor { args, .. } => any(args),
         Core::App(a, b) => calls_builtin(a, name) || calls_builtin(b, name),
         Core::Lam { body, .. } | Core::Quote(body) | Core::Splice(body) => {

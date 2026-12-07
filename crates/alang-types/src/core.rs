@@ -76,6 +76,12 @@ pub enum Core {
     Quote(Box<Core>),
     /// `(splice e)`: inside a quote, or as a definition's entire body (evaluated at build time).
     Splice(Box<Core>),
+    /// A typed hole (TH1): faults `eval.hole` when evaluated. `index` is its 1-based number in
+    /// the definition (`alang_syntax::Hole`).
+    Hole {
+        name: Option<String>,
+        index: u32,
+    },
     /// `(handle body clause… [return])` (H6). `inst` instantiates the effect's parameters.
     /// `clauses` has one entry per operation, in operation-index order, each the lambda chain
     /// `Lam(A1) … Lam(An) Lam(K) body` (`K` is the resumption). `ret` is `Lam(x) body`, or

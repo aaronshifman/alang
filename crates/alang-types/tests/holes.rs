@@ -1,0 +1,172 @@
+#![allow(clippy::result_large_err)]
+
+//! Typed holes (TH1): inference and the basic report.
+
+use alang_syntax::{parse_expr, parse_program};
+use alang_types::*;
+
+fn test_env() -> Env {
+    Env::new()
+}
+
+fn checked(src: &str) -> Checked {
+    let forms = parse_program(src).unwrap();
+    check_program(&test_env(), &forms).unwrap_or_else(|e| panic!("{e:#?}"))
+}
+
+fn reports(src: &str, def: &str) -> Vec<HoleReport> {
+    checked(src)
+        .defs
+        .into_iter()
+        .find(|d| d.name == def)
+        .unwrap()
+        .holes
+}
+
+fn locals(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+#[test]
+fn a_hole_takes_its_contexts_type() {
+    let r = reports("(def f : (-> Int Int) (fn (x) (+ x ?)))", "f");
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].expected, "Int");
+    assert_eq!(r[0].paths, vec!["f/body/fn-body/arg[1]".to_string()]);
+    assert_eq!(r[0].locals, locals(&[("x", "Int")]));
+    assert_eq!(r[0].label(), "?1");
+    assert!(r[0].candidates.is_empty());
+}
+
+#[test]
+fn an_unconstrained_hole_is_generalised() {
+    let c = checked("(def f (fn (x) ?))");
+    let d = &c.defs[0];
+    assert_eq!(d.holes[0].expected, "b");
+    assert_eq!(d.holes[0].locals, locals(&[("x", "a")]));
+    // f itself is polymorphic and stored with its holes.
+    assert_eq!(d.scheme.vars.len(), 2);
+}
+
+#[test]
+fn a_hole_as_a_function_gets_an_arrow() {
+    let r = reports("(def g : (-> Int String) (fn (n) (? n)))", "g");
+    assert_eq!(r[0].expected, "(-> Int String)");
+}
+
+#[test]
+fn the_effect_row_at_the_hole_is_reported() {
+    let r = reports(
+        "(def p : (-> String (! [io exn] Unit)) (fn (s) (do (println s) ?)))",
+        "p",
+    );
+    assert_eq!(r[0].expected, "Unit");
+    assert_eq!(r[0].effects, "[io exn]");
+}
+
+#[test]
+fn named_holes_are_one_hole() {
+    let r = reports("(def f : (-> Int Int) (fn (x) (+ ?n (* 2 ?n))))", "f");
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].name.as_deref(), Some("n"));
+    assert_eq!(r[0].label(), "?n");
+    assert_eq!(r[0].index, 1);
+    assert_eq!(r[0].paths.len(), 2);
+}
+
+#[test]
+fn named_holes_must_agree() {
+    let forms = parse_program("(def f (fn (x) (if ?c (+ ?c 1) 0)))").unwrap();
+    let errs = check_program(&test_env(), &forms).unwrap_err();
+    assert_eq!(errs[0].code, "type.mismatch");
+    assert!(
+        errs[0].hint.as_deref().unwrap_or("").contains("same hole"),
+        "{errs:#?}"
+    );
+}
+
+#[test]
+fn locals_shadow_and_hide_by_stage() {
+    let r = reports("(def f (fn (x) (let ((x \"s\") (y 1)) ?)))", "f");
+    assert_eq!(r[0].locals, locals(&[("y", "Int"), ("x", "String")]));
+}
+
+#[test]
+fn letrec_functions_are_locals_at_a_hole() {
+    // In the letrec's body.
+    let r = reports(
+        "(def f (fn (k) (letrec ((go (fn (n) (+ n k)))) (go ?))))",
+        "f",
+    );
+    assert_eq!(r[0].expected, "Int");
+    assert_eq!(r[0].locals, locals(&[("go", "(-> Int Int)"), ("k", "Int")]));
+    // In a member's own body: the members are in scope there too.
+    let r = reports(
+        "(def f (fn (k) (letrec ((go (fn (n) (+ n ?)))) (go k))))",
+        "f",
+    );
+    let names: Vec<&str> = r[0].locals.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["n", "go", "k"]);
+}
+
+#[test]
+fn a_hole_is_a_value() {
+    let c = checked("(def x ?)");
+    assert_eq!(c.defs[0].scheme.vars.len(), 1);
+    assert_eq!(c.defs[0].holes[0].expected, "a");
+}
+
+#[test]
+fn a_hole_leaving_a_non_value_open_is_the_value_restriction() {
+    let forms = parse_program("(def r (ref ?))").unwrap();
+    let errs = check_program(&test_env(), &forms).unwrap_err();
+    assert_eq!(errs[0].code, "type.value_restriction");
+    assert!(errs[0].hint.as_deref().unwrap().contains("hole"));
+}
+
+#[test]
+fn holes_in_quotes_are_refused() {
+    let forms = parse_program("(def q (quote (+ 1 ?)))").unwrap();
+    assert_eq!(
+        check_program(&test_env(), &forms).unwrap_err()[0].code,
+        "type.hole_in_quote"
+    );
+}
+
+#[test]
+fn errors_elsewhere_are_still_reported() {
+    let forms = parse_program("(def f (fn (x) (+ ? \"s\")))").unwrap();
+    assert_eq!(
+        check_program(&test_env(), &forms).unwrap_err()[0].code,
+        "type.mismatch"
+    );
+}
+
+#[test]
+fn core_carries_the_hole() {
+    let c = checked("(def f (fn (x) ?k))");
+    let Core::Lam { body, .. } = &c.defs[0].body else {
+        panic!()
+    };
+    assert_eq!(
+        **body,
+        Core::Hole {
+            name: Some("k".into()),
+            index: 1
+        }
+    );
+}
+
+#[test]
+fn defs_without_holes_have_no_reports() {
+    assert!(checked("(def f (fn (x) x))").defs[0].holes.is_empty());
+}
+
+#[test]
+fn an_expression_reports_its_holes() {
+    let d = check_expr(&test_env(), &parse_expr("(+ 1 ?)").unwrap()).unwrap();
+    assert_eq!(d.holes.len(), 1);
+    assert_eq!(d.holes[0].expected, "Int");
+}

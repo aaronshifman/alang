@@ -689,3 +689,18 @@ fn a_spawned_thunk_may_do_what_the_call_may() {
     assert!(printers(src), "{src}");
     assert_fills_check(src);
 }
+
+#[test]
+fn a_let_in_a_refining_arm_does_not_generalize_a_named_hole() {
+    // `z` would be `(forall (a) (-> a h))` if `?h` were generalized, and `(z 1)` both a String
+    // and an Int; one `?h` can't be both.
+    for body in [
+        "(+ (match e ((Lit n) (let ((z (fn (q) ?h))) (do (string-length (z 1)) (+ 1 (z 2))))) ((BoolE b) 0)) ?h)",
+        "(match e ((Lit n) (let ((z (fn (q) ?h))) (do (string-length (z 1)) (+ ?h (z 2))))) ((BoolE b) 0))",
+    ] {
+        let src = format!("{GADT} (def f : (forall (t) (-> (Expr t) Int)) (fn (e) {body}))");
+        let forms = parse_program(&src).unwrap();
+        let errs = check_program(&test_env(), &forms).unwrap_err();
+        assert_eq!(errs[0].code, "type.mismatch", "{errs:#?}");
+    }
+}

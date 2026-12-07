@@ -101,8 +101,9 @@ pub(crate) struct Checker<'e> {
     /// Set by `check_program` just before checking a definition body: a `splice` at stage 0 is
     /// allowed only as that whole body. Consumed by the first `synth` call.
     pub top_splice: bool,
-    /// The stage of each enclosing match arm whose pattern added local type equations.
-    pub refined_stages: Vec<u32>,
+    /// The stage and level of each enclosing match arm whose pattern added local type
+    /// equations (and of a watched body under an assumed instance, D1.5).
+    pub refined_stages: Vec<(u32, u32)>,
     /// The current context row: what evaluating the expression being checked may do. Every call
     /// unifies the callee's latent row with it; a lambda body gets its own.
     pub eff: Ty,
@@ -841,7 +842,7 @@ impl<'e> Checker<'e> {
                 }
                 // Equations from an arm at this stage or later hold only when the quoted code
                 // runs, but the splice runs when the quote is built.
-                if self.refined_stages.iter().any(|s| *s >= self.stage) {
+                if self.refined_stages.iter().any(|(s, _)| *s >= self.stage) {
                     return Err(Diagnostic::new(
                         "type.splice_under_refinement",
                         "this splice runs when the quote is built, but it is inside a match arm \
@@ -903,9 +904,16 @@ impl<'e> Checker<'e> {
                     // At the body's level, not this occurrence's: a `let` around the first
                     // occurrence must not generalize what the other occurrences share. But in
                     // a match arm with type equations, a variable from outside the arm may
-                    // not be bound, so there it is this occurrence's.
-                    let refined = self.refined_stages.iter().any(|s| *s >= self.stage);
-                    let level = if refined { self.level } else { self.def_level };
+                    // not be bound, so there it is the innermost such arm's level (no `let`
+                    // inside the arm generalizes it); `arm` lowers it to the body's level when
+                    // the arm ends.
+                    let refined = self
+                        .refined_stages
+                        .iter()
+                        .rev()
+                        .find(|(s, _)| *s >= self.stage)
+                        .map(|(_, l)| *l);
+                    let level = refined.unwrap_or(self.def_level);
                     let t = self.tvs.fresh(level);
                     self.named_holes.insert(n.clone(), t.clone());
                     t
@@ -1262,7 +1270,7 @@ impl<'e> Checker<'e> {
             None
         };
         if assumed.is_some() {
-            self.refined_stages.push(self.stage);
+            self.refined_stages.push((self.stage, self.level));
         }
         // A lambda on the definition's result spine owns the `div` of the groups used inside it.
         let owner = if self.spine_fns.contains(&path.to_string()) {
@@ -1279,6 +1287,7 @@ impl<'e> Checker<'e> {
         if let Some(m) = assumed {
             self.tvs.restore_local(m);
             self.refined_stages.truncate(stages);
+            self.lower_named_holes();
         }
         self.locals.truncate(mark);
         let body_core = r?.0;
@@ -1573,7 +1582,22 @@ impl<'e> Checker<'e> {
         self.level -= 1;
         self.refined_stages.truncate(stages);
         self.tvs.restore_local(mark);
+        self.lower_named_holes();
         r
+    }
+
+    /// Named holes first met in a refining arm live at its level (`hole`); once its
+    /// equations are gone, they move to the enclosing refining arm's level, or the body's, so
+    /// that no enclosing `let` generalizes what other occurrences share.
+    fn lower_named_holes(&mut self) {
+        let level = self
+            .refined_stages
+            .last()
+            .map_or(self.def_level, |(_, l)| *l);
+        let holes: Vec<Ty> = self.named_holes.values().cloned().collect();
+        for t in holes {
+            self.tvs.lower_levels(&t, level);
+        }
     }
 
     fn arm_inner(
@@ -1587,7 +1611,7 @@ impl<'e> Checker<'e> {
         let equations = self.tvs.eq_log.len();
         let pat = self.pattern(&arm.pat, scrut_ty, &path.pat(), &mut bound)?;
         if self.tvs.eq_log.len() > equations {
-            self.refined_stages.push(self.stage);
+            self.refined_stages.push((self.stage, self.level));
         }
         let body = self.synth(&arm.rhs, Some(result), &path.rhs())?.0;
         Ok(CoreArm { pat, body })

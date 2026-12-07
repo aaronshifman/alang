@@ -7,22 +7,35 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_store::Codebase;
 
+/// How long a wait that ends as soon as what it waits for arrives (a request, an eval, the
+/// server seeing EOF) may take before the test fails: long, as the machine may be loaded
+/// (parallel test runs).
+const WAIT: Duration = Duration::from_secs(120);
+
+/// A fresh image with std installed: a snapshot of one installed once for the whole binary
+/// (installing std takes seconds, many under load, and every test needs one).
 fn image() -> Codebase {
-    let mut c = Codebase::open_in_memory().unwrap();
-    c.install(&std_bundle(), None, BUILTIN).unwrap();
-    c
+    static BASE: OnceLock<Mutex<Codebase>> = OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.install(&std_bundle(), None, BUILTIN).unwrap();
+        Mutex::new(c)
+    });
+    // A test that panicked while snapshotting leaves the base as it was: snapshot only reads.
+    let base = base.lock().unwrap_or_else(|e| e.into_inner());
+    base.snapshot().unwrap()
 }
 
 fn value(c: &Codebase, src: &str) -> String {
     let cfg = Config {
-        timeout: Duration::from_secs(20),
+        timeout: WAIT,
         ..Config::default()
     };
     match eval(c, src, &cfg)
@@ -63,7 +76,7 @@ fn server(script: impl Fn(usize, &mut TcpStream) + Send + Sync + 'static) -> Srv
             let i = n.fetch_add(1, Ordering::SeqCst);
             let script = Arc::clone(&script);
             std::thread::spawn(move || {
-                s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                s.set_read_timeout(Some(WAIT)).unwrap();
                 script(i, &mut s)
             });
         }
@@ -775,7 +788,7 @@ fn dropping_the_client_closes_its_idle_connections() {
             return;
         }
         if read_request(s).is_some() {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + WAIT;
             while !seen.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }

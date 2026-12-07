@@ -2,6 +2,7 @@
 //! canonical-via `map-to-list`, Task 12). alang-check's tests/opaque.rs makes the same points
 //! with a self-contained opaque map, as alang-check cannot use std.
 
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use alang_check::prove::{ProveConfig, prove_one};
@@ -10,11 +11,38 @@ use alang_interp::{Config, EvalOutcome, eval};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_store::Codebase;
 
-/// A fresh image with the embedded std installed, as `Worker::open` makes one.
+/// How long a budget that ends as soon as its work is done (a check's trials, a proof) may
+/// run: long, as the machine may be loaded (parallel test runs).
+const WAIT: Duration = Duration::from_secs(120);
+
+/// A fresh image with the embedded std installed, as `Worker::open` makes one: a snapshot of one
+/// installed once for the whole binary (installing std takes seconds, many under load).
 fn std_image() -> Codebase {
-    let mut c = Codebase::open_in_memory().unwrap();
-    c.install(&std_bundle(), None, BUILTIN).unwrap();
-    c
+    static BASE: OnceLock<Mutex<Codebase>> = OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        let mut c = Codebase::open_in_memory().unwrap();
+        c.install(&std_bundle(), None, BUILTIN).unwrap();
+        Mutex::new(c)
+    });
+    // A test that panicked while snapshotting leaves the base as it was: snapshot only reads.
+    let base = base.lock().unwrap_or_else(|e| e.into_inner());
+    base.snapshot().unwrap()
+}
+
+/// The default check, with a wall-clock budget the trials end long before (the default 2 s
+/// left properties Unchecked under load) and per-trial timeouts to match; the step limit, which
+/// does not depend on the clock, stays.
+fn patient(trials: u32) -> CheckConfig {
+    let d = CheckConfig::default();
+    CheckConfig {
+        trials,
+        time: WAIT,
+        trial: Config {
+            timeout: WAIT,
+            ..d.trial.clone()
+        },
+        ..d
+    }
 }
 
 fn by<'a>(rs: &'a [CheckResult], name: &str) -> &'a CheckResult {
@@ -34,10 +62,7 @@ fn properties_over_maps_get_valid_maps() {
 (law listed (fn (m) (eq (map-from-list (map-to-list m)) m)))",
     )
     .unwrap_or_else(|d| panic!("{d:?}"));
-    let cfg = CheckConfig {
-        trials: 500,
-        ..CheckConfig::default()
-    };
+    let cfg = patient(500);
     let r = check(&mut c, &Scope::All, &cfg).unwrap();
     for n in ["size-model", "has-round-trip", "listed"] {
         assert_eq!(by(&r, n).status, Status::Passed, "{n}: {:?}", by(&r, n));
@@ -52,7 +77,7 @@ fn counterexamples_are_generate_via_source_and_paste_back() {
     let r = check(
         &mut c,
         &Scope::Named("small".into()),
-        &CheckConfig::default(),
+        &patient(CheckConfig::default().trials),
     )
     .unwrap();
     let cx = r[0].counterexample.clone().unwrap().remove(0);
@@ -83,7 +108,7 @@ fn opaque_inputs_and_canonical_eq_are_not_attempted() {
     )
     .unwrap_or_else(|d| panic!("{d:?}"));
     let cfg = || ProveConfig {
-        time: Duration::from_secs(20),
+        time: WAIT,
         ..ProveConfig::default()
     };
     let mut proof = |n: &str| prove_one(&mut c, n, cfg());

@@ -211,9 +211,17 @@ fn cases() -> Vec<Case> {
     out
 }
 
-fn quick() -> ProveConfig {
+/// `case`'s budget per proof: 5 s for the bulk, and 20 s for the [`PINNED`] and [`expected`]
+/// cases, whose proofs must come out (a loaded machine must not turn them into timeouts).
+fn budget(case: &Case) -> ProveConfig {
+    let pinned = PINNED.iter().any(|&(body, row)| *case == never(body, row));
+    let secs = if pinned || !expected(case).is_empty() {
+        20
+    } else {
+        5
+    };
     ProveConfig {
-        time: Duration::from_secs(5),
+        time: Duration::from_secs(secs),
         ..cfg()
     }
 }
@@ -245,8 +253,8 @@ fn run(case: &Case) -> Result<Vec<String>, String> {
         laws.join("\n")
     ));
     if case.before {
-        prove_one(&mut c, "f/same", quick());
-        prove_one(&mut c, "f/cover", quick());
+        prove_one(&mut c, "f/same", budget(case));
+        prove_one(&mut c, "f/cover", budget(case));
     }
     let after = case.rows_after();
     if after != case.rows_before() {
@@ -254,8 +262,8 @@ fn run(case: &Case) -> Result<Vec<String>, String> {
             .map_err(|d| format!("update: {d:?}"))?;
     }
     if case.fresh {
-        prove_one(&mut c, "f/same", quick());
-        prove_one(&mut c, "f/cover", quick());
+        prove_one(&mut c, "f/same", budget(case));
+        prove_one(&mut c, "f/cover", budget(case));
     }
     // The callee's prop, as the cache shows it now (fresh, or a row from before the change).
     let shown = alang_check::cached(&c, "f/same").map_err(|d| format!("cached: {d:?}"))?;
@@ -280,7 +288,7 @@ fn run(case: &Case) -> Result<Vec<String>, String> {
         checked.push("f/cover".to_string());
     }
     for (k, body) in CALLERS.iter().enumerate() {
-        let l = prove_one(&mut c, &format!("l{k}"), quick());
+        let l = prove_one(&mut c, &format!("l{k}"), budget(case));
         if l.status == ProofStatus::Proved {
             for i in INPUTS {
                 holds(&c, "x", body, i)

@@ -186,6 +186,42 @@ fn a_requires_that_can_hold_still_proves() {
     assert_eq!(p.reason, None);
 }
 
+/// V5.1 R8 (D4): a proof whose guard check was undecided stands, with a note, but isn't
+/// cached: the next `--prove` decides the guard again, and caches the proof once it does.
+#[test]
+fn a_proof_with_an_undecided_guard_is_not_cached() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def pred (fn (n) (- n 1)))
+(spec pred : (-> Int Int)
+  (requires pos (fn (n) (> n 0)))
+  (prop smaller (fn (n) (< (pred n) n))))");
+    let pred = c.current_member(alang_store::Kind::Term, "pred").unwrap();
+    let smaller = c
+        .props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "pred/smaller")
+        .unwrap();
+    let undecided = alang_check::prove::ProveConfig {
+        force_guard_undecided: true,
+        ..cfg()
+    };
+    let p = prove_one(&mut c, "pred/smaller", undecided);
+    assert_eq!(p.status, ProofStatus::Proved, "{p:?}");
+    assert_eq!(
+        p.reason.as_deref(),
+        Some("could not check that the requires can hold (forced for a test)")
+    );
+    assert_eq!(c.proof_record(smaller.member, pred).unwrap(), None);
+    let r = run(&mut c, "pred/smaller");
+    assert_ne!(r.evidence, Some(Evidence::Proved), "{r:?}");
+    let p = prove_one(&mut c, "pred/smaller", cfg());
+    assert_eq!((p.status, p.reason), (ProofStatus::Proved, None));
+    assert!(c.proof_record(smaller.member, pred).unwrap().is_some());
+}
+
 /// V5.1 R8: through `check` with `prove`, a vacuous proof keeps sampling's evidence, and
 /// forgets another solver's proof row (A15) rather than keeping it.
 #[test]

@@ -803,8 +803,8 @@ a different one. A change to anything the property reaches gives it a new hash, 
 sampled afresh and has no proof (a modular proof can come back: see below). `unassume`, a stale
 assumption or a new encoding version (an alang upgrade) drops the proof without re-running
 anything: the property falls back to its cached sampled (or exhaustive) evidence. `unknown`,
-`timeout`, `not_attempted`, `vacuous`, mismatches and `no_solver` are never cached. Proofs live only
-in the image's cache: `export` doesn't write them, so an imported image is proved again.
+`timeout`, `not_attempted`, `vacuous`, mismatches and `no_solver` are never cached. Proofs live
+only in the image's cache: `export` doesn't write them, so an imported image is proved again.
 
 **Requires rows.** A spec can state a precondition next to its properties:
 
@@ -831,9 +831,10 @@ filter is part of the property's hash: changing a requires row re-checks the pro
 and is refused (`spec.locked`) when one of them is locked. With `--prove`, a property whose
 requires rows can never hold all at once is `vacuous`: the solver checks the guard before it
 reports `proved`, and a vacuous proof is never cached. When that check is undecided the proof
-stands, and the CLI adds `; proof note: could not check that the requires can hold (…)`. A
-requires row is not a property itself: `check pred/pos` is `check.not_a_property` (as are
-`--adequacy` and `debug --replay` on it), and MCP `ls` shows its `check` as `precondition`.
+stands, and the CLI adds `; proof note: could not check that the requires can hold (…)`; such a
+proof isn't cached, so the next `--prove` checks again. A requires row is not a property itself:
+`check pred/pos` is `check.not_a_property` (as are `--adequacy` and `debug --replay` on it), and
+MCP `ls` shows its `check` as `precondition`.
 
 **Modular proofs.** A property's callees are normally inlined into its query. When a callee has
 spec props that are currently proved, they are tried first instead of its body: the callee becomes
@@ -854,8 +855,9 @@ modular proof is cached by its exact query (the callees' signatures and axioms, 
 bodies), so it survives any change to a callee's implementation once the props it used are
 proved again: until then the caller shows its sampled evidence, and re-proving the callee brings
 the caller's proof back without the solver. A modular proof stays valid while every callee prop
-it used is still proved: proving more of a callee's props keeps it. Changing a prop it used,
-renaming a callee or withdrawing an assumption a callee's proof rests on needs `--prove` again.
+it used is still proved: proving more of a callee's props keeps it, though only a property's 8
+newest modular rows are rebuilt from their axioms. Changing a prop it used, renaming a callee or
+withdrawing an assumption a callee's proof rests on needs `--prove` again.
 
 **Call-site checks.** With `--prove` (MCP `prove: true`) only, each call in the implementation
 of each spec being checked to a callee with requires rows is checked: the solver looks for an

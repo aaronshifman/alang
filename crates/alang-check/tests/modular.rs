@@ -151,7 +151,7 @@ fn a_modular_proof_under_a_requires_that_can_hold_is_quick_and_has_no_note() {
     assert_eq!(p.callees, ["append"], "{p:?}");
     assert_eq!(p.reason, None, "{p:?}");
     // A generous margin on a loaded machine: the budget is 20 s, the proof about 50 ms.
-    assert!(took < Duration::from_millis(1500), "took {took:?}");
+    assert!(took < Duration::from_secs(10), "took {took:?}");
 }
 
 #[test]

@@ -118,6 +118,10 @@ pub struct ProveConfig {
     /// modular mismatch: a real pinned `sat` makes the inlined query `sat` too.
     #[doc(hidden)]
     pub force_pinned_sat: bool,
+    /// Treats R8's guard query (V5.1) as undecided, for the test that a proof with a note is
+    /// not cached: a real undecided guard needs a guard too hard for z3.
+    #[doc(hidden)]
+    pub force_guard_undecided: bool,
 }
 
 /// The per-property budget for an `ALANG_SMT_TIME_MS` value: a positive integer of
@@ -139,6 +143,7 @@ impl Default for ProveConfig {
             dump: None,
             modular_cap: MODULAR_CAP,
             force_pinned_sat: false,
+            force_guard_undecided: false,
         }
     }
 }
@@ -490,8 +495,8 @@ impl Prover {
     /// [`Attempt::Vacuous`]. `prog` is the property's *inlined* program (no quantified axioms,
     /// no abstracted helpers), whichever way `a` was proved. The guard's query gets what
     /// remains by `until`, between [`GUARD_MIN`] (a proof is not lost for lack of a last slice)
-    /// and [`GUARD_CAP`]. An undecided guard leaves the proof as it is, with a note (D4); a
-    /// halt cancels it.
+    /// and [`GUARD_CAP`]. An undecided guard leaves the proof as it is, with a note (D4), which
+    /// keeps it out of the cache so the next attempt decides the guard again; a halt cancels it.
     ///
     /// The inlined path encodes its program again here; encoding is cheap next to a query.
     fn vacuity(&mut self, prog: &mono::Program, mut a: Attempt, until: Instant) -> Attempt {
@@ -506,7 +511,15 @@ impl Prover {
             .saturating_duration_since(Instant::now())
             .min(GUARD_CAP)
             .max(GUARD_MIN);
-        let why = match self.ask(&q, budget) {
+        let reply = if self.cfg.force_guard_undecided {
+            Ok(Reply {
+                answer: Answer::Unknown("forced for a test".into()),
+                values: None,
+            })
+        } else {
+            self.ask(&q, budget)
+        };
+        let why = match reply {
             Ok(Reply { answer, .. }) => match answer {
                 Answer::Unsat => return Attempt::Vacuous,
                 Answer::Sat => return a,

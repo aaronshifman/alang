@@ -203,7 +203,7 @@ impl Attempting<'_> {
                 query,
                 callees,
                 axioms,
-                ..
+                note,
             } => {
                 if refutable {
                     // A16/A18: a proof of a property that a concrete input fails.
@@ -222,8 +222,10 @@ impl Attempting<'_> {
                     proof = unproved(ProofStatus::Unknown, MODULAR_MISMATCH);
                 } else {
                     // A sabotaged encoding (a test of mismatches) proves nothing worth keeping.
-                    // A modular proof (V6 A9) is stored by its query's key.
-                    if !pv.prover.sabotaged() {
+                    // Nor does a proof whose requires guard was undecided (it has a note, D4): the
+                    // next attempt decides the guard again. A modular proof (V6 A9) is stored by
+                    // its query's key.
+                    if !pv.prover.sabotaged() && note.is_none() {
                         let proved = Proved {
                             method: &method,
                             solver: &solver,

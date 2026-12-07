@@ -575,9 +575,9 @@ pub struct CheckParams {
     /// `not_attempted`: `reason` names the first construct outside the fragment; `unknown`: the
     /// solver could not decide; `timeout`: out of time (`cancelled` when halted); `vacuous`:
     /// its requires rows can never hold together (never cached), and a proved proof's `reason`
-    /// is a note when that was undecided. A `check.smt_mismatch` warning is an alang bug: the
-    /// sampled evidence stands. A proof is cached; a proved pass has `evidence: "proved"`. Does
-    /// not apply to `adequacy`. Default false.
+    /// is a note when that was undecided (that proof is not cached). A `check.smt_mismatch`
+    /// warning is an alang bug: the sampled evidence stands. A proof is cached; a proved pass
+    /// has `evidence: "proved"`. Does not apply to `adequacy`. Default false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prove: Option<bool>,
 }

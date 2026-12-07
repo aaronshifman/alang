@@ -1,7 +1,8 @@
 //! The tools, as pure functions from parameters to JSON. Each runs on the worker with the
 //! codebase in hand; `route` maps a tool name and raw JSON input to one of them, and logs the
 //! call. `eval`, `debug_start`, `debug_step`, `debug_eval` and `debug_watch` answer later: each
-//! prepares on the worker and runs off it (`eval` on the pool, a debug command on its session's thread).
+//! prepares on the worker and runs off it (`eval` on the pool, a debug command on its session's
+//! thread).
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};

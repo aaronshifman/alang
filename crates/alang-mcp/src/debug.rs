@@ -21,7 +21,7 @@ use alang_interp::debug::{
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
 };
-use alang_store::{EvalContext, HDef, Held, Polymorphic, ProbeAt};
+use alang_store::{Codebase, EvalContext, HDef, Held, Polymorphic, ProbeAt};
 use alang_syntax::{Diagnostic, Expr, parse_eval};
 use alang_types::{Opacity, Shape};
 use serde_json::{Value, json};
@@ -972,6 +972,38 @@ fn probe_at(site: FrameSite, entry: &Option<Entry>) -> Result<ProbeAt<'_>, Debug
     }
 }
 
+/// `ds`, from typing an expression in the frame at `site`, with the D1.5 hint added to each
+/// type mismatch on the frame's own type variables that the locals' values didn't show.
+fn polymorphic_hints(
+    cb: &Codebase,
+    cx: &EvalContext,
+    at: ProbeAt,
+    s: &mut Session,
+    site: FrameSite,
+    shapes: &Held,
+    mut ds: Vec<Diagnostic>,
+) -> DebugError {
+    let mut printed = None;
+    for d in ds.iter_mut() {
+        if let Some(poly) = cb.debug_polymorphic(cx, at, site.node, d, shapes) {
+            // The frame's locals, as `debug_frames` prints them.
+            let printed = printed.get_or_insert_with(|| {
+                let ts = s.frames().unwrap_or_default();
+                let t = ts.into_iter().find(|t| t.task == site.task);
+                t.and_then(|t| t.frames.into_iter().find(|f| f.index == site.frame))
+                    .map(|f| f.locals)
+                    .unwrap_or_default()
+            });
+            let hint = polymorphic_hint(&poly, printed, shapes);
+            d.hint = Some(match d.hint.take() {
+                Some(h) => format!("{hint}; {h}"),
+                None => hint,
+            });
+        }
+    }
+    DebugError::Diagnostics(ds)
+}
+
 /// A prepared `debug_eval`: runs its sub-run in the session, halted by the `Halt`, and gives
 /// the reply.
 type EvalRun = Box<dyn FnOnce(&mut Session, Halt) -> Result<Value, DebugError> + Send>;
@@ -1003,27 +1035,7 @@ fn eval_prepare(
         let shapes = cx.name_shapes(s.frame_shapes(site)?);
         let probe = cb
             .debug_probe_held(&cx, at, site.node, &p.expr, &shapes)
-            .map_err(|mut ds| {
-                let mut printed = None;
-                for d in ds.iter_mut() {
-                    if let Some(poly) = cb.debug_polymorphic(&cx, at, site.node, d, &shapes) {
-                        // The frame's locals, as `debug_frames` prints them.
-                        let printed = printed.get_or_insert_with(|| {
-                            let ts = s.frames().unwrap_or_default();
-                            let t = ts.into_iter().find(|t| t.task == site.task);
-                            t.and_then(|t| t.frames.into_iter().find(|f| f.index == site.frame))
-                                .map(|f| f.locals)
-                                .unwrap_or_default()
-                        });
-                        let hint = polymorphic_hint(&poly, printed, &shapes);
-                        d.hint = Some(match d.hint.take() {
-                            Some(h) => format!("{hint}; {h}"),
-                            None => hint,
-                        });
-                    }
-                }
-                DebugError::Diagnostics(ds)
-            })?;
+            .map_err(|ds| polymorphic_hints(cb, &cx, at, s, site, &shapes, ds))?;
         let base = s.program().clone();
         let ext = prepare_extension(
             cb,
@@ -1126,7 +1138,7 @@ fn watch_prepare(
         let target = compile_watch(
             cb, &cx, at, site.node, &p.expr, &shapes, p.index, &base, &o.config, cache,
         )
-        .map_err(DebugError::Diagnostics)?;
+        .map_err(|ds| polymorphic_hints(cb, &cx, at, s, site, &shapes, ds))?;
         let label = p.expr.clone();
         let run: WatchRun = Box::new(move |s, halt| s.watch(site, target, label, halt));
         Ok(run)

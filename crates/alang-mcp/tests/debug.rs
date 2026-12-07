@@ -1553,6 +1553,47 @@ fn an_element_watch_over_mcp() {
     assert_eq!(f.step(id, "continue").unwrap()["value"], "3");
 }
 
+/// A push stops a whole-Array watch with no `old` (there was no element there).
+#[test]
+fn a_push_stop_has_no_old() {
+    let f = fx(
+        "(def grow (fn (a) (let ((u (array-push! 9 a))) (array-length a))))\n\
+         (def run (fn (k) (let ((a (array-new 1 k)) (n (grow a))) n)))",
+    );
+    f.ok("debug_break", json!({ "path": "grow" }));
+    let id = f.start("(run 0)");
+    f.step(id, "continue").unwrap();
+    f.ok("debug_unbreak", json!({ "id": 1 }));
+    f.ok("debug_watch", json!({ "session": id, "expr": "a" }));
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(
+        r["watch"],
+        json!({ "id": 1, "target": "a", "index": 1, "new": "9" }),
+        "{r}"
+    );
+    assert_eq!(f.step(id, "continue").unwrap()["value"], "2");
+}
+
+/// `debug_watch`'s typing errors get `debug_eval`'s hint on the frame's type variables (D1.5).
+#[test]
+fn a_watch_in_a_polymorphic_frame_gets_the_instance_hint() {
+    let f = fx("(def ap (fn (x f) (f x)))");
+    let id = f.start("(ap 3 (fn (k) (+ k 1)))");
+    f.ok("debug_break", json!({ "path": "ap" }));
+    f.step(id, "continue").unwrap();
+    let ds = f
+        .call(
+            "debug_watch",
+            json!({ "session": id, "expr": "(array-new 1 (+ (f x) 1))" }),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.mismatch", "{ds:#?}");
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    for part in ["`f`", "`ap`", "`b`", "is a function"] {
+        assert!(hint.contains(part), "{part} not in {hint}");
+    }
+}
+
 #[test]
 fn the_wrong_watch_targets_are_refused() {
     let f = fx(FILL);

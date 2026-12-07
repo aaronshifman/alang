@@ -626,7 +626,10 @@ struct Body<'d> {
     /// trace, so every `letrec` in it declines, even a structural one. So does a call of an
     /// outer `letrec` member, a call into the enclosing member's group, or such a member passed
     /// as a function argument ([`recursive_absorbed`]). The `letrec` call is conservative: it
-    /// declines a call of any outer member, not only one that closes a cycle.
+    /// declines a call of any outer member, not only one that closes a cycle. Defence in depth
+    /// since fix/assume-total-args: an argument's `div` now reaches the caller, so a cycle
+    /// through such a lambda gives its member `div` and is declined before mono, unless the
+    /// user claims that member total.
     div_absorbed: bool,
 }
 

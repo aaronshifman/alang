@@ -746,7 +746,9 @@ solver every property says `no_solver` and keeps its sampled (or exhaustive) evi
   is still out (`uses a function value in NAME (argument K of CALLEE is not a known function)`).
   A lambda passed for a parameter that may already diverge (an assumed-total callee's) may not
   define a `letrec` or call back into a recursive group, its enclosing function's or an outer
-  `letrec`'s: the claim would hide that it may not terminate (`may not terminate: …`);
+  `letrec`'s: the claim would hide that it may not terminate (`may not terminate: …`). Since an
+  argument's `div` reaches the caller, such a cycle is already declined there unless its
+  function is itself claimed total, so this is defence in depth;
 - over Int, Bool, Char and Unit, and data types and GADTs built from them (no String, Float,
   Bytes, Array, Ref, …; no existential constructors); an opaque input with `(generate-via f)`
   is taken over f's input (see Data types);

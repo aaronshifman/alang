@@ -1222,8 +1222,9 @@ fn assume_total_does_not_lift_a_divergent_local_group() {
 /// from failing it first, so without the decline the solver is asked.
 ///
 /// Since fix/letrec-div the type checker gives `r` `div` from `bad`'s group, so `r` is declined
-/// before mono walks it, and mono's decline is defence in depth there. `inc-h`'s structural
-/// group has no `div`, so it still reaches mono's decline.
+/// before mono walks it, and mono's decline is defence in depth there (more so since
+/// fix/assume-total-args: an argument's `div` reaches the caller). `inc-h`'s structural group
+/// has no `div`, so it still reaches mono's decline.
 #[test]
 fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
     if alang_smt::test_solver().is_none() {
@@ -1256,6 +1257,9 @@ fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
 
 /// A recursive call inside a function argument whose `div` an assumed-total callee absorbs
 /// (V5.1 P-1 with LR1): the call may close a cycle that nothing says terminates.
+/// Since fix/assume-total-args an argument's `div` reaches the caller, so mono's decline is
+/// defence in depth: a real cycle reaches it only under a user's `assume-total` on its own
+/// function (`r5`, which is no cycle, reaches it too).
 /// - `r2`: `bad`'s group is outside the lambda; its recursive call is inside it. Since
 ///   fix/letrec-div the type checker gives `r2` `div` from `bad`'s group, so mono's decline is
 ///   defence in depth there.
@@ -1264,7 +1268,10 @@ fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
 /// - `r3`, `bad2`: the cycle's only non-structural edge is inside the lambda. The type checker
 ///   still gives the law and `bad2` `div`, so they are not attempted before mono walks them.
 ///   Once `bad2` is assumed total, its call of itself in the lambda is refused all the same.
-/// - `own`: the lambda reaches `h` through `ap2`, whose parameter row carries `h`'s `div`.
+/// - `own`: the lambda reaches `h` through `ap2`. Since fix/assume-total-args `h` passes its
+///   argument's `div` on to `ap2`'s caller, so `ap2`'s parameter row has no `div` and the lambda
+///   isn't div-absorbed: its call of `own` is declined because the call leaves `own`'s result
+///   type open (`types it cannot follow`).
 /// - `bad2a`, `bad8`: the same cycle, by a call of `bad2a` and by `bad8` passed to `h` as a
 ///   function argument. Without `assume-total` they show that the type checker gives them `div`
 ///   today. Once `bad8` is assumed total, its own group passed as a function argument in the
@@ -1308,7 +1315,7 @@ fn a_recursive_call_in_an_absorbed_function_argument_is_not_attempted() {
     assert_eq!(reason(&mut c, "r5"), absorbed("r5"));
     assert_eq!(reason(&mut c, "r3"), "may not terminate: r3");
     assert_eq!(reason(&mut c, "r4"), "may not terminate: bad2");
-    assert_eq!(reason(&mut c, "r6"), absorbed("own"));
+    assert_eq!(reason(&mut c, "r6"), "types it cannot follow in own");
     c.define("(assume-total bad2)").unwrap();
     assert_eq!(reason(&mut c, "r4"), absorbed("bad2"));
     // The type checker gives `bad2a` and `bad8` `div` today, so mono declines them on that.

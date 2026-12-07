@@ -34,6 +34,8 @@ fn peel(h: &HTy, n: usize) -> Option<(Vec<&HTy>, &HTy)> {
 /// Whether a row on function type `t`'s spine has `div` (V5.1 P-1 with LR1): a function
 /// passed for a parameter of that type has its own `div` absorbed there. Closed labels only:
 /// a `div` the argument adds to an open tail still shows on the callee's result.
+/// Defence in depth since fix/assume-total-args, where an argument's `div` reaches the caller
+/// ([`Body::div_absorbed`]).
 fn spine_has_div(t: &HTy) -> bool {
     let mut t = t;
     while let HTy::Fun(_, row, r) = t {

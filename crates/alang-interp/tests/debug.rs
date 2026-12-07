@@ -759,8 +759,8 @@ fn step_enters_letrec_functions() {
 
 #[test]
 fn letrec_member_frames_show_their_locals_and_captures() {
-    // od captures the outer n. The members themselves are not bound in lowering (LR1 FU-1),
-    // so they are absent from the locals.
+    // od captures the outer n. The members are locals wherever they are in scope (LR1 FU-1):
+    // in a member's frame (its siblings and itself) and in the letrec's body.
     let (mut s, _) = session(
         "(def ev? (fn (n) (letrec ((ev (fn (k) (if (eq k 0) true (od (- k 1))))) \
          (od (fn (k) (if (eq k 0) (< n 0) (ev (- k 1)))))) (+ 0 (if (ev n) 1 0)))))",
@@ -781,14 +781,39 @@ fn letrec_member_frames_show_their_locals_and_captures() {
         [
             (
                 "in ev?: (if (eq k 0) (< n 0) (ev (- k 1)))".into(),
-                vec![local("n", "1"), local("k", "0")]
+                vec![
+                    local("n", "1"),
+                    local("ev", "<function>"),
+                    local("od", "<function>"),
+                    local("k", "0")
+                ]
             ),
-            ("in ev?: (ev n)".into(), vec![local("n", "1")]),
+            (
+                "in ev?: (ev n)".into(),
+                vec![
+                    local("n", "1"),
+                    local("ev", "<moved>"),
+                    local("od", "<moved>")
+                ]
+            ),
         ]
     );
     assert_eq!(
         ts[0].frames[0].location.path.as_deref(),
         Some("ev?/body/fn-body/bind[1]/fn-body")
+    );
+    // Paused in the letrec's body, before its call: the frame holds the group.
+    let (mut s, _) = session(LR, "(ev? 1)");
+    let r = steps(&mut s, &[Step; 2]);
+    assert_eq!(r[1], "in ev?: (ev n)", "{r:?}");
+    let ts = s.frames().unwrap();
+    assert_eq!(
+        ts[0].frames[0].locals,
+        [
+            local("n", "1"),
+            local("ev", "<function>"),
+            local("od", "<function>")
+        ]
     );
 }
 

@@ -7,7 +7,7 @@ use alang_syntax::Diagnostic;
 use alang_types::{Opacity, SHAPE_NODES, Shape};
 
 use super::hook::{DebugHook, Point};
-use super::inspect::{cache_liveness, locals, owned, task_frames, visible};
+use super::inspect::{cache_liveness, locals, owned, remake, task_frames, visible};
 use super::shape::shape;
 use super::{DebugError, FrameSite, LocalShapes};
 use crate::budget::{Budget, Config, Fault, Site};
@@ -273,16 +273,17 @@ impl DebugHook {
             scope
                 .iter()
                 .map(|(binder, name, used)| {
-                    match held.iter().find(|l| l.binder == *binder).and_then(|l| l.word) {
-                        Some(w) if *used => Ok(w),
+                    let l = held.iter().find(|l| l.binder == *binder);
+                    match l.and_then(|l| l.word) {
+                        Some(w) if *used => Ok((w, l.and_then(|l| l.code))),
                         None if *used => Err(DebugError::Unavailable(format!(
                             "`{name}` is not available in this frame: it was moved or freed, or this closure does not capture it"
                         ))),
                         // Not read by the expression: any word does.
-                        _ => Ok(Word::UNIT),
+                        _ => Ok((Word::UNIT, None)),
                     }
                 })
-                .collect::<Result<Vec<Word>, DebugError>>()?
+                .collect::<Result<Vec<_>, DebugError>>()?
         };
 
         // Each eval gets the run's limits afresh (not what is left of the run's budget), so a
@@ -317,10 +318,14 @@ impl DebugHook {
         }
         let out = shared.and_then(|()| {
             run(&mut sub, &|i: &mut Inputs| {
-                for &w in &args {
-                    i.heap().inc(w)?;
-                }
-                Ok(args.clone())
+                // A `letrec` member is re-made from its group closure: a fresh closure the
+                // probe owns, released like any argument.
+                args.iter()
+                    .map(|&(w, code)| match code {
+                        None => i.heap().inc(w).map(|()| w),
+                        Some(f) => remake(i.heap(), f, w),
+                    })
+                    .collect()
             })
         });
         // A run that ended normally or unwound has released them; one cut short has not.

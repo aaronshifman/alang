@@ -2,12 +2,13 @@
 
 use std::rc::Rc;
 
-use alang_lower::{Fun, Var};
+use alang_lower::{Fun, FunId, Var};
 use alang_store::{Binder, NO_NODE};
 
 use super::hook::{DebugHook, Point, at, show_budget};
 use super::{FrameInfo, TaskFrames};
-use crate::budget::Budget;
+use crate::budget::{Budget, Fault};
+use crate::heap::{Heap, Obj};
 use crate::machine::{Frame, Machine, owned_in};
 use crate::structural::show_raw;
 use crate::tasks::{State, TaskId, Wait};
@@ -30,6 +31,10 @@ pub(super) struct Local {
     pub(super) name: String,
     /// `None`: a reference the frame no longer owns (moved or freed).
     pub(super) word: Option<Word>,
+    /// A `letrec` member (`Fun::members`): `word` is a closure of its group, and the member's
+    /// value is the closure of this function over its captures (`remake`). Shown and shaped
+    /// as the group closure: every closure shows and shapes alike.
+    pub(super) code: Option<FunId>,
 }
 
 /// Whether frame `i` (from the innermost) of a task with `n` frames is outside the elided gap.
@@ -111,7 +116,13 @@ pub(super) fn locals(
     scope
         .iter()
         .filter_map(|(binder, name)| {
-            let &(var, _) = fun.binders.iter().find(|(_, b)| b == binder)?;
+            let (var, code) = match fun.binders.iter().find(|(_, b)| b == binder) {
+                Some(&(var, _)) => (var, None),
+                None => {
+                    let &(var, _, f) = fun.members.iter().find(|(_, b, _)| b == binder)?;
+                    (var, Some(f))
+                }
+            };
             let w = fr.locals[var as usize];
             let word = match w.decode() {
                 Decoded::Ptr(_) if !owned.contains(&var) => None,
@@ -121,9 +132,23 @@ pub(super) fn locals(
                 binder: *binder,
                 name: name.clone(),
                 word,
+                code,
             })
         })
         .collect()
+}
+
+/// The value of `letrec` member `f` over `group`, a closure of its group: a new closure of `f`
+/// over the group's captures, with one reference, which the caller owns.
+pub(super) fn remake(h: &mut Heap, f: FunId, group: Word) -> Result<Word, Fault> {
+    let Some(Obj::Closure { captured, .. }) = h.get(group) else {
+        return Err(Fault::internal("a letrec member's group is not a closure"));
+    };
+    let captured = captured.clone();
+    for &w in &captured {
+        h.inc(w)?;
+    }
+    Ok(h.alloc(Obj::Closure { fun: f, captured }))
 }
 
 /// Of `held` (binders the frame holds of `scope`), those an expression's names would resolve

@@ -799,11 +799,11 @@ impl<'a> Lowerer<'a> {
                     fun: first,
                     captured,
                 });
-                // The member sites get no binder: `env` is a closure of one member (or of the
-                // caller), so the debugger would show the others as the wrong function. They
-                // read as absent locals until the debugger can re-make them.
+                // The member sites get no binder (`env` is a closure of the first member only):
+                // the debugger re-makes each member from `env` (`Fun::members`).
                 for (j, id) in group.ids.iter().enumerate() {
                     let site = cx.nodes.site(e, 0, j as u32);
+                    fb.bind_member(env, site, *id);
                     scope.push(Bound {
                         var: env,
                         site,
@@ -1257,9 +1257,10 @@ impl<'a> Lowerer<'a> {
             .collect();
         let mut iscope = load_captures(&mut inner, env, scope, &group.free, &used)?;
         let ncap = group.free.len() as u32;
-        // No binder for the member sites (see the `LetRec` arm).
+        // The member sites are re-made from `env` (see the `LetRec` arm).
         for (m, id) in group.ids.iter().enumerate() {
             let site = cx.nodes.site(group.node, 0, m as u32);
+            inner.bind_member(env, site, *id);
             iscope.push(Bound {
                 var: env,
                 site,
@@ -1287,8 +1288,8 @@ struct Group<'e> {
 
 /// The scope of a closure function whose `env` holds `free` (indices into `scope`, in field
 /// order): each index in `used` (a subset of `free`) resolves to the field holding it, loaded
-/// here; every other slot is absent. A captured `letrec` member keeps its `code`, and gets no
-/// binder (see the `LetRec` arm).
+/// here; every other slot is absent. A captured `letrec` member keeps its `code`, and is
+/// re-made by the debugger (see the `LetRec` arm).
 fn load_captures(
     inner: &mut FnBuilder,
     env: Var,
@@ -1307,8 +1308,9 @@ fn load_captures(
             obj: env,
             index: k as u32,
         });
-        if outer.code.is_none() {
-            inner.bind(var, outer.site);
+        match outer.code {
+            None => inner.bind(var, outer.site),
+            Some((f, _)) => inner.bind_member(var, outer.site, f),
         }
         iscope[depth - 1 - *i as usize] = Bound {
             var,

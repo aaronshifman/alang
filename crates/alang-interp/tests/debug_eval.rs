@@ -957,22 +957,66 @@ fn shapes_are_bounded_and_only_visible_binders_are_read() {
 }
 
 #[test]
-fn a_probe_naming_a_letrec_member_is_unavailable() {
-    // Member sites are not bound in lowering (LR1 FU-1), so a probe inside od's body can read
-    // `k` but not the member `ev`.
-    let (cb, mut s, _, e) = session_cb(
-        "(def ev? (fn (n) (letrec ((ev (fn (k) (if (eq k 0) true (od (- k 1))))) \
-         (od (fn (k) (if (eq k 0) false (ev (- k 1)))))) (ev n))))",
-        "(ev? 1)",
+fn a_probe_calls_letrec_members() {
+    // ev reads the captured n; od captures nothing. A member's value is re-made for the probe
+    // from the group closure the frame holds (LR1 FU-1).
+    let defs = "(def ev? (fn (n) (letrec ((ev (fn (k) (if (eq k 0) (> n 0) (od (- k 1))))) \
+                (od (fn (k) (if (eq k 0) false (ev (- k 1)))))) (ev n))))";
+    // The run checks that it ends with nothing allocated: the re-made closures were released.
+    let leaks = || {
+        with_config(Config {
+            check_leaks: true,
+            ..long()
+        })
+    };
+    // Paused in od's body (ev 1 -> od 0): a member's frame sees its siblings and itself.
+    let (cb, mut s, _, e) = session_opts(defs, "(ev? 1)", leaks());
+    s.set_breaks(vec![brk(&cb, 1, "ev?/body/fn-body/bind[1]/fn-body")])
+        .unwrap();
+    assert_eq!(
+        at(&s.step(Mode::Continue).unwrap()),
+        "in ev?: (if (eq k 0) false (ev (- k 1)))"
     );
-    use Mode::Step;
-    let r = steps(&mut s, &[Step; 7]);
-    assert_eq!(r[6], "in ev?: (if (eq k 0) false (ev (- k 1)))", "{r:?}");
     assert_eq!(eval_at(&cb, &e, &mut s, 0, "(+ k 10)").unwrap(), "10");
-    let r = eval_at(&cb, &e, &mut s, 0, "(ev 3)");
-    assert!(
-        matches!(&r, Err(DebugError::Unavailable(m)) if m.contains("`ev`")),
-        "{r:?}"
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(ev 2)").unwrap(), "true");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(ev 3)").unwrap(), "false");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(od 3)").unwrap(), "true");
+    // A member as a value, not only as a call's head.
+    assert_eq!(
+        eval_at(
+            &cb,
+            &e,
+            &mut s,
+            0,
+            "(let ((g ev) (h od)) (if (g 4) (h 1) false))"
+        )
+        .unwrap(),
+        "true"
     );
     assert_eq!(steps(&mut s, &[Mode::Continue]), ["value false"]);
+    // Paused in the letrec's body.
+    let (cb, mut s, _, e) = session_opts(defs, "(ev? 1)", leaks());
+    let r = steps(&mut s, &[Mode::Step; 2]);
+    assert_eq!(r[1], "in ev?: (ev n)", "{r:?}");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(ev 4)").unwrap(), "true");
+    assert_eq!(eval_at(&cb, &e, &mut s, 0, "(od 4)").unwrap(), "false");
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value false"]);
+    // A closure that captures a member holds its group, and re-makes it too.
+    let defs = "(def pk (fn (x) x))\n(def q (fn (n) (letrec ((ev (fn (k) (if (eq k 0) true \
+                (od (- k 1))))) (od (fn (k) (if (eq k 0) false (ev (- k 1)))))) \
+                (let ((h (fn (x) (+ (pk x) (if (ev x) 1 0))))) (h n)))))";
+    let (cb, mut s, _, e) = session_opts(defs, "(q 2)", leaks());
+    s.set_breaks(vec![brk(&cb, 1, "pk")]).unwrap();
+    s.step(Mode::Continue).unwrap();
+    let ts = s.frames().unwrap();
+    let local = |n: &str, v: &str| (n.to_string(), v.to_string());
+    assert_eq!(
+        ts[0].frames[1].locals,
+        [local("ev", "<function>"), local("x", "2")]
+    );
+    assert_eq!(
+        eval_at(&cb, &e, &mut s, 1, "(ev (+ x 1))").unwrap(),
+        "false"
+    );
+    assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 3"]);
 }

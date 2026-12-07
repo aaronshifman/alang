@@ -1100,6 +1100,43 @@ fn a_breakpoint_set_while_paused_applies_to_the_next_step() {
     assert_eq!(r["value"], "14", "{r}");
 }
 
+/// A `letrec`'s members are locals (LR1 FU-1): listed, callable and usable in a condition.
+#[test]
+fn letrec_members_are_locals_over_mcp() {
+    let f = fx(
+        "(def ev? (fn (n) (letrec ((ev (fn (k) (if (eq k 0) true (od (- k 1))))) \
+                (od (fn (k) (if (eq k 0) false (ev (- k 1)))))) (ev n))))",
+    );
+    // ev 3 -> od 2 -> ev 1 -> od 0: od stops where `(ev k)` holds, at 2 and at 0.
+    f.ok(
+        "debug_break",
+        json!({ "path": "ev?/body/fn-body/bind[1]/fn-body", "when": "(ev k)" }),
+    );
+    let id = f.start("(ev? 3)");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
+    let fr = f.ok("debug_frames", json!({ "session": id }));
+    assert_eq!(
+        fr["tasks"][0]["frames"][0]["locals"],
+        // od uses no outer variable, so `n` is not captured.
+        json!([
+            {"name": "ev", "value": "<function>"},
+            {"name": "od", "value": "<function>"},
+            {"name": "k", "value": "2"}
+        ]),
+        "{fr}"
+    );
+    let v = f.ok(
+        "debug_eval",
+        json!({ "session": id, "frame": 0, "expr": "(od 3)" }),
+    );
+    assert_eq!(v["value"], "true", "{v}");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["value"], "false", "{r}");
+}
+
 /// `x : a` in `id`: `(> x 5)` needs the paused instance, so it is typed at each hit (D1.5).
 #[test]
 fn a_conditional_breakpoint_over_mcp_typed_per_hit() {

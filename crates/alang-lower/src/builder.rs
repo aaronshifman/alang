@@ -17,6 +17,7 @@ pub(crate) struct FnBuilder {
     /// The node statements emitted now were lowered from.
     node: NodeId,
     binders: Vec<(Var, Binder)>,
+    members: Vec<(Var, Binder, FunId)>,
 }
 
 impl FnBuilder {
@@ -32,6 +33,7 @@ impl FnBuilder {
             cur: 0,
             node: NO_NODE,
             binders: Vec::new(),
+            members: Vec::new(),
         }
     }
 
@@ -95,6 +97,14 @@ impl FnBuilder {
         }
     }
 
+    /// Records that `v` holds a closure of the `letrec` group of member site `b`, whose
+    /// function is `f` (see `Fun::members`).
+    pub fn bind_member(&mut self, v: Var, b: Binder, f: FunId) {
+        if b.node != NO_NODE {
+            self.members.push((v, b, f));
+        }
+    }
+
     pub fn terminate(&mut self, t: Term) {
         let c = self.cur as usize;
         assert!(!self.done[c], "block {c} terminated twice");
@@ -118,6 +128,7 @@ impl FnBuilder {
             vars: self.vars,
             origin: self.origin,
             binders: self.binders,
+            members: self.members,
         })
     }
 }

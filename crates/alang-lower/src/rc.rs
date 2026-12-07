@@ -289,6 +289,7 @@ mod tests {
             vars,
             origin: None,
             binders: vec![],
+            members: vec![],
         }
     }
 

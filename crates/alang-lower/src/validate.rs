@@ -73,6 +73,9 @@ impl Program {
         if let Some((v, _)) = f.binders.iter().find(|(v, _)| *v >= f.vars) {
             return Err(format!("binder variable {v} is out of range"));
         }
+        if let Some((v, _, _)) = f.members.iter().find(|(v, _, _)| *v >= f.vars) {
+            return Err(format!("letrec member variable {v} is out of range"));
+        }
         let reach = reachable(&succ);
         let dom = dominators(&succ, &reach);
         // Where each variable is defined: (block, position). Function parameters sit at
@@ -389,6 +392,7 @@ mod tests {
                 vars,
                 origin: None,
                 binders: vec![],
+                members: vec![],
             }],
             globals: vec![],
             code_refs: vec![],

@@ -319,3 +319,205 @@ fn a_law_updated_to_use_a_definition_with_holes_is_in_the_reply() {
         "type.hole_dependency: depends on a definition with holes (`f`)"
     );
 }
+
+#[test]
+fn view_and_todo_show_the_holes() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int String Int) (fn (n s) (+ ?acc ?)))")
+        .unwrap();
+    let v = cb.view("f").unwrap();
+    assert_eq!(v.holes.len(), 2);
+    let acc = &v.holes[0];
+    assert_eq!((acc.label.as_str(), acc.expected.as_str()), ("?acc", "Int"));
+    assert_eq!((acc.number, acc.name.as_deref()), (1, Some("acc")));
+    assert_eq!(acc.locals[0], ("s".to_string(), "String".to_string()));
+    assert_eq!(acc.candidates[0], "n");
+    let sp = &acc.spans[0];
+    assert_eq!(&v.source[sp.start..sp.end], "?acc");
+    let two = &v.holes[1];
+    assert_eq!(two.label, "?2");
+    assert_eq!(&v.source[two.spans[0].start..two.spans[0].end], "?");
+    let t = cb.todo().unwrap();
+    assert_eq!(t.iter().find(|t| t.name == "f").unwrap().holes, v.holes);
+}
+
+#[test]
+fn a_named_hole_has_a_span_per_occurrence() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) (+ ?n (* ? ?n))))")
+        .unwrap();
+    let v = cb.view("f").unwrap();
+    let labels: Vec<&str> = v.holes.iter().map(|h| h.label.as_str()).collect();
+    assert_eq!(labels, ["?n", "?2"]);
+    let n = &v.holes[0];
+    assert_eq!(n.spans.len(), 2);
+    assert_eq!(n.paths.len(), 2);
+    for sp in &n.spans {
+        assert_eq!(&v.source[sp.start..sp.end], "?n");
+    }
+    assert!(n.spans[0].start < v.holes[1].spans[0].start);
+    assert!(v.holes[1].spans[0].start < n.spans[1].start);
+    // Line and column, 1-based, count from the start of `view`'s text.
+    let line = v.source.lines().nth(n.spans[0].line as usize - 1).unwrap();
+    let col = n.spans[0].column as usize - 1;
+    assert_eq!(&line[col..col + 2], "?n");
+}
+
+#[test]
+fn reports_use_the_names_view_prints() {
+    let (_dir, mut cb) = fresh();
+    cb.define(
+        "(namespace geo) (data (Bag a) (Empty) (One a)) (data Pt (Pt Int Int)) \
+         (def mk (fn (n) (Pt n n))) \
+         (def f : (-> Int (Bag Int) (Bag Pt)) (fn (n b) (One ?p)))",
+    )
+    .unwrap();
+    let v = cb.view("geo.f").unwrap();
+    assert!(v.source.starts_with("(namespace geo)"), "{}", v.source);
+    let p = &v.holes[0];
+    assert_eq!(p.expected, "Pt");
+    assert_eq!(p.locals[0], ("b".to_string(), "(Bag Int)".to_string()));
+    assert_eq!(p.candidates, ["(mk n)"]);
+    assert_eq!(&v.source[p.spans[0].start..p.spans[0].end], "?p");
+    let todo = cb.todo().unwrap();
+    let t = todo.iter().find(|t| t.name == "geo.f").unwrap();
+    assert_eq!(t.holes, v.holes);
+    // At the root, where `Pt` and `mk` are root names, geo's are written in full.
+    cb.define(
+        "(data Pt (Origin)) (def mk (fn (s) (string-append s s))) \
+         (def g : (-> Int (geo.Bag geo.Pt)) (fn (x) (geo.One ?)))",
+    )
+    .unwrap();
+    let g = &cb.view("g").unwrap().holes[0];
+    assert_eq!(g.expected, "geo.Pt");
+    assert_eq!(g.candidates, ["(geo.mk x)"]);
+}
+
+#[test]
+fn view_of_a_definition_without_holes_has_none() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) ?)) (def g (fn (y) (f y)))")
+        .unwrap();
+    assert!(cb.view("g").unwrap().holes.is_empty());
+    let todo = cb.todo().unwrap();
+    assert!(
+        todo.iter()
+            .find(|t| t.name == "g")
+            .unwrap()
+            .holes
+            .is_empty()
+    );
+}
+
+#[test]
+fn fill_replaces_a_numbered_hole_and_rechecks() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) (+ ? ?)))")
+        .unwrap();
+    let u = cb.fill("f", "2", "1").unwrap();
+    assert!(
+        u.todo
+            .iter()
+            .any(|t| t.name == "f" && t.reason.contains("1 hole: ?1 : Int")),
+        "{:?}",
+        u.todo
+    );
+    let u = cb.fill("f", "?1", "x").unwrap();
+    assert!(u.todo.is_empty(), "{:?}", u.todo);
+    assert!(cb.todo().unwrap().is_empty());
+    assert!(cb.view("f").unwrap().source.contains("(+ x 1)"));
+}
+
+#[test]
+fn fill_replaces_every_occurrence_of_a_named_hole() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) (+ ?n (* 2 ?n))))")
+        .unwrap();
+    cb.fill("f", "n", "x").unwrap();
+    assert!(cb.view("f").unwrap().source.contains("(+ x (* 2 x))"));
+    // By its number too, and with the `?`.
+    cb.define("(def g : (-> Int Int) (fn (x) (+ ?n (* ? ?n))))")
+        .unwrap();
+    cb.fill("g", "?1", "x").unwrap();
+    assert!(cb.view("g").unwrap().source.contains("(+ x (* ? x))"));
+    cb.define("(def h : (-> Int Int) (fn (x) (+ ? (* 2 ?n))))")
+        .unwrap();
+    cb.fill("h", "?n", "x").unwrap();
+    assert!(cb.view("h").unwrap().source.contains("(+ ? (* 2 x))"));
+}
+
+#[test]
+fn filling_clears_dependents() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) ?))").unwrap();
+    cb.define("(def g (fn (y) (f y)))").unwrap();
+    let u = cb.fill("f", "1", "x").unwrap();
+    assert!(u.todo.is_empty());
+    assert!(cb.todo().unwrap().is_empty());
+}
+
+#[test]
+fn fill_may_leave_new_holes() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) ?))").unwrap();
+    cb.fill("f", "1", "(+ ? ?)").unwrap();
+    assert_eq!(cb.view("f").unwrap().holes.len(), 2);
+}
+
+#[test]
+fn fill_prints_the_expression_canonically() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) (+ ? 1)))")
+        .unwrap();
+    // A comment in the fill can't swallow the rest of the line.
+    cb.fill("f", "1", "  (* x\n 2) ; double").unwrap();
+    assert!(cb.view("f").unwrap().source.contains("(+ (* x 2) 1)"));
+}
+
+#[test]
+fn fill_errors() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(def f : (-> Int Int) (fn (x) ?)) (def g (fn (x) x))")
+        .unwrap();
+    let code = |r: Result<_, Vec<alang_syntax::Diagnostic>>| r.unwrap_err()[0].code.clone();
+    assert_eq!(code(cb.fill("f", "2", "x")), "store.no_such_hole");
+    assert_eq!(code(cb.fill("f", "0", "x")), "store.no_such_hole");
+    assert_eq!(code(cb.fill("f", "?k", "x")), "store.no_such_hole");
+    assert_eq!(code(cb.fill("g", "1", "x")), "store.no_such_hole");
+    assert_eq!(code(cb.fill("nope", "1", "x")), "store.not_found");
+    assert_eq!(code(cb.fill("f", "1", "x y")), "parse.expected_one_expr");
+    assert_eq!(code(cb.fill("f", "1", "\"s\"")), "type.mismatch");
+    let e = cb.fill("f", "2", "x").unwrap_err();
+    assert!(
+        e[0].hint.as_deref().unwrap_or("").contains("number"),
+        "{e:?}"
+    );
+    // A failed fill changes nothing.
+    assert_eq!(cb.view("f").unwrap().holes.len(), 1);
+}
+
+#[test]
+fn fill_works_in_a_namespace() {
+    let (_dir, mut cb) = fresh();
+    cb.define("(namespace geo) (def two 2) (def f : (-> Int Int) (fn (x) (+ x ?)))")
+        .unwrap();
+    cb.fill("geo.f", "1", "two").unwrap();
+    assert!(cb.todo().unwrap().is_empty());
+    assert!(cb.view("geo.f").unwrap().source.contains("(+ x two)"));
+}
+
+#[test]
+fn a_reports_effects_use_the_names_view_prints() {
+    let (_dir, mut cb) = fresh();
+    cb.define(
+        "(namespace geo) (effect Ask (ask : (-> Int))) \
+         (def f : (-> Int (! [Ask io] Int)) (fn (x) (+ (ask) ?)))",
+    )
+    .unwrap();
+    let h = &cb.view("geo.f").unwrap().holes[0];
+    assert_eq!(h.effects, "[io Ask]");
+    cb.define("(effect Ask (ask : (-> Bool))) (def g : (-> Int (! [geo.Ask] Int)) (fn (x) ?))")
+        .unwrap();
+    let v = cb.view("g").unwrap();
+    assert_eq!(v.holes[0].effects, "[geo.Ask]");
+}

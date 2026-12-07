@@ -208,6 +208,8 @@ pub struct Viewed {
     pub notes: Option<crate::notes::NoteSummary>,
     /// For a current definition with a spec, the spec as `spec_source` shows it.
     pub spec: Option<String>,
+    /// For a current term with holes, their reports, spans in `source` (TH1); empty otherwise.
+    pub holes: Vec<crate::holes::HoleInfo>,
 }
 
 /// A current name and the source of the form bound to it, as `view` shows it: short names under
@@ -799,6 +801,21 @@ fn hash_in_name(name: &str, root: &str) -> Diagnostic {
     )
     .at_path(&AstPath::root(root))
     .hint("`#` is reserved for old versions, which are shown as `Name#hash`")
+}
+
+#[inline(never)]
+fn no_such_hole(name: &str, hole: &str) -> Diagnostic {
+    Diagnostic::new("store.no_such_hole", format!("`{name}` has no hole `{hole}`"))
+        .at_path(&AstPath::root(name))
+        .hint("`view` or `todo` lists a definition's holes: fill takes a hole's number (1, 2, …) or its name (acc for ?acc)")
+}
+
+/// Whether a todo entry is a term's own `type.hole` one, which lists its holes (TH1).
+fn hole_entry(kind: Kind, reason: &str) -> bool {
+    kind == Kind::Term
+        && reason
+            .strip_prefix(crate::holes::HOLE)
+            .is_some_and(|r| r.starts_with(':'))
 }
 
 pub(crate) fn not_found(conn: &Connection, name: &str) -> Diagnostic {
@@ -2795,6 +2812,61 @@ impl Codebase {
         self.update_capped(name, source, None)
     }
 
+    /// Replaces hole `hole` of the term `name` with the expression `source` and re-checks it,
+    /// as `update` does, with the same reply (TH1). `hole` is a number as `view` and `todo` show
+    /// it (`2`, `?2`) or a hole's name (`acc`, `?acc`); a named hole is replaced at every
+    /// occurrence, whichever way it is given. `source` may hold holes itself.
+    ///
+    /// The fill is spliced into `view`'s source at the holes' spans, re-printed so that a
+    /// comment or odd spacing in it can't change the text around it, and the result goes to
+    /// `update`. A fill that fails changes nothing.
+    pub fn fill(&mut self, name: &str, hole: &str, source: &str) -> Res<Updated> {
+        let fill = alang_syntax::parse_expr(source)
+            .map_err(one)?
+            .to_sexpr()
+            .to_string();
+        if get_name(&self.conn, Kind::Term, name)
+            .map_err(one)?
+            .is_none()
+        {
+            return Err(one(not_found(&self.conn, name)));
+        }
+        let scope = Scope::from_env(&load_view(&self.conn, &[]).map_err(one)?.env);
+        let text = display_form(&self.conn, &scope, Kind::Term, name).map_err(one)?;
+        let TopLevel::Def(def) = stored_form(&self.conn, Kind::Term, name).map_err(one)? else {
+            return Err(one(no_such_hole(name, hole)));
+        };
+        // Occurrences in pre-order, which is the text order of `text` (TH1 D1).
+        let occurrences = alang_syntax::holes_in(&def.body);
+        let key = hole.strip_prefix('?').unwrap_or(hole);
+        let named = |n: &Option<String>| -> Vec<usize> {
+            (0..occurrences.len())
+                .filter(|&k| occurrences[k].name.is_some() && occurrences[k].name == *n)
+                .collect()
+        };
+        let wanted: Vec<usize> = match key.parse::<u32>() {
+            Ok(n) => match occurrences.iter().position(|h| h.index == n) {
+                Some(k) if occurrences[k].name.is_some() => named(&occurrences[k].name),
+                Some(k) => vec![k],
+                None => Vec::new(),
+            },
+            Err(_) => named(&Some(key.to_string())),
+        };
+        if wanted.is_empty() {
+            return Err(one(no_such_hole(name, hole)));
+        }
+        let spans = alang_syntax::hole_spans(&text).map_err(one)?;
+        debug_assert_eq!(spans.len(), occurrences.len(), "{text}");
+        let mut new = text;
+        for &k in wanted.iter().rev() {
+            let s = spans
+                .get(k)
+                .ok_or_else(|| one(internal(format!("`{name}`'s source lost a hole"))))?;
+            new.replace_range(s.start..s.end, &fill);
+        }
+        self.update(name, &new)
+    }
+
     /// `update`, with at most `cap` group moves in propagation (`move_cap` when `None`).
     fn update_capped(&mut self, name: &str, source: &str, cap: Option<usize>) -> Res<Updated> {
         refuse_read_only(&self.conn, name).map_err(one)?;
@@ -3846,12 +3918,17 @@ impl Codebase {
             Some(n) if kind == Kind::Term => spec_display(&self.conn, &scope, n)?,
             _ => None,
         };
+        let holes = match &current {
+            Some(n) if kind == Kind::Term => crate::holes::infos(&self.conn, &scope, n, &source)?,
+            _ => Vec::new(),
+        };
         let item = self.item_with_notes(&view, m, kind, current, notes.map_or(0, |s| s.count))?;
         Ok(Viewed {
             item,
             source,
             notes,
             spec,
+            holes,
         })
     }
 
@@ -4043,15 +4120,29 @@ impl Codebase {
     /// Names that need work: those an update left broken (stored), then those the checks
     /// implicate (derived from cached results; see `check_todos`).
     pub fn todo(&self) -> Result<Vec<TodoItem>, Diagnostic> {
-        let mut out: Vec<TodoItem> = todos(&self.conn)?
-            .into_iter()
-            .map(|(kind, name, reason)| TodoItem {
+        let stored = todos(&self.conn)?;
+        // A `type.hole` entry carries its holes' reports, as `view` shows them.
+        let scope = if stored.iter().any(|(k, _, r)| hole_entry(*k, r)) {
+            Some(Scope::from_env(&load_view(&self.conn, &[])?.env))
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        for (kind, name, reason) in stored {
+            let holes = match &scope {
+                Some(scope) if hole_entry(kind, &reason) => {
+                    let text = display_form(&self.conn, scope, kind, &name)?;
+                    crate::holes::infos(&self.conn, scope, &name, &text)?
+                }
+                _ => Vec::new(),
+            };
+            out.push(TodoItem {
                 kind,
                 name,
                 reason,
-                holes: Vec::new(),
-            })
-            .collect();
+                holes,
+            });
+        }
         out.extend(self.check_todos()?);
         out.extend(crate::locks::drift_todos(&self.conn)?);
         Ok(out)

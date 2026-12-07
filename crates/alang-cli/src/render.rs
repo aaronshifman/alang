@@ -405,6 +405,7 @@ mod tests {
             source: "(def two (splice 2))".into(),
             notes: None,
             spec: None,
+            holes: Vec::new(),
         };
         let r = ViewReport {
             view: view(item(Kind::Term, "two", "Int", 0)),
@@ -451,6 +452,7 @@ mod tests {
                 source: source.into(),
                 notes: None,
                 spec: None,
+                holes: Vec::new(),
             },
             spec: None,
             law_checks: None,

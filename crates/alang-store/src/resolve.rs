@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use alang_syntax::{
-    AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, KEYWORDS, TopLevel, last_segment,
+    AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, KEYWORDS, TopLevel, Type, last_segment,
     namespace_of, qualify, segments,
 };
 use alang_types::{Env, Ty};
@@ -851,6 +851,74 @@ impl<'a> Resolver<'a> {
         })
         .expect("shortening never fails");
         (form, ok.get())
+    }
+
+    /// The definition `full` as written here with `locals` in scope: its shortest suffix, or in
+    /// full when none resolves back to it.
+    pub(crate) fn short_term(&self, full: &str, locals: &[String]) -> String {
+        self.shortest(NameKind::Term, full, locals)
+            .unwrap_or_else(|| full.to_string())
+    }
+
+    /// A type printed with full names (a checker's report) as written here: each data type
+    /// and user effect by its shortest suffix. Text that does not read as a type is kept.
+    pub(crate) fn short_type_text(&self, text: &str) -> String {
+        match alang_syntax::parse_type(text) {
+            Ok(t) => self.short_type(&t).to_sexpr().to_string(),
+            Err(_) => text.to_string(),
+        }
+    }
+
+    /// `short_type_text` for an effect row (`[io (lib.std.state.State Int) | e]`).
+    pub(crate) fn short_row_text(&self, text: &str) -> String {
+        match alang_syntax::parse_type(&format!("(! {text} Unit)")).map(|t| self.short_type(&t)) {
+            Ok(Type::Eff(row, _)) => row.to_sexpr().to_string(),
+            _ => text.to_string(),
+        }
+    }
+
+    /// `t` with each name shortened as `shorten_form` shortens a type's.
+    fn short_type(&self, t: &Type) -> Type {
+        let hole = Expr::Hole(alang_syntax::Hole {
+            name: None,
+            index: 0,
+        });
+        let e = map_expr(
+            &Expr::The(Box::new(t.clone()), Box::new(hole)),
+            &mut |site, n, _| {
+                Ok(match site {
+                    Site::Type => self
+                        .shortest(NameKind::Type, n, &[])
+                        .unwrap_or_else(|| n.to_string()),
+                    _ => n.to_string(),
+                })
+            },
+        )
+        .expect("shortening never fails");
+        match e {
+            Expr::The(t, _) => *t,
+            _ => unreachable!("map_expr keeps the expression's shape"),
+        }
+    }
+}
+
+/// The resolver `view`'s `text` for `name` is written in: `name`'s namespace when the text has
+/// its `(namespace …)` header, the root otherwise (`display_source`).
+pub(crate) fn display_resolver<'a>(scope: &'a Scope, name: &str, text: &str) -> Resolver<'a> {
+    let ns = namespace_of(name);
+    if !ns.is_empty() && text.starts_with(&format!("(namespace {ns})")) {
+        let d = Directives {
+            namespace: Some(ns.to_string()),
+            uses: Vec::new(),
+        };
+        if let Ok(r) = Resolver::new(scope, &d) {
+            return r;
+        }
+    }
+    Resolver {
+        scope,
+        ns: String::new(),
+        uses: Vec::new(),
     }
 }
 

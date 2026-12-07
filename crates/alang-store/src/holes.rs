@@ -14,17 +14,21 @@
 //! A known limit: a data type is stored before the terms of its own batch, so one whose via
 //! function (in the same batch) holds holes gets no row, and neither do its users through it.
 
+use alang_syntax::{Diagnostic, TopLevel};
+use alang_types::{CandidateHead, HoleReport};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::codebase::TodoItem;
+use crate::codebase::{TodoItem, prepare, stored_form};
 use crate::db::{
     DbResult, Kind, MemberRef, get_name, internal, set_todo, todo_entry_reason, todos,
 };
+use crate::resolve::{Resolver, Scope, display_resolver};
 
 pub(crate) const HOLE: &str = "type.hole";
 pub(crate) const HOLE_DEPENDENCY: &str = "type.hole_dependency";
 
-/// One hole as tools show it (TH1 spec §2 "The hole report"). Task 5 fills it.
+/// One hole as tools show it (TH1 spec §2 "The hole report"): the checker's report, with every
+/// name as `view` prints it and each occurrence's place in `view`'s source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoleInfo {
     /// `?acc` or `?2`.
@@ -48,6 +52,102 @@ pub struct Span {
     pub end: usize,
     pub line: u32,
     pub column: u32,
+}
+
+/// The reports of the current term `name`'s own holes, in number order; `text` is its source as
+/// `view` shows it, in `scope`. Empty when its member holds none.
+///
+/// Reports are not stored: the stored form is re-checked as propagation checks it. A form that
+/// no longer checks (in todo for another reason, against newer definitions) gets none.
+pub(crate) fn infos(
+    conn: &Connection,
+    scope: &Scope,
+    name: &str,
+    text: &str,
+) -> Result<Vec<HoleInfo>, Diagnostic> {
+    let Some(m) = get_name(conn, Kind::Term, name)? else {
+        return Ok(Vec::new());
+    };
+    if !row(conn, m)?.is_some_and(|own| own > 0) {
+        return Ok(Vec::new());
+    }
+    let form = stored_form(conn, Kind::Term, name)?;
+    let TopLevel::Def(def) = &form else {
+        return Ok(Vec::new());
+    };
+    // Every occurrence in pre-order, which is the text order of `view`'s source (TH1 D1): the
+    // k-th span is occurrence k. A `(namespace …)` header holds no holes.
+    let occurrences: Vec<Option<String>> = alang_syntax::holes_in(&def.body)
+        .into_iter()
+        .map(|h| h.name.clone())
+        .collect();
+    let spans = alang_syntax::hole_spans(text)?;
+    debug_assert_eq!(spans.len(), occurrences.len(), "{text}");
+    let Ok(prepared) = prepare(conn, vec![form]) else {
+        return Ok(Vec::new());
+    };
+    let Some(checked) = prepared.checked.defs.iter().find(|d| d.name == name) else {
+        return Ok(Vec::new());
+    };
+    let shortener = display_resolver(scope, name, text);
+    Ok(checked
+        .holes
+        .iter()
+        .map(|r| {
+            let at: Vec<usize> = match &r.name {
+                Some(n) => (0..occurrences.len())
+                    .filter(|&k| occurrences[k].as_ref() == Some(n))
+                    .collect(),
+                None => vec![r.index as usize - 1],
+            };
+            let spans = at
+                .iter()
+                .filter_map(|&k| spans.get(k))
+                .map(|s| Span {
+                    start: s.start,
+                    end: s.end,
+                    line: s.line,
+                    column: s.column,
+                })
+                .collect();
+            info(&shortener, r, spans)
+        })
+        .collect())
+}
+
+/// `r` as tools show it, with names written for `short`.
+fn info(short: &Resolver<'_>, r: &HoleReport, spans: Vec<Span>) -> HoleInfo {
+    let locals: Vec<String> = r.locals.iter().map(|(n, _)| n.clone()).collect();
+    let candidates = r
+        .candidates
+        .iter()
+        .map(|c| {
+            let head = match &c.head {
+                CandidateHead::Local(n) | CandidateHead::Builtin(n) => n.clone(),
+                CandidateHead::Global(full) => short.short_term(full, &locals),
+            };
+            if c.args.is_empty() {
+                head
+            } else {
+                format!("({head} {})", c.args.join(" "))
+            }
+        })
+        .collect();
+    HoleInfo {
+        label: r.label(),
+        number: r.index,
+        name: r.name.clone(),
+        paths: r.paths.clone(),
+        spans,
+        expected: short.short_type_text(&r.expected),
+        effects: short.short_row_text(&r.effects),
+        locals: r
+            .locals
+            .iter()
+            .map(|(n, t)| (n.clone(), short.short_type_text(t)))
+            .collect(),
+        candidates,
+    }
 }
 
 /// Whether a todo reason is one of TH1's: current source, waiting for a fill.

@@ -10,7 +10,7 @@ use alang_mcp::{Reply, Worker};
 use alang_syntax::Diagnostic;
 use serde_json::{Value, json};
 
-use crate::{ERROR, open_existing, print_diagnostics};
+use crate::{ERROR, open_existing, print_diagnostics, write_diagnostics};
 
 /// What the REPL takes, for the hint on a command it does not know.
 const COMMANDS: &str = "commands: s (step), n (next), f (finish), c (continue), \
@@ -239,8 +239,9 @@ fn watch_target(w: &Value) -> String {
 
 /// Writes a stop (after the program's output): its location (`returned V` first after a
 /// `finish`; `watch N TARGET: OLD -> NEW` first after a watched write; ` (breakpoint N)` after
-/// it when a breakpoint made the stop, whose condition's errors go to `err`), `=> V`, `exit N`,
-/// or `error[CODE]: MESSAGE` with the location and the callers.
+/// it when a breakpoint made the stop, whose condition's errors go to `err` after them, as
+/// `print_diagnostics` writes diagnostics), `=> V`, `exit N`, or `error[CODE]: MESSAGE` with the
+/// location and the callers.
 pub(crate) fn report(r: &Value, out: &mut dyn Write, err: &mut dyn Write) -> Seen {
     if let Some(s) = r["stdout"].as_str() {
         program_output(s, out);
@@ -249,6 +250,8 @@ pub(crate) fn report(r: &Value, out: &mut dyn Write, err: &mut dyn Write) -> See
         program_output(s, err);
     }
     let mut lines: Vec<String> = Vec::new();
+    // A breakpoint condition's errors.
+    let mut errors: Vec<Diagnostic> = Vec::new();
     let at = |l: &Value| l["at"].as_str().map(str::to_string);
     let mut seen = Seen {
         ended: r["ended"].as_bool().unwrap_or(false),
@@ -295,16 +298,20 @@ pub(crate) fn report(r: &Value, out: &mut dyn Write, err: &mut dyn Write) -> See
         let mut l = at(&r["location"]).unwrap_or_default();
         if let Some(b) = r.get("breakpoint") {
             l.push_str(&format!(" (breakpoint {})", b["id"]));
-            // Its condition's errors, as diagnostic lines (as `print_diagnostics` writes them).
-            for d in b["errors"].as_array().into_iter().flatten() {
-                let mut d = d.clone();
-                for k in ["message", "hint"] {
-                    if let Some(Value::String(s)) = d.get_mut(k) {
-                        reword(s);
-                    }
-                }
-                let _ = writeln!(err, "{d}");
-            }
+            // Its condition's errors, as diagnostics (written after the stop's lines).
+            errors = b["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|d| {
+                    serde_json::from_value(d.clone()).unwrap_or_else(|_| {
+                        Diagnostic::new(
+                            "internal",
+                            format!("a breakpoint error is not a diagnostic: {d}"),
+                        )
+                    })
+                })
+                .collect();
         }
         if !l.is_empty() {
             lines.push(l);
@@ -314,6 +321,7 @@ pub(crate) fn report(r: &Value, out: &mut dyn Write, err: &mut dyn Write) -> See
         let _ = writeln!(out, "{l}");
     }
     let _ = out.flush();
+    write_diagnostics(&for_cli(errors), err);
     let _ = err.flush();
     seen
 }
@@ -879,7 +887,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(err).unwrap(),
-            "{\"code\":\"eval.div_by_zero\",\"hint\":\"`bl` lists them\",\"message\":\"division by zero\"}\n"
+            "{\"code\":\"eval.div_by_zero\",\"message\":\"division by zero\",\"hint\":\"`bl` lists them\"}\n"
         );
         // Watch stops: a change, a push (no old value), and writes `eq` did not compare.
         let watched =

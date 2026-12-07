@@ -1,11 +1,11 @@
 //! Structured diagnostics. Every error alang reports is a `Diagnostic` with a stable,
 //! phase-namespaced `code` (`parse.*`, `type.*`, `store.*`, ...).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::path::AstPath;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub code: String,
     pub message: String,

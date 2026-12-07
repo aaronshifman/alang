@@ -334,7 +334,11 @@ fn parse(rest: &[String]) -> Result<Args, String> {
 }
 
 fn print_diagnostics(ds: &[Diagnostic]) {
-    let mut err = std::io::stderr().lock();
+    write_diagnostics(ds, &mut std::io::stderr().lock());
+}
+
+/// Writes `ds` to `err` as `print_diagnostics` does: one JSON object a line.
+fn write_diagnostics(ds: &[Diagnostic], err: &mut dyn Write) {
     for d in ds {
         let line = serde_json::to_string(d).unwrap_or_else(|_| {
             json!({ "code": "internal", "message": "cannot serialise a diagnostic" }).to_string()

@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use alang_check::adequacy::{AdequacyConfig, adequacy};
-use alang_check::{CheckConfig, CheckResult, Scope, Status, check};
+use alang_check::{CheckConfig, CheckResult, Evidence, Scope, Status, check};
 use alang_interp::Config;
 use alang_store::{Codebase, Kind};
 
@@ -334,4 +334,31 @@ fn an_eliminated_handler_applies_its_return_clause_to_the_result() {
     assert_eq!(p.status, alang_check::ProofStatus::Proved, "{p:?}");
     let p = alang_check::prove::prove_one(&mut cb, "with-not/same-tag", common::cfg());
     assert_eq!(p.status, alang_check::ProofStatus::Refuted, "{p:?}");
+}
+
+#[test]
+fn a_scenario_over_a_model_handler_is_an_ordinary_property() {
+    // A repository over Store: the scenario (save a list of pairs, then read one key back) runs
+    // under the model handler, so the property is pure and checked like any other.
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(&format!(
+        "{STORE}\n\
+         (def last-for (fn (k xs) (match xs ((Nil) (None))\n\
+           ((Cons (Pair j v) r) (match (last-for k r) ((None) (if (eq j k) (Some v) (None))) ((Some w) (Some w)))))))\n\
+         (spec save-all : (-> (List (Pair Int Int)) (! [Store] Unit))\n\
+           (prop last-write-wins (fn (xs k)\n\
+             (eq (with-memory-store (fn () (do (save-all xs) (get k)))) (last-for k xs)))))\n\
+         (def save-all (fn (xs) (match xs ((Nil) unit) ((Cons (Pair k v) r) (do (put k v) (save-all r))))))"
+    ))
+    .unwrap();
+    let r = check(&mut cb, &Scope::Named("save-all".into()), &generous()).unwrap();
+    assert_eq!(names(&r), ["save-all/last-write-wins"], "{r:?}");
+    assert_eq!(r[0].status, Status::Passed, "{r:?}");
+    assert!(
+        matches!(
+            r[0].evidence,
+            Some(Evidence::Sampled | Evidence::Exhaustive { .. } | Evidence::Proved)
+        ),
+        "{r:?}"
+    );
 }

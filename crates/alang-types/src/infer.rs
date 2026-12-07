@@ -141,7 +141,7 @@ pub(crate) struct Checker<'e> {
     /// The current definition's `spine_fns`, and those of the quotes in it so far.
     spine_fns: HashSet<String>,
     /// The members of the `letrec` groups whose values are being checked: a reference to one
-    /// of them is inside its own group.
+    /// of them is inside its own group (TH1: a fill there calling one recurses).
     in_group: HashSet<LocalId>,
     /// The parameter count of each batch definition whose body is a syntactic lambda (at least
     /// one). A use refreshes the rows of its partial applications, which are pure.
@@ -167,9 +167,6 @@ pub(crate) struct Checker<'e> {
     /// The batch definitions with a type annotation (TH1: an unannotated one is no fill in its
     /// own body, as its type is still being inferred).
     pub annotated: HashSet<String>,
-    /// The `letrec`-bound locals whose group's values are being checked (TH1: a fill there
-    /// calling one recurses).
-    pub letrec_open: HashSet<LocalId>,
 }
 
 /// The lambda at path `at`, and once it is checked: the definition it is in, its type and its
@@ -294,7 +291,6 @@ impl<'e> Checker<'e> {
             named_holes: HashMap::new(),
             batch_refs: HashMap::new(),
             annotated: HashSet::new(),
-            letrec_open: HashSet::new(),
         }
     }
 
@@ -945,7 +941,7 @@ impl<'e> Checker<'e> {
             .collect();
         let rec_locals = visible
             .iter()
-            .filter(|b| self.letrec_open.contains(&b.id))
+            .filter(|b| self.in_group.contains(&b.id))
             .map(|b| b.name.clone())
             .collect();
         let locals = visible
@@ -1490,7 +1486,6 @@ impl<'e> Checker<'e> {
                 None => self.tvs.fresh(self.level),
             };
             let id = self.new_local(&b.name, Scheme::mono(t.clone()));
-            self.letrec_open.insert(id);
             if diverges {
                 self.letrec_locals.insert(id);
             }
@@ -1510,10 +1505,6 @@ impl<'e> Checker<'e> {
             });
         for id in &ids {
             self.in_group.remove(id);
-        }
-        // In the body, a call is no longer recursion.
-        for id in &ids {
-            self.letrec_open.remove(id);
         }
         r?;
         Ok((ids, tys, values))

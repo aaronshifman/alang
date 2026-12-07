@@ -1434,7 +1434,16 @@ fn a_step_cancelled_while_its_condition_is_typed_is_interrupted() {
             .is_none_or(|b| b.get("errors").is_none()),
         "{r}"
     );
-    f.call("debug_frames", json!({ "session": id })).unwrap();
+    // The condition was not run: the step paused at the first hit, `x = 1`, where `(> x 5)`
+    // is false and a run condition would have passed it.
+    assert_eq!(r["location"]["at"], "in id: x", "{r}");
+    let v = f
+        .call(
+            "debug_eval",
+            json!({ "session": id, "frame": 0, "expr": "x" }),
+        )
+        .unwrap();
+    assert_eq!(v["value"], "1", "{v}");
     let r = f
         .call("debug_step", json!({ "session": id, "mode": "continue" }))
         .unwrap();
@@ -1457,4 +1466,211 @@ fn ending_a_session_while_its_condition_is_typed() {
         f.code("debug_frames", json!({ "session": id })),
         "debug.ended"
     );
+}
+
+// D2a: watches (B6, B7).
+
+const BUMP: &str = "(def bump (fn (r) (ref-set! (+ (ref-get r) 1) r)))\n\
+                    (def run (fn (k) (let ((r (ref k)) (u (bump r)) (v (bump r))) (ref-get r))))";
+
+#[test]
+fn a_watch_over_mcp() {
+    let f = fx(BUMP);
+    f.ok("debug_break", json!({ "path": "bump" }));
+    let id = f.start("(run 1)");
+    f.step(id, "continue").unwrap();
+    let w = f.ok(
+        "debug_watch",
+        json!({ "session": id, "frame": 0, "expr": "r" }),
+    );
+    assert_eq!(
+        w,
+        json!({ "watch": 1, "target": "r", "value": "(ref 1)" }),
+        "{w}"
+    );
+    f.ok("debug_unbreak", json!({ "id": 1 }));
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(
+        r["watch"],
+        json!({ "id": 1, "target": "r", "old": "1", "new": "2" }),
+        "{r}"
+    );
+    assert!(
+        r["location"]["at"]
+            .as_str()
+            .unwrap()
+            .starts_with("in bump:"),
+        "{r}"
+    );
+    let l = f.ok("debug_breaks", json!({ "session": id }));
+    assert_eq!(
+        l,
+        json!({ "breakpoints": [], "watches": [{ "id": 1, "target": "r", "value": "(ref 2)" }] }),
+        "{l}"
+    );
+    // Without a session, only the breakpoints.
+    assert_eq!(
+        f.ok("debug_breaks", json!({})),
+        json!({ "breakpoints": [] })
+    );
+    assert_eq!(
+        f.ok("debug_unwatch", json!({ "session": id, "watch": 1 })),
+        json!({ "removed": true })
+    );
+    assert_eq!(
+        f.ok("debug_unwatch", json!({ "session": id, "watch": 1 })),
+        json!({ "removed": false })
+    );
+    assert_eq!(f.step(id, "continue").unwrap()["value"], "3");
+}
+
+const FILL: &str = "(def fill (fn (a) (let ((u (array-set! 0 5 a)) (v (array-set! 2 7 a))) (array-length a))))\n\
+                    (def run (fn (k) (let ((a (array-new 3 k)) (n (fill a))) n)))";
+
+#[test]
+fn an_element_watch_over_mcp() {
+    let f = fx(FILL);
+    f.ok("debug_break", json!({ "path": "fill" }));
+    let id = f.start("(run 0)");
+    f.step(id, "continue").unwrap();
+    f.ok("debug_unbreak", json!({ "id": 1 }));
+    let w = f.ok(
+        "debug_watch",
+        json!({ "session": id, "expr": "a", "index": 2 }),
+    );
+    assert_eq!(
+        w,
+        json!({ "watch": 1, "target": "a", "index": 2, "value": "0" }),
+        "{w}"
+    );
+    // The write at index 0 passes; the one at 2 stops.
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(
+        r["watch"],
+        json!({ "id": 1, "target": "a", "index": 2, "old": "0", "new": "7" }),
+        "{r}"
+    );
+    assert_eq!(f.step(id, "continue").unwrap()["value"], "3");
+}
+
+#[test]
+fn the_wrong_watch_targets_are_refused() {
+    let f = fx(FILL);
+    f.ok("debug_break", json!({ "path": "fill" }));
+    let id = f.start("(run 0)");
+    f.step(id, "continue").unwrap();
+    let watch = |frame: usize, expr: &str, index: Option<usize>| {
+        let mut p = json!({ "session": id, "frame": frame, "expr": expr });
+        if let Some(i) = index {
+            p["index"] = json!(i);
+        }
+        f.call("debug_watch", p).unwrap_err()
+    };
+    // `k`, run's Int local: a local can't be rebound, so there is nothing to watch.
+    let e = watch(1, "k", None);
+    assert_eq!(e[0].code, "debug.watch_type", "{e:?}");
+    assert!(e[0].message.contains("Int"), "{e:?}");
+    assert_eq!(watch(0, "(ref 0)", Some(0))[0].code, "debug.watch_type");
+    assert_eq!(watch(0, "(ref 0)", None)[0].code, "debug.watch_fresh");
+    assert_eq!(watch(0, "a", Some(3))[0].code, "debug.watch_index");
+    assert_eq!(watch(0, "(+ 1 true)", None)[0].code, "type.mismatch");
+    // None was set.
+    let l = f.ok("debug_breaks", json!({ "session": id }));
+    assert_eq!(l["watches"], json!([]), "{l}");
+    assert_eq!(
+        f.err("debug_unwatch", json!({ "session": 99, "watch": 1 })),
+        "debug.no_session"
+    );
+}
+
+#[test]
+fn a_watch_on_values_without_eq_says_it_did_not_compare() {
+    let f = fx(
+        "(def fns (fn (r) (let ((u (ref-set! (ref-get r) r))) ((ref-get r) 1))))\n\
+         (def run (fn (k) (let ((r (ref (fn (x) (+ x k))))) (fns r))))",
+    );
+    f.ok("debug_break", json!({ "path": "fns" }));
+    let id = f.start("(run 2)");
+    f.step(id, "continue").unwrap();
+    f.ok("debug_unbreak", json!({ "id": 1 }));
+    f.ok("debug_watch", json!({ "session": id, "expr": "r" }));
+    let r = f.step(id, "continue").unwrap();
+    assert_eq!(r["watch"]["compared"], false, "{r}");
+    assert_eq!(r["watch"]["why"], "no eq", "{r}");
+    assert_eq!(r["watch"]["old"], r["watch"]["new"], "{r}");
+    assert_eq!(f.step(id, "continue").unwrap()["value"], "3");
+}
+
+/// `debug_watch`, `debug_unwatch` and `debug_breaks {session}` on a session whose step runs.
+#[test]
+fn watch_calls_on_a_running_session_are_busy() {
+    let f = pool_fx(2);
+    f.call("define", json!({ "source": SPIN })).unwrap();
+    let id = f.spin_session();
+    let step = f.spawn(
+        "debug_step",
+        json!({ "session": id, "mode": "continue" }),
+        Halt::new(),
+    );
+    f.until_busy(&id);
+    f.until_running(1);
+    for (tool, input) in [
+        ("debug_watch", json!({ "session": id, "expr": "n" })),
+        ("debug_unwatch", json!({ "session": id, "watch": 1 })),
+        ("debug_breaks", json!({ "session": id })),
+    ] {
+        assert_eq!(f.code(tool, input), "debug.busy", "{tool}");
+    }
+    // The server's breakpoints still list.
+    f.call("debug_breaks", json!({})).unwrap();
+    f.call("debug_end", json!({ "session": id })).unwrap();
+    let r = join_within("the step", step).unwrap();
+    assert_eq!(r["ended"], true, "{r}");
+}
+
+/// A cancelled `debug_watch` (its target's sub-run spins) sets no watch; the session stays
+/// paused and usable.
+#[test]
+fn a_cancelled_debug_watch_sets_no_watch() {
+    let f = pool_fx(2);
+    f.call(
+        "define",
+        json!({ "source": format!("{SPIN}\n(def hold (fn (r) (ref-get r)))") }),
+    )
+    .unwrap();
+    f.call("debug_break", json!({ "path": "hold" })).unwrap();
+    let r = f
+        .call(
+            "debug_start",
+            json!({ "expr": "(hold (ref 1))", "max_steps": 1_000_000_000u64, "timeout_ms": 60000 }),
+        )
+        .unwrap();
+    let id = r["session"].clone();
+    let r = f
+        .call("debug_step", json!({ "session": id, "mode": "continue" }))
+        .unwrap();
+    assert_eq!(r["breakpoint"], json!({ "id": 1 }), "{r}");
+    f.call("debug_unbreak", json!({ "id": 1 })).unwrap();
+    let h = Halt::new();
+    let watch = f.spawn(
+        "debug_watch",
+        json!({ "session": id, "expr": "(let ((u (spin 0))) r)" }),
+        h.clone(),
+    );
+    f.until_busy(&id);
+    f.until_running(1);
+    h.request();
+    let e = join_within("the watch", watch).unwrap_err();
+    assert_eq!(e[0].code, "eval.cancelled", "{e:?}");
+    let l = f.call("debug_breaks", json!({ "session": id })).unwrap();
+    assert_eq!(l["watches"], json!([]), "{l}");
+    // A watch set now works through the pool too.
+    let w = f
+        .call("debug_watch", json!({ "session": id, "expr": "r" }))
+        .unwrap();
+    assert_eq!(w["watch"], 1, "{w}");
+    let r = f
+        .call("debug_step", json!({ "session": id, "mode": "continue" }))
+        .unwrap();
+    assert_eq!(r["value"], "1", "{r}");
 }

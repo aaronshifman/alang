@@ -84,7 +84,7 @@ Workflow:
   3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; the ones that break go to `todo`, and the ones whose effect rows grow move with them.
   4. `build` a program's entry point, a definition of type (-> Unit Unit) such as (def main (fn () (println "hello"))), into a native executable.
   5. Debug: `debug_start {expr}` (or {replay: {property}} to re-run its failed check) pauses at the first expression; `debug_step` with mode step/next/finish/continue, `debug_break {path, when?}` (any node path; server-wide; `debug_breaks`, `debug_unbreak`), `debug_frames` (each task's frames and locals; locals and a finish's returned value show a value's representation, not its canonical-via view; debug_eval results and a finished run's value are shown canonically, as eval shows them),
-     `debug_eval {frame, expr}` (pure: io, async and declared effects it doesn't handle refused, `debug.eval_effect`; exn, div, st on its own refs fine; typed at the paused instance: the definition's type variables take what the locals' values show), `debug_end`. Faults, in eval too, name their location and a backtrace. Any change to the codebase makes open sessions stale (`debug.stale`).
+     `debug_eval {frame, expr}` (pure: io, async and declared effects it doesn't handle refused, `debug.eval_effect`; exn, div, st on its own refs fine; typed at the paused instance: the definition's type variables take what the locals' values show), `debug_watch {expr, index?}` (pause after any write that changes a Ref, Array or element the frame holds; `debug_unwatch`), `debug_end`. Faults, in eval too, name their location and a backtrace. Any change to the codebase makes open sessions stale (`debug.stale`).
   Explore with `ls`, `view`, `find` (by type or name, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (pass `seed` to re-run; `exhaustive: true` re-checks passes on every input by size until time runs out: use it on properties you rely on; `unchecked` = out of time or blocked by `todo`).
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval, check and debug runs, which run off the queue: each sees the codebase as of its arrival at the server, and other calls don't wait for it. Pipelined requests may reach the server in any order, so wait for a reply before sending a call that depends on it. Each error is structured:
@@ -344,7 +344,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: stepping fails with `debug.ended`, while frames and eval still work unless the reply also says \"ended\": true). A breakpoint's stop adds {\"breakpoint\": {\"id\", \"errors\"?}}. Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop, and the report that ends the run has \"notes\" when there are any (e.g. `net.not_allowed`: debug sessions are loopback-only unless `--allow-net`). Cancelling a step pauses the session at the next stop (the reply is dropped: see where with `debug_frames`; in-process replies carry \"interrupted\": true). While the previous command on the session runs, calls on it get `debug.busy`; `debug_end` interrupts and ends a busy session. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", off_the_queue!()),
+        description = concat!("Run a debug session on: `step` to the next source expression (a call, let, if, match or function body) in any task; `next` to the next one not inside a call the current expression makes; `finish` until the current frame returns; `continue` until a breakpoint, a fault or the end. Result, one of: {\"location\": LOC} (paused); {\"returned\": VALUE or null, \"location\": LOC} (after finish); {\"value\"} or {\"exit_code\"} (the program ended, with \"ended\": true); {\"fault\": {\"code\", \"message\"}, \"location\": LOC or null, \"backtrace\": [\"in f: …\"], \"final\"} (paused before the fault unwinds; when `final`, the run ends with it: stepping fails with `debug.ended`, while frames and eval still work unless the reply also says \"ended\": true). A breakpoint's stop adds {\"breakpoint\": {\"id\", \"errors\"?}}; a watch's stop is {\"watch\": {\"id\", \"target\", \"index\"?, \"old\"?, \"new\", \"compared\"?, \"why\"?}, \"location\": LOC} (see `debug_watch`). Each also has \"stdout\"/\"stderr\" when the program wrote any since the last stop, and the report that ends the run has \"notes\" when there are any (e.g. `net.not_allowed`: debug sessions are loopback-only unless `--allow-net`). Cancelling a step pauses the session at the next stop (the reply is dropped: see where with `debug_frames`; in-process replies carry \"interrupted\": true). While the previous command on the session runs, calls on it get `debug.busy`; `debug_end` interrupts and ends a busy session. ", "LOC = {\"at\": \"in f: (* n 2)\", \"task\", \"name\", \"path\"?, \"text\"?, \"spawned_in\"?}.", off_the_queue!()),
         input_schema = schema::<tools::DebugStepParams>()
     )]
     async fn debug_step(
@@ -356,7 +356,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Set a breakpoint at a node path of a definition, as locations and errors print paths (`f/body/fn-body/then/arg[1]`; a bare name stops on every entry). Server-wide: set before or during sessions; every session stops there, in every step mode, from its next step. `when`: a pure Bool expression over the frame's locals, typed there (`typing: per_hit` when it needs the paused instance's types); the run stops only when it is true, and a condition that fails to type or faults stops with `breakpoint.errors`. A path that never runs is `debug.no_path` (its hint lists nearby paths). Breakpoints stick to the definition: a rename follows it; an `update` moves it when the path still exists, else it is `orphaned` (never hits), and it revives if a later update brings the path back. Result: {\"id\", \"path\", \"when\"?, \"typing\"?: \"once\"|\"per_hit\"}.", one_at_a_time!()),
+        description = concat!("Set a breakpoint at a node path of a definition, as locations and errors print paths (`f/body/fn-body/then/arg[1]`; a bare name stops on every entry). Server-wide: set before or during sessions; every session stops there, in every step mode, from its next step. `when`: a pure Bool expression over the frame's locals, typed there (`typing: per_hit` when it needs the paused instance's types); the run stops only when it is true, and a condition that fails to type or faults stops with `breakpoint.errors`. A path that never runs is `debug.no_path` (its hint lists nearby paths). A path below a definition reached through an alias is spelt with the definition's preferred name (the `debug.no_path` hint lists that spelling). Breakpoints stick to the definition: a rename follows it; an `update` moves it when the path still exists, else it is `orphaned` (never hits), and it revives if a later update brings the path back. Result: {\"id\", \"path\", \"when\"?, \"typing\"?: \"once\"|\"per_hit\"}.", one_at_a_time!()),
         input_schema = schema::<tools::DebugBreakParams>()
     )]
     async fn debug_break(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -372,7 +372,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the server's breakpoints. Result: {\"breakpoints\": [{\"id\", \"path\", \"when\"?, \"typing\"?, \"orphaned\"?: why it no longer applies}]}.", one_at_a_time!()),
+        description = concat!("List the server's breakpoints; with `session`, that session's watches too (`debug.busy` while the previous command on it runs). Result: {\"breakpoints\": [{\"id\", \"path\", \"when\"?, \"typing\"?, \"orphaned\"?: why it no longer applies}], \"watches\"?: [{\"id\", \"target\", \"index\"?, \"value\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::DebugBreaksParams>()
     )]
     async fn debug_breaks(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -397,6 +397,26 @@ impl AlangServer {
         cx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.run_cancellable("debug_eval", args, cx).await
+    }
+
+    #[tool(
+        description = concat!("Watch a Ref or Array in a paused session: `expr` is typed and evaluated in the frame (`frame`, default 0, of `task`) as `debug_eval` does, and must give a Ref or Array the program already holds (`debug.watch_type` otherwise: locals can't be rebound, so watch the Ref or Array a local holds; one the expression makes is `debug.watch_fresh`); `index` watches one Array element (`debug.watch_index` past its end). The session then pauses just after any write that changes it (by `eq`), in every step mode: {\"watch\": {\"id\", \"target\", \"index\"?, \"old\"? (none for a push), \"new\"}, \"location\": the writing frame}; values `eq` can't compare (functions, or too large) pause on every write, with \"compared\": false and \"why\". Watches last until `debug_unwatch` or the session's end; `debug_breaks {session}` lists them. Cancelling it sets no watch. Result: {\"watch\": id, \"target\", \"index\"?, \"value\"}. `debug.busy` while the previous command on the session runs.", off_the_queue!()),
+        input_schema = schema::<tools::DebugWatchParams>()
+    )]
+    async fn debug_watch(
+        &self,
+        args: JsonObject,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run_cancellable("debug_watch", args, cx).await
+    }
+
+    #[tool(
+        description = concat!("Remove a session's watch by its id. Result: {\"removed\": true or false (no such watch)}. `debug.busy` while the previous command on the session runs.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugUnwatchParams>()
+    )]
+    async fn debug_unwatch(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_unwatch", args).await
     }
 
     #[tool(

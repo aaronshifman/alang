@@ -1,7 +1,7 @@
 //! The tools, as pure functions from parameters to JSON. Each runs on the worker with the
 //! codebase in hand; `route` maps a tool name and raw JSON input to one of them, and logs the
-//! call. `eval`, `debug_start`, `debug_step` and `debug_eval` answer later: each prepares on the
-//! worker and runs off it (`eval` on the pool, a debug command on its session's thread).
+//! call. `eval`, `debug_start`, `debug_step`, `debug_eval` and `debug_watch` answer later: each
+//! prepares on the worker and runs off it (`eval` on the pool, a debug command on its session's thread).
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -369,7 +369,11 @@ pub struct DebugUnbreakParams {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-pub struct DebugBreaksParams {}
+pub struct DebugBreaksParams {
+    /// A session id from `debug_start`: also list that session's watches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -394,6 +398,34 @@ pub struct DebugEvalParams {
     /// (unless it handles it itself), or write to a Ref or Array that existed before it
     /// (`debug.eval_effect`).
     pub expr: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugWatchParams {
+    /// The session id from `debug_start`.
+    pub session: u64,
+    /// The frame to evaluate `expr` in, as `debug_eval`'s (default 0, the innermost).
+    #[serde(default)]
+    pub frame: usize,
+    /// The task whose frame it is (default: the task the session is paused in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u32>,
+    /// An expression giving a Ref or Array the program holds, typed and evaluated as
+    /// `debug_eval`'s.
+    pub expr: String,
+    /// Watch only this element of the Array (from 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugUnwatchParams {
+    /// The session id from `debug_start`.
+    pub session: u64,
+    /// The watch's id, from `debug_watch` or `debug_breaks`.
+    pub watch: u32,
 }
 
 pub(crate) fn one(d: Diagnostic) -> Vec<Diagnostic> {
@@ -2000,6 +2032,8 @@ pub const TOOLS: &[&str] = &[
     "debug_breaks",
     "debug_frames",
     "debug_eval",
+    "debug_watch",
+    "debug_unwatch",
     "debug_end",
     "notes",
     "note_add",
@@ -2081,13 +2115,13 @@ impl Call {
 }
 
 /// Runs the tool `tool` on `input` as the server does: a short tool replies at once; `eval`,
-/// `check`, `debug_start`, `debug_step` and `debug_eval` prepare here and hand their run off
-/// the worker (C5 plan A1: `eval` to the pool, a debug command to its session; C5b: `check` to
-/// the pool, on a snapshot, its cache rows merged back on the worker). `halt` is the request's
-/// cancellation. Each call takes the next `seq`, and is logged when its reply is final (A8): a
-/// pooled reply on its pool thread, a last step on the worker after it runs (B6). A panic in
-/// the tool, its pooled work or its last step becomes an `internal` error, logged like any
-/// other.
+/// `check`, `debug_start`, `debug_step`, `debug_eval` and `debug_watch` prepare here and hand
+/// their run off the worker (C5 plan A1: `eval` to the pool, a debug command to its session;
+/// C5b: `check` to the pool, on a snapshot, its cache rows merged back on the worker). `halt`
+/// is the request's cancellation. Each call takes the next `seq`, and is logged when its reply
+/// is final (A8): a pooled reply on its pool thread, a last step on the worker after it runs
+/// (B6). A panic in the tool, its pooled work or its last step becomes an `internal` error,
+/// logged like any other.
 pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
     st.seq += 1;
     // A handler that runs no code sets no flag: none is inherited from an earlier call.
@@ -2258,6 +2292,8 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
         "debug_breaks" => run(st, tool, &input, debug::breaks),
         "debug_frames" => run(st, tool, &input, debug::frames),
         "debug_eval" => run_answer(st, tool, &input, halt, debug::eval),
+        "debug_watch" => run_answer(st, tool, &input, halt, debug::watch),
+        "debug_unwatch" => run(st, tool, &input, debug::unwatch),
         "debug_end" => run(st, tool, &input, debug::end),
         "notes" => run(st, tool, &input, notes),
         "note_add" => run(st, tool, &input, note_add),

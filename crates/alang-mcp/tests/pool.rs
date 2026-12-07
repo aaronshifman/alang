@@ -319,6 +319,7 @@ fn a_full_queue_refuses_new_runs_with_busy() {
             "debug_eval",
             json!({"session": id, "frame": 0, "expr": "1"}),
         ),
+        ("debug_watch", json!({"session": id, "expr": "1"})),
     ] {
         let ds = f.call(tool, input).unwrap_err();
         assert_eq!(ds[0].code, "mcp.busy", "{tool}: {ds:#?}");

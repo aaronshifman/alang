@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alang_interp::debug::{
-    BreakHit, Change, Condition, DebugError, IDLE, Location, Maps, Mode, Report, Session, Start,
-    Stop, TaskFrames, TypeRequest, compile_condition,
+    BreakHit, Change, Condition, DebugError, FrameSite, IDLE, Location, Maps, Mode, Report,
+    Session, Start, Stop, TaskFrames, TypeRequest, WatchInfo, compile_condition, compile_watch,
 };
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 use crate::breaks::Break;
 use crate::tools::{
     self, ClockParam, DebugBreakParams, DebugBreaksParams, DebugEvalParams, DebugSessionParams,
-    DebugStartParams, DebugStepParams, DebugUnbreakParams, StepMode, bounded, one, run_seed,
+    DebugStartParams, DebugStepParams, DebugUnbreakParams, DebugUnwatchParams, DebugWatchParams,
+    StepMode, bounded, one, run_seed,
 };
 use crate::worker::{Answer, Done, Reply, State};
 
@@ -854,11 +855,32 @@ pub fn unbreak(st: &mut State, p: DebugUnbreakParams) -> Reply {
     }
 }
 
-/// The server's breakpoints, by id.
-pub fn breaks(st: &mut State, _: DebugBreaksParams) -> Reply {
+/// The server's breakpoints, by id; with `session`, that session's watches too.
+pub fn breaks(st: &mut State, p: DebugBreaksParams) -> Reply {
+    let watches = match p.session {
+        Some(id) => {
+            let cell = st.debug.idle_cell(id, st.generation, &mut st.redact)?;
+            let r = with_session(&cell, |s| s.watches());
+            Some(st.debug.settle(id, r)?)
+        }
+        None => None,
+    };
     st.breaks.refresh(&st.cb, st.generation);
     let list: Vec<Value> = st.breaks.list().map(break_json).collect();
-    Ok(json!({ "breakpoints": list }))
+    let mut v = json!({ "breakpoints": list });
+    if let Some(ws) = watches {
+        v["watches"] = ws.iter().map(|w| watch_json(w, "id")).collect();
+    }
+    Ok(v)
+}
+
+/// A watch as `debug_watch` (its id as `"watch"`) and `debug_breaks` (as `"id"`) show it.
+fn watch_json(w: &WatchInfo, id: &str) -> Value {
+    let mut v = json!({ id: w.id, "target": w.target, "value": w.value });
+    if let Some(i) = w.index {
+        v["index"] = json!(i);
+    }
+    v
 }
 
 /// `f` on an idle cell's session (`Ended` if it never started).
@@ -936,6 +958,20 @@ fn eval_reply(
     }
 }
 
+/// Where an expression in the frame at `site` is typed: its definition's member, or the
+/// session's evaluated expression. The check harness has no source (`BadFrame`).
+fn probe_at(site: FrameSite, entry: &Option<Entry>) -> Result<ProbeAt<'_>, DebugError> {
+    match (site.member, entry) {
+        (Some((h, i)), _) => Ok(ProbeAt::Member(h, i)),
+        (None, Some((src, def))) => Ok(ProbeAt::Entry(src, def)),
+        (None, None) => Err(DebugError::BadFrame(format!(
+            "frame {} is the check harness, which has no source; evaluate in a frame of the \
+             property or what it calls",
+            site.frame
+        ))),
+    }
+}
+
 /// A prepared `debug_eval`: runs its sub-run in the session, halted by the `Halt`, and gives
 /// the reply.
 type EvalRun = Box<dyn FnOnce(&mut Session, Halt) -> Result<Value, DebugError> + Send>;
@@ -959,17 +995,7 @@ fn eval_prepare(
     let o = debug.open.get(&p.session).expect("idle_cell found it");
     let r = with_session(&cell, |s| {
         let site = s.frame_site(p.task, p.frame)?;
-        let at = match (site.member, &o.entry) {
-            (Some((h, i)), _) => ProbeAt::Member(h, i),
-            (None, Some((src, def))) => ProbeAt::Entry(src, def),
-            (None, None) => {
-                return Err(DebugError::BadFrame(format!(
-                    "frame {} is the check harness, which has no source; evaluate in a frame of \
-                     the property or what it calls",
-                    p.frame
-                )));
-            }
-        };
+        let at = probe_at(site, &o.entry)?;
         let cx = cb
             .eval_context()
             .map_err(|d| DebugError::Diagnostics(one(d)))?;
@@ -1032,6 +1058,91 @@ fn eval_prepare(
     });
     let run = debug.settle(p.session, r)?;
     Ok((cell, run))
+}
+
+/// Watches a Ref or Array in a paused session (D2a B6): `expr` is typed in the frame and lowered
+/// on the worker, as `debug_eval`'s is; its sub-run, which gives the object, happens off the
+/// worker. A cancellation halts the sub-run (`eval.cancelled`) and no watch is set; the session
+/// stays paused.
+pub fn watch(st: &mut State, p: DebugWatchParams, halt: &Halt) -> Answer {
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
+    let (cell, run) = match watch_prepare(st, &p) {
+        Ok(x) => x,
+        Err(ds) => return Answer::Now(Err(ds)),
+    };
+    // Idle until now: `watch_prepare` checked.
+    let Some(running) = Running::claim(&cell) else {
+        return Answer::Now(Err(busy()));
+    };
+    let (id, halt) = (p.session, halt.clone());
+    Answer::Later(Box::new(move || {
+        // As `eval`'s: the request's cancellation and the session's interrupt both halt it.
+        let sub = Halt::new();
+        let links = vec![halt.link(&sub), cell.interrupt.link(&sub)];
+        let (r, done, ended) = running.run(links, |s| match s {
+            Some(s) => run(s, sub),
+            None => Err(DebugError::Ended),
+        });
+        Done::Reply(eval_reply(
+            id,
+            r.map(|w| watch_json(&w, "watch")),
+            done,
+            ended,
+        ))
+    }))
+}
+
+/// A prepared `debug_watch`: evaluates its target in the session, halted by the `Halt`, and
+/// watches it.
+type WatchRun = Box<dyn FnOnce(&mut Session, Halt) -> Result<WatchInfo, DebugError> + Send>;
+
+/// `debug_watch` on the worker: the idle session's frame, the target typed there
+/// (`compile_watch`: a Ref or an Array) and lowered as an extension of the session's program.
+fn watch_prepare(
+    st: &mut State,
+    p: &DebugWatchParams,
+) -> Result<(Arc<Cell>, WatchRun), Vec<Diagnostic>> {
+    bounded("expr", &p.expr)?;
+    let State {
+        cb,
+        cache,
+        debug,
+        generation,
+        redact,
+        ..
+    } = st;
+    let cell = debug.idle_cell(p.session, *generation, redact)?;
+    let o = debug.open.get(&p.session).expect("idle_cell found it");
+    let r = with_session(&cell, |s| {
+        let site = s.frame_site(p.task, p.frame)?;
+        let at = probe_at(site, &o.entry)?;
+        let cx = cb
+            .eval_context()
+            .map_err(|d| DebugError::Diagnostics(one(d)))?;
+        let shapes = cx.name_shapes(s.frame_shapes(site)?);
+        let base = s.program().clone();
+        let target = compile_watch(
+            cb, &cx, at, site.node, &p.expr, &shapes, p.index, &base, &o.config, cache,
+        )
+        .map_err(DebugError::Diagnostics)?;
+        let label = p.expr.clone();
+        let run: WatchRun = Box::new(move |s, halt| s.watch(site, target, label, halt));
+        Ok(run)
+    });
+    let run = debug.settle(p.session, r)?;
+    Ok((cell, run))
+}
+
+/// Removes a session's watch, on the worker.
+pub fn unwatch(st: &mut State, p: DebugUnwatchParams) -> Reply {
+    let cell = st
+        .debug
+        .idle_cell(p.session, st.generation, &mut st.redact)?;
+    let r = with_session(&cell, |s| s.unwatch(p.watch));
+    let removed = st.debug.settle(p.session, r)?;
+    Ok(json!({ "removed": removed }))
 }
 
 /// The hint for a probe's type mismatch on the frame's own type variables that the locals'

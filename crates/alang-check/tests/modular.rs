@@ -1449,3 +1449,30 @@ fn a_kept_modular_row_whose_assumptions_are_withdrawn_is_not_valid() {
     c.record_modular_proof(&row).unwrap();
     assert_eq!(plain(&mut c, "rev/len").evidence, Some(Evidence::Proved));
 }
+
+/// Two callees whose specs write the same prop text share one prop member (its subject is a
+/// lambda parameter). Each callee's axiom lifts its own lambdas: were c2's axiom to reuse the
+/// lambda lifted for c1's, it would mix the two callees into a formula nobody proved, and
+/// `bad` (false at 123456789) would follow.
+#[test]
+fn two_callees_sharing_a_prop_member_lift_their_own_lambdas() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut c = cb("(def app (fn (f x) (f x)))
+(def c1 (fn (x) (+ x 1)))
+(def c2 (fn (x) (+ x 2)))
+(spec c1 : (-> Int Int) (prop p (fn (x) (eq (app (fn (y) (c1 y)) x) (c1 x)))))
+(spec c2 : (-> Int Int) (prop p (fn (x) (eq (app (fn (y) (c2 y)) x) (c2 x)))))
+(law bad (fn (x) (if (eq x 123456789) (eq (c1 x) (c2 x)) true)))");
+    assert_eq!(member(&c, "c1/p"), member(&c, "c2/p"));
+    for p in ["c1/p", "c2/p"] {
+        assert_eq!(
+            prove_one(&mut c, p, cfg()).status,
+            ProofStatus::Proved,
+            "{p}"
+        );
+    }
+    let p = prove_one(&mut c, "bad", generous());
+    assert_ne!(p.status, ProofStatus::Proved, "{p:?}");
+}

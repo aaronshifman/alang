@@ -1061,6 +1061,59 @@ fn a_lambda_in_an_axiom_is_lifted_in_the_axiom() {
     );
 }
 
+#[test]
+fn each_axiom_lifts_its_own_lambdas() {
+    // Identical prop text on two specs is one prop member (its subject is a lambda
+    // parameter), so both axioms walk the same body. Each lifts its own lambda, calling its
+    // own callee: c2's axiom must not reuse the lambda lifted under c1's.
+    let c = cb("(def app (fn (f x) (f x)))
+(def c1 (fn (x) (+ x 1)))
+(def c2 (fn (x) (+ x 2)))
+(spec c1 : (-> Int Int) (prop p (fn (x) (eq (app (fn (y) (c1 y)) x) (c1 x)))))
+(spec c2 : (-> Int Int) (prop p (fn (x) (eq (app (fn (y) (c2 y)) x) (c2 x)))))
+(law bad (fn (x) (if (eq x 123456789) (eq (c1 x) (c2 x)) true)))");
+    let p = c
+        .props()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "bad")
+        .unwrap();
+    let prog = mono::property_with(&c, p.member, &p.name, None, &mut Props(&c))
+        .unwrap_or_else(|n| panic!("{n:?}"));
+    assert_eq!(prog.axioms.len(), 2, "{:?}", prog.axioms);
+    assert_eq!(prog.axioms[0].prop, prog.axioms[1].prop);
+    let mut seen = Vec::new();
+    for a in &prog.axioms {
+        // The axiom calls `app`'s copy specialised to its lambda, which calls its callee.
+        let body = format!("{:?}", a.body);
+        let lams: Vec<usize> = prog
+            .funs
+            .iter()
+            .enumerate()
+            .filter(|(g, _)| body.contains(&format!("Call({g}, ")))
+            .flat_map(|(_, f)| f.fns.iter())
+            .filter_map(|(_, k)| match k {
+                mono::FnKey::Lambda(l) => Some(*l),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lams.len(), 1, "{}: {:?}", a.name, prog.funs);
+        let callee = prog
+            .funs
+            .iter()
+            .position(|f| f.opaque && f.member == a.callee)
+            .unwrap();
+        assert!(
+            matches!(&prog.funs[lams[0]].body, MExpr::Call(f, _) if *f == callee),
+            "{}: {:?}",
+            a.name,
+            prog.funs[lams[0]]
+        );
+        seen.push(lams[0]);
+    }
+    assert_ne!(seen[0], seen[1]);
+}
+
 /// Each callee's spec props as its interface and its requires rows (V5.1 item 3).
 struct Both<'a>(&'a Codebase);
 

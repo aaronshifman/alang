@@ -317,6 +317,9 @@ const MAX_SPEC_DEPTH: u32 = 4;
 /// A function instance's identity: its member, its type instance and (V5.1 P-1) the known
 /// function arguments it is specialised for.
 type InstKey = (MemberRef, Vec<MTy>, Vec<(usize, FnKey)>);
+/// A lifted lambda's key (V5.1 P-1): its enclosing instance, the axiom whose walk lifted it,
+/// and its `Lam` node ([`Mono::lambda_ix`]).
+type LambdaKey = (Option<FunId>, Option<usize>, *const HCore);
 
 type R<T> = Result<T, NotAttempted>;
 
@@ -402,7 +405,7 @@ pub fn property_with(
     let mut m = Mono::new(cb, specs)?;
     m.subject = implementation;
     m.own_requires = true;
-    let (params, body) = m.prop_body(prop, name, implementation, false)?;
+    let (params, body) = m.prop_body(prop, name, implementation, None)?;
     m.finish(params, MTy::Bool, body)
 }
 
@@ -562,8 +565,8 @@ struct RecGroup {
     /// The enclosing body's name in reasons, and its display (the start of the lifted ones').
     who: String,
     display: String,
-    /// The enclosing body is an axiom's (its sites need no obligation).
-    axiom: bool,
+    /// The enclosing body is an axiom's (its sites need no obligation): its ordinal.
+    axiom: Option<usize>,
     /// The enclosing body's calls are sites (V6 A12): a definition's own, or a member lifted
     /// from one; or it is a lambda in one (V5.1 P-1). So are the members' calls.
     checked: bool,
@@ -606,8 +609,10 @@ struct Body<'d> {
     located: Option<(HashMap<*const HCore, NodeId>, Option<SourceMap>)>,
     /// Members of other groups this body calls.
     callees: Vec<MemberRef>,
-    /// An axiom's body (V6 A10): its division sites need no obligation.
-    axiom: bool,
+    /// An axiom's body (V6 A10), by its ordinal in [`Program::axioms`]: its division sites
+    /// need no obligation, and its lambdas are its own (two callees may share a prop member,
+    /// so two axioms may walk the same body).
+    axiom: Option<usize>,
     /// A definition's own body (V6 A12), or a `letrec` member lifted from it or from a lambda
     /// in it (LR1): its calls of callees with requires rows are sites. Never set together
     /// with `in_lambda`: a body is a member's or a lambda's, not both.
@@ -641,7 +646,7 @@ impl<'d> Body<'d> {
             root,
             located: None,
             callees: Vec::new(),
-            axiom: false,
+            axiom: None,
             calls: false,
             in_lambda: false,
             div_absorbed: false,
@@ -823,13 +828,15 @@ struct Mono<'a, 'p> {
     lifted_ix: HashMap<(usize, usize, Vec<MTy>), FunId>,
     lifted_group: HashMap<FunId, usize>,
     /// V5.1 P-1: each lifted lambda by its enclosing instance (None: a property, axiom or
-    /// closed body), whether that body is an axiom's, and its `Lam` node. The nodes live in
-    /// `term_groups` (or the closed expression) for the whole walk, so the pointers are stable.
-    lambda_ix: HashMap<(Option<FunId>, bool, *const HCore), FunId>,
+    /// closed body), the axiom whose walk lifted it (its ordinal; None outside axioms), and
+    /// its `Lam` node. The nodes live in `term_groups` (or the closed expression) for the
+    /// whole walk, so the pointers are stable. Two callees whose specs share a prop member
+    /// walk the same nodes, each with its own `self`, so the axiom is part of the key.
+    lambda_ix: HashMap<LambdaKey, FunId>,
     /// V5.1 P-1: the lambdas lifted from each enclosing body (as `lambda_ix` keys it), in
     /// order: a later lambda whose lifted code is identical reuses one of them
     /// (`share_lambda`). The `lifted_*` maps above are `letrec` members' (LR1).
-    lambdas: HashMap<(Option<FunId>, bool), Vec<FunId>>,
+    lambdas: HashMap<(Option<FunId>, Option<usize>), Vec<FunId>>,
     /// Instances registered while walking the current body, to fill after it (depth first).
     fresh: Vec<FunId>,
     /// Active (non-stale) assumptions: member → assumption name.
@@ -1043,13 +1050,14 @@ impl<'a, 'p> Mono<'a, 'p> {
 
     /// The property `prop`'s inputs and Bool body (A2–A6), `name` naming it in reasons;
     /// `implementation` is bound to its `self` (A6). An `axiom`'s body (V6 A10) is walked the
-    /// same way, with the abstracted callee as its `self`.
+    /// same way, with the abstracted callee as its `self`. `axiom` is its ordinal in
+    /// [`Program::axioms`].
     fn prop_body(
         &mut self,
         prop: MemberRef,
         name: &str,
         implementation: Option<MemberRef>,
-        axiom: bool,
+        axiom: Option<usize>,
     ) -> R<(Vec<MTy>, MExpr)> {
         let (defs, i) = self.def(prop)?;
         let def = &defs[i];
@@ -1066,7 +1074,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         // body's nodes carry no source location: a failure in it falls back to the property's
         // name.
         let rewritten = match implementation {
-            None if !axiom => self.without_handler(&def.body)?,
+            None if axiom.is_none() => self.without_handler(&def.body)?,
             _ => None,
         };
         let mut scope = Vec::new();
@@ -1090,7 +1098,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                     // V5.1 item 2: a top-level opaque input is quantified over its
                     // generate-via's input. An axiom's inputs stay as they were: one over an
                     // opaque type declines (V6 A7).
-                    let via = if axiom {
+                    let via = if axiom.is_some() {
                         None
                     } else {
                         self.via_input(&t, name)?
@@ -1103,7 +1111,7 @@ impl<'a, 'p> Mono<'a, 'p> {
                     self.sort(&p, name)?;
                     scope.push(entry);
                     params.push(p);
-                    if !axiom {
+                    if axiom.is_none() {
                         self.vias.push(via);
                     }
                     e = body;
@@ -1125,7 +1133,7 @@ impl<'a, 'p> Mono<'a, 'p> {
         }
         // V5.1 R8: a guarded property's body is `(if C BODY true)` (V6 A3), `C` calls of its
         // requires rows. An axiom's guard is its own proof's business, never this program's.
-        let guarded = !axiom
+        let guarded = axiom.is_none()
             && match e {
                 HCore::If(c, _, t) if matches!(**t, HCore::Lit(Lit::Bool(true))) => {
                     // A failed lookup declines the program: taken as `false`, it would skip
@@ -1234,7 +1242,8 @@ impl<'a, 'p> Mono<'a, 'p> {
                 let Some((callee, q)) = self.axioms_todo.pop_front() else {
                     break;
                 };
-                let (aparams, abody) = self.prop_body(q.member, &q.name, Some(callee), true)?;
+                let (aparams, abody) =
+                    self.prop_body(q.member, &q.name, Some(callee), Some(self.axioms.len()))?;
                 self.axioms.push(Axiom {
                     callee,
                     prop: q.member,
@@ -2853,7 +2862,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             kind,
             fun: b.fun,
             path,
-            in_axiom: b.axiom,
+            in_axiom: b.axiom.is_some(),
         });
         self.sites.len() - 1
     }
@@ -2978,7 +2987,7 @@ impl<'a, 'p> Mono<'a, 'p> {
             path,
             fun: b.fun,
             target: f,
-            in_axiom: b.axiom,
+            in_axiom: b.axiom.is_some(),
             node: at,
             callee,
             requires: Vec::new(),

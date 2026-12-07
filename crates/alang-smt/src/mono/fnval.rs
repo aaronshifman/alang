@@ -301,10 +301,11 @@ impl<'a, 'p> Mono<'a, 'p> {
             .filter(|&p| keep[p] && is_value(&scope[p]))
             .collect();
         let depth = b.fun.map_or(0, |f| self.funs[f].depth);
-        let key = (b.fun, b.axiom, lam as *const HCore);
-        // Each body is walked once per instance, and a lambda literal is classified once per
-        // walk, so this fires only if a walk ever revisits a node: it then gets the instance
-        // lifted the first time rather than a second copy.
+        let key: LambdaKey = (b.fun, b.axiom, lam as *const HCore);
+        // Each body is walked once per instance (an axiom's once per axiom, which the key
+        // names: two callees may share one prop member, and each axiom's lambdas call its own
+        // callee), and a lambda literal is classified once per walk, so a hit here means the
+        // walk revisited a node: it gets the instance lifted the first time, not a second copy.
         if let Some(&f) = self.lambda_ix.get(&key) {
             debug_assert!(self.funs[f].params.len() >= captures.len());
             return Ok(self.lambda_val(f, captures, depth));
@@ -382,9 +383,9 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// registered (nested lambdas, keyed on `Some(f)`; callee copies; `letrec` members, LR1)
     /// would follow it, so it would not be the last; the call sites its walk recorded are
     /// dropped with it. The pointer cache entry for `key` is redirected to the shared
-    /// instance. Members are compared because every axiom body shares one `lambdas` key
-    /// (`(None, true)`) while each is a different prop's.
-    fn share_lambda(&mut self, f: FunId, key: (Option<FunId>, bool, *const HCore)) -> FunId {
+    /// instance. Each axiom has its own `lambdas` key (`(None, Some(ordinal))`), so an axiom's
+    /// lambdas are shared only among themselves; members are still compared, as a guard.
+    fn share_lambda(&mut self, f: FunId, key: LambdaKey) -> FunId {
         let mine = (key.0, key.1);
         let same = self.lambdas.get(&mine).and_then(|gs| {
             let new = &self.funs[f];

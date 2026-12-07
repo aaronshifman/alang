@@ -1196,7 +1196,7 @@ fn close_group(
                 ..s.clone()
             };
             ck.batch
-                .insert(d.name.clone(), crate::effects::strip_div(&zonked));
+                .insert(d.name.clone(), crate::effects::strip_div(env, &zonked));
         }
         if let Some(l) = ck.effects_done.get_mut(&d.name) {
             *l = l.minus(Labels::DIV);

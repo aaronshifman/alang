@@ -7,7 +7,7 @@ use alang_syntax::{Arm, AstPath, Diagnostic, Expr, LetRec, Lit, Pattern, Type as
 use crate::annot::{VarKind, convert_type};
 use crate::builtins::{HEAP_READS, TASK_ROWS, split_spine};
 use crate::core::{CPat, Core, CoreArm, LocalId, RecBinding};
-use crate::effects::{Labels, RowLabels, spine_labels};
+use crate::effects::{Labels, RowLabels, cell_input, spine_labels};
 use crate::env::Env;
 use crate::env::OPAQUE_TYPES;
 use crate::errors::{
@@ -847,6 +847,26 @@ impl<'e> Checker<'e> {
             (Core::Local { id, .. }, Expr::Var(name)) if self.letrec_locals.contains(id) => {
                 Some(letrec_div_why(name))
             }
+            // `strip_div` left `div` on the spine for a cell holding a function.
+            (Core::Global { name, .. }, Expr::Var(_))
+                if self.env.assumed.contains(name)
+                    && !self.eval_rows.contains_key(name)
+                    && self
+                        .batch
+                        .get(name)
+                        .or_else(|| self.env.globals.get(name))
+                        .is_some_and(|s| {
+                            spine_labels(&s.ty).contains(Labels::DIV) && cell_input(self.env, &s.ty)
+                        }) =>
+            {
+                Some(format!(
+                    "`{name}` is assumed total, but the claim removes nothing: what it is given (a \
+                     parameter, a callback's argument or result, an operation's result) may hold \
+                     a mutable cell (Ref, Array, Chan, Mutex or Task) that may contain a \
+                     function, and a function read from it may call back into `{name}`; add div \
+                     to the enclosing annotation's row"
+                ))
+            }
             // Not a member of the group being checked: the claim applies after it.
             (Core::Global { name, .. }, Expr::Var(_))
                 if self.env.assumed.contains(name) && !self.eval_rows.contains_key(name) =>
@@ -858,8 +878,8 @@ impl<'e> Checker<'e> {
                         format!(
                             "`{name}` is assumed total, but the claim removes nothing: a parameter's \
                          row has `div` (a closed row, or one inside a type or effect \
-                         argument); write that row without div, as a row variable e that is \
-                         also on the result's row"
+                         argument or an operation's signature); write that row without div, \
+                         as a row variable e that is also on the result's row"
                         )
                     } else {
                         format!(

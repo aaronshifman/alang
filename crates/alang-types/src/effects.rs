@@ -1,9 +1,10 @@
 //! Effect labels (V3). Rows themselves are `Ty::Row`; this is the label set.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::env::Env;
-use crate::ty::{Scheme, Tvs, Ty, ULabel, merge_labels};
+use crate::env::{Env, OPAQUE_TYPES};
+use crate::ty::{Scheme, Tvs, Ty, ULabel, merge_labels, subst_gen, subst_scheme};
 
 /// A set of built-in effect labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -172,8 +173,11 @@ pub(crate) fn spine_user_labels(t: &Ty) -> Vec<ULabel> {
 /// that may diverge puts `div` in their tail, which the result spine shares. Nothing is
 /// removed when an input holds a `div` that cannot go that way: in a closed row (no tail), or
 /// under a type constructor (whose parameters' variance is not followed here), or in an
-/// effect label's arguments anywhere (they flow both ways).
-pub fn strip_div(s: &Scheme) -> Scheme {
+/// effect label's arguments or its operations' signatures anywhere (they flow both ways). Nor
+/// when an input may hand the definition a cell holding a function (`cell_input`): its own
+/// read of that function has `div`, and the caller may have stored a closure that calls the
+/// definition (Landin's knot).
+pub fn strip_div(env: &Env, s: &Scheme) -> Scheme {
     fn without_div(e: &Ty) -> Ty {
         match e {
             Ty::Row(l, u, tail) => Ty::Row(l.minus(Labels::DIV), u.clone(), tail.clone()),
@@ -212,20 +216,204 @@ pub fn strip_div(s: &Scheme) -> Scheme {
             other => Some(other.clone()),
         }
     }
-    fn label_div(t: &Ty) -> bool {
+    // An operation's signature counts as the label's arguments: a handler hands its result
+    // to the definition, and its arrows have every built-in label.
+    fn label_div(env: &Env, t: &Ty) -> bool {
         match t {
-            Ty::Fun(a, e, r) => label_div(a) || label_div(e) || label_div(r),
-            Ty::Con(_, args) => args.iter().any(label_div),
-            Ty::Row(_, u, _) => u.iter().any(|x| x.args.iter().any(has_div)),
+            Ty::Fun(a, e, r) => label_div(env, a) || label_div(env, e) || label_div(env, r),
+            Ty::Con(_, args) => args.iter().any(|x| label_div(env, x)),
+            Ty::Row(_, u, _) => u.iter().any(|x| {
+                x.args.iter().any(has_div)
+                    || env.effect(&x.name).is_some_and(|e| {
+                        e.ops
+                            .iter()
+                            .any(|op| op.params.iter().chain([&op.result]).any(has_div))
+                    })
+            }),
             _ => false,
         }
     }
-    if label_div(&s.ty) {
+    if label_div(env, &s.ty) || cell_input(env, &s.ty) {
         return s.clone();
     }
     match go(&s.ty) {
         Some(ty) => Scheme { ty, ..s.clone() },
         None => s.clone(),
+    }
+}
+
+/// The types a heap read takes a value out of (`builtins::HEAP_READS`).
+const CELLS: &[&str] = &["Ref", "Array", "Chan", "Mutex", "Task"];
+
+/// Whether a function of scheme type `t` may be handed a cell holding a function: through a
+/// parameter (at any depth, a callback's own parameters and results included, and through
+/// data types' fields) or a label argument on its result spine (an operation's result). A
+/// cell in its final result is not followed: it cannot read a cell it has handed back (the
+/// caller's own read has `div`).
+///
+/// A type variable in a cell is a function only for the caller: the definition itself can
+/// call a value of that type only by handing it to something that takes one, so it counts
+/// when it also occurs where it can be handed on (`applied_gens`), its final result included
+/// (the caller may call what it gives back, with no read of its own). A cell of `a` whose
+/// values the definition only reads keeps the claim; `(-> (Array a) (List a))` does not.
+pub(crate) fn cell_input(env: &Env, t: &Ty) -> bool {
+    let mut applied = BTreeSet::new();
+    let mut cur = t;
+    while let Ty::Fun(a, e, r) = cur {
+        applied_gens(env, a, false, &mut applied);
+        applied_gens(env, e, true, &mut applied);
+        cur = r;
+    }
+    applied_gens(env, cur, true, &mut applied);
+    let mut seen = Vec::new();
+    let mut cur = t;
+    while let Ty::Fun(a, e, r) = cur {
+        if reaches_cell(env, a, Some(&applied), &mut seen)
+            || reaches_cell(env, e, Some(&applied), &mut seen)
+        {
+            return true;
+        }
+        cur = r;
+    }
+    false
+}
+
+/// Adds to `out` the scheme variables occurring in `t` where a function holding a value of
+/// theirs can pass it on (`given`): a nested function's parameter, an effect label's argument,
+/// or the argument of a data type that may hold a function or refine its arguments when
+/// matched (a constructor field or a match can hand the value on).
+fn applied_gens(env: &Env, t: &Ty, given: bool, out: &mut BTreeSet<u32>) {
+    match t {
+        Ty::Gen(i) if given => {
+            out.insert(*i);
+        }
+        Ty::Fun(a, e, r) => {
+            applied_gens(env, a, true, out);
+            applied_gens(env, e, true, out);
+            applied_gens(env, r, given, out);
+        }
+        Ty::Row(_, u, _) => {
+            for x in u.iter().flat_map(|u| &u.args) {
+                applied_gens(env, x, true, out);
+            }
+        }
+        Ty::Con(n, xs) => {
+            let given = given
+                || env
+                    .data(n)
+                    .is_some_and(|d| !d.first_order || d.ctors.iter().any(|c| c.refines()));
+            for x in xs {
+                applied_gens(env, x, given, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a value of type `t` can hold a cell whose contents may hold a function, a variable
+/// in `applied` (or any variable, when None) counting as one. `seen` holds the data types
+/// already followed; past a bound (a type that grows as it recurses), the answer is yes.
+fn reaches_cell(
+    env: &Env,
+    t: &Ty,
+    applied: Option<&BTreeSet<u32>>,
+    seen: &mut Vec<(Ty, bool)>,
+) -> bool {
+    match t {
+        Ty::Con(n, xs) if CELLS.contains(&n.as_str()) => {
+            xs.iter().any(|x| !holds_no_function(env, x, applied))
+        }
+        Ty::Con(n, xs) => {
+            if xs.iter().any(|x| reaches_cell(env, x, applied, seen)) {
+                return true;
+            }
+            let Some(d) = env.data(n) else {
+                return false;
+            };
+            let key = (t.clone(), applied.is_some());
+            if seen.contains(&key) {
+                return false;
+            }
+            if seen.len() >= 64 {
+                return true;
+            }
+            seen.push(key);
+            let (rows, args): (Vec<_>, Vec<_>) =
+                xs.iter().zip(&d.row_params).partition(|(_, row)| **row);
+            let args: Vec<Ty> = args.into_iter().map(|(x, _)| x.clone()).collect();
+            let rows: Vec<Ty> = rows.into_iter().map(|(x, _)| x.clone()).collect();
+            d.ctors.iter().any(|c| {
+                // A constructor with variables of its own (an existential or a refinement):
+                // its fields are followed as written, where any variable in a cell counts.
+                let plain = c.scheme.vars.len() == args.len() && c.result == d.param_vars();
+                c.fields.iter().any(|f| {
+                    if plain {
+                        reaches_cell(env, &subst_scheme(f, &args, &rows), applied, seen)
+                    } else {
+                        reaches_cell(env, f, None, seen)
+                    }
+                })
+            })
+        }
+        Ty::Fun(a, e, r) => {
+            reaches_cell(env, a, applied, seen)
+                || reaches_cell(env, e, applied, seen)
+                || reaches_cell(env, r, applied, seen)
+        }
+        Ty::Row(_, u, _) => u.iter().any(|l| {
+            l.args.iter().any(|x| reaches_cell(env, x, applied, seen))
+                || ops_reach_cell(env, l, applied, seen)
+        }),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::RowGen(_) => false,
+    }
+}
+
+/// Whether an operation of the user effect `l` takes or returns a value that can hold a cell
+/// whose contents may hold a function (`reaches_cell`): a handler can hand the definition
+/// such a cell, or fill one the definition hands it.
+fn ops_reach_cell(
+    env: &Env,
+    l: &ULabel,
+    applied: Option<&BTreeSet<u32>>,
+    seen: &mut Vec<(Ty, bool)>,
+) -> bool {
+    let Some(e) = env.effect(&l.name) else {
+        return false;
+    };
+    if e.params.len() != l.args.len() {
+        return true;
+    }
+    let key = (
+        Ty::Row(Labels::EMPTY, vec![l.clone()], None),
+        applied.is_some(),
+    );
+    if seen.contains(&key) {
+        return false;
+    }
+    if seen.len() >= 64 {
+        return true;
+    }
+    seen.push(key);
+    e.ops.iter().any(|op| {
+        op.params
+            .iter()
+            .chain([&op.result])
+            .any(|t| reaches_cell(env, &subst_gen(t, &l.args), applied, seen))
+    })
+}
+
+/// Whether a value of scheme type `t` holds no function, even inside a data type
+/// (`Checker::heap_safe` on a scheme's type). A variable may be one, unless `applied` leaves
+/// it out.
+fn holds_no_function(env: &Env, t: &Ty, applied: Option<&BTreeSet<u32>>) -> bool {
+    match t {
+        Ty::Gen(i) => applied.is_some_and(|a| !a.contains(i)),
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Fun(..) => false,
+        Ty::Con(n, xs) => {
+            (OPAQUE_TYPES.contains(&n.as_str()) || env.data(n).is_none_or(|d| d.first_order))
+                && xs.iter().all(|x| holds_no_function(env, x, applied))
+        }
+        Ty::Row(..) | Ty::RowGen(_) => true,
     }
 }
 

@@ -236,7 +236,7 @@ impl Env {
     /// its result spine and its evaluation labels. Its stored scheme is not changed.
     pub fn assume_total(&mut self, name: &str) {
         if let Some(s) = self.globals.get(name) {
-            let stripped = crate::effects::strip_div(s);
+            let stripped = crate::effects::strip_div(self, s);
             self.globals.insert(name.to_string(), stripped);
         }
         if let Some(l) = self.effects.get(name).map(|l| l.minus(Labels::DIV)) {

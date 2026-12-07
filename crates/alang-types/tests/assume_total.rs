@@ -257,8 +257,229 @@ fn a_claim_that_removes_nothing_says_so_when_refused() {
         ds[0].hint.as_deref(),
         Some(
             "`h3` is assumed total, but the claim removes nothing: a parameter's row has `div` \
-             (a closed row, or one inside a type or effect argument); write that row without div, \
-             as a row variable e that is also on the result's row"
+             (a closed row, or one inside a type or effect argument or an operation's signature); \
+             write that row without div, as a row variable e that is also on the result's row"
         )
     );
+}
+
+/// `pre`'s definition `name`'s type, as users see it with `assumed` assumed total.
+fn seen(pre: &str, assumed: &[&str], name: &str) -> String {
+    let mut env = Env::new();
+    for n in assumed {
+        env.assumed.insert(n.to_string());
+    }
+    let env = check_program(&env, &parse_program(pre).unwrap())
+        .unwrap_or_else(|e| panic!("{pre}: {e:?}"))
+        .env;
+    type_text(&env.globals[name].to_surface())
+}
+
+/// Asserts that, with `h` from `pre` assumed total, a closure that calls `h` does not fit the
+/// cell `h` reads it from: the cell's row has no `div`, and the call keeps it. Without the
+/// check `kn` typed as `[st]` and looped (`h` reads the closure, which calls `h` again with the
+/// same cell). `wrap` builds `h`'s argument from the cell `r`.
+fn knot_refused(pre: &str, wrap: &str) {
+    let mut env = Env::new();
+    env.assumed.insert("h".into());
+    let env = check_program(&env, &parse_program(pre).unwrap())
+        .unwrap_or_else(|e| panic!("{pre}: {e:?}"))
+        .env;
+    let src = format!(
+        "(def kn (fn (k) (let ((r (ref (fn (x) (+ x 1)))) \
+                               (u (ref-set! (fn (x) (h {wrap} x)) r))) \
+                           (h {wrap} k))))"
+    );
+    let ds = check_program(&env, &parse_program(&src).unwrap())
+        .err()
+        .unwrap_or_else(|| panic!("{src}: accepted"));
+    assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:#?}");
+    assert_eq!(
+        ds[0].expected.as_deref(),
+        Some("(Ref (-> Int (! [st div] Int)))"),
+        "{ds:#?}"
+    );
+}
+
+/// `h`'s own read of a function from a cell the caller passes in has `div`: the caller may
+/// have stored a closure that calls `h` (Landin's knot). The claim cannot tell that read's
+/// `div` from `h`'s own recursion, so it removes nothing, and the knot does not type.
+#[test]
+fn a_function_read_from_a_ref_argument_keeps_the_claims_div() {
+    let pre = "(def h : (-> (Ref (-> Int (! [st] Int))) Int (! [st div] Int)) \
+               (fn (r k) ((ref-get r) k)))";
+    knot_refused(pre, "r");
+}
+
+#[test]
+fn a_ref_of_a_function_inside_a_data_argument_keeps_the_claims_div() {
+    let pre = "(data Wrap (W (Ref (-> Int (! [st] Int)))))\n\
+               (data Deep (D Int Wrap))\n\
+               (def h : (-> Deep Int (! [st div] Int)) \
+                 (fn (w k) (match w ((D _ (W r)) ((ref-get r) k)))))";
+    knot_refused(pre, "(D 0 (W r))");
+}
+
+/// A data type's parameter is the cell's contents: `(Box (-> …))` holds a function.
+#[test]
+fn a_data_parameter_in_a_cell_holding_a_function_keeps_the_claims_div() {
+    let pre = "(data (Box a) (B (Ref a)))\n\
+               (def h : (-> (Box (-> Int (! [st] Int))) Int (! [st div] Int)) \
+                 (fn (b k) (match b ((B r) ((ref-get r) k)))))";
+    knot_refused(pre, "(B r)");
+}
+
+#[test]
+fn a_function_read_from_an_array_chan_mutex_or_task_argument_keeps_the_claims_div() {
+    let pre = "(def ha : (-> (Array (-> Int (! [st exn] Int))) Int (! [st exn div] Int)) \
+                 (fn (a k) ((array-get 0 a) k)))\n\
+               (def hc : (-> (Chan (-> Int (! [exn async] Int))) Int (! [exn async div] Int)) \
+                 (fn (c k) (match (recv c) ((Some f) (f k)) ((None) k))))\n\
+               (def hm : (-> (Mutex (-> Int (! [exn async] Int))) Int (! [exn async div] Int)) \
+                 (fn (m k) ((with-mutex (fn (f) (Pair f f)) m) k)))\n\
+               (def ht : (-> (Task (-> Int (! [exn async] Int))) Int (! [exn async div] Int)) \
+                 (fn (t k) ((await t) k)))";
+    for n in ["ha", "hc", "hm", "ht"] {
+        let t = seen(pre, &["ha", "hc", "hm", "ht"], n);
+        assert!(t.ends_with("] Int))") && t.contains("div"), "{n}: {t}");
+    }
+}
+
+/// A type variable in a cell may be a function: `h` can hand what it reads to a callback that
+/// calls it, so the claim removes nothing for `(Ref a)` either.
+#[test]
+fn a_type_variable_in_a_cell_keeps_the_claims_div() {
+    let pre = "(def h (fn (r g) (g (ref-get r))))";
+    assert_eq!(seen(pre, &["h"], "h"), seen(pre, &[], "h"));
+    assert!(seen(pre, &[], "h").contains("div"));
+}
+
+/// A cell `h` hands to a callback holds a function too: the callback can store a closure
+/// that calls `h`, which `h` then reads.
+#[test]
+fn a_cell_passed_to_a_callback_keeps_the_claims_div() {
+    let pre = "(def h (fn (g k) (let ((r (ref (fn (x) x))) (u (g r))) ((ref-get r) k))))";
+    assert_eq!(seen(pre, &["h"], "h"), seen(pre, &[], "h"));
+    assert!(seen(pre, &[], "h").contains("div"));
+}
+
+/// Cells of plain data keep the claim, inside a data type too.
+#[test]
+fn a_cell_of_plain_data_keeps_the_claim() {
+    let pre = "(data (Box a) (B (Ref a)))\n\
+               (def h : (-> (Ref Int) (Box Int) (Array (Pair Int Bool)) Int (! [st div] Int)) \
+                 (fn (r b a k) (if (<= k 0) (ref-get r) (h r b a (- k 1)))))";
+    assert_eq!(
+        seen(pre, &["h"], "h"),
+        "(-> (Ref Int) (Box Int) (Array (Pair Int Bool)) Int (! [st] Int))"
+    );
+}
+
+#[test]
+fn a_claim_that_removes_nothing_for_a_cell_says_so_when_refused() {
+    let mut env = Env::new();
+    env.assumed.insert("h".into());
+    let pre = "(def h : (-> (Ref (-> Int (! [st] Int))) Int (! [st div] Int)) \
+               (fn (r k) ((ref-get r) k)))";
+    let env = check_program(&env, &parse_program(pre).unwrap())
+        .unwrap()
+        .env;
+    let src = "(def bad : (-> Int (! [st] Int)) \
+               (fn (k) (let ((r (ref (fn (x) x)))) (h r k))))";
+    let ds = check_program(&env, &parse_program(src).unwrap())
+        .err()
+        .unwrap_or_else(|| panic!("{src}: accepted"));
+    assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:#?}");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some(
+            "`h` is assumed total, but the claim removes nothing: what it is given (a parameter, \
+             a callback's argument or result, an operation's result) may hold a mutable cell \
+             (Ref, Array, Chan, Mutex or Task) that may contain a function, and a function read \
+             from it may call back into `h`; add div to the enclosing annotation's row"
+        )
+    );
+}
+
+#[test]
+fn a_claim_in_the_same_batch_keeps_div_for_a_cell_in_a_data_argument() {
+    let mut env = Env::new();
+    env.assumed.insert("h".into());
+    let src = "(data (Box a) (B (Ref a)))\n\
+               (def h : (-> (Box (-> Int (! [st] Int))) Int (! [st div] Int)) \
+                 (fn (b k) (match b ((B r) ((ref-get r) k)))))\n\
+               (def kn (fn (k) (let ((r (ref (fn (x) (+ x 1)))) \
+                                     (u (ref-set! (fn (x) (h (B r) x)) r))) \
+                                 (h (B r) k))))";
+    let ds = check_program(&env, &parse_program(src).unwrap())
+        .err()
+        .unwrap_or_else(|| panic!("{src}: accepted"));
+    assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:#?}");
+}
+
+/// `h` cannot call a value of a type variable it only reads, so a cell of one keeps the
+/// claim; one it hands on, to a callback or in its result, does not.
+#[test]
+fn a_type_variable_in_a_cell_keeps_the_claim_when_nothing_takes_it() {
+    let pre = "(data (List a) (Nil) (Cons a (List a)))\n\
+               (def h : (forall (a) (-> (Array a) Int (! [st exn div] Int))) \
+                 (fn (xs i) (if (<= i 0) 0 (let ((x (array-get i xs))) (h xs (- i 1))))))\n\
+               (def hl : (forall (a) (-> (Array a) (List (-> a Int)) Int (! [st exn div] Int))) \
+                 (fn (xs fs i) (match fs ((Nil) i) ((Cons f _) (f (array-get i xs))))))\n\
+               (def hr : (forall (a) (-> (Array a) Int (! [st exn div] (List a)))) \
+                 (fn (xs i) (if (<= i 0) (Nil) (Cons (array-get i xs) (hr xs (- i 1))))))";
+    let all = ["h", "hl", "hr"];
+    assert_eq!(
+        seen(pre, &all, "h"),
+        "(forall (a) (-> (Array a) Int (! [st exn] Int)))"
+    );
+    assert_eq!(seen(pre, &all, "hl"), seen(pre, &[], "hl"));
+    assert_eq!(seen(pre, &all, "hr"), seen(pre, &[], "hr"));
+}
+
+/// `h` hands back what it reads from the cell: the caller calls it with no read of its own,
+/// so `h`'s read is the only `div` there is.
+#[test]
+fn a_function_returned_from_a_ref_argument_keeps_the_claims_div() {
+    let pre = "(def h : (forall (a) (-> (Ref a) Int (! [st div] a))) \
+               (fn (r k) (if (<= k 0) (ref-get r) (h r (- k 1)))))";
+    assert_eq!(
+        after(
+            pre,
+            &["h"],
+            "(def kn (fn (k) (let ((r (ref (fn (x) (+ x 1)))) \
+                                   (u (ref-set! (fn (x) ((h r 0) x)) r))) \
+                               ((h r 0) k))))"
+        ),
+        pairs(&[("kn", "(-> Int (! [st div] Int))")])
+    );
+}
+
+/// An operation can hand `h` a cell of a function too: its handler is the caller's, which may
+/// have stored a closure that calls `h`.
+#[test]
+fn a_cell_of_a_function_from_an_operation_keeps_the_claims_div() {
+    let pre = "(effect (Cell a) (get-cell : (-> (Ref a))))\n\
+               (def h : (-> Int (! [st div (Cell (-> Int (! [st] Int)))] Int)) \
+                 (fn (k) ((ref-get (get-cell)) k)))\n\
+               (def hp : (-> Int (! [st div (Cell Int)] Int)) \
+                 (fn (k) (if (<= k 0) (ref-get (get-cell)) (hp (- k 1)))))";
+    assert_eq!(
+        seen(pre, &["h", "hp"], "h"),
+        "(-> Int (! [st div (Cell (-> Int (! [st] Int)))] Int))"
+    );
+    assert_eq!(
+        seen(pre, &["h", "hp"], "hp"),
+        "(-> Int (! [st (Cell Int)] Int))"
+    );
+}
+
+/// A function an operation hands `h` has every built-in label, `div` included: the handler
+/// may give it one that loops, and the claim cannot route that `div` to the caller.
+#[test]
+fn a_function_from_an_operation_keeps_the_claims_div() {
+    let pre = "(effect Get (get-fn : (-> (-> Int Int))))\n\
+               (def h (fn (k) ((get-fn) k)))";
+    assert_eq!(seen(pre, &["h"], "h"), seen(pre, &[], "h"));
+    assert!(seen(pre, &[], "h").contains("div"));
 }

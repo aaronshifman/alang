@@ -204,7 +204,7 @@ CREATE TABLE IF NOT EXISTS libs (
 /// (`refuse_newer`) instead of failing on a re-check. Older images hold neither, and V8 reserves
 /// no word (`effect-law` and `conforms` head top-level forms only, so they stay names), so `alang
 /// migrate` scans nothing new; the copy gets the table from the schema (`CREATE TABLE IF NOT
-/// EXISTS`), as any image opened by this alang does.
+/// EXISTS`), as any new or current-format image does.
 ///
 /// Format 10 adds no table or column and moves no hash: it marks the images written since
 /// `letrec` became a keyword (LR1). An older image's sources may use it as a name, so `alang

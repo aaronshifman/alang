@@ -598,10 +598,53 @@ fn the_instructions_explain_handlers() {
         "type.unhandled_effect",
         "type.handler_ops",
         "eval.resumed_twice",
+        "(law put-get",
+        "effect.law_effects",
+        "(conforms with-memory-store Store)",
+        "with-memory-store/put-get",
+        "model handler",
+        "with-real-fs",
+        "with-memory-fs",
+        "debug expressions",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }
+    assert!(!INSTRUCTIONS.contains("main, evaluated expressions"));
     assert!(INSTRUCTIONS.lines().count() <= 65);
+}
+
+/// The Handlers line's law and conformance examples define and check as shown (V8).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_instructions_law_and_conformance_examples_work() {
+    let f = fx().await;
+    let law = shown("(law put-get (fn (k v) (do (put k v) (eq (get k) (Some v)))))");
+    let src = format!(
+        "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int))) {law})\n\
+         (def lookup (fn (k xs) (match xs ((Nil) (None)) ((Cons (Pair j v) r) (if (eq j k) (Some v) (lookup k r))))))\n\
+         (def with-memory-store (fn (th) ((handle (th unit)\n\
+           (put (k v resume) (fn (s) ((resume unit) (Cons (Pair k v) s))))\n\
+           (get (k resume) (fn (s) ((resume (lookup k s)) s)))\n\
+           (return (x) (fn (s) x))) (Nil))))\n\
+         {}",
+        shown("(conforms with-memory-store Store)")
+    );
+    f.ok(
+        "define",
+        json!({ "source": format!("(use std.list)\n{src}") }),
+    )
+    .await;
+    let ty = f.ok("typeof", json!({ "expr": "with-memory-store" })).await;
+    assert_eq!(
+        without_forall(ty["type"].as_str().unwrap()),
+        shown("(-> (-> Unit (! [Store | e] a)) (! e a))")
+    );
+    let r = f
+        .ok(
+            "check",
+            json!({ "name": shown("with-memory-store/put-get") }),
+        )
+        .await;
+    assert_eq!(r["checks"][0]["status"], "passed", "{r}");
 }
 
 /// Dropping `call_tool`'s future sends `notifications/cancelled` (rmcp's client), which halts

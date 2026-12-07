@@ -615,6 +615,11 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
             .collect::<Vec<_>>()
     })?;
     let ns = batch.directives.namespace.as_deref().unwrap_or("");
+    // A two-argument `(conforms H E)` names no row: the file needs the law it holds.
+    let lawless = matches!(
+        batch.forms.as_slice(),
+        [Form::Conforms(ConformsDecl { law: None, .. })]
+    );
     let ok = match batch.forms.as_slice() {
         [f] => {
             let k = match f {
@@ -652,10 +657,15 @@ pub fn check_file(kind: Kind, name: &str, shown: &str, text: &str) -> Result<(),
         Kind::Assumption => "assume-total",
         Kind::Effect => "effect",
     };
-    Err(vec![Diagnostic::new(
+    let d = Diagnostic::new(
         "import.name_mismatch",
         format!("`{shown}` must hold exactly one `{form}` form named `{name}`"),
-    )])
+    );
+    Err(vec![if lawless {
+        d.hint("a conformance file names one law: (conforms H E L)")
+    } else {
+        d
+    }])
 }
 
 /// Reads and checks an export tree, returning its sources sorted by (kind, name).
@@ -1136,6 +1146,19 @@ mod tests {
         let e = check_file(Kind::Law, "other", "laws/other.al", "(refines agree f g)").unwrap_err();
         assert_eq!(e[0].code, "import.name_mismatch");
         assert!(e[0].message.contains("`refines`"), "{}", e[0].message);
+    }
+
+    #[test]
+    fn a_conforms_file_without_its_law_gets_a_hint() {
+        let e = check_file(Kind::Law, "h/l", "laws/h/l.al", "(conforms h E)").unwrap_err();
+        assert_eq!(e[0].code, "import.name_mismatch");
+        assert_eq!(
+            e[0].hint.as_deref(),
+            Some("a conformance file names one law: (conforms H E L)")
+        );
+        assert!(check_file(Kind::Law, "h/l", "laws/h/l.al", "(conforms h E l)").is_ok());
+        let e = check_file(Kind::Law, "x", "laws/x.al", "(refines agree f g)").unwrap_err();
+        assert_eq!(e[0].hint, None);
     }
 
     #[test]

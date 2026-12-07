@@ -1339,17 +1339,70 @@ pub struct ViewReport {
     pub lock: Option<alang_store::LockView>,
     /// For a splice definition: what it expands to, or the first reason it could not expand.
     pub expanded: Option<Result<String, Diagnostic>>,
+    /// For an effect (V8): its laws, `(short name, source)`, in name order.
+    pub laws: Vec<(String, String)>,
+    /// For an effect, the conformance rows checking its laws; for a handler, the rows it
+    /// conforms by: in row-name order.
+    pub conformances: Vec<ConformanceView>,
+}
+
+/// A conformance row (`H/L`, V8 §3) as `view` shows it.
+#[derive(Debug, Clone)]
+pub struct ConformanceView {
+    pub handler: String,
+    pub effect: String,
+    pub law: String,
+    /// Its cached status text, as `ls` shows it (`unchecked` when there is none).
+    pub status: String,
+}
+
+/// The conformance rows whose handler or effect is `name`, with their cached status.
+fn conformance_views(cb: &Codebase, name: &str) -> Result<Vec<ConformanceView>, Diagnostic> {
+    let rows: Vec<_> = cb
+        .conformances()?
+        .into_iter()
+        .filter(|(_, c)| c.handler == name || c.effect == name)
+        .collect();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A handler's or an effect's name selects its conformance rows too.
+    let mine = alang_check::cached(cb, name)?;
+    let views = rows
+        .into_iter()
+        .map(|(row, c)| ConformanceView {
+            status: mine.iter().find(|r| r.property == row).map_or_else(
+                || Status::Unchecked.as_str().to_string(),
+                |r| r.status_text(),
+            ),
+            law: c.law.unwrap_or_default(),
+            handler: c.handler,
+            effect: c.effect,
+        })
+        .collect();
+    Ok(views)
 }
 
 /// Views `p.name`: its source, and its spec, checks, lock and expansion where it has them.
 pub fn view_report(st: &mut State, p: NameParams) -> Result<ViewReport, Vec<Diagnostic>> {
     let v = st.cb.view(&p.name).map_err(one)?;
+    let conformances = if matches!(v.item.kind, Kind::Effect | Kind::Term) {
+        conformance_views(&st.cb, &v.item.name).map_err(one)?
+    } else {
+        Vec::new()
+    };
     let mut spec = None;
     let mut law_checks = None;
     if v.item.kind == Kind::Term
         && let Some(source) = &v.spec
     {
-        let checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
+        let mut checks = alang_check::cached(&st.cb, &v.item.name).map_err(one)?;
+        // A handler's conformance rows are shown apart (`conforms`), not in its spec.
+        checks.retain(|r| {
+            !conformances
+                .iter()
+                .any(|c| r.property == format!("{}/{}", c.handler, c.law))
+        });
         let mut locks = Vec::new();
         // Every row of the spec, requires rows (V6) included.
         let t = v.item.name.as_str();
@@ -1366,7 +1419,10 @@ pub fn view_report(st: &mut State, p: NameParams) -> Result<ViewReport, Vec<Diag
             checks,
             locks,
         });
-    } else if v.item.kind == Kind::Law {
+    } else if v.item.kind == Kind::Law
+        // An effect law never runs on its own (V8 §3): it has no checks, only its conformances.
+        && !st.cb.effect_law_names().map_err(one)?.contains(&v.item.name)
+    {
         law_checks = Some(alang_check::cached(&st.cb, &v.item.name).map_err(one)?);
     }
     let mut lock = None;
@@ -1387,12 +1443,23 @@ pub fn view_report(st: &mut State, p: NameParams) -> Result<ViewReport, Vec<Diag
             };
         }
     }
+    let mut laws = Vec::new();
+    if v.item.kind == Kind::Effect {
+        let prefix = format!("{}/", v.item.name);
+        for row in st.cb.effect_laws(&v.item.name).map_err(one)? {
+            let source = st.cb.view(&row).map_err(one)?.source;
+            let short = row.strip_prefix(&prefix).unwrap_or(&row).to_string();
+            laws.push((short, source));
+        }
+    }
     Ok(ViewReport {
         view: v,
         spec,
         law_checks,
         lock,
         expanded,
+        laws,
+        conformances,
     })
 }
 
@@ -1415,6 +1482,27 @@ pub fn view_json(r: &ViewReport) -> Value {
     }
     if let Some(checks) = &r.law_checks {
         out["checks"] = checks_json(checks);
+    }
+    if v.item.kind == Kind::Effect && !r.laws.is_empty() {
+        let laws: Vec<Value> = r
+            .laws
+            .iter()
+            .map(|(name, source)| json!({ "name": name, "source": source }))
+            .collect();
+        out["laws"] = json!(laws);
+        let rows: Vec<Value> = r
+            .conformances
+            .iter()
+            .map(|c| json!({ "handler": c.handler, "law": c.law, "status": c.status }))
+            .collect();
+        out["conformances"] = json!(rows);
+    } else if v.item.kind == Kind::Term && !r.conformances.is_empty() {
+        let rows: Vec<Value> = r
+            .conformances
+            .iter()
+            .map(|c| json!({ "effect": c.effect, "law": c.law, "status": c.status }))
+            .collect();
+        out["conforms"] = json!(rows);
     }
     if let Some(l) = &r.lock {
         out["lock"] = lock_json(l);
@@ -1568,6 +1656,16 @@ pub fn ls_report(st: &mut State, p: LsParams) -> Result<LsReport, Vec<Diagnostic
                 && let Some(s) = known.get(&i.name)
             {
                 check.insert((i.kind, i.name.clone()), s.clone());
+            }
+        }
+    }
+    // An effect law never runs on its own (V8 §3): a conformance row runs it.
+    if items.iter().any(|i| i.kind == Kind::Law)
+        && let Ok(effect_laws) = st.cb.effect_law_names()
+    {
+        for i in &items {
+            if i.kind == Kind::Law && effect_laws.contains(&i.name) {
+                check.insert((i.kind, i.name.clone()), "effect law".to_string());
             }
         }
     }

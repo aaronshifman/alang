@@ -3188,6 +3188,65 @@ fn spec_codebase(tag: &str) -> (tempfile::TempDir, String) {
     (dir, db)
 }
 
+/// `view` of an effect shows its laws inside it, then a `conformances:` block; `view` of the
+/// handler a `conforms:` block; `ls` marks the effect's laws (V8).
+#[test]
+fn view_shows_effect_laws_and_conformances() {
+    let dir = temp_dir("view-laws");
+    let db = dir.path().join("c.db").to_string_lossy().into_owned();
+    std::fs::write(
+        dir.path().join("store.al"),
+        "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int)))\n\
+           (law put-get (fn (k v) (do (put k v) (eq (get k) (Some v))))))\n\
+         (data (List a) (Nil) (Cons a (List a)))\n\
+         (def lookup (fn (k xs) (match xs ((Nil) (None)) ((Cons (Pair j v) r) (if (eq j k) (Some v) (lookup k r))))))\n\
+         (def with-memory-store (fn (th) ((handle (th unit)\n\
+           (put (k v resume) (fn (s) ((resume unit) (Cons (Pair k v) s))))\n\
+           (get (k resume) (fn (s) ((resume (lookup k s)) s)))\n\
+           (return (x) (fn (s) x))) (Nil))))\n\
+         (conforms with-memory-store Store)",
+    )
+    .unwrap();
+    let o = alang(&[
+        "define",
+        "--codebase",
+        &db,
+        dir.path().join("store.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang(&["view", "--codebase", &db, "Store"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "; conformances:")
+        .expect(&out);
+    assert!(
+        lines[1..at].iter().any(|l| l.contains("(law put-get")),
+        "{out}"
+    );
+    assert!(
+        lines[at + 1].starts_with("; with-memory-store/put-get: passed"),
+        "{out}"
+    );
+    let o = alang(&["view", "--codebase", &db, "with-memory-store"]);
+    let out = stdout(&o);
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines.iter().position(|l| *l == "; conforms:").expect(&out);
+    assert!(
+        lines[at + 1].starts_with("; Store/put-get: passed"),
+        "{out}"
+    );
+    let o = alang(&["ls", "--codebase", &db]);
+    let out = stdout(&o);
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("Store/put-get : ") && l.ends_with("  [effect law]")),
+        "{out}"
+    );
+}
+
 /// `view` shows the header, the source, the spec and its cached checks, and the notes marker.
 #[test]
 fn view_shows_source_spec_and_checks() {

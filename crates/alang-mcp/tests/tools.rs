@@ -2098,3 +2098,84 @@ fn a_capitalised_token_that_is_not_a_type_is_a_name_search() {
     let r = f.ok("find", json!({ "pattern": "Pair" }));
     assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
 }
+
+// The same effect as crates/alang-check/tests/conforms.rs STORE (V8).
+const STORE: &str = "(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int)))\n\
+  (law put-get (fn (k v) (do (put k v) (eq (get k) (Some v)))))\n\
+  (law get-get (fn (k) (eq (get k) (get k)))))\n\
+(data (List a) (Nil) (Cons a (List a)))\n\
+(def lookup (fn (k xs) (match xs ((Nil) (None)) ((Cons (Pair j v) r) (if (eq j k) (Some v) (lookup k r))))))\n\
+(def with-memory-store (fn (th) ((handle (th unit)\n\
+   (put (k v resume) (fn (s) ((resume unit) (Cons (Pair k v) s))))\n\
+   (get (k resume) (fn (s) ((resume (lookup k s)) s)))\n\
+   (return (x) (fn (s) x))) (Nil))))\n\
+(conforms with-memory-store Store)";
+
+#[test]
+fn view_of_an_effect_shows_its_laws_and_their_conformances() {
+    let f = fx();
+    f.ok("define", json!({ "source": STORE }));
+    let v = f.ok("view", json!({ "name": "Store" }));
+    let laws = v["laws"].as_array().unwrap();
+    assert_eq!(names(&v["laws"]), ["get-get", "put-get"], "{v}");
+    assert!(
+        laws[1]["source"].as_str().unwrap().contains("(put k v)"),
+        "{v}"
+    );
+    let c = &v["conformances"];
+    assert_eq!(c.as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(c[0]["handler"], "with-memory-store", "{v}");
+    assert_eq!(c[0]["law"], "get-get", "{v}");
+    assert!(
+        c[0]["status"].as_str().unwrap().starts_with("passed"),
+        "{v}"
+    );
+    assert_eq!(c[1]["law"], "put-get", "{v}");
+    // An effect law's own row views without checks: it never runs on its own.
+    let v = f.ok("view", json!({ "name": "Store/put-get" }));
+    assert!(v.get("checks").is_none(), "{v}");
+    assert!(v["source"].as_str().unwrap().contains("(put k v)"), "{v}");
+}
+
+#[test]
+fn view_of_a_handler_shows_what_it_conforms_to() {
+    let f = fx();
+    f.ok("define", json!({ "source": STORE }));
+    let v = f.ok("view", json!({ "name": "with-memory-store" }));
+    let c = &v["conforms"];
+    assert_eq!(c.as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(c[0]["effect"], "Store", "{v}");
+    assert_eq!(c[0]["law"], "get-get", "{v}");
+    assert!(
+        c[1]["status"].as_str().unwrap().starts_with("passed"),
+        "{v}"
+    );
+    // A plain definition has neither.
+    let v = f.ok("view", json!({ "name": "lookup" }));
+    assert!(v.get("conforms").is_none(), "{v}");
+    assert!(v.get("laws").is_none(), "{v}");
+}
+
+#[test]
+fn ls_marks_effect_laws_and_shows_conformance_status() {
+    let f = fx();
+    f.ok("define", json!({ "source": STORE }));
+    let r = f.ok("ls", json!({}));
+    let item = |n: &str| {
+        r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == n)
+            .unwrap_or_else(|| panic!("{n} missing: {r}"))
+            .clone()
+    };
+    assert_eq!(item("Store/put-get")["check"], "effect law", "{r}");
+    assert!(
+        item("with-memory-store/put-get")["check"]
+            .as_str()
+            .unwrap()
+            .starts_with("passed"),
+        "{r}"
+    );
+}

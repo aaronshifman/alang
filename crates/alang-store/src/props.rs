@@ -2050,6 +2050,12 @@ impl Codebase {
             .collect())
     }
 
+    /// The names (`E/L`) of every current effect-law row, of every effect: one query, for
+    /// listings.
+    pub fn effect_law_names(&self) -> Result<HashSet<String>, Diagnostic> {
+        effect_law_rows(&self.conn)
+    }
+
     /// The current requires rows of `target`'s spec (V6), in name order.
     pub fn requires(&self, target: &str) -> Result<Vec<PropInfo>, Diagnostic> {
         Ok(self.spec_rows(target)?.0)

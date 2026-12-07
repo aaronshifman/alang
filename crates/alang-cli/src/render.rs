@@ -124,7 +124,8 @@ pub fn update_lines(r: &UpdateReport) -> Vec<String> {
 
 /// `view`'s lines (C6 spec §5.2): a `; KIND NAME : TYPE  #HASH8` header (a data type or effect
 /// shows its head instead; without a type, ` : TYPE` is left out), the source, then the spec
-/// with its checks and locks, a law's checks, the item's lock, a splice's expansion and the
+/// with its checks and locks, a law's checks, an effect's or a handler's conformance rows
+/// (`; conformances:` or `; conforms:`), the item's lock, a splice's expansion and the
 /// notes marker. Every line that isn't source begins with `;`.
 pub fn view_lines(r: &ViewReport) -> Vec<String> {
     let i = &r.view.item;
@@ -157,6 +158,22 @@ pub fn view_lines(r: &ViewReport) -> Vec<String> {
     }
     if let Some(cs) = &r.law_checks {
         out.extend(cs.iter().map(|c| format!("; {}", check_line(c))));
+    }
+    // An effect's laws are in its source; its conformance rows, or a handler's, follow (V8).
+    if !r.conformances.is_empty() {
+        let effect = i.kind == Kind::Effect;
+        out.push(
+            if effect {
+                "; conformances:"
+            } else {
+                "; conforms:"
+            }
+            .into(),
+        );
+        out.extend(r.conformances.iter().map(|c| {
+            let owner = if effect { &c.handler } else { &c.effect };
+            format!("; {owner}/{}: {}", c.law, c.status)
+        }));
     }
     if let Some(l) = &r.lock {
         out.push(format!("; lock {}: {}", i.name, l.state.as_str()));
@@ -339,6 +356,8 @@ mod tests {
             law_checks: None,
             lock: None,
             expanded: Some(Ok("2".into())),
+            laws: vec![],
+            conformances: vec![],
         };
         assert_eq!(
             view_lines(&r),
@@ -355,6 +374,8 @@ mod tests {
             law_checks: None,
             lock: None,
             expanded: None,
+            laws: vec![],
+            conformances: vec![],
         };
         assert_eq!(view_lines(&r)[0], "; effect Walk  #1a1a1a1a");
         let r = report(
@@ -379,6 +400,8 @@ mod tests {
             law_checks: None,
             lock: None,
             expanded: None,
+            laws: vec![],
+            conformances: vec![],
         }
     }
 

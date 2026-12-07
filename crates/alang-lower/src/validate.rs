@@ -73,8 +73,13 @@ impl Program {
         if let Some((v, _)) = f.binders.iter().find(|(v, _)| *v >= f.vars) {
             return Err(format!("binder variable {v} is out of range"));
         }
-        if let Some((v, _, _)) = f.members.iter().find(|(v, _, _)| *v >= f.vars) {
-            return Err(format!("letrec member variable {v} is out of range"));
+        for &(v, _, fun) in &f.members {
+            if v >= f.vars {
+                return Err(format!("letrec member variable {v} is out of range"));
+            }
+            // The debugger makes a closure of `fun` (as `MakeClosure` does).
+            self.check_arity(fun, 2)
+                .map_err(|e| format!("letrec member: {e}"))?;
         }
         let reach = reachable(&succ);
         let dom = dominators(&succ, &reach);
@@ -714,5 +719,29 @@ mod tests {
             },
         )];
         assert!(p.validate().unwrap_err().contains("binder"));
+    }
+
+    #[test]
+    fn letrec_members_must_name_variables_and_closure_functions_in_range() {
+        let mut p = prog(
+            vec![Block::new(
+                vec![],
+                vec![Stmt::Let(0, Op::Const(Const::Int(1)))],
+                Term::Ret(0),
+            )],
+            1,
+        );
+        let site = Binder {
+            node: 0,
+            arm: 0,
+            index: 0,
+        };
+        p.funs[0].members = vec![(1, site, 0)];
+        assert!(p.validate().unwrap_err().contains("member variable"));
+        p.funs[0].members = vec![(0, site, 9)];
+        assert!(p.validate().unwrap_err().contains("out of range"));
+        // Function 0 takes no arguments, not a closure's two.
+        p.funs[0].members = vec![(0, site, 0)];
+        assert!(p.validate().unwrap_err().contains("takes 0 arguments"));
     }
 }

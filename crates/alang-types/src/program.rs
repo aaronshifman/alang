@@ -421,6 +421,7 @@ fn check_batch(
                 };
                 let row_names: Vec<String> = a.rows.iter().flatten().cloned().collect();
                 ck.batch.insert(d.name.clone(), batch.clone());
+                ck.annotated.insert(d.name.clone());
                 annotated.push((order, d, batch, row_names));
             }
             Err(e) => {

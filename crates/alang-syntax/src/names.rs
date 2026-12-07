@@ -35,3 +35,26 @@ pub fn qualify(ns: &str, name: &str) -> String {
         format!("{ns}.{name}")
     }
 }
+
+/// A name under a library's own dependencies (`lib.a.lib.…`), which suffix search skips.
+pub fn transitive(name: &str) -> bool {
+    let s = segments(name);
+    s.len() >= 4 && s[0] == "lib" && s[2] == "lib"
+}
+
+/// The namespace that owns an `internal` name: everything before the first `internal` segment
+/// of its namespace. A last segment `internal` doesn't count: `m.internal` is a public name.
+pub fn owner(name: &str) -> Option<String> {
+    let s = segments(name);
+    let i = s[..s.len() - 1].iter().position(|x| *x == "internal")?;
+    Some(s[..i].join("."))
+}
+
+/// Whether code in namespace `ns` may use `name` (the store's resolver; `internal` names are
+/// private to their owner's namespace and below).
+pub fn visible(name: &str, ns: &str) -> bool {
+    match owner(name) {
+        None => true,
+        Some(o) => o.is_empty() || ns == o || ns.starts_with(&format!("{o}.")),
+    }
+}

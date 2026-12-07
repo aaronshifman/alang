@@ -285,6 +285,19 @@ pub(crate) const HEAP_READS: &[(&str, &str)] = &[
     ("with-mutex", "a"),
 ];
 
+/// The index, in `scheme`'s variables, of the heap-read built-in `name`'s element variable
+/// (`HEAP_READS`); `None` for any other name.
+pub(crate) fn heap_read_var(name: &str, scheme: &Scheme) -> Option<usize> {
+    let (_, var) = HEAP_READS.iter().find(|(n, _)| *n == name)?;
+    Some(
+        scheme
+            .vars
+            .iter()
+            .position(|v| v.name == *var)
+            .expect("HEAP_READS names a variable of the built-in"),
+    )
+}
+
 /// Built-ins whose type variables carry the first-order constraint.
 pub const STRUCTURAL: &[&str] = &["eq", "compare", "hash", "show"];
 

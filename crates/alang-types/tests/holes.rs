@@ -35,7 +35,11 @@ fn a_hole_takes_its_contexts_type() {
     assert_eq!(r[0].paths, vec!["f/body/fn-body/arg[1]".to_string()]);
     assert_eq!(r[0].locals, locals(&[("x", "Int")]));
     assert_eq!(r[0].label(), "?1");
-    assert_eq!(texts(&r[0])[0], "x");
+    // The local, then one-argument fills (all exact: the hole is an Int), nearest first by text.
+    assert_eq!(
+        texts(&r[0]),
+        ["x", "(bit-count x)", "(bit-not x)", "(f x)", "(hash x)"]
+    );
 }
 
 #[test]
@@ -375,15 +379,11 @@ fn effectful_functions_need_the_effects_at_the_hole() {
     let r = reports("(def f : (-> String (! [] Unit)) (fn (s) ?))", "f");
     let t = texts(&r[0]);
     assert!(!t.iter().any(|c| PRINTERS.contains(&c.as_str())), "{t:?}");
-    // More than 5 one-argument fills fit here, in text order: any printer will do.
-    let r = reports("(def g : (-> String (! [io exn] Unit)) (fn (s) ?))", "g");
-    let t = texts(&r[0]);
-    assert!(t.iter().any(|c| PRINTERS.contains(&c.as_str())), "{t:?}");
-    let r = reports(
-        "(def g : (-> String (! [io exn] Unit)) (fn (s) ?println))",
-        "g",
-    );
-    assert_eq!(texts(&r[0])[0], "(println s)");
+    // Where the row allows it, each printer is offered, first for a hole named after it.
+    for p in ["print", "println", "eprint", "eprintln"] {
+        let src = format!("(def g : (-> String (! [io exn] Unit)) (fn (s) ?{p}))");
+        assert_eq!(texts(&reports(&src, "g")[0])[0], format!("({p} s)"));
+    }
 }
 
 #[test]
@@ -522,7 +522,8 @@ fn candidates_stay_fast_in_a_big_environment() {
     let f = c.defs.iter().find(|d| d.name == "f").unwrap();
     assert_eq!(f.holes.len(), 3);
     assert!(f.holes.iter().all(|h| h.candidates.len() == 5));
-    // The limit is 2 s in a debug build; keep a wide margin.
+    // The spec's limit is 2 s in a debug build; assert half of it, for a wide margin. (The
+    // work per hole is bounded by `MAX_TRIALS`, checked in the crate's own tests.)
     assert!(took < std::time::Duration::from_millis(1000), "{took:?}");
 }
 
@@ -542,27 +543,62 @@ fn assert_fills_check_in(env: &Env, src: &str) -> usize {
     let holes: Vec<&HoleReport> = c.defs.iter().flat_map(|d| &d.holes).collect();
     assert_eq!(holes.len(), 1, "{src}");
     let h = holes[0];
-    let token = h.name.as_ref().map(|n| format!("?{n}"));
+    let token = match &h.name {
+        Some(n) => format!("?{n}"),
+        None => "?".to_string(),
+    };
+    let spans = hole_tokens(src, &token);
+    assert!(!spans.is_empty(), "no `{token}` in {src}");
+    // An anonymous hole is one occurrence; a named one is every occurrence.
+    assert!(h.name.is_some() || spans.len() == 1, "{src}");
     for fill in texts(h) {
-        let filled = match &token {
-            Some(t) => src.replacen(t.as_str(), &fill, 1),
-            None => {
-                let i = src
-                    .char_indices()
-                    .find(|(i, c)| {
-                        *c == '?' && matches!(src[i + 1..].chars().next(), Some(')' | ' '))
-                    })
-                    .expect("an anonymous hole")
-                    .0;
-                format!("{}{fill}{}", &src[..i], &src[i + 1..])
-            }
-        };
+        let mut filled = src.to_string();
+        for (start, end) in spans.iter().rev() {
+            filled.replace_range(start..end, &fill);
+        }
+        assert!(hole_tokens(&filled, &token).is_empty(), "{filled}");
         let forms = parse_program(&filled).unwrap();
         if let Err(e) = check_program(env, &forms) {
             panic!("the fill `{fill}` fails:\n{filled}\n{e:#?}");
         }
     }
     h.candidates.len()
+}
+
+/// The byte ranges of the symbol `token` in `src`: whole symbols only (not inside `?hash` or
+/// `sorted?`), and not inside strings or comments.
+fn hole_tokens(src: &str, token: &str) -> Vec<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let delim = |b: u8| b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'[' | b']');
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b';' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b if delim(b) => i += 1,
+            _ => {
+                let start = i;
+                while i < bytes.len() && !delim(bytes[i]) && bytes[i] != b'"' {
+                    i += 1;
+                }
+                if &src[start..i] == token {
+                    out.push((start, i));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `assert_fills_check_in` in the test environment, for a hole with some candidates.
@@ -638,19 +674,67 @@ fn every_fill_checks() {
     ] {
         assert_fills_check(src);
     }
-    for src in [
+    // Each with what must (`+`) or must not (`-`) be offered.
+    for (src, check) in [
         // A hole in a let- or letrec-bound function: its parameter's type and its latent row
         // are generalized afterwards, so a fill may not narrow them.
-        "(def ig : (-> Unit Int) (fn (u) 0))
-         (def a : (-> String (! [] Int)) (fn (s) (let ((go (fn (n) (ig ?h)))) (go s))))",
-        "(def a : (-> Int (! [] Int)) (fn (m) (let ((go (fn (n) (+ 0 ?h)))) (go m))))",
-        "(def a : (-> Int (! [] Int)) (fn (m) (letrec ((go (fn (n) (+ 0 ?h)))) (go m))))",
+        (
+            "(def ig : (-> Unit Int) (fn (u) 0))
+             (def a : (-> String (! [] Int)) (fn (s) (let ((go (fn (n) (ig ?h)))) (go s))))",
+            "-n",
+        ),
+        (
+            "(def a : (-> Int (! [] Int)) (fn (m) (let ((go (fn (n) (+ 0 ?h)))) (go m))))",
+            "-n",
+        ),
+        (
+            "(def a : (-> Int (! [] Int)) (fn (m) (let ((go (fn (n) (+ 0 ?h)))) (go m))))",
+            "+m",
+        ),
+        (
+            "(def a : (-> Int (! [] Int)) (fn (m) (letrec ((go (fn (n) (+ 0 ?h)))) (go m))))",
+            "-(a n)",
+        ),
+        (
+            "(def a : (-> Int (! [] Int)) (fn (m) (letrec ((go (fn (n) (+ 0 ?h)))) (go m))))",
+            "+m",
+        ),
         // A spawned thunk's row is linked to the call's (H23).
-        "(def f : (-> Scope String (! [exn async] (Task Unit))) (fn (sc s) (spawn (fn () ?h) sc)))",
+        (
+            "(def f : (-> Scope String (! [exn async] (Task Unit))) (fn (sc s) (spawn (fn () ?h) sc)))",
+            "-(print s)",
+        ),
     ] {
         // Some may have no fill left at all.
         assert_fills_check_in(&test_env(), src);
+        let r = checked(src);
+        let t = texts(&r.defs.last().unwrap().holes[0]);
+        let (want, fill) = check.split_at(1);
+        assert_eq!(
+            want == "+",
+            t.contains(&fill.to_string()),
+            "{check} in {t:?}\n{src}"
+        );
     }
+}
+
+#[test]
+fn local_functions_are_applied_to_locals() {
+    let src = "(def f : (-> (-> Int Int) Int Int) (fn (k n) (+ 0 ?)))";
+    let t = texts(&reports(src, "f")[0]);
+    // After the plain local, before builtins applied to it.
+    assert_eq!(t[..2], ["n".to_string(), "(k n)".to_string()], "{t:?}");
+    assert_fills_check(src);
+    // A letrec-bound one may recurse: it is offered only where `div` is allowed. (In its own
+    // group's body, the body's row was generalized, so no fill adds an effect there at all.)
+    let src = "(def f : (-> Int (! [] Int)) (fn (m) (letrec ((go (fn (n) (+ 0 n)))) (+ 0 ?h))))";
+    let t = texts(&reports(src, "f")[0]);
+    assert!(!t.iter().any(|c| c.starts_with("(go ")), "{t:?}");
+    assert_fills_check(src);
+    let src = "(def f : (-> Int (! [div] Int)) (fn (m) (letrec ((go (fn (n) (+ 0 n)))) (+ 0 ?h))))";
+    let t = texts(&reports(src, "f")[0]);
+    assert!(t.contains(&"(go m)".to_string()), "{t:?}");
+    assert_fills_check(src);
 }
 
 const GADT: &str = "(data (Expr t) (Lit : (-> Int (Expr Int))) (BoolE : (-> Bool (Expr Bool))))";

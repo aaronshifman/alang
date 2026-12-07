@@ -1,167 +1,57 @@
-//! Typed holes (TH1): what the checker records at each hole, and the report built from it once
-//! the definition's types are final.
+//! Candidate fills for a hole (TH1 spec §2): locals, then functions applied to locals, each
+//! tried in a throwaway copy of a small store holding only the hole's types.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use alang_syntax::{AstPath, last_segment, namespace_of, segments};
+use alang_syntax::{last_segment, namespace_of, segments, transitive, visible};
 
-use crate::builtins::{HEAP_READS, TASK_ROWS};
+use super::{Candidate, CandidateHead, HoleSite};
+use crate::builtins::{TASK_ROWS, heap_read_var};
 use crate::effects::Labels;
 use crate::env::Env;
 use crate::infer::{Checker, Owner, TvRef, heap_safe};
-use crate::print::{Namer, type_text};
 use crate::suggest::edit_distance;
 use crate::ty::{Link, Scheme, SkolemSlot, TvId, Tvs, Ty, ULabel, VarSlot};
-
-/// One hole occurrence, as the checker met it.
-#[derive(Debug)]
-pub(crate) struct HoleSite {
-    pub def: String,
-    /// `def` has no annotation: its type was being inferred at the hole, so it is no fill.
-    pub def_inferred: bool,
-    pub name: Option<String>,
-    pub index: u32,
-    pub path: AstPath,
-    pub ty: Ty,
-    /// The context row at the hole: what code there may do.
-    pub eff: Ty,
-    /// The locals in scope at this stage, innermost first, one per name, with their schemes as
-    /// they were at the hole.
-    pub locals: Vec<(String, Scheme)>,
-}
-
-/// What a hole needs (TH1 spec §2), one per hole (a named hole's occurrences share one).
-#[derive(Debug, Clone, PartialEq)]
-pub struct HoleReport {
-    pub name: Option<String>,
-    /// Its number: the first occurrence's.
-    pub index: u32,
-    /// Every occurrence's path, in number order.
-    pub paths: Vec<String>,
-    /// The expected type, printed; variables free at the end are named like a scheme's.
-    pub expected: String,
-    /// The effect row available at the (first) hole, printed.
-    pub effects: String,
-    /// Locals in scope at the first occurrence, innermost first: (name, printed type).
-    pub locals: Vec<(String, String)>,
-    /// Up to 5 fills, best first (Task 3).
-    pub candidates: Vec<Candidate>,
-}
-
-/// A fill that type-checks at the hole: `head` alone, or `head` applied to locals.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Candidate {
-    pub head: CandidateHead,
-    pub args: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum CandidateHead {
-    Local(String),
-    /// A global, by its full name (the store shortens it for display).
-    Global(String),
-    Builtin(String),
-}
-
-impl HoleReport {
-    /// `?acc` or `?3`.
-    pub fn label(&self) -> String {
-        label(self.name.as_deref(), self.index)
-    }
-}
-
-impl HoleSite {
-    /// `?acc` or `?3`.
-    pub fn label(&self) -> String {
-        label(self.name.as_deref(), self.index)
-    }
-}
-
-fn label(name: Option<&str>, index: u32) -> String {
-    match name {
-        Some(n) => format!("?{n}"),
-        None => format!("?{index}"),
-    }
-}
-
-/// The reports for `def`'s holes, from the checker's live types (before they are finalized
-/// away).
-pub(crate) fn reports(ck: &Checker, def: &str) -> Vec<HoleReport> {
-    let mut by_hole: Vec<(Option<String>, Vec<&HoleSite>)> = Vec::new();
-    let mut named: HashMap<&str, usize> = HashMap::new();
-    for s in ck.holes.iter().filter(|s| s.def == def) {
-        match &s.name {
-            Some(n) => match named.get(n.as_str()) {
-                Some(&i) => by_hole[i].1.push(s),
-                None => {
-                    named.insert(n, by_hole.len());
-                    by_hole.push((Some(n.clone()), vec![s]));
-                }
-            },
-            None => by_hole.push((None, vec![s])),
-        }
-    }
-    let mut out: Vec<HoleReport> = by_hole
-        .into_iter()
-        .map(|(name, mut sites)| {
-            sites.sort_by_key(|s| s.index);
-            let first = sites[0];
-            // One namer per hole, so the locals, the expected type and the effects share names.
-            // The locals are named first, so `(fn (x) ?)` reads `x : a`, hole `b`.
-            let mut namer = Namer::new();
-            // The user's skolems keep their names: claim them before any variable is named.
-            let schemes = first.locals.iter().map(|(_, s)| &s.ty);
-            let tys: Vec<&Ty> = schemes.chain([&first.ty, &first.eff]).collect();
-            ck.tvs.claim_skolems(&tys, &mut namer);
-            let locals = first
-                .locals
-                .iter()
-                .map(|(n, s)| {
-                    // A generalized local prints with its `forall`.
-                    (n.clone(), type_text(&ck.tvs.scheme_surface(s, &mut namer)))
-                })
-                .collect();
-            let expected = type_text(&ck.tvs.to_surface(&first.ty, &mut namer));
-            let effects = ck.tvs.row_text(&first.eff, &mut namer);
-            HoleReport {
-                name,
-                index: first.index,
-                paths: sites.iter().map(|s| s.path.to_string()).collect(),
-                expected,
-                effects,
-                locals,
-                candidates: candidates(ck, first),
-            }
-        })
-        .collect();
-    out.sort_by_key(|r| r.index);
-    out
-}
 
 /// At most this many fills per hole.
 const MAX_CANDIDATES: usize = 5;
 /// A function head is applied to at most this many locals.
 const MAX_ARGS: usize = 3;
-/// The work budget per hole, in trials (a copy of the store and a unification). It keeps a
-/// hole in a big environment (std) fast; once spent, no more heads are tried.
-const MAX_TRIALS: usize = 4000;
+/// The work budget per hole, in units of work: one copy of the trial store, or one
+/// unification. It keeps a hole in a big environment (std) fast; once spent, no more heads are
+/// tried.
+pub(crate) const MAX_TRIALS: usize = 4000;
+
+#[cfg(test)]
+thread_local! {
+    /// The work each `candidates` call on this thread spent, for tests.
+    pub(crate) static WORK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 struct Scored {
     cand: Candidate,
     exact: bool,
+    /// A local applied to locals: after the plain locals, before other heads.
+    local_head: bool,
     distance: usize,
     text: String,
 }
 
 /// The hole's types, copied out of the checker's store into a small one of their own, so that
 /// a trial copies only what it can touch (a whole batch's store is far bigger). Variables are
-/// renumbered, and so are skolems (their names stay).
+/// renumbered, and so are skolems (their names stay; the skolems that stand for let-quantified
+/// variables are all named `_`, and are never printed).
+///
+/// Slots are copied as they are at report time, `pinned` (H37) included. The labels
+/// `close_group` adds to pinned rows were added before the reports, so nothing is replayed.
 struct Trials<'c, 'e> {
     ck: &'c Checker<'e>,
     base: Tvs,
     map: HashMap<TvId, Ty>,
     skolems: HashMap<u32, u32>,
+    /// `task_call_labels`, once.
+    task_call: Labels,
 }
 
 impl Trials<'_, '_> {
@@ -216,16 +106,15 @@ impl Trials<'_, '_> {
                 self.map.insert(*v, Ty::Var(n));
                 // A task row's links (H23): what the thunk does must fit the starting call's
                 // row, so a trial adding to the thunk's row is held to it. A link's target is
-                // only the call row's tail, which was open when the thunk was checked but is
-                // closed by now; the call row also holds the built-in's own labels, which the
-                // thunk's may share (`[exn async | e]`), so they are put back.
+                // only the call row's tail, which was open when the thunk was checked but may
+                // be closed by now; the call row also holds the built-in's own labels, which
+                // the thunk's may share (`[exn async | e]`), so they are put back.
                 let links: Vec<Link> = old.links.clone();
                 if !links.is_empty() {
-                    let fixed = task_call_labels(self.ck.env);
                     let links = links
                         .iter()
                         .map(|l| Link {
-                            target: Ty::open_row(fixed, self.import(&l.target)),
+                            target: Ty::open_row(self.task_call, self.import(&l.target)),
                             at: l.at.clone(),
                         })
                         .collect();
@@ -300,7 +189,7 @@ fn task_call_labels(env: &Env) -> Labels {
             }
             cur = r;
         }
-        out = out.minus(out.minus(found));
+        out = out.intersect(found);
     }
     out
 }
@@ -325,15 +214,25 @@ struct Want {
     locals: Vec<(String, Scheme)>,
 }
 
-/// Up to 5 fills for `site`, best first (TH1 spec §2): locals, then globals and builtins
-/// applied to 1..=3 locals. Every trial unifies in a copy of a store, thrown away.
+/// A function to try applied to locals.
+struct Head<'a> {
+    head: CandidateHead,
+    /// Its scheme: a local's is already in the trial store; a global's is imported when tried.
+    scheme: &'a Scheme,
+    imported: bool,
+    distance: usize,
+}
+
+/// Up to `MAX_CANDIDATES` fills for `site`, best first (TH1 spec §2): locals, then locals,
+/// globals and builtins applied to 1..=`MAX_ARGS` locals. Every trial unifies in a copy of a
+/// store, thrown away.
 pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
-    let env = ck.env;
     let mut tr = Trials {
         ck,
         base: Tvs::default(),
         map: HashMap::new(),
         skolems: HashMap::new(),
+        task_call: task_call_labels(ck.env),
     };
     let want = Want {
         ty: tr.import(&site.ty),
@@ -352,23 +251,27 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
             edit_distance(last_segment(n), hole_name)
         }
     };
-    // Trial variables are deeper than every imported one, and are dropped with the copy.
-    let level = ck.level.max(ck.def_level) + 1;
-    let mut budget = MAX_TRIALS;
+    let mut search = Search {
+        env: ck.env,
+        want: &want,
+        // Trial variables are deeper than every imported one, and are dropped with the copy.
+        level: ck.level.max(ck.def_level) + 1,
+        budget: MAX_TRIALS,
+    };
     let mut out: Vec<Scored> = Vec::new();
 
     // Locals, alone.
     for (n, s) in &want.locals {
-        if budget == 0 {
+        if search.budget == 0 {
             break;
         }
         if !compatible(&tr.base, &s.ty, &want.ty) {
             continue;
         }
-        budget -= 1;
+        search.budget -= 1;
         let mut tvs = tr.base.clone();
-        let (t, _) = tvs.instantiate(s, level);
-        if tvs.unify(env, &want.ty, &t).is_ok() {
+        let (t, _) = tvs.instantiate(s, search.level);
+        if tvs.unify(ck.env, &want.ty, &t).is_ok() {
             let cand = Candidate {
                 head: CandidateHead::Local(n.clone()),
                 args: vec![],
@@ -377,54 +280,19 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
         }
     }
 
-    // Globals (the batch's, then the environment's) and builtins, applied to locals; the ones
-    // nearest the hole's name first, so that the budget goes to them.
-    let ns = namespace_of(&site.def);
-    // A local of the same name would be what the fill's text means.
-    let shadowed = |n: &str| {
-        site.locals
-            .iter()
-            .any(|(l, _)| l == n || l == last_segment(n))
-    };
+    // Functions applied to locals; the ones nearest the hole's name first, so that the budget
+    // goes to them.
     let recursive = reaching(ck, &site.def);
-    let mut heads: Vec<(usize, CandidateHead, &Scheme)> = Vec::new();
-    for (n, s) in &ck.batch {
-        if !(site.def_inferred && *n == site.def) && usable(n, ns) && !shadowed(n) {
-            heads.push((distance(n), CandidateHead::Global(n.clone()), s));
-        }
-    }
-    for (n, s) in &env.globals {
-        if !ck.batch.contains_key(n) && usable(n, ns) && !shadowed(n) {
-            heads.push((distance(n), CandidateHead::Global(n.clone()), s));
-        }
-    }
-    for (n, s) in &env.builtins {
-        if !shadowed(n) {
-            heads.push((distance(n), CandidateHead::Builtin(n.clone()), s));
-        }
-    }
-    heads.sort_by(|a, b| (a.0, head_name(&a.1)).cmp(&(b.0, head_name(&b.1))));
-    for (dist, head, scheme) in heads {
-        if budget == 0 {
+    for h in collect_heads(ck, site, &want, &distance) {
+        if search.budget == 0 {
             break;
         }
-        let scheme = tr.scheme(scheme);
-        let needs = Needs {
-            labels: match &head {
-                CandidateHead::Global(n) if recursive.contains(n.as_str()) => {
-                    eval_labels(ck, n).union(Labels::DIV)
-                }
-                CandidateHead::Global(n) => eval_labels(ck, n),
-                _ => Labels::EMPTY,
-            },
-            heap_read: match &head {
-                CandidateHead::Builtin(n) => HEAP_READS
-                    .iter()
-                    .find(|(b, _)| b == n)
-                    .and_then(|(_, v)| scheme.vars.iter().position(|x| x.name == *v)),
-                _ => None,
-            },
+        let scheme = if h.imported {
+            Cow::Borrowed(h.scheme)
+        } else {
+            tr.scheme(h.scheme)
         };
+        let needs = needs_for(ck, site, &h.head, &scheme, &recursive);
         // The fewest arguments that fit; a cheap look at the scheme skips most heads.
         for n in 1..=MAX_ARGS {
             let Some(res) = peel(&tr.base, &scheme.ty, n) else {
@@ -433,27 +301,25 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
             if !compatible(&tr.base, &res, &want.ty) || never_returns(&tr.base, &scheme.ty, n) {
                 continue;
             }
-            match apply(env, &tr.base, &want, &scheme, &needs, n, level, &mut budget) {
+            match search.apply(&tr.base, &scheme, &needs, n) {
                 Some((tvs, args)) => {
                     let cand = Candidate {
-                        head: head.clone(),
+                        head: h.head.clone(),
                         args,
                     };
-                    out.push(scored(&tr.base, &tvs, &want.ty, cand, dist));
+                    out.push(scored(&tr.base, &tvs, &want.ty, cand, h.distance));
                     break;
                 }
-                None if budget == 0 => break,
+                None if search.budget == 0 => break,
                 None => {}
             }
         }
     }
+    #[cfg(test)]
+    WORK.with(|w| w.borrow_mut().push(MAX_TRIALS - search.budget));
     out.sort_by(|a, b| {
-        (!a.exact, a.cand.args.len(), a.distance, &a.text).cmp(&(
-            !b.exact,
-            b.cand.args.len(),
-            b.distance,
-            &b.text,
-        ))
+        let key = |s: &Scored| (!s.exact, s.cand.args.len(), !s.local_head, s.distance);
+        key(a).cmp(&key(b)).then_with(|| a.text.cmp(&b.text))
     });
     out.into_iter()
         .take(MAX_CANDIDATES)
@@ -461,27 +327,105 @@ pub(crate) fn candidates(ck: &Checker, site: &HoleSite) -> Vec<Candidate> {
         .collect()
 }
 
+/// The functions to try at `site`, nearest the hole's name first: its locals, the batch's
+/// definitions, the environment's globals and the builtins. Left out: the definition itself
+/// while its type is inferred, names the code can't use, and names a local shadows (the fill's
+/// text would mean the local).
+fn collect_heads<'a>(
+    ck: &'a Checker,
+    site: &HoleSite,
+    want: &'a Want,
+    distance: &dyn Fn(&str) -> usize,
+) -> Vec<Head<'a>> {
+    let ns = namespace_of(&site.def);
+    let shadowed = |n: &str| {
+        site.locals
+            .iter()
+            .any(|(l, _)| l == n || l == last_segment(n))
+    };
+    let mut heads: Vec<Head> = Vec::new();
+    for (n, s) in &want.locals {
+        heads.push(Head {
+            head: CandidateHead::Local(n.clone()),
+            scheme: s,
+            imported: true,
+            distance: distance(n),
+        });
+    }
+    let global = |n: &String, s| Head {
+        head: CandidateHead::Global(n.clone()),
+        scheme: s,
+        imported: false,
+        distance: distance(n),
+    };
+    for (n, s) in &ck.batch {
+        if !(site.def_inferred && *n == site.def) && usable(n, ns) && !shadowed(n) {
+            heads.push(global(n, s));
+        }
+    }
+    for (n, s) in &ck.env.globals {
+        if !ck.batch.contains_key(n) && usable(n, ns) && !shadowed(n) {
+            heads.push(global(n, s));
+        }
+    }
+    for (n, s) in &ck.env.builtins {
+        if !shadowed(n) {
+            heads.push(Head {
+                head: CandidateHead::Builtin(n.clone()),
+                scheme: s,
+                imported: false,
+                distance: distance(n),
+            });
+        }
+    }
+    heads.sort_by(|a, b| (a.distance, head_name(&a.head)).cmp(&(b.distance, head_name(&b.head))));
+    heads
+}
+
 /// What a head's use performs beyond its arrows' rows, as inference adds it.
 struct Needs {
-    /// Evaluating the global (A6), and `div` when calling it joins the definition's recursion.
+    /// Evaluating a global (A6), and `div` when calling it may recurse.
     labels: Labels,
     /// A heap read's element variable (`HEAP_READS`): reading a function has `div`.
     heap_read: Option<usize>,
 }
 
+/// What using `head` adds to the context: a global's evaluation labels; `div` for a call that
+/// joins the definition's recursion (a batch definition reaching it, a `letrec`-bound local);
+/// a heap read's element variable.
+fn needs_for(
+    ck: &Checker,
+    site: &HoleSite,
+    head: &CandidateHead,
+    scheme: &Scheme,
+    recursive: &HashSet<&str>,
+) -> Needs {
+    let div = |rec: bool| if rec { Labels::DIV } else { Labels::EMPTY };
+    match head {
+        CandidateHead::Local(n) => Needs {
+            labels: div(site.rec_locals.contains(n)),
+            heap_read: None,
+        },
+        CandidateHead::Global(n) => Needs {
+            labels: eval_labels(ck, n).union(div(recursive.contains(n.as_str()))),
+            heap_read: None,
+        },
+        CandidateHead::Builtin(n) => Needs {
+            labels: Labels::EMPTY,
+            heap_read: heap_read_var(n, scheme),
+        },
+    }
+}
+
 /// The labels evaluating the global `name` has (`Checker::global_effects`).
 fn eval_labels(ck: &Checker, name: &str) -> Labels {
-    if let Some(l) = ck
-        .effects_done
-        .get(name)
-        .or_else(|| ck.env.effects.get(name))
-    {
-        return *l;
-    }
-    match ck.eval_rows.get(name) {
-        Some(row) => ck.tvs.row_parts(row).0,
-        None => Labels::EMPTY,
-    }
+    // A member of a group still open when the hole was met has no known labels; the reports
+    // come after every group is closed, so its evaluation row holds them by now.
+    ck.known_eval_labels(name)
+        .unwrap_or_else(|| match ck.eval_rows.get(name) {
+            Some(row) => ck.tvs.row_parts(row).0,
+            None => Labels::EMPTY,
+        })
 }
 
 /// The batch definitions that refer to `def`, directly or through others, and `def` itself: a
@@ -500,61 +444,78 @@ fn reaching<'c>(ck: &'c Checker, def: &'c str) -> HashSet<&'c str> {
     out
 }
 
-/// `scheme` applied to `n` locals with a result of the hole's type, in a copy of `base`: the
-/// copy and the locals' names. Each applied arrow's row must fit the hole's context row, since
-/// the call performs it, and so must what `needs` says the use adds.
-#[allow(clippy::too_many_arguments)]
-fn apply(
-    env: &Env,
-    base: &Tvs,
-    want: &Want,
-    scheme: &Scheme,
-    needs: &Needs,
-    n: usize,
+/// What every trial of one hole shares, and the budget they spend.
+struct Search<'a> {
+    env: &'a Env,
+    want: &'a Want,
     level: u32,
-    budget: &mut usize,
-) -> Option<(Tvs, Vec<String>)> {
-    *budget = budget.checked_sub(1)?;
-    let mut tvs = base.clone();
-    let (mut t, inst) = tvs.instantiate(scheme, level);
-    if !needs.labels.is_empty() {
-        let row = Ty::open_row(needs.labels, tvs.fresh_row(level));
-        tvs.unify(env, &want.eff, &row).ok()?;
-    }
-    let mut args = Vec::new();
-    for _ in 0..n {
-        let Ty::Fun(a, row, r) = tvs.resolve(&t) else {
-            return None;
-        };
-        *budget = budget.checked_sub(1)?;
-        tvs.unify(env, &want.eff, &row).ok()?;
-        let mut found = None;
-        for (ln, ls) in &want.locals {
-            if !compatible(&tvs, &ls.ty, &a) {
-                continue;
-            }
-            *budget = budget.checked_sub(1)?;
-            let mut trial = tvs.clone();
-            let (lt, _) = trial.instantiate(ls, level);
-            if trial.unify(env, &a, &lt).is_ok() {
-                found = Some((ln.clone(), trial));
-                break;
-            }
+    budget: usize,
+}
+
+impl Search<'_> {
+    /// `scheme` applied to `n` locals with a result of the hole's type, in a copy of `base`:
+    /// the copy and the locals' names. Each applied arrow's row must fit the hole's context
+    /// row, since the call performs it, and so must what `needs` says the use adds.
+    ///
+    /// A heap read's `div` is decided here, eagerly and conservatively: the checker waits
+    /// until the element type is settled (`decide_heap_reads`), but a trial has nothing to wait
+    /// for, so an element still a variable counts as maybe a function.
+    fn apply(
+        &mut self,
+        base: &Tvs,
+        scheme: &Scheme,
+        needs: &Needs,
+        n: usize,
+    ) -> Option<(Tvs, Vec<String>)> {
+        let (env, want, level) = (self.env, self.want, self.level);
+        self.spend()?;
+        let mut tvs = base.clone();
+        let (mut t, inst) = tvs.instantiate(scheme, level);
+        if !needs.labels.is_empty() {
+            let row = Ty::open_row(needs.labels, tvs.fresh_row(level));
+            tvs.unify(env, &want.eff, &row).ok()?;
         }
-        let (ln, trial) = found?;
-        args.push(ln);
-        tvs = trial;
-        t = *r;
+        let mut args = Vec::new();
+        for _ in 0..n {
+            let Ty::Fun(a, row, r) = tvs.resolve(&t) else {
+                return None;
+            };
+            self.spend()?;
+            tvs.unify(env, &want.eff, &row).ok()?;
+            let mut found = None;
+            for (ln, ls) in &want.locals {
+                if !compatible(&tvs, &ls.ty, &a) {
+                    continue;
+                }
+                self.spend()?;
+                let mut trial = tvs.clone();
+                let (lt, _) = trial.instantiate(ls, level);
+                if trial.unify(env, &a, &lt).is_ok() {
+                    found = Some((ln.clone(), trial));
+                    break;
+                }
+            }
+            let (ln, trial) = found?;
+            args.push(ln);
+            tvs = trial;
+            t = *r;
+        }
+        self.spend()?;
+        tvs.unify(env, &want.ty, &t).ok()?;
+        if let Some(i) = needs.heap_read
+            && !heap_safe(env, &tvs, &inst[i])
+        {
+            let row = Ty::open_row(Labels::DIV, tvs.fresh_row(level));
+            tvs.unify(env, &want.eff, &row).ok()?;
+        }
+        Some((tvs, args))
     }
-    *budget = budget.checked_sub(1)?;
-    tvs.unify(env, &want.ty, &t).ok()?;
-    if let Some(i) = needs.heap_read
-        && !heap_safe(env, &tvs, &inst[i])
-    {
-        let row = Ty::open_row(Labels::DIV, tvs.fresh_row(level));
-        tvs.unify(env, &want.eff, &row).ok()?;
+
+    /// One unit of work, if the budget has it.
+    fn spend(&mut self) -> Option<()> {
+        self.budget = self.budget.checked_sub(1)?;
+        Some(())
     }
-    Some((tvs, args))
 }
 
 fn head_name(h: &CandidateHead) -> &str {
@@ -573,6 +534,7 @@ fn scored(base: &Tvs, after: &Tvs, want: &Ty, cand: Candidate, distance: usize) 
     let fresh = base.vars.len() as u32;
     Scored {
         exact: renamed(&after.zonk(want), want, fresh, &mut HashMap::new()),
+        local_head: matches!(cand.head, CandidateHead::Local(_)) && !cand.args.is_empty(),
         distance,
         text,
         cand,
@@ -678,21 +640,47 @@ fn compatible(tvs: &Tvs, a: &Ty, b: &Ty) -> bool {
     }
 }
 
-/// Whether code in namespace `ns` may name the global `name`: not an old version
-/// (`Name#hash`), another namespace's `internal` name, or a library's own dependency. The
-/// environment holds them all; this mirrors the store's resolver.
+/// Whether code in namespace `ns` may name the global `name`, by the store resolver's rules
+/// (`alang_syntax::names`): not an old version (`Name#hash`), not another namespace's
+/// `internal` name, and not a library's own dependency (`lib.a.lib.…`) unless the code is in
+/// that library. The environment holds them all.
 fn usable(name: &str, ns: &str) -> bool {
-    if name.contains('#') {
+    if name.contains('#') || !visible(name, ns) {
         return false;
     }
-    let under =
-        |owner: &str| owner.is_empty() || ns == owner || ns.starts_with(&format!("{owner}."));
-    let s = segments(name);
-    if s.len() >= 4 && s[0] == "lib" && s[2] == "lib" && !under(&s[..2].join(".")) {
-        return false;
+    if transitive(name) {
+        let lib = segments(name)[..2].join(".");
+        return ns == lib || ns.starts_with(&format!("{lib}."));
     }
-    match s[..s.len() - 1].iter().position(|x| *x == "internal") {
-        Some(i) => under(&s[..i].join(".")),
-        None => true,
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use alang_syntax::parse_program;
+
+    use super::{MAX_TRIALS, WORK};
+    use crate::{Env, Scheme, Ty, check_program};
+
+    /// The budget holds: no hole spends more than `MAX_TRIALS` units of work, even in an
+    /// environment that keeps every trial busy.
+    #[test]
+    fn the_work_per_hole_is_bounded() {
+        let mut env = Env::new();
+        for i in 0..2000 {
+            env.globals.insert(
+                format!("m{}.f{i}", i % 40),
+                Scheme::mono(Ty::fun(Ty::int(), Ty::int())),
+            );
+        }
+        let forms =
+            parse_program("(def f : (-> Int String Int) (fn (n s) (+ ?a (+ ?b ?))))").unwrap();
+        WORK.with(|w| w.borrow_mut().clear());
+        check_program(&env, &forms).unwrap();
+        let work = WORK.with(|w| w.borrow().clone());
+        assert_eq!(work.len(), 3);
+        assert!(work.iter().all(|w| *w <= MAX_TRIALS), "{work:?}");
+        // The environment is big enough to spend it.
+        assert!(work.iter().any(|w| *w + 10 >= MAX_TRIALS), "{work:?}");
     }
 }

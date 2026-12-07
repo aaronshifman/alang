@@ -394,27 +394,9 @@ impl Scope {
     }
 }
 
-/// A name under a library's own dependencies (`lib.a.lib.…`), which suffix search skips.
-pub(crate) fn transitive(name: &str) -> bool {
-    let s = segments(name);
-    s.len() >= 4 && s[0] == "lib" && s[2] == "lib"
-}
-
-/// The namespace that owns an `internal` name: everything before the first `internal` segment
-/// of its namespace. A last segment `internal` doesn't count: `m.internal` is a public name.
-pub(crate) fn owner(name: &str) -> Option<String> {
-    let s = segments(name);
-    let i = s[..s.len() - 1].iter().position(|x| *x == "internal")?;
-    Some(s[..i].join("."))
-}
-
-/// Whether code in namespace `ns` may use `name`.
-pub(crate) fn visible(name: &str, ns: &str) -> bool {
-    match owner(name) {
-        None => true,
-        Some(o) => o.is_empty() || ns == o || ns.starts_with(&format!("{o}.")),
-    }
-}
+// The visibility rules live in `alang_syntax::names`, shared with the checker's typed-hole
+// candidates (TH1), which must offer only names the resolver lets the code use.
+pub(crate) use alang_syntax::{owner, transitive, visible};
 
 /// `resolve.bad_segment` when a segment of the namespaced name `name` starts with a digit.
 fn bad_segment(name: &str, what: &str) -> Option<Diagnostic> {

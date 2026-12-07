@@ -54,6 +54,11 @@ impl Labels {
         Labels(self.0 & !other.0)
     }
 
+    /// The labels in both.
+    pub fn intersect(self, other: Labels) -> Labels {
+        Labels(self.0 & other.0)
+    }
+
     /// Whether every label of `other` is in `self`.
     pub fn contains(self, other: Labels) -> bool {
         self.0 & other.0 == other.0

@@ -26,7 +26,7 @@ mod convert;
 mod holes;
 mod names;
 
-pub use names::{last_segment, namespace_of, qualify, segments};
+pub use names::{last_segment, namespace_of, owner, qualify, segments, transitive, visible};
 
 pub use ast::*;
 pub use convert::{

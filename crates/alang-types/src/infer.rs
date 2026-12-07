@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use alang_syntax::{Arm, AstPath, Diagnostic, Expr, LetRec, Lit, Pattern, Type as SType};
 
 use crate::annot::{VarKind, convert_type};
-use crate::builtins::{HEAP_READS, TASK_ROWS, split_spine};
+use crate::builtins::{TASK_ROWS, heap_read_var, split_spine};
 use crate::core::{CPat, Core, CoreArm, LocalId, RecBinding};
 use crate::effects::{Labels, RowLabels, cell_input, spine_labels};
 use crate::env::Env;
@@ -164,6 +164,11 @@ pub(crate) struct Checker<'e> {
     /// The batch definitions each definition refers to (TH1: a fill that calls one joins its
     /// recursion).
     pub batch_refs: HashMap<String, HashSet<String>>,
+    /// The batch definitions with a type annotation (TH1: an unannotated one is no fill in its
+    /// own body, as its type is still being inferred).
+    pub annotated: HashSet<String>,
+    /// Every `letrec`-bound local (TH1: a fill calling one may recurse).
+    pub letrec_bound: HashSet<LocalId>,
 }
 
 /// The lambda at path `at`, and once it is checked: the definition it is in, its type and its
@@ -287,6 +292,8 @@ impl<'e> Checker<'e> {
             holes: Vec::new(),
             named_holes: HashMap::new(),
             batch_refs: HashMap::new(),
+            annotated: HashSet::new(),
+            letrec_bound: HashSet::new(),
         }
     }
 
@@ -419,13 +426,18 @@ impl<'e> Checker<'e> {
                 .push((self.eff.clone(), name.to_string(), path.clone()));
             return Ok(());
         }
-        let labels = self
-            .effects_done
+        let labels = self.known_eval_labels(name).unwrap_or(Labels::EMPTY);
+        self.add_labels(labels, path)
+    }
+
+    /// What evaluating the global `name` does, once known: a finished definition of this
+    /// batch's, or a stored one's. A member of the group being checked has none yet (its
+    /// `eval_rows` entry is still being inferred).
+    pub(crate) fn known_eval_labels(&self, name: &str) -> Option<Labels> {
+        self.effects_done
             .get(name)
             .or_else(|| self.env.effects.get(name))
             .copied()
-            .unwrap_or(Labels::EMPTY);
-        self.add_labels(labels, path)
     }
 
     /// Decides the pending heap reads whose rows are about to be generalized (their tail is an
@@ -629,10 +641,15 @@ impl<'e> Checker<'e> {
             return Ok((Core::Local { id, inst }, ty));
         }
         if let Some(scheme) = self.batch.get(name).cloned() {
-            self.batch_refs
-                .entry(self.current_def.clone())
-                .or_default()
-                .insert(name.to_string());
+            match self.batch_refs.get_mut(&self.current_def) {
+                Some(refs) => {
+                    refs.insert(name.to_string());
+                }
+                None => {
+                    let refs = HashSet::from([name.to_string()]);
+                    self.batch_refs.insert(self.current_def.clone(), refs);
+                }
+            }
             let (ty, inst, rows) = self.tvs.instantiate_with_rows(&scheme, self.level, name);
             let arity = self.lambda_arity.get(name).copied().unwrap_or(1);
             // Sound because applying an n-parameter lambda to fewer than n arguments only builds
@@ -684,12 +701,7 @@ impl<'e> Checker<'e> {
             } else {
                 self.tvs.instantiate_from(scheme, self.level, name)
             };
-            if let Some((_, var)) = HEAP_READS.iter().find(|(n, _)| *n == name) {
-                let i = scheme
-                    .vars
-                    .iter()
-                    .position(|v| v.name == *var)
-                    .expect("HEAP_READS names a variable of the built-in");
+            if let Some(i) = heap_read_var(name, scheme) {
                 let mut row = None;
                 let mut cur = &ty;
                 while let Ty::Fun(_, e, r) = cur {
@@ -924,21 +936,27 @@ impl<'e> Checker<'e> {
         // Each local's scheme as it is here: a `letrec` member is still monomorphic in its own
         // group's bodies, though it is generalized afterwards.
         let mut seen: HashSet<&str> = HashSet::new();
-        let locals = self
+        let visible: Vec<&LocalBinding> = self
             .locals
             .iter()
             .rev()
             .filter(|b| b.stage == self.stage && b.name != "_" && seen.insert(b.name.as_str()))
+            .collect();
+        let rec_locals = visible
+            .iter()
+            .filter(|b| self.letrec_bound.contains(&b.id))
+            .map(|b| b.name.clone())
+            .collect();
+        let locals = visible
+            .iter()
             .map(|b| (b.name.clone(), self.local_schemes[b.id as usize].clone()))
             .collect();
-        // An unannotated definition's batch scheme is a bare variable while it is inferred.
-        let def_inferred = matches!(
-            self.batch.get(&self.current_def).map(|s| &s.ty),
-            Some(Ty::Var(_))
-        );
+        let def_inferred = self.batch.contains_key(&self.current_def)
+            && !self.annotated.contains(&self.current_def);
         self.holes.push(crate::holes::HoleSite {
             def: self.current_def.clone(),
             def_inferred,
+            rec_locals,
             name: h.name.clone(),
             index: h.index,
             path: path.clone(),
@@ -1469,6 +1487,7 @@ impl<'e> Checker<'e> {
                 None => self.tvs.fresh(self.level),
             };
             let id = self.new_local(&b.name, Scheme::mono(t.clone()));
+            self.letrec_bound.insert(id);
             if diverges {
                 self.letrec_locals.insert(id);
             }

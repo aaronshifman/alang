@@ -357,6 +357,25 @@ fn watch_line(w: &Value, id_key: &str) -> String {
     )
 }
 
+/// Writes `debug_watch`'s reply: the watch, then `debug.ended` if the session was ended while its
+/// target was evaluated, so the REPL stops as it does for any session that has gone.
+fn watched(r: &Value, session: u64, out: &mut dyn Write) -> Result<(), Vec<Diagnostic>> {
+    let _ = writeln!(out, "{}", watch_line(r, "watch"));
+    if r["ended"] == true {
+        return Err(vec![
+            Diagnostic::new(
+                "debug.ended",
+                format!(
+                    "debug session {session} has ended: it was ended while the watch's target \
+                     was evaluated"
+                ),
+            )
+            .hint("run `alang debug` again"),
+        ]);
+    }
+    Ok(())
+}
+
 /// Writes `debug_breaks`: a line per breakpoint, then a line per watch.
 pub(crate) fn breaks(v: &Value, out: &mut dyn Write) {
     let bs = v["breakpoints"]
@@ -475,10 +494,7 @@ impl Repl {
                 if let Some(i) = index {
                     input["index"] = json!(i);
                 }
-                let r = self.call("debug_watch", input)?;
-                // The session was ended while the target was evaluated.
-                self.ended |= r["ended"].as_bool().unwrap_or(false);
-                let _ = writeln!(out, "{}", watch_line(&r, "watch"));
+                watched(&self.call("debug_watch", input)?, session, out)?;
             }
             Cmd::Unwatch(id) => {
                 let r = self.call("debug_unwatch", json!({ "session": session, "watch": id }))?;
@@ -737,6 +753,29 @@ mod tests {
         }
         assert!(!gone(&bt, false, &d("type.mismatch")));
         assert!(!gone(&step, false, &d("debug.unavailable")));
+    }
+
+    #[test]
+    fn a_watch_whose_session_ended_meanwhile_stops_the_repl() {
+        let r = json!({ "watch": 1, "target": "r", "value": "0" });
+        let mut out = Vec::new();
+        assert_eq!(watched(&r, 4, &mut out), Ok(()));
+        assert_eq!(String::from_utf8(out).unwrap(), "watch 1 r = 0\n");
+        let r = json!({ "watch": 1, "target": "r", "value": "0", "ended": true });
+        let mut out = Vec::new();
+        let ds = watched(&r, 4, &mut out).unwrap_err();
+        assert_eq!(String::from_utf8(out).unwrap(), "watch 1 r = 0\n");
+        assert_eq!(ds[0].code, "debug.ended");
+        assert!(
+            ds[0].message.starts_with("debug session 4 has ended"),
+            "{ds:?}"
+        );
+        let w = Cmd::Watch {
+            frame: 0,
+            expr: "r",
+            index: None,
+        };
+        assert!(gone(&w, false, &ds));
     }
 
     #[test]

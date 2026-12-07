@@ -1258,6 +1258,8 @@ impl Codebase {
                 });
             }
         }
+        // As the sources: reading a bundle's tree gives them in this order.
+        notes.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
         let mut dep_bundles = Vec::new();
         let mut dep_entries = Vec::new();
         for l in deps {

@@ -102,6 +102,28 @@ fn pack_carries_props_and_notes_with_relative_names() {
     assert_eq!(b.notes[0].name, "twice");
 }
 
+/// A bundle's note sets are in (kind, name) order, as its sources are and as reading a bundle
+/// back from its tree gives them: an effect's notes come after the terms'.
+#[test]
+fn pack_orders_note_sets_by_kind_then_name() {
+    let mut c = mylib();
+    c.define("(namespace mylib)\n(effect Walk (step : (-> Unit)))")
+        .unwrap();
+    for n in ["mylib.Walk", "mylib.twice", "mylib.Box"] {
+        c.note_add(n, "a note").unwrap();
+    }
+    let b = c.pack("mylib", None, Some("1")).unwrap();
+    let got: Vec<(Kind, &str)> = b.notes.iter().map(|s| (s.kind, s.name.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            (Kind::Data, "Box"),
+            (Kind::Term, "twice"),
+            (Kind::Effect, "Walk")
+        ]
+    );
+}
+
 #[test]
 fn pack_refuses_outside_references_and_bad_versions() {
     let mut c = mylib();

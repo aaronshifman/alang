@@ -28,7 +28,6 @@ const CREATED: &str = "2026-11-25T00:00:00Z";
 /// Every `(assume-total …)` in std, relative to `lib.std.` (plan A15). Each needs a `total:`
 /// note saying why the function terminates.
 const ASSUMPTIONS: &[&str] = &[
-    "array.array-to-list",
     "bytes.internal.concat",
     "bytes.internal.index-from",
     "bytes.internal.map-strided",
@@ -63,6 +62,13 @@ const ASSUMPTIONS: &[&str] = &[
 
 /// Exported terms that may keep `div`, relative to `lib.std.`, with the reason (plan A15).
 const DIVERGENT: &[(&str, &str)] = &[
+    (
+        "array.array-to-list",
+        "reads elements of a type variable out of the heap: one could be a function that calls \
+         back into its reader through the array (Landin's knot)",
+    ),
+    ("array.array-map", "reads its array through array-to-list"),
+    ("array.array-fold", "reads its array through array-to-list"),
     (
         "fs.walk-dir",
         "recurses on paths, not structure; termination rests on the file system (symlink \
@@ -2148,7 +2154,7 @@ fn the_version_is_the_manifests() {
 /// L1 makes Map and Set opaque, which changes std's API (A11).
 #[test]
 fn the_version_is_the_manifest_version() {
-    assert_eq!(std_bundle().manifest.version, "0.10.0");
+    assert_eq!(std_bundle().manifest.version, "0.11.0");
 }
 
 /// Map and Set are opaque, generated through their from-list and compared through their
@@ -3337,7 +3343,7 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
         assert!(c.todo().unwrap().is_empty());
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.10.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.map.Map"),
             "{:?}",
@@ -3402,7 +3408,7 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
         assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.10.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
         let changed: BTreeSet<&str> = u.changed.iter().map(|ch| ch.name.as_str()).collect();
         for name in [
             "lib.std.http.url-parse",
@@ -3468,7 +3474,7 @@ fn an_image_with_std_0_9_0_upgrades_to_fs_over_an_effect() {
         let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.10.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
         assert!(
             u.changed
                 .iter()
@@ -3559,7 +3565,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // internal.json-500 and internal.post-of; 5 spec properties); then 34 for std.fs over the
         // Fs effect (V8: the effect, its 3 laws, with-memory-fs's 3 conformance rows, 13 terms:
         // with-real-fs, with-memory-fs and 11 internals, the shells' 11 spec properties, and the
-        // laws memory-fs-examples, walk-lists-every-file and walk-reports-errors).
+        // laws memory-fs-examples, walk-lists-every-file and walk-reports-errors); less 1 in std
+        // 0.11.0, array-to-list's assumption (it has div).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3568,10 +3575,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2006, 0, 1, 0),
+            (1, 2005, 0, 1, 0),
             "{u:?}"
         );
-        assert_eq!(c.libs().unwrap()[0].version, "0.10.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
         assert!(u.removed.is_empty(), "{:?}", u.removed);
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.version"),
@@ -3615,7 +3622,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
-    assert_eq!(eval("banner")["value"], "\"v0.10.0\"");
+    assert_eq!(eval("banner")["value"], "\"v0.11.0\"");
     assert_eq!(eval("three")["value"], "3");
     // Exactly one library, the embedded std: same version and the same content state.
     let libs = w
@@ -3627,13 +3634,13 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         json!([{
             "mount": "lib.std",
             "name": "std",
-            "version": "0.10.0",
+            "version": "0.11.0",
             "state": b.manifest.state.to_string(),
             "source": BUILTIN,
         }]),
         "{libs:#}"
     );
-    assert_eq!(b.manifest.version, "0.10.0");
+    assert_eq!(b.manifest.version, "0.11.0");
     drop(w);
 }
 

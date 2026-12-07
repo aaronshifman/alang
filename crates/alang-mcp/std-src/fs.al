@@ -69,7 +69,11 @@
   (fs-write (s p k) (k (write-file s p)))
   (fs-write-bytes (b p k) (k (write-file-bytes b p)))
   (fs-append (s p k) (k (append-file s p)))
-  (fs-list (p k) (k (match (list-dir p) ((Ok a) (Ok (sort (array-to-list a)))) ((Err e) (Err e)))))
+  ; Read with array-get rather than array-to-list: a String read from the heap is no function,
+  ; so it has no div (array-to-list, over any element type, has).
+  (fs-list (p k) (k (match (list-dir p)
+    ((Ok a) (Ok (sort (map (fn (i) (array-get i a)) (range 0 (array-length a))))))
+    ((Err e) (Err e)))))
   (fs-info (p k) (k (file-info p))))))
 
 ; ---------------------------------------------------------------- with-memory-fs

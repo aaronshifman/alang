@@ -1,6 +1,3 @@
-== array.array-to-list
-total: a map over (range 0 (array-length a)), so one array-get per index and nothing else. The div comes only from array-get reading a value of a type variable out of the heap (it might be a function that loops when called); array-to-list never calls an element.
-
 == array.array-from-list
 Returns (None) exactly for an empty list: there is no empty array of a fresh element type (array-new needs an element to fill with). The array is new on every call. O(n) (array-push! per element).
 

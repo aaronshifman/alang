@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @092bee69f15de67d2b90e7093c39826bc94e64dfe0fce065e1947796af36958b.0
+## #1 2026-11-25T00:00:00Z @bd92d609e2276c3e28535a7df9b9731ae5cd6e04d2658d976f3bc9c6057a16b3.0
 Left fold: (array-fold f init a) is (f (... (f init a[0]) ...) a[n-1]). The elements are read into a list first (array-to-list), so f sees them as they were at the call. Cost: array-fold (like array-to-list and array-from-list) handles about 200000 elements within eval's default budget of 10000000 steps.

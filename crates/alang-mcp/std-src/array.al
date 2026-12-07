@@ -13,16 +13,15 @@
   (let ((a (array-new 1 x)))
     (let ((u (fold (fn (v y) (array-push! y a)) unit xs))) a))))
 
-(spec array-to-list : (forall (a) (-> (Array a) (! [st exn] (List a))))
+(spec array-to-list : (forall (a) (-> (Array a) (! [st exn div] (List a))))
   (prop elements (fn (x xs) (eq (array-to-list (internal.of x xs)) (Cons x xs))))
   (prop after-set (fn (x xs y) (let ((a (internal.of x xs)))
     (let ((u (array-set! (length xs) y a)))
       (eq (array-to-list a) (append (take (length xs) (Cons x xs)) (Cons y (Nil))))))))
   (prop example (fn () (eq (array-to-list (array-new 3 7)) (Cons 7 (Cons 7 (Cons 7 (Nil))))))))
-; total: array-get reads a value of a type variable out of the heap, which adds div (it could
-; be a function that loops when called); this only reads elements and never calls one.
+; div: array-get reads a value of a type variable out of the heap, which may be a function
+; that calls back into its reader through the array (Landin's knot).
 (def array-to-list : (forall (a) (-> (Array a) (! [st exn div] (List a)))) (fn (a) (map (fn (i) (array-get i a)) (range 0 (array-length a)))))
-(assume-total array-to-list)
 
 ; ---------------------------------------------------------------- array-from-list
 
@@ -50,7 +49,7 @@
 
 ; ---------------------------------------------------------------- array-map, array-fold
 
-(spec array-map : (forall (a b e) (-> (-> a (! e b)) (Array a) (! [st exn | e] (Option (Array b)))))
+(spec array-map : (forall (a b e) (-> (-> a (! e b)) (Array a) (! [st exn div | e] (Option (Array b)))))
   (prop is-list-map (fn (x xs) (match (array-map (fn (y) (- y 1)) (internal.of x xs))
     ((Some b) (eq (array-to-list b) (map (fn (y) (- y 1)) (Cons x xs))))
     ((None) false))))
@@ -65,7 +64,7 @@
 ; was called, even if it changes the array. Annotated with its spec's type: inferred, f would
 ; share the [st exn] that array-map itself adds (a spec only checks that the inferred type
 ; conforms), and a caller's f need not allow them.
-(def array-map : (forall (a b e) (-> (-> a (! e b)) (Array a) (! [st exn | e] (Option (Array b)))))
+(def array-map : (forall (a b e) (-> (-> a (! e b)) (Array a) (! [st exn div | e] (Option (Array b)))))
   (fn (f a) (array-from-list (map f (array-to-list a)))))
 ; Inside its spec array-map's f is pure and at Int; this law checks the call order with an
 ; effectful f, at another element type.
@@ -77,12 +76,12 @@
                   false))
     ((None) false)))))
 
-(spec array-fold : (forall (a b e) (-> (-> b a (! e b)) b (Array a) (! [st exn | e] b)))
+(spec array-fold : (forall (a b e) (-> (-> b a (! e b)) b (Array a) (! [st exn div | e] b)))
   (prop is-list-fold (fn (z x xs) (eq (array-fold (fn (acc y) (- acc y)) z (internal.of x xs))
                                       (fold (fn (acc y) (- acc y)) z (Cons x xs)))))
   (prop example (fn () (eq (array-fold (fn (acc y) (- acc y)) 10 (internal.of 1 (Cons 2 (Nil)))) 7))))
 ; Annotated with its spec's type, as array-map is.
-(def array-fold : (forall (a b e) (-> (-> b a (! e b)) b (Array a) (! [st exn | e] b)))
+(def array-fold : (forall (a b e) (-> (-> b a (! e b)) b (Array a) (! [st exn div | e] b)))
   (fn (f init a) (fold f init (array-to-list a))))
 
 ; ---------------------------------------------------------------- array-fill

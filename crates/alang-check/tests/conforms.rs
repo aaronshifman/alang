@@ -315,3 +315,23 @@ fn an_eliminated_handler_binds_each_argument_to_its_parameter() {
     let p = alang_check::prove::prove_one(&mut cb, "with-flipped/minus", common::cfg());
     assert_eq!(p.status, alang_check::ProofStatus::Refuted, "{p:?}");
 }
+
+#[test]
+fn an_eliminated_handler_applies_its_return_clause_to_the_result() {
+    if alang_smt::test_solver().is_none() {
+        return;
+    }
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(
+        "(effect Tag (tag : (-> Int Int)) (law same-tag (fn (x) (eq (tag x) (tag x)))))\n\
+         (def with-id (fn (th) (handle (th unit) (tag (n k) (k n)) (return (b) (not (not b))))))\n\
+         (def with-not (fn (th) (handle (th unit) (tag (n k) (k n)) (return (b) (not b)))))\n\
+         (conforms with-id Tag)\n\
+         (conforms with-not Tag)",
+    )
+    .unwrap();
+    let p = alang_check::prove::prove_one(&mut cb, "with-id/same-tag", common::cfg());
+    assert_eq!(p.status, alang_check::ProofStatus::Proved, "{p:?}");
+    let p = alang_check::prove::prove_one(&mut cb, "with-not/same-tag", common::cfg());
+    assert_eq!(p.status, alang_check::ProofStatus::Refuted, "{p:?}");
+}

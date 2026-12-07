@@ -2,7 +2,8 @@
 //! pure, total and first-order, and rewritten into a small typed first-order IR with one copy of
 //! each function and data type per instance. The IR is what the encoder (`encode.rs`) works from.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map};
 use std::rc::Rc;
 
 use alang_store::{
@@ -793,7 +794,9 @@ impl<'a, 'p> Mono<'a, 'p> {
             &def.body,
         );
         b.axiom = axiom;
-        // V8: a conformance property, its handler eliminated (`handlers.rs`).
+        // V8: a conformance property, its handler eliminated (`handlers.rs`). The rewritten
+        // body's nodes carry no source location: a failure in it falls back to the property's
+        // name.
         let rewritten = match implementation {
             None if !axiom => self.without_handler(&def.body)?,
             _ => None,
@@ -880,12 +883,23 @@ impl<'a, 'p> Mono<'a, 'p> {
             return Ok(None);
         }
         let cb = self.cb;
-        let load = |h: Hash, i: u32| cb.term_group(&h).ok()?.into_iter().nth(i as usize);
+        // Definitions load through the term-group cache, lent to `load` for the elimination.
+        let groups = RefCell::new(std::mem::take(&mut self.term_groups));
+        let load = |h: Hash, i: u32| {
+            let mut groups = groups.borrow_mut();
+            let g = match groups.entry(h) {
+                hash_map::Entry::Occupied(g) => g.into_mut(),
+                hash_map::Entry::Vacant(g) => g.insert(Rc::new(cb.term_group(&h).ok()?)),
+            };
+            g.get(i as usize).cloned()
+        };
         let arities = |h: Hash| {
             let (_, ops) = cb.effect_ops(&h).ok()?;
             Some(ops.into_iter().map(|(_, n)| n).collect())
         };
-        match crate::handlers::eliminate(body, load, arities) {
+        let out = crate::handlers::eliminate(body, load, arities);
+        self.term_groups = groups.into_inner();
+        match out {
             Some(e) => Ok(Some(e)),
             None => Err(no(format!("uses a handler in {}", self.term_name(h)?))),
         }

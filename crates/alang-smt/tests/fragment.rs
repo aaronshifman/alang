@@ -786,3 +786,61 @@ fn an_operation_without_arguments_is_eliminated() {
     );
     attempt(&c, "with-zero/zero-zero").unwrap();
 }
+
+#[test]
+fn bodies_outside_the_fragment_stay_refused() {
+    const DOUBLE: &str = "(def with-double (fn (th) (handle (th unit) (tag (n k) (k (* 2 n))))))";
+    for (law, body) in [
+        // The operation as a value.
+        ("as-value", "(fn (x) (let ((f tag)) (eq (f x) (f x))))"),
+        // A handler of its own.
+        (
+            "inner-handler",
+            "(fn (x) (eq (handle (tag x) (tag (n k) (k n))) (tag x)))",
+        ),
+        // A local recursive function performing the operation.
+        (
+            "inner-letrec",
+            "(fn (x) (letrec ((f (fn (y) (tag y)))) (eq (f x) (f x))))",
+        ),
+    ] {
+        let c = cb(&format!(
+            "{TAG}\n{DOUBLE}\n(effect-law Tag {law} {body})\n(conforms with-double Tag)"
+        ));
+        assert_eq!(
+            reason(&c, &format!("with-double/{law}")),
+            "uses a handler in with-double",
+            "{law}"
+        );
+    }
+    // A partial application: the operation is applied to fewer arguments than it takes.
+    let c = cb(
+        "(effect Sub (sub : (-> Int Int Int)) (law partial (fn (a b) (let ((f (sub a))) (eq (f b) (f b))))))\n\
+         (def with-minus (fn (th) (handle (th unit) (sub (x y k) (k (- x y))))))\n\
+         (conforms with-minus Sub)",
+    );
+    assert_eq!(
+        reason(&c, "with-minus/partial"),
+        "uses a handler in with-minus"
+    );
+}
+
+#[test]
+fn a_clause_or_return_clause_using_the_thunk_stays_refused() {
+    for (h, def) in [
+        (
+            "with-th-clause",
+            "(def with-th-clause (fn (th) (handle (th unit) (tag (n k) (k (let ((f th)) n))))))",
+        ),
+        (
+            "with-th-return",
+            "(def with-th-return (fn (th) (handle (th unit) (tag (n k) (k n)) (return (b) (let ((f th)) b)))))",
+        ),
+    ] {
+        let c = cb(&format!("{TAG}\n{def}\n(conforms {h} Tag)"));
+        assert_eq!(
+            reason(&c, &format!("{h}/same-tag")),
+            format!("uses a handler in {h}")
+        );
+    }
+}

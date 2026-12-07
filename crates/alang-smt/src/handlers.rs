@@ -16,7 +16,9 @@
 //!   exactly the operation's arguments (`unit` for an operation without any, as a call `(op)`
 //!   is stored), BODY holds no handler, quote, splice or `letrec`, and no definition BODY
 //!   references has the effect anywhere in its type (it would perform the operation where it
-//!   cannot be seen).
+//!   cannot be seen). That type check mainly selects the message (`uses a handler in H`): the
+//!   real backstop against an operation hidden in a helper is mono, which refuses any
+//!   `HCore::Op` it reaches.
 //!
 //! For it, `handle (BODY) clauses ret` equals `ret[BODY']` (a deep handler whose clauses all
 //! resume once, in tail position, with a value that needs nothing from the continuation), where

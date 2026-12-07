@@ -28,6 +28,7 @@
   (prop value (fn (w n) (eq (to-int (fmt-int-pad (% w 30) n)) (Some n))))
   (prop width (fn (w n) (let ((k (% (abs w) 30)) (s (show n)))
     (if (> k (string-length s)) (eq (string-length (fmt-int-pad k n)) k) (eq (fmt-int-pad k n) s)))))
+  (prop sign (fn (w n) (eq (starts-with "-" (fmt-int-pad (% w 30) n)) (< n 0))))
   (prop examples (fn () (all (fn (b) b)
     (Cons (eq (fmt-int-pad 5 42) "00042")
     (Cons (eq (fmt-int-pad 5 -42) "-0042")
@@ -36,10 +37,13 @@
     (Cons (eq (fmt-int-pad -3 7) "7")
     (Cons (eq (fmt-int-pad 3 -1) "-01")
     (Cons (eq (fmt-int-pad 21 -4611686018427387904) "-04611686018427387904")
-    (Nil))))))))))))
+    (Cons (eq (fmt-int-pad -4611686018427387904 -3) "-3")
+    (Nil)))))))))))))
+; Below width 1 a negative n is just its text, and (- width 1) cannot wrap at the most negative
+; width.
 (def fmt-int-pad : (-> Int Int (! [exn] String)) (fn (width n)
   (if (< n 0)
-      (string-append "-" (pad-left (- width 1) #\0 (internal.magnitude n)))
+      (if (< width 1) (show n) (string-append "-" (pad-left (- width 1) #\0 (internal.magnitude n))))
       (pad-left width #\0 (show n)))))
 
 (def internal.hex-chars : String "0123456789abcdef")
@@ -87,7 +91,8 @@
     (Cons (eq (internal.signed 4 16 -4611686018427387904) "-4000000000000000") (Nil))))))))))
 (def internal.signed : (-> Int Int Int (! [exn] String)) (fn (bits count n)
   (if (< n 0) (string-append "-" (internal.radix bits count (- 0 n))) (internal.radix bits count n))))
-; The value of lowercase hex or binary digits (the model for the specs).
+; The value of lowercase hex or binary digits (the model for the specs). A non-digit reads as 99,
+; so the value comes out wrong and the props fail.
 (def internal.digits-value : (-> Int String (! [exn] Int)) (fn (base s)
   (fold (fn (acc c) (+ (* acc base) (match (string-find (char->string c) internal.hex-chars) ((Some i) i) ((None) 99))))
         0 (chars s))))
@@ -97,8 +102,9 @@
 
 (spec fmt-hex : (-> Int (! [exn] String))
   (prop value (fn (n) (let ((s (fmt-hex n)))
-    (if (< n 0) (eq (internal.digits-value 16 (substring 1 (string-length s) s)) (- 0 n))
-                (eq (internal.digits-value 16 s) n)))))
+    (if (< n 0)
+        (if (starts-with "-" s) (eq (internal.digits-value 16 (internal.magnitude-text s)) (- 0 n)) false)
+        (eq (internal.digits-value 16 s) n)))))
   (prop no-leading-zero (fn (n) (let ((s (internal.magnitude-text (fmt-hex n))))
     (if (eq s "0") (eq n 0) (not (starts-with "0" s))))))
   (prop examples (fn () (all (fn (b) b)
@@ -109,8 +115,9 @@
 
 (spec fmt-bin : (-> Int (! [exn] String))
   (prop value (fn (n) (let ((s (fmt-bin n)))
-    (if (< n 0) (eq (internal.digits-value 2 (substring 1 (string-length s) s)) (- 0 n))
-                (eq (internal.digits-value 2 s) n)))))
+    (if (< n 0)
+        (if (starts-with "-" s) (eq (internal.digits-value 2 (internal.magnitude-text s)) (- 0 n)) false)
+        (eq (internal.digits-value 2 s) n)))))
   (prop no-leading-zero (fn (n) (let ((s (internal.magnitude-text (fmt-bin n))))
     (if (eq s "0") (eq n 0) (not (starts-with "0" s))))))
   (prop examples (fn () (all (fn (b) b)
@@ -137,10 +144,14 @@
 
 (spec fmt-pad-left : (-> Int String (! [exn] String))
   (prop is-pad-left (fn (w s) (let ((k (% w 40))) (eq (fmt-pad-left k s) (pad-left k #\space s)))))
-  (prop examples (fn () (if (eq (fmt-pad-left 4 "ab") "  ab") (if (eq (fmt-pad-left 3 "é") "  é") (eq (fmt-pad-left 1 "abc") "abc") false) false))))
+  (prop examples (fn () (all (fn (b) b)
+    (Cons (eq (fmt-pad-left 4 "ab") "  ab") (Cons (eq (fmt-pad-left 3 "é") "  é")
+    (Cons (eq (fmt-pad-left 1 "abc") "abc") (Nil))))))))
 (def fmt-pad-left : (-> Int String (! [exn] String)) (fn (width s) (pad-left width #\space s)))
 
 (spec fmt-pad-right : (-> Int String (! [exn] String))
   (prop is-pad-right (fn (w s) (let ((k (% w 40))) (eq (fmt-pad-right k s) (pad-right k #\space s)))))
-  (prop examples (fn () (if (eq (fmt-pad-right 4 "ab") "ab  ") (if (eq (fmt-pad-right 3 "é") "é  ") (eq (fmt-pad-right 1 "abc") "abc") false) false))))
+  (prop examples (fn () (all (fn (b) b)
+    (Cons (eq (fmt-pad-right 4 "ab") "ab  ") (Cons (eq (fmt-pad-right 3 "é") "é  ")
+    (Cons (eq (fmt-pad-right 1 "abc") "abc") (Nil))))))))
 (def fmt-pad-right : (-> Int String (! [exn] String)) (fn (width s) (pad-right width #\space s)))

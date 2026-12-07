@@ -303,6 +303,27 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
          the_round_to_boundary_survivor_is_equivalent checks every m)",
     ),
     (
+        "fmt.fmt-int-pad",
+        "lib.std.fmt.fmt-int-pad/body/fn-body/then/cond",
+        "- (< width 1)\n+ (<= width 1)",
+        "equivalent: for n < 0, (show n) has at least 2 chars, so padding the digits to width - 1 \
+         gives (show n) whenever width <= 2",
+    ),
+    (
+        "fmt.fmt-int-pad",
+        "lib.std.fmt.fmt-int-pad/body/fn-body/then/cond/arg[1]",
+        "- 1\n+ 0",
+        "equivalent: for n < 0, (show n) has at least 2 chars, so padding the digits to width - 1 \
+         gives (show n) whenever width <= 2",
+    ),
+    (
+        "fmt.fmt-int-pad",
+        "lib.std.fmt.fmt-int-pad/body/fn-body/then/cond/arg[1]",
+        "- 1\n+ 2",
+        "equivalent: for n < 0, (show n) has at least 2 chars, so padding the digits to width - 1 \
+         gives (show n) whenever width <= 2",
+    ),
+    (
         "fmt.internal.radix",
         "lib.std.fmt.internal.radix/body/fn-body/let-body/arg[0]/arg[1]/arg[0]/arg[0]/fn-body",
         "- (bit-and (shift-right-logical (* bits i) u) mask)\n+ (bit-and mask (shift-right-logical (* bits i) u))",
@@ -3585,8 +3606,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // Fs effect (V8: the effect, its 3 laws, with-memory-fs's 3 conformance rows, 13 terms:
         // with-real-fs, with-memory-fs and 11 internals, the shells' 11 spec properties, and the
         // laws memory-fs-examples, walk-lists-every-file and walk-reports-errors); less 1 in std
-        // 0.11.0, array-to-list's assumption (it has div). Then 40 for N5b's std.fmt integers (the
-        // FmtError type, 13 terms and 26 spec properties: specs on magnitude, drop-zeros, radix and
+        // 0.11.0, array-to-list's assumption (it has div). Then 41 for N5b's std.fmt integers (the
+        // FmtError type, 13 terms and 27 spec properties: specs on magnitude, drop-zeros, radix and
         // signed besides the six exports).
         assert_eq!(
             (
@@ -3596,7 +3617,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2045, 0, 1, 0),
+            (1, 2046, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");

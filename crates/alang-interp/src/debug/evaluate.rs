@@ -319,13 +319,26 @@ impl DebugHook {
         let out = shared.and_then(|()| {
             run(&mut sub, &|i: &mut Inputs| {
                 // A `letrec` member is re-made from its group closure: a fresh closure the
-                // probe owns, released like any argument.
-                args.iter()
-                    .map(|&(w, code)| match code {
+                // probe owns, released like any argument. A failure (internal only) partway
+                // releases the arguments built before it, which the run never takes.
+                let mut built = Vec::with_capacity(args.len());
+                for &(w, code) in args.iter() {
+                    let r = match code {
                         None => i.heap().inc(w).map(|()| w),
                         Some(f) => remake(i.heap(), f, w),
-                    })
-                    .collect()
+                    };
+                    match r {
+                        Ok(w) => built.push(w),
+                        Err(f) => {
+                            for w in built {
+                                // Already failing: a second fault adds nothing.
+                                let _ = i.heap().dec(w);
+                            }
+                            return Err(f);
+                        }
+                    }
+                }
+                Ok(built)
             })
         });
         // A run that ended normally or unwound has released them; one cut short has not.

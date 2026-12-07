@@ -169,6 +169,7 @@ fn check_expr_watch(
     watch(&mut ck, at, held);
     ck.current_def = root.to_string();
     ck.level = 1;
+    ck.def_level = ck.level;
     ck.eff = ck.tvs.fresh_row(1);
     ck.begin_body(e, &AstPath::root(root));
     let (core, ty) = ck
@@ -474,6 +475,7 @@ fn check_batch(
         {
             ck.level = 1;
             ck.current_def = d.name.clone();
+            ck.def_level = ck.level;
             ck.eff = ck.eval_rows[&d.name].clone();
             let skolems: Vec<Ty> = s
                 .vars
@@ -760,6 +762,7 @@ fn check_inferred(
     let mut scc_failed = false;
     for ((_, d), v) in members.iter().zip(&vars) {
         ck.current_def = d.name.clone();
+        ck.def_level = ck.level;
         ck.eff = ck.eval_rows[&d.name].clone();
         ck.top_splice = true;
         let path = AstPath::root(d.name.clone()).body();
@@ -834,13 +837,8 @@ fn check_inferred(
                 let mut used = BTreeSet::new();
                 free_globals(&d.body, &mut Vec::new(), &mut used);
                 if !used.iter().any(|n| failed.contains(n)) {
-                    let mut vr = value_restriction(ck, &d.name, v);
-                    if !alang_syntax::holes_in(&d.body).is_empty() {
-                        vr = vr.hint(
-                            "a hole leaves this type open; annotate the definition with its type",
-                        );
-                    }
-                    errs.push(vr);
+                    let vr = value_restriction(ck, &d.name, v);
+                    errs.push(holes_left_open(vr, &d.body));
                 }
                 fail(ck, failed, &d.name);
                 continue;
@@ -1414,6 +1412,28 @@ fn value_restriction(ck: &Checker, name: &str, ty: &Ty) -> Diagnostic {
     .at_path(&AstPath::root(name.to_string()))
     .actual(ts)
     .hint("annotate it with a concrete type, or make it a function")
+}
+
+/// A value-restriction error on a body with holes (TH1): the hint names them, since a hole is
+/// what leaves the type open.
+fn holes_left_open(d: Diagnostic, body: &Expr) -> Diagnostic {
+    let mut labels: Vec<String> = Vec::new();
+    for h in alang_syntax::holes_in(body) {
+        let l = h.label();
+        if !labels.contains(&l) {
+            labels.push(l);
+        }
+    }
+    match labels.as_slice() {
+        [] => d,
+        [one] => d.hint(format!(
+            "the hole {one} leaves this type open; annotate the definition with its type"
+        )),
+        many => d.hint(format!(
+            "the holes {} leave this type open; annotate the definition with its type",
+            many.join(", ")
+        )),
+    }
 }
 
 fn value_restriction_annotated(name: &str, path: &AstPath) -> Diagnostic {

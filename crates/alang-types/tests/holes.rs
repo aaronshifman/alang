@@ -123,7 +123,49 @@ fn a_hole_leaving_a_non_value_open_is_the_value_restriction() {
     let forms = parse_program("(def r (ref ?))").unwrap();
     let errs = check_program(&test_env(), &forms).unwrap_err();
     assert_eq!(errs[0].code, "type.value_restriction");
-    assert!(errs[0].hint.as_deref().unwrap().contains("hole"));
+    assert_eq!(
+        errs[0].hint.as_deref(),
+        Some("the hole ?1 leaves this type open; annotate the definition with its type")
+    );
+    // Several holes are all named, a named one once.
+    let forms = parse_program("(def r (ref (if ?c ?v ?v)))").unwrap();
+    let errs = check_program(&test_env(), &forms).unwrap_err();
+    assert_eq!(errs[0].code, "type.value_restriction");
+    assert_eq!(
+        errs[0].hint.as_deref(),
+        Some("the holes ?c, ?v leave this type open; annotate the definition with its type")
+    );
+}
+
+#[test]
+fn a_let_does_not_generalize_a_named_hole() {
+    // `?n` first occurs inside `g`, which the let generalizes; its other occurrence is the same
+    // hole, so it cannot be Bool in one place and Int in the other.
+    let forms = parse_program("(def h (fn (x) (let ((g (fn (y) ?n))) (if (g 1) ?n 0))))").unwrap();
+    let errs = check_program(&test_env(), &forms).unwrap_err();
+    assert_eq!(errs[0].code, "type.mismatch", "{errs:#?}");
+}
+
+#[test]
+fn a_named_hole_first_met_in_a_let_agrees_outside_it() {
+    let r = reports(
+        "(def h (fn (x) (let ((g (fn (y) ?n))) (if (g 1) ?n false))))",
+        "h",
+    );
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].label(), "?n");
+    assert_eq!(r[0].expected, "Bool");
+    assert_eq!(r[0].paths.len(), 2);
+}
+
+#[test]
+fn anonymous_holes_in_a_let_are_still_generalized() {
+    // Each `?` is its own hole: `g` is polymorphic, so both uses check.
+    let r = reports(
+        "(def h (fn (x) (let ((g (fn (y) ?))) (if (g 1) (g 2) 0))))",
+        "h",
+    );
+    assert_eq!(r.len(), 1);
 }
 
 #[test]

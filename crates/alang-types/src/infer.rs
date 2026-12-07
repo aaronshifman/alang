@@ -78,6 +78,9 @@ pub(crate) struct Checker<'e> {
     pub level: u32,
     /// The definition currently being checked (recorded on `Use`s).
     pub current_def: String,
+    /// The level the current definition's body is checked at, set with `current_def`: a named
+    /// hole's shared variable lives there, so a `let` inside cannot generalize it (TH1).
+    pub def_level: u32,
     locals: Vec<LocalBinding>,
     /// The scheme of every local, indexed by `LocalId`.
     pub local_schemes: Vec<Scheme>,
@@ -230,6 +233,7 @@ impl<'e> Checker<'e> {
             tvs,
             level: 0,
             current_def: String::new(),
+            def_level: 0,
             locals: Vec::new(),
             local_schemes: Vec::new(),
             local_names: Vec::new(),
@@ -875,7 +879,9 @@ impl<'e> Checker<'e> {
                 match self.named_holes.get(&key) {
                     Some(t) => t.clone(),
                     None => {
-                        let t = self.tvs.fresh(self.level);
+                        // At the body's level, not this occurrence's: a `let` around the first
+                        // occurrence must not generalize what the other occurrences share.
+                        let t = self.tvs.fresh(self.def_level);
                         self.named_holes.insert(key, t.clone());
                         t
                     }

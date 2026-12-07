@@ -494,12 +494,17 @@ fn no_edge_handler(cx: &EvalContext, e: &Expr, mut ds: Vec<Diagnostic>) -> Vec<D
     if !ds.iter().any(|d| d.code == "type.unhandled_effect") {
         return ds;
     }
-    if !cx.edge_labels(e).is_some_and(|l| cx.leaves_std_fs(&l)) {
+    let Some(labels) = cx.edge_labels(e).filter(|l| cx.leaves_std_fs(l)) else {
         return ds;
+    };
+    let mut hint = "debug_start does not add with-real-fs: write (with-real-fs (fn () EXPR))";
+    // Fs with other effects: eval would refuse it too, and the others need their own handlers.
+    if cx.edge_handler(&labels).is_none() {
+        hint = "debug_start does not add with-real-fs: write (with-real-fs (fn () EXPR)), and \
+                handle the others with (handle …)";
     }
     for d in ds.iter_mut().filter(|d| d.code == "type.unhandled_effect") {
-        d.hint =
-            Some("debug_start does not add with-real-fs: write (with-real-fs (fn () EXPR))".into());
+        d.hint = Some(hint.into());
     }
     ds
 }

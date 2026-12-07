@@ -6,8 +6,8 @@ use alang_syntax::{AstPath, DefDecl, Diagnostic, Expr, Pattern, TopLevel};
 
 use crate::annot::{Holes, VarKind, annotation};
 use crate::errors::{
-    duplicate_labels, not_first_order, not_sendable, unhandled_effect, unify_error,
-    user_effect_in_task,
+    duplicate_labels, has_std_fs, not_first_order, not_sendable, unhandled_effect, unify_error,
+    user_effect_in_task, with_std_fs_hint,
 };
 use crate::print::{Namer, type_text};
 
@@ -1090,7 +1090,11 @@ fn close_group(
                         &user,
                         &AstPath::root(d.name.clone()).body(),
                     )
-                    .hint("make it a function, or handle the effect inside it with (handle …)"),
+                    .hint(with_std_fs_hint(
+                        "make it a function, or handle the effect inside it with (handle …)",
+                        has_std_fs(&user),
+                        "CAF",
+                    )),
                 );
             }
             ck.effects_done.insert(d.name.clone(), labels);

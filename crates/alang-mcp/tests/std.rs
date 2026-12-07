@@ -2930,6 +2930,17 @@ fn fs_shells_work() {
         Some("debug_start does not add with-real-fs: write (with-real-fs (fn () EXPR))"),
         "{ds:#?}"
     );
+    // With another effect left too, the others still need handling.
+    let input = json!({"expr": format!("(use std.fs) (let ((n (ask))) (read-lines \"{f}\"))")});
+    let ds = w
+        .call_blocking(move |st| tools::dispatch(st, "debug_start", input))
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.unhandled_effect", "{ds:#?}");
+    let hint = ds[0].hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains("with-real-fs") && hint.contains("handle the others with (handle …)"),
+        "{hint}"
+    );
     let r = eval(format!("(read-file-string \"{f}\")"));
     assert_eq!(r["value"], "(Ok \"one\\ntwo\\nthree\\n\")", "{r}");
     let r = eval(format!("(read-file-string \"{d}/missing\")"));

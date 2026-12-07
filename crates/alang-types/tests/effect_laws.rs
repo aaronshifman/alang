@@ -148,3 +148,39 @@ fn a_handler_must_call_its_thunk_with_unit() {
     let e = elaborate_conformance(&env, "with-one", "Store", "l", &body).unwrap_err();
     assert_eq!(e[0].code, "conforms.not_a_handler", "{e:?}");
 }
+
+/// std's Fs as images mount it, with one operation.
+const STD_FS: &str = "(effect lib.std.fs.Fs (lib.std.fs.fs-read : (-> String String)))";
+
+fn refusal_hint(src: &str) -> String {
+    let e = check_program(
+        &Env::new(),
+        &parse_program(&format!("{STD_FS}\n{src}")).unwrap(),
+    )
+    .unwrap_err();
+    let d = e
+        .iter()
+        .find(|d| d.code == "type.unhandled_effect")
+        .unwrap_or_else(|| panic!("{e:?}"));
+    d.hint.clone().unwrap_or_default()
+}
+
+#[test]
+fn a_caf_leaving_std_fs_unhandled_is_pointed_at_with_real_fs() {
+    let hint = refusal_hint("(def text (lib.std.fs.fs-read \"p\"))");
+    assert!(hint.contains("with-real-fs"), "{hint}");
+}
+
+#[test]
+fn a_task_thunk_leaving_std_fs_unhandled_is_pointed_at_with_real_fs() {
+    let hint = refusal_hint(
+        "(def go (fn () (scope (fn (s) (await (spawn (fn () (lib.std.fs.fs-read \"p\")) s))))))",
+    );
+    assert!(hint.contains("with-real-fs"), "{hint}");
+}
+
+#[test]
+fn a_caf_leaving_another_effect_unhandled_is_not_pointed_at_with_real_fs() {
+    let hint = refusal_hint("(effect Ask (ask : (-> Int)))\n(def n (ask))");
+    assert!(!hint.contains("with-real-fs"), "{hint}");
+}

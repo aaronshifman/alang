@@ -448,14 +448,35 @@ pub(crate) fn user_effect_in_task(
         )
     };
     // A wrapper's thunk row is its call's row (H24), so the label may come from the caller.
+    let hint = "handle the effect inside the thunk: (fn () (handle … )); a function that starts \
+                a task with a thunk it was given shares its callers' effects with the thunk, so \
+                where a user effect is in scope (such as a handle around the spawn of a given \
+                thunk), call spawn, timeout or race directly";
     Diagnostic::new("type.unhandled_effect", message)
         .at_path(path)
-        .hint(
-            "handle the effect inside the thunk: (fn () (handle … )); a function that starts a \
-             task with a thunk it was given shares its callers' effects with the thunk, so where \
-             a user effect is in scope (such as a handle around the spawn of a given thunk), \
-             call spawn, timeout or race directly",
+        .hint(with_std_fs_hint(hint, !rigid && label == STD_FS, "thunk"))
+}
+
+/// The name std's Fs effect has where images mount std (at `lib.std`). This crate has no view of
+/// std, so the name alone identifies it, as the store's name check does.
+const STD_FS: &str = "lib.std.fs.Fs";
+
+/// `hint`, and when `fs` (the effect left is std's Fs) how to run `what` on the real file
+/// system: eval and a built main add with-real-fs on their own, a CAF or a task thunk does not.
+pub(crate) fn with_std_fs_hint(hint: &str, fs: bool, what: &str) -> String {
+    if fs {
+        format!(
+            "{hint}; for std's Fs, wrap the {what}'s body in (lib.std.fs.with-real-fs (fn () …)) \
+             (eval and a built main add it themselves, a {what} does not)"
         )
+    } else {
+        hint.to_string()
+    }
+}
+
+/// Whether the user labels `user` include std's Fs.
+pub(crate) fn has_std_fs(user: &[ULabel]) -> bool {
+    user.iter().any(|u| u.name == STD_FS)
 }
 
 /// Evaluating something performs the user effects `user`, which nothing can handle there (H8).

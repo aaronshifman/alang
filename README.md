@@ -71,7 +71,7 @@ The copy keeps its std (0.4.0 from format 5) until `alang lib upgrade --codebase
 builds one outside `std.map` or `std.set` goes to `todo` with `resolve.opaque_ctor`; rewrite it
 with their functions. Since 0.7.0, `std.net`'s readers and `write-string` take a Stream (wrap a
 Conn as `(NetPlain c)`), `write-string` takes the text first, `client-with` takes `extra-ca` first
-and `Url` has an `HttpsUrl` case (see TLS). Since 0.10.0, `std.fs` is an effect: its functions have `Fs` in their rows instead of `io`. Run them with `(with-real-fs (fn () …))`, or under `with-memory-fs` in properties; `eval` and a built `main` apply `with-real-fs` themselves when `Fs` is all they leave unhandled; `alang lib upgrade lib.std builtin --dry-run` lists the callers whose rows move. It still refuses an image with `store.prelude_conflict` when a current name
+and `Url` has an `HttpsUrl` case (see TLS). Since 0.10.0, `std.fs` is an effect: its functions have `Fs` in their rows instead of `io`. Run them with `(with-real-fs (fn () …))`, or under `with-memory-fs` in properties; `eval` and a built `main` apply `with-real-fs` themselves when `Fs` is all they leave unhandled; `alang lib upgrade --codebase NEW lib.std builtin --dry-run` lists the callers whose rows move. It still refuses an image with `store.prelude_conflict` when a current name
 is now a builtin or prelude name (images of format 6 or older: `TlsError`, `TlsConn`, `tls-connect`
 and the like; images of format 8 or older: `catch-fault`, `within`, `real-path`). A library's names are exempt: migrate keeps them (std 0.8.0, from before N7a, has
 `queue.internal.within`), and `lib upgrade` replaces them (the builtin std calls it `balanced`).
@@ -201,6 +201,45 @@ Two things to know:
   reports it at exit. The interpreter's leak check does not.
 - **The cost.** Natively a `handle` costs about 290 ns, mostly in setting up the body's fiber.
   Code without handlers pays nothing for them.
+
+### Effect laws and conformance
+
+An `effect` may carry laws, `(law NAME (fn (x …) BOOL))`, after its operations. A law may perform
+only its own effect's operations: no `io`, `st`, `exn`, `div`, `async` or other user effect
+(`effect.law_effects`). Each is stored as its own row, `E/NAME`; laws never change the effect's
+hash. To change them, `update` the whole effect form.
+
+```lisp
+(effect Store (put : (-> Int Int Unit)) (get : (-> Int (Option Int)))
+  (law put-get (fn (k v) (do (put k v) (eq (get k) (Some v))))))
+(def with-memory-store (fn (th) …))           ; a handler: (-> (-> Unit (! [Store | e] a)) (! e a))
+(conforms with-memory-store Store)
+```
+
+`(conforms H E)` declares that handler H keeps E's laws. It adds one ordinary law per law of E,
+named `H/L` (stored as `(conforms H E L)`, which can also be written to take one law), that runs
+the law's body under H: `(fn (k v) (with-memory-store (fn () …)))`. These rows are checked,
+cached, locked and mutation-tested like any law, and a broken handler gets a counterexample.
+They follow their effect's laws: a new law gives each conforming handler a row (one that doesn't
+check waits in `todo`, pending), a changed law re-checks its rows, and an effect left with no laws
+loses its conformance rows. Updating the effect, or a `lib upgrade` of the library holding it,
+does this; a locked row is refused by `update` and drifts on an upgrade.
+
+**Model handlers in specs.** A property may run its subject under a pure handler, so a scenario
+becomes an ordinary property: `(eq (with-memory-fs (fn () (… (read-lines "f")))) (Ok xs))`. A
+property that handles every effect its subject performs is pure. One that leaves a user effect
+unhandled is refused with `type.unhandled_effect`, and when a handler conforms to that effect
+the hint names it.
+
+| Code | Meaning |
+| --- | --- |
+| `effect.bad_law` | A law is not a function, or does not return Bool. |
+| `effect.law_effects` | A law performs something besides its own effect's operations. |
+| `conforms.not_a_handler` | The `conforms` target doesn't have a handler's type for that effect. |
+| `conforms.shadowed` | A law binds the handler's name, so its row couldn't call the handler. |
+| `conforms.no_laws` | The effect has no laws to conform to. |
+| `conforms.unknown_law` | `(conforms H E L)` names a law E doesn't have. |
+| `conforms.law_clash` | H conforms to two effects that both have a law with this name. |
 
 ## Builtins
 
@@ -694,8 +733,8 @@ version pinned in `mise.toml`; `brew install z3` works too. `ALANG_SMT` picks th
 solver every property says `no_solver` and keeps its sampled (or exhaustive) evidence.
 
 **What can be proved.** Everything the property reaches (its callees, transitively) must be:
-- pure: no io, `st`, async or user effects or handlers, and terminating, unless the function is
-  claimed with `(assume-total NAME)`;
+- pure: no io, `st`, async or user effects or handlers (but see Handlers below), and
+  terminating, unless the function is claimed with `(assume-total NAME)`;
 - first-order: no lambdas or closures, no partial application, no function-typed parameter,
   field or `let`;
 - over Int, Bool, Char and Unit, and data types and GADTs built from them (no String, Float,
@@ -723,6 +762,13 @@ general. That reads `passed (proved by induction on xs)`. There is no lemma disc
 that needs one stays `unknown`. Each property's attempt gets 2000 ms of wall-clock time
 (`ALANG_SMT_TIME_MS`), the division checks included, capped by what is left of the call's time
 budget.
+
+**Handlers.** A property shaped `(fn (x …) (H (fn () BODY)))`, as a conformance row is, can be
+proved when H is a stored handler whose clauses are tail-resumptive: each one resumes once, as
+its last step, with a pure value, as in `(get (k resume) (resume 0))`. The handler is eliminated
+by putting each clause's value in place of its operation in BODY, which leaves a pure body. A
+handler that threads state through its clauses (they return functions, like
+`with-memory-store`'s) is not attempted.
 
 **Assumptions.** A proof that reaches an `(assume-total NAME)` function takes the claim at its
 word and says so: `passed (proved, assuming total: gcd)`. `unassume`, or changing the function

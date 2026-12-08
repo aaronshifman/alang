@@ -179,7 +179,8 @@ pub(crate) fn spine_user_labels(t: &Ty) -> Vec<ULabel> {
 /// rows of the functions the caller passes in (the rows in input positions), so an argument
 /// that may diverge puts `div` in their tail, which the result spine shares. Nothing is
 /// removed when an input holds a `div` that cannot go that way: in a closed row (no tail), or
-/// under a type constructor (whose parameters' variance is not followed here), or in an
+/// under a type constructor's invariant parameter (a data type's covariant and contravariant
+/// ones are followed; a built-in type's, cells included, count as invariant), or in an
 /// effect label's arguments or its operations' signatures anywhere (they flow both ways), or
 /// in a data type's constructor fields (`field_div_input`: never in the scheme at all). Nor
 /// when an input may hand the definition a cell holding a function (`cell_input`): its own
@@ -203,8 +204,11 @@ pub fn strip_div(env: &Env, s: &Scheme) -> Scheme {
         }
     }
     // `t` in an input position when `input`: its own rows there lose `div`; None when one of
-    // them cannot (see above).
-    fn inputs(t: &Ty, input: bool) -> Option<Ty> {
+    // them cannot (see above). A data type's argument is followed at its parameter's variance
+    // (`data::strip_variances`): covariant at `t`'s polarity, contravariant at the other, and
+    // an invariant one (or a row argument, or any built-in type's) is left as it is, None when
+    // it holds `div` in an input position.
+    fn inputs(env: &Env, t: &Ty, input: bool) -> Option<Ty> {
         Some(match t {
             Ty::Fun(a, e, r) => {
                 let e = match &**e {
@@ -212,15 +216,40 @@ pub fn strip_div(env: &Env, s: &Scheme) -> Scheme {
                     e if input => without_div(e),
                     e => e.clone(),
                 };
-                Ty::arrow(inputs(a, !input)?, e, inputs(r, input)?)
+                Ty::arrow(inputs(env, a, !input)?, e, inputs(env, r, input)?)
             }
-            Ty::Con(..) if input && has_div(t) => return None,
+            Ty::Con(n, args) => {
+                let (Some(d), Some(vs)) = (env.data(n), crate::data::strip_variances(env, n))
+                else {
+                    if input && has_div(t) {
+                        return None;
+                    }
+                    return Some(t.clone());
+                };
+                let mut out = Vec::with_capacity(args.len());
+                for (i, x) in args.iter().enumerate() {
+                    let row = d.row_params.get(i).copied().unwrap_or(true);
+                    out.push(match vs.get(i).copied() {
+                        Some((true, false)) if !row => inputs(env, x, input)?,
+                        Some((false, true)) if !row => inputs(env, x, !input)?,
+                        // Never occurs in a field: nothing goes through it.
+                        Some((false, false)) if !row => x.clone(),
+                        _ if input && has_div(x) => return None,
+                        _ => x.clone(),
+                    });
+                }
+                Ty::Con(n.clone(), out)
+            }
             other => other.clone(),
         })
     }
-    fn go(t: &Ty) -> Option<Ty> {
+    fn go(env: &Env, t: &Ty) -> Option<Ty> {
         match t {
-            Ty::Fun(a, e, r) => Some(Ty::arrow(inputs(a, true)?, without_div(e), go(r)?)),
+            Ty::Fun(a, e, r) => Some(Ty::arrow(
+                inputs(env, a, true)?,
+                without_div(e),
+                go(env, r)?,
+            )),
             other => Some(other.clone()),
         }
     }
@@ -244,7 +273,7 @@ pub fn strip_div(env: &Env, s: &Scheme) -> Scheme {
     if label_div(env, &s.ty) || cell_input(env, &s.ty) || field_div_input(env, &s.ty) {
         return s.clone();
     }
-    match go(&s.ty) {
+    match go(env, &s.ty) {
         Some(ty) => Scheme { ty, ..s.clone() },
         None => s.clone(),
     }

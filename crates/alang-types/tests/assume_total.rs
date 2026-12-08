@@ -164,9 +164,9 @@ fn a_callback_of_a_callback_lets_div_through() {
 
 #[test]
 fn a_div_the_claim_cannot_route_through_a_tail_keeps_the_claims_div() {
-    // `h3`'s argument row names no variable to carry its `div` to the caller, and `hl`'s is
-    // under a type constructor: the claim cannot tell the argument's divergence from the
-    // callee's own, so `div` stays.
+    // `h3`'s argument row names no variable to carry its `div` to the caller: the claim cannot
+    // tell the argument's divergence from the callee's own, so `div` stays. `hl`'s is under a
+    // covariant type constructor, so it goes through the tail like a direct argument's.
     let pre = format!(
         "(data (List a) (Nil) (Cons a (List a)))\n{D}\n\
          (def h3 : (-> (-> Int (! [div] Int)) Int (! [div] Int)) (fn (f k) (f k)))\n\
@@ -185,8 +185,129 @@ fn a_div_the_claim_cannot_route_through_a_tail_keeps_the_claims_div() {
             ("bad", "(-> Int (! [div] Int))"),
             ("lam", "(-> Int (! [div] Int))"),
             ("bad1", "(-> Int (! [div] Int))"),
-            ("ok1", "(-> Int (! [div] Int))"),
+            ("ok1", "(-> Int Int)"),
         ])
+    );
+}
+
+/// A covariant type constructor's argument is an input like a direct parameter: its rows lose
+/// `div`, and a diverging function the caller puts in it brings `div` through the tail.
+#[test]
+fn a_covariant_type_argument_lets_div_through() {
+    let pre = format!(
+        "(data (List a) (Nil) (Cons a (List a)))\n\
+         (data (Two a) (Two a (-> Int (! [] a))))\n{D}\n\
+         (def hl : (forall (e) (-> (List (-> Int (! [div | e] Int))) Int (! [div | e] Int))) \
+            (fn (fs k) (match fs ((Nil) k) ((Cons f _) (f k)))))\n\
+         (def ho : (forall (e) (-> (Option (-> Int (! [div | e] Int))) Int (! [div | e] Int))) \
+            (fn (o k) (match o ((None) k) ((Some f) (f k)))))\n\
+         (def ht : (forall (e) (-> (Two (-> Int (! [div | e] Int))) Int (! [div | e] Int))) \
+            (fn (t k) (match t ((Two f g) ((g k) (f k))))))\n\
+         (def hn : (forall (e) (-> (List (Option (-> Int (! [div | e] Int)))) Int (! [div | e] Int))) \
+            (fn (fs k) (match fs ((Cons (Some f) _) (f k)) (_ k))))"
+    );
+    let all = ["hl", "ho", "ht", "hn"];
+    assert_eq!(
+        seen(&pre, &all, "hn"),
+        "(forall (e) (-> (List (Option (-> Int (! e Int)))) Int (! e Int)))"
+    );
+    assert_eq!(
+        after(
+            &pre,
+            &all,
+            "(def l1 (fn (k) (hl (Cons d (Nil)) k)))\n\
+             (def l2 (fn (k) (hl (Cons inc (Nil)) k)))\n\
+             (def o1 (fn (k) (ho (Some d) k)))\n\
+             (def o2 (fn (k) (ho (Some inc) k)))\n\
+             (def t1 (fn (k) (ht (Two inc (fn (x) d)) k)))\n\
+             (def t2 (fn (k) (ht (Two inc (fn (x) inc)) k)))\n\
+             (def n1 (fn (k) (hn (Cons (Some d) (Nil)) k)))\n\
+             (def n2 (fn (k) (hn (Cons (Some inc) (Nil)) k)))"
+        ),
+        pairs(&[
+            ("l1", "(-> Int (! [div] Int))"),
+            ("l2", "(-> Int Int)"),
+            ("o1", "(-> Int (! [div] Int))"),
+            ("o2", "(-> Int Int)"),
+            ("t1", "(-> Int (! [div] Int))"),
+            ("t2", "(-> Int Int)"),
+            ("n1", "(-> Int (! [div] Int))"),
+            ("n2", "(-> Int Int)"),
+        ])
+    );
+}
+
+/// A contravariant argument is an output of the callee (it hands the sink a function), like a
+/// callback's parameter: its rows keep `div`, and only the result spine loses it.
+#[test]
+fn a_contravariant_type_argument_keeps_its_rows() {
+    let pre = format!(
+        "(data (Sink a) (Sink (-> a (! [] Int))))\n{D}\n\
+         (def hs : (forall (e) (-> (Sink (-> Int (! [div | e] Int))) Int (! [div | e] Int))) \
+            (fn (s k) (match s ((Sink f) (f (fn (x) (d x)))))))\n\
+         (def hc : (forall (e) (-> (-> (Sink (-> Int (! [div | e] Int))) (! [div | e] Int)) \
+                                   (! [div | e] Int))) \
+            (fn (g) (g (Sink (fn (f) 0)))))"
+    );
+    let all = ["hs", "hc"];
+    assert_eq!(
+        seen(&pre, &all, "hs"),
+        "(forall (e) (-> (Sink (-> Int (! [div | e] Int))) Int (! e Int)))"
+    );
+    // Twice contravariant: `hc` takes the sink's function from its caller.
+    assert_eq!(
+        seen(&pre, &all, "hc"),
+        "(forall (e) (-> (-> (Sink (-> Int (! e Int))) (! e Int)) (! e Int)))"
+    );
+    assert_eq!(
+        after(
+            &pre,
+            &all,
+            "(def ok (fn (k) (hs (Sink (fn (g) 0)) k)))\n\
+             (def c1 (fn (k) (hc (fn (s) (match s ((Sink f) (f d)))))))\n\
+             (def c2 (fn (k) (hc (fn (s) (match s ((Sink f) (f inc)))))))"
+        ),
+        pairs(&[
+            ("ok", "(-> Int Int)"),
+            ("c1", "(forall (a) (-> a (! [div] Int)))"),
+            ("c2", "(forall (a) (-> a Int))"),
+        ])
+    );
+}
+
+/// An invariant argument (a function both taken and given, a cell, a GADT's or a row
+/// parameter) can carry `div` either way: the claim removes nothing.
+#[test]
+fn an_invariant_type_argument_keeps_the_claims_div() {
+    let pre = format!(
+        "(data (Inv a) (Inv (-> a (! [] a))))\n\
+         (data (Box a) (Box (Ref a)))\n\
+         (data (G a) (GI : (-> Int (G Int))) (GF : (forall (a) (-> a (G a)))))\n{D}\n\
+         (def hi : (forall (e) (-> (Inv (-> Int (! [div | e] Int))) Int (! [div | e] Int))) \
+            (fn (v k) (match v ((Inv f) ((f (fn (x) x)) k)))))\n\
+         (def hb : (forall (e) (-> (Box (-> Int (! [st div | e] Int))) Int (! [st div | e] Int))) \
+            (fn (b k) (match b ((Box r) ((ref-get r) k)))))\n\
+         (def hr : (forall (e) (-> (Option (Ref (-> Int (! [st div | e] Int)))) Int (! [st div | e] Int))) \
+            (fn (o k) (match o ((Some r) ((ref-get r) k)) ((None) k))))\n\
+         (def hg : (forall (e) (-> (G (-> Int (! [div | e] Int))) Int (! [div | e] Int))) \
+            (fn (g k) (match g ((GF f) (f k)))))"
+    );
+    let all = ["hi", "hb", "hr", "hg"];
+    assert_eq!(
+        seen(&pre, &all, "hi"),
+        "(forall (e) (-> (Inv (-> Int (! [div | e] Int))) Int (! [div | e] Int)))"
+    );
+    assert_eq!(
+        seen(&pre, &all, "hb"),
+        "(forall (e) (-> (Box (-> Int (! [st div | e] Int))) Int (! [st div | e] Int)))"
+    );
+    assert_eq!(
+        seen(&pre, &all, "hr"),
+        "(forall (e) (-> (Option (Ref (-> Int (! [st div | e] Int)))) Int (! [st div | e] Int)))"
+    );
+    assert_eq!(
+        seen(&pre, &all, "hg"),
+        "(forall (e) (-> (G (-> Int (! [div | e] Int))) Int (! [div | e] Int)))"
     );
 }
 

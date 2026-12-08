@@ -306,7 +306,7 @@ fn ctor_arrow_effect(sig: &SType, path: &AstPath) -> Option<Diagnostic> {
 
 /// The polarities a data type's parameter occurs at in its constructors' fields: (positive,
 /// negative).
-type Variance = (bool, bool);
+pub(crate) type Variance = (bool, bool);
 
 /// Built-in type constructors' parameter variances, for the negativity check only. Every one is
 /// covariant, mutable or shared cells (`Ref`, `Array`, `Chan`, `Mutex`) included, though a value
@@ -378,13 +378,8 @@ fn plain_ctor(c: &CtorInfo, d: &DataInfo) -> bool {
         && c.result == d.param_vars()
 }
 
-/// Sets `negative` on each of `names` (data types in `env`): a type of its own recursive group
-/// (strongly connected component of the field-reference graph) occurs in a negative position in
-/// one of its constructors' fields. Occurrences inside another type's arguments count at that
-/// type's parameter variances, computed here as a least fixpoint; a GADT's parameters (whose
-/// constructors quantify their own variables) and unknown types are invariant.
-pub fn mark_negative(env: &mut Env, names: &[String]) {
-    // Every data type reachable from `names` through constructor fields.
+/// Every data type reachable from `names` (data types in `env`) through constructor fields.
+fn reachable(env: &Env, names: &[String]) -> Vec<String> {
     let mut reach: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut todo: Vec<String> = names.to_vec();
@@ -404,19 +399,27 @@ pub fn mark_negative(env: &mut Env, names: &[String]) {
             }
         }
     }
+    reach
+}
 
-    // Parameter variances, a least fixpoint.
-    let mut variances: BTreeMap<String, Vec<Variance>> = reach
-        .iter()
-        .map(|n| {
-            let d = env.data(n).expect("reachable types are data types");
-            let gadt = d.ctors.iter().any(|c| !plain_ctor(c, d));
-            (n.clone(), vec![(gadt, gadt); d.params.len()])
-        })
-        .collect();
+/// The parameter variances of the data types `reach` (closed under constructor fields), a
+/// least fixpoint. `fixed` gives types whose variances are taken as they are (any other
+/// built-in type counts at `BUILTIN_VARIANCE`). A GADT's parameters (whose constructors
+/// quantify their own variables) are invariant.
+fn param_variances(
+    env: &Env,
+    reach: &[String],
+    fixed: BTreeMap<String, Vec<Variance>>,
+) -> BTreeMap<String, Vec<Variance>> {
+    let mut variances = fixed;
+    for n in reach {
+        let d = env.data(n).expect("reachable types are data types");
+        let gadt = d.ctors.iter().any(|c| !plain_ctor(c, d));
+        variances.insert(n.clone(), vec![(gadt, gadt); d.params.len()]);
+    }
     loop {
         let mut changed = false;
-        for n in &reach {
+        for n in reach {
             let d = env.data(n).expect("reachable types are data types");
             let mut v = variances[n].clone();
             for c in d.ctors.iter().filter(|c| plain_ctor(c, d)) {
@@ -443,6 +446,29 @@ pub fn mark_negative(env: &mut Env, names: &[String]) {
             break;
         }
     }
+    variances
+}
+
+/// The variances of the data type `name`'s parameters (positive, negative) for `strip_div`,
+/// or None for a type that is not a data type. Stricter than the negativity check's: every
+/// built-in type's parameters are invariant (a cell's contents go in and come out).
+pub(crate) fn strip_variances(env: &Env, name: &str) -> Option<Vec<Variance>> {
+    env.data(name)?;
+    let fixed = BUILTIN_TYPES
+        .iter()
+        .map(|(n, arity)| (n.to_string(), vec![(true, true); *arity]))
+        .collect();
+    param_variances(env, &reachable(env, &[name.to_string()]), fixed).remove(name)
+}
+
+/// Sets `negative` on each of `names` (data types in `env`): a type of its own recursive group
+/// (strongly connected component of the field-reference graph) occurs in a negative position in
+/// one of its constructors' fields. Occurrences inside another type's arguments count at that
+/// type's parameter variances (`param_variances`); a GADT's parameters (whose constructors
+/// quantify their own variables) and unknown types are invariant.
+pub fn mark_negative(env: &mut Env, names: &[String]) {
+    let reach = reachable(env, names);
+    let variances = param_variances(env, &reach, BTreeMap::new());
 
     // Recursive groups of the reachable types.
     let deps: Vec<Vec<usize>> = reach

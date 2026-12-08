@@ -32,9 +32,12 @@
 
 ; ---------------------------------------------------------------- scanning
 
-; A generated Int as a scalar value, as often 1, 2, 3 as 4 UTF-8 bytes wide (for the specs).
+; A generated Int as a scalar value, as often 1, 2, 3 as 4 UTF-8 bytes wide (a surrogate becomes
+; 97, a) (for the specs).
 (def internal.gen-scalar : (-> Int (! [exn] Int)) (fn (c)
-  (let ((v (abs (% c (cond ((eq (bit-and c 3) 0) 128) ((eq (bit-and c 3) 1) 2048) ((eq (bit-and c 3) 2) 65536) (else 1114112))))))
+  (let ((b (bit-and c 3))
+        (v (cond ((eq b 0) (abs (% c 128))) ((eq b 1) (+ 128 (abs (% c 1920))))
+                 ((eq b 2) (+ 2048 (abs (% c 63488)))) (else (+ 65536 (abs (% c 1048576)))))))
     (if (if (>= v 55296) (<= v 57343) false) 97 v))))
 ; The text of scalar c (for the specs).
 (def internal.text-of : (-> Int (! [exn] String)) (fn (c) (char->string (int->char c))))
@@ -242,9 +245,15 @@
   (prop examples (fn () (all (fn (b) b)
     (Cons (eq (internal.lit false 97) (AClass false (Cons (Pair 97 97) (Nil))))
     (Cons (eq (internal.lit true 97) (AClass false (Cons (Pair 65 65) (Cons (Pair 97 97) (Nil)))))
-    (Cons (eq (internal.lit true 49) (AClass false (Cons (Pair 49 49) (Nil)))) (Nil))))))))
+    (Cons (eq (internal.lit true 65) (AClass false (Cons (Pair 65 65) (Cons (Pair 97 97) (Nil)))))
+    (Cons (eq (internal.lit false 65) (AClass false (Cons (Pair 65 65) (Nil))))
+    (Cons (eq (internal.lit true 49) (AClass false (Cons (Pair 49 49) (Nil)))) (Nil))))))))))
 (def internal.lit : (-> Bool Int (! [] internal.Ast)) (fn (ci c)
-  (let ((rs (Cons (Pair c c) (Nil)))) (AClass false (if ci (internal.fold-case rs) rs)))))
+  (let ((o (internal.other-case c)))
+    (AClass false (cond
+      ((if ci (< o c) false) (Cons (Pair o o) (Cons (Pair c c) (Nil))))
+      ((if ci (> o c) false) (Cons (Pair c c) (Cons (Pair o o) (Nil))))
+      (else (Cons (Pair c c) (Nil))))))))
 
 ; ---------------------------------------------------------------- parsing
 
@@ -262,6 +271,7 @@
     (Cons (not (internal.next-is? 97 (Nil))) (Nil))))))))
 (def internal.next-is? : (-> Int (List (Pair Int Int)) (! [] Bool)) (fn (c cs) (match cs ((Cons (Pair _ d) _) (eq d c)) ((Nil) false))))
 
+; Whether c is an ASCII digit.
 (spec internal.digit? : (-> Int (! [] Bool))
   (prop examples (fn () (all (fn (b) b)
     (Cons (not (internal.digit? 47)) (Cons (internal.digit? 48) (Cons (internal.digit? 57) (Cons (not (internal.digit? 58)) (Nil)))))))))
@@ -471,9 +481,11 @@
 
 ; The scalar an escape \c (at offset at) stands for, and the rest.
 (spec internal.escaped-char : (-> Int Int (List (Pair Int Int)) (! [exn] (Result (Pair Int (List (Pair Int Int))) RegexError)))
-  ; an escaped ASCII punctuation scalar is itself
-  (prop punct (fn (c s) (let ((k (+ 33 (abs (% c 94)))) (r (internal.scalars s)))
-    (eq (internal.escaped-char 0 k r) (if (internal.punct? k) (Ok (Pair k r)) (internal.escaped-char 0 k r))))))
+  ; an escaped ASCII punctuation scalar (one of the 32, drawn from c) is itself
+  (prop punct (fn (c s) (let ((r (internal.scalars s)))
+    (match (nth (abs (% c 32)) (filter internal.punct? (range 33 127)))
+      ((Some k) (eq (internal.escaped-char 0 k r) (Ok (Pair k r))))
+      ((None) false)))))
   (prop examples (fn () (let ((r (internal.scalars "z")))
     (all (fn (b) b)
       (Cons (eq (map (fn (c) (internal.escaped-char 0 c r)) (Cons 110 (Cons 116 (Cons 114 (Cons 102 (Cons 118 (Cons 46 (Cons 92 (Nil)))))))))
@@ -591,6 +603,8 @@
       (Cons (eq (internal.class-items 0 (internal.tail-of "[a-\\d]" 1) (Nil) true) (Err (RegexError 3 "bad class range: a class escape cannot end a range")))
       (Cons (eq (internal.class-items 0 (internal.tail-of "[a-\\q]" 1) (Nil) true) (Err (RegexError 3 "unknown escape \\q")))
       (Cons (eq (internal.class-items 0 (internal.tail-of "[\\q]" 1) (Nil) true) (Err (RegexError 1 "unknown escape \\q")))
+      (Cons (eq (internal.class-items 0 (internal.tail-of "[\\d-z]" 1) (Nil) true) (Err (RegexError 3 "bad class range: a class escape cannot start a range")))
+      (Cons (eq (internal.class-items 0 (internal.tail-of "[\\d-]" 1) (Nil) true) (Ok (Pair (Cons (Pair 45 45) internal.digit-ranges) (Nil))))
       (Cons (eq (internal.class-items 0 (internal.scalars "a-") (Nil) true) (Err (RegexError 0 "missing ]")))
       (Cons (eq (internal.class-items 0 (internal.scalars "a-\\x7a]") (Nil) true) (Ok (Pair (Cons (Pair 97 122) (Nil)) (Nil))))
       (Cons (eq (internal.class-items 0 (internal.scalars "\\nx]") (Nil) true) (Ok (Pair (Cons (Pair 120 120) (one 10)) (Nil))))
@@ -599,7 +613,7 @@
       (Cons (eq (internal.class-items 0 (internal.tail-of "[a-c" 1) (Nil) true) (Err (RegexError 0 "missing ]")))
       (Cons (eq (internal.class-items 0 (internal.tail-of "[\\d" 1) (Nil) true) (Err (RegexError 0 "missing ]")))
       (Cons (eq (internal.class-items 0 (Nil) (Nil) false) (Err (RegexError 0 "missing ]")))
-      (Nil)))))))))))))))))))))))))
+      (Nil)))))))))))))))))))))))))))
 ; total: every call that recurses consumes at least one scalar of the finite list cs (the item, and
 ; a - and the range's end).
 (def internal.class-items : (-> Int (List (Pair Int Int)) (List (Pair Int Int)) Bool (! [exn div] (Result (Pair (List (Pair Int Int)) (List (Pair Int Int))) RegexError))) (fn (at cs acc first) (match cs
@@ -614,7 +628,9 @@
                                                  (internal.class-items at r4 (Cons (Pair lo hi) acc) false)))
           ((Ok (Pair (Pair (None) _) _)) (internal.err at2 "bad class range: a class escape cannot end a range"))))
         ((None) (internal.class-items at r2 (append rs acc) false))))
-      ((Ok (Pair (Pair (None) rs) r2)) (internal.class-items at r2 (append rs acc) false))))))))
+      ((Ok (Pair (Pair (None) rs) r2)) (match (internal.range-end r2)
+        ((Some (Pair at2 _)) (internal.err (- at2 1) "bad class range: a class escape cannot start a range"))   ; at the -
+        ((None) (internal.class-items at r2 (append rs acc) false))))))))))
 (assume-total internal.class-items)
 
 ; A class [ at offset at (r after the [): the class, folded under (?i) before any negation.
@@ -641,19 +657,21 @@
   (prop examples (fn () (all (fn (b) b)
       (Cons (eq (internal.name-go 0 (internal.scalars "_a9>z") (Nil)) (Ok (Pair "_a9" (internal.tail-of "_a9>z" 4))))
       (Cons (eq (internal.name-go 0 (internal.scalars "c>z") (Cons 98 (Cons 97 (Nil)))) (Ok (Pair "abc" (internal.tail-of "c>z" 2))))
+      (Cons (eq (internal.name-go 0 (internal.scalars "ab>") (Nil)) (Ok (Pair "ab" (Nil))))
       (Cons (eq (internal.name-go 0 (internal.tail-of "(?<>" 3) (Nil)) (Err (RegexError 3 "empty group name")))
-      (Cons (eq (internal.name-go 0 (internal.tail-of "(?<9a>" 3) (Nil)) (Err (RegexError 0 "a group name starts with a letter or _")))
+      (Cons (eq (internal.name-go 0 (internal.tail-of "(?<9a>" 3) (Nil)) (Err (RegexError 3 "a group name starts with a letter or _")))
       (Cons (eq (internal.name-go 0 (internal.tail-of "(?<a-b>" 3) (Nil)) (Err (RegexError 4 "a group name holds letters, digits and _ only")))
       (Cons (eq (internal.name-go 0 (internal.tail-of "(?<ab" 3) (Nil)) (Err (RegexError 0 "missing > after the group name")))
-      (Nil)))))))))))
+      (Nil))))))))))))
 (def internal.name-go : (-> Int (List (Pair Int Int)) (List Int) (! [exn] (Result (Pair String (List (Pair Int Int))) RegexError))) (fn (at cs acc) (match cs
   ((Nil) (internal.err at "missing > after the group name"))
   ((Cons (Pair at1 c) r) (cond
-    ((eq c 62) (match (reverse acc)
+    ((eq c 62) (match acc
       ((Nil) (internal.err at1 "empty group name"))
-      ((Cons d rest) (if (internal.digit? d) (internal.err at "a group name starts with a letter or _")
-                         (Ok (Pair (from-chars (map int->char (Cons d rest))) r))))))
-    ((internal.word? c) (internal.name-go at r (Cons c acc)))
+      ((Cons _ _) (Ok (Pair (from-chars (map int->char (reverse acc))) r)))))
+    ((internal.word? c) (match acc
+      ((Nil) (if (internal.digit? c) (internal.err at1 "a group name starts with a letter or _") (internal.name-go at r (Cons c acc))))
+      ((Cons _ _) (internal.name-go at r (Cons c acc)))))
     (else (internal.err at1 "a group name holds letters, digits and _ only")))))))
 
 ; The body result of a group opened at offset at, closed by ): wrapped, with (?i) restored to ci.
@@ -688,9 +706,11 @@
   (prop examples (fn () (all (fn (b) b)
     (Cons (internal.flag-i? (internal.scalars "(?i)x")) (Cons (internal.flag-i? (internal.scalars "(?i)"))
     (Cons (not (internal.flag-i? (internal.scalars "(?i"))) (Cons (not (internal.flag-i? (internal.scalars "(?:)")))
-    (Cons (not (internal.flag-i? (internal.scalars "(?ix)"))) (Nil))))))))))
-(def internal.flag-i? : (-> (List (Pair Int Int)) (! [] Bool)) (fn (cs)
-  (eq (map (fn (p) (match p ((Pair _ c) c))) (take 4 cs)) (Cons 40 (Cons 63 (Cons 105 (Cons 41 (Nil))))))))
+    (Cons (not (internal.flag-i? (internal.scalars "(?ix)"))) (Cons (not (internal.flag-i? (internal.scalars "x?i)")))
+    (Cons (not (internal.flag-i? (Nil))) (Nil))))))))))))
+(def internal.flag-i? : (-> (List (Pair Int Int)) (! [] Bool)) (fn (cs) (match cs
+  ((Cons (Pair _ c) r) (if (eq c 40) (eq (map (fn (p) (match p ((Pair _ d) d))) (take 3 r)) (Cons 63 (Cons 105 (Cons 41 (Nil))))) false))
+  ((Nil) false))))
 
 ; An alternation up to the next unmatched ) or the end: its node and the state after it.
 (spec internal.parse-alt : (-> internal.St (! [exn div] (Result (Pair internal.Ast internal.St) RegexError)))
@@ -808,10 +828,13 @@
       (Cons (eq (internal.parse-group 2 (internal.scalars "?<1>a)") 3 ns false) (Err (RegexError 2 "a group name starts with a letter or _")))
       (Cons (eq (internal.parse-group 2 (internal.scalars "?P<m>a)") 3 ns false) (Err (RegexError 2 "unsupported group: (?:…), (?<name>…) and (?i) are supported")))
       (Cons (eq (internal.parse-group 2 (internal.scalars "?") 3 ns false) (Err (RegexError 2 "unsupported group: (?:…), (?<name>…) and (?i) are supported")))
+      (Cons (eq (internal.parse-group 2 (internal.scalars "?i") 3 ns false) (Err (RegexError 2 "missing )")))
+      (Cons (eq (internal.parse-group 2 (internal.scalars "?<ab") 3 ns false) (Err (RegexError 2 "missing > after the group name")))
+      (Cons (eq (internal.parse-group 2 (internal.scalars "?ix") 3 ns false) (Err (RegexError 2 "unsupported group: (?:…), (?<name>…) and (?i) are supported")))
       (Cons (eq (internal.parse-group 2 (internal.scalars "a") 3 ns false) (Err (RegexError 2 "missing )")))
       (Cons (eq (internal.parse-group 2 (internal.scalars "?:a") 3 ns false) (Err (RegexError 2 "missing )")))
       (Cons (eq (internal.parse-group 2 (internal.scalars "?<m>a") 3 ns false) (Err (RegexError 2 "missing )")))
-      (Nil))))))))))))))))))
+      (Nil)))))))))))))))))))))
 (def internal.parse-group : (-> Int (List (Pair Int Int)) Int (List (Pair String Int)) Bool (! [exn div] (Result (Pair internal.Ast internal.St) RegexError))) (fn (at r g names ci)
   (if (internal.next-is? 63 r)   ; (?
     (let ((r2 (drop 1 r)))
@@ -826,6 +849,7 @@
                   (internal.err at (string-append "duplicate group name " name))
                   (let ((k (+ g 1)))
                     (internal.close-group at (internal.parse-alt (St r3 k (Cons (Pair name k) names) ci)) ci (fn (b) (AGroup k b))))))))
+        ((eq (map (fn (p) (match p ((Pair _ c) c))) r2) (Cons 105 (Nil))) (internal.err at "missing )"))   ; (?i at the end
         (else (internal.err at "unsupported group: (?:…), (?<name>…) and (?i) are supported"))))
     (let ((k (+ g 1)))
       (internal.close-group at (internal.parse-alt (St r k names ci)) ci (fn (b) (AGroup k b)))))))
@@ -865,12 +889,15 @@
     (Cons (Pair "a{3,2}" (Pair 1 "bad repetition range: min above max"))
     (Cons (Pair "[a" (Pair 0 "missing ]"))
     (Cons (Pair "[z-a]" (Pair 1 "bad class range: start above end"))
+    (Cons (Pair "[é\\w-z]" (Pair 5 "bad class range: a class escape cannot start a range"))
+    (Cons (Pair "(?<x>a)(?<9>b)" (Pair 10 "a group name starts with a letter or _"))
+    (Cons (Pair "a(?i" (Pair 1 "missing )"))
     (Cons (Pair "\\q" (Pair 0 "unknown escape \\q"))
     (Cons (Pair "é\\" (Pair 2 "trailing \\"))
     (Cons (Pair "(?P<x>a)" (Pair 0 "unsupported group: (?:…), (?<name>…) and (?i) are supported"))
     (Cons (Pair "(?<x>a)(?<x>b)" (Pair 7 "duplicate group name x"))
     (Cons (Pair "\\x{110000}" (Pair 0 "bad \\x{…}: not a Unicode scalar value"))
-    (Nil)))))))))))))))))))))))
+    (Nil))))))))))))))))))))))))))
 (def internal.parse : (-> String (! [exn] (Result (Pair internal.Ast (Pair Int (List (Pair String Int)))) RegexError))) (fn (src)
   (match (internal.parse-alt (St (internal.scalars src) 0 (Nil) false))
     ((Err e) (Err e))

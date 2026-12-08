@@ -2524,10 +2524,10 @@ impl<'a, 'p> Mono<'a, 'p> {
     /// like any function instance), and the value is its body's. A closed expression has no
     /// stored body to lift from, so it declines.
     ///
-    /// A non-structural group puts `div` on its owner, or on the lambda holding it, and
-    /// [`Self::effects`] refuses an unassumed `div`. An assumed one may be the group's own,
-    /// whose lifted equations may be inconsistent, and `assume-total` covers only top-level
-    /// definitions (LR1 §2). Core rows are erased (H16), so nothing tells the group's `div`
+    /// A non-structural group puts `div` on the row of the code calling it (the owner's, or a
+    /// lambda's), and [`Self::effects`] refuses an unassumed `div`. An assumed one may be the
+    /// group's own, whose lifted equations may be inconsistent, and `assume-total` covers only
+    /// top-level definitions (LR1 §2). Core rows are erased (H16), so nothing tells the group's `div`
     /// from a callee's: every group in such an owner declines. A lambda's `div` reaches its
     /// owner through the callee it is passed to (V5.1 P-1), unless that callee's parameter row
     /// already has `div` (an assumed-total callee's own): every group in such a lambda

@@ -501,7 +501,7 @@ fn an_assumed_total_callee_does_not_absorb_a_local_groups_div() {
             Some("bad/body/fn-body/bind[0]/fn-body")
         )
     );
-    // Quoted code owns its groups' `div` as a body does: it runs where it is spliced in.
+    // Quoted code keeps its groups' `div` on its own spine: it runs where it is spliced in.
     assert_eq!(
         after_assumed_h(
             "(def q (fn (u) (quote (fn (k) (letrec ((go (fn (x) (+ 1 (go x))))) \

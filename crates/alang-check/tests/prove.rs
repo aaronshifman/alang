@@ -1221,10 +1221,9 @@ fn assume_total_does_not_lift_a_divergent_local_group() {
 /// `r`'s guard (as in `assume_total_does_not_lift_a_divergent_local_group`) keeps a concrete run
 /// from failing it first, so without the decline the solver is asked.
 ///
-/// Since fix/letrec-div the type checker gives `r` `div` from `bad`'s group, so `r` is declined
-/// before mono walks it, and mono's decline is defence in depth there (more so since
-/// fix/assume-total-args: an argument's `div` reaches the caller). `inc-h`'s structural group
-/// has no `div`, so it still reaches mono's decline.
+/// Since fix/assume-total-args the lambda's `div` from `bad`'s group reaches `r` through `h`'s
+/// call, so `r` is declined before mono walks it, and mono's decline is defence in depth there.
+/// `inc-h`'s structural group has no `div`, so it still reaches mono's decline.
 #[test]
 fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
     if alang_smt::test_solver().is_none() {
@@ -1260,9 +1259,8 @@ fn assume_total_of_a_callee_does_not_lift_a_group_in_its_argument() {
 /// Since fix/assume-total-args an argument's `div` reaches the caller, so mono's decline is
 /// defence in depth: a real cycle reaches it only under a user's `assume-total` on its own
 /// function (`r5`, which is no cycle, reaches it too).
-/// - `r2`: `bad`'s group is outside the lambda; its recursive call is inside it. Since
-///   fix/letrec-div the type checker gives `r2` `div` from `bad`'s group, so mono's decline is
-///   defence in depth there.
+/// - `r2`: `bad`'s group is outside the lambda; its recursive call is inside it. The lambda's
+///   `div` reaches `r2` through `h`'s call, so mono's decline is defence in depth there.
 /// - `r5`: `ln`'s group is structural, so the type checker gives `r5` no `div`, and its call
 ///   from the lambda reaches mono's decline. The decline is conservative: `r5` is true.
 /// - `r3`, `bad2`: the cycle's only non-structural edge is inside the lambda. The type checker

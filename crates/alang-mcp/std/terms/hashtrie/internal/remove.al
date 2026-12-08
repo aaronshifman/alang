@@ -1,0 +1,2 @@
+(namespace hashtrie.internal)
+(def remove : (forall (k v) (-> (-> k (! [] Bool)) Int (List Int) (TrieNode k v) (! [] (Option (Option (TrieNode k v)))))) (fn (hit h ms node) (match node ((TrieLeaf _ k2 _) (if (hit k2) (Some (None)) (None))) ((TrieBucket _ _) (remove-here hit node)) ((TrieBranch cs) (match (remove-in hit h (drop 1 ms) (chunk h ms) cs) ((None) (None)) ((Some cs2) (Some (collapse cs2))))))))

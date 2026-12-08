@@ -459,6 +459,25 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: bit-and is commutative",
     ),
     (
+        "hashtrie.internal.chunk",
+        "lib.std.hashtrie.internal.chunk/body/fn-body/arm[1]/rhs",
+        "- (bit-and h mk)\n+ (bit-and mk h)",
+        "equivalent: bit-and is commutative",
+    ),
+    (
+        "hashtrie.internal.pair-node",
+        "lib.std.hashtrie.internal.pair-node/body/fn-body/arm[1]/rhs/let-body/else/else/arg[0]/arg[0]/arg[0]",
+        "- ca\n+ cb",
+        "equivalent: the else arm runs when neither (< ca cb) nor (< cb ca) holds, so ca = cb there",
+    ),
+    (
+        "hashtrie.internal.put-here",
+        "lib.std.hashtrie.internal.put-here/body/fn-body/arm[2]/rhs/arg[1]",
+        "- false\n+ true",
+        "equivalent: unreachable; put calls put-here only on a leaf or a bucket (its TrieLeaf and \
+         TrieBucket arms), never on a branch",
+    ),
+    (
         "heap.heap-insert",
         "lib.std.heap.heap-insert/body/fn-body/arm[0]/rhs/arg[2]",
         "- (lib.std.heap.internal.merge (lib.std.heap.internal.cmp-of o) (lib.std.heap.HeapNode 1 x (lib.std.heap.HeapLeaf) (lib.std.heap.HeapLeaf)) t)\n+ (lib.std.heap.internal.merge (lib.std.heap.internal.cmp-of o) t (lib.std.heap.HeapNode 1 x (lib.std.heap.HeapLeaf) (lib.std.heap.HeapLeaf)))",
@@ -1054,6 +1073,175 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("hashmap.hm-survives-resizing", "hashmap.internal.reserve"),
     ("hashmap.hm-survives-resizing", "hashmap.internal.rebuild"),
     ("hashmap.hm-survives-resizing", "hashmap.internal.move"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.chunk"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.collapse"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.get"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.get-in"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.map-in"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.pair-node"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.put"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.put-in"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.remove"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.remove-in"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.trie-get"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.trie-put"),
+    (
+        "hashtrie.ht-agrees-with-map",
+        "hashtrie.internal.trie-remove",
+    ),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.walk"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.walk-in"),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.bucket-of",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.bucket-put",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.bucket-remove",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.chunk",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.collapse",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.get",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.get-in",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.lookup",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.map-in",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.pair-node",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.put",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.put-here",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.put-in",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.remove",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.remove-here",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.remove-in",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.trie-get",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.trie-put",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.trie-remove",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.walk",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.walk-in",
+    ),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.bucket-of"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.bucket-put"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.bucket-remove"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.chunk"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.collapse"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.get"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.get-in"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.lookup"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.map-in"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.pair-node"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.put"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.put-here"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.put-in"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.remove"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.remove-here"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.remove-in"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.trie-get"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.trie-put"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.trie-remove"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.walk"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.walk-in"),
+    (
+        "hashtrie.ht-keeps-stored-keys",
+        "hashtrie.internal.bucket-put",
+    ),
+    ("hashtrie.ht-keeps-stored-keys", "hashtrie.internal.put"),
+    (
+        "hashtrie.ht-keeps-stored-keys",
+        "hashtrie.internal.put-here",
+    ),
+    ("hashtrie.ht-keeps-stored-keys", "hashtrie.internal.put-in"),
+    (
+        "hashtrie.ht-keeps-stored-keys",
+        "hashtrie.internal.trie-put",
+    ),
+    (
+        "hashtrie.ht-removal-is-canonical",
+        "hashtrie.internal.bucket-of",
+    ),
+    (
+        "hashtrie.ht-removal-is-canonical",
+        "hashtrie.internal.bucket-remove",
+    ),
+    (
+        "hashtrie.ht-removal-is-canonical",
+        "hashtrie.internal.chunk",
+    ),
+    (
+        "hashtrie.ht-removal-is-canonical",
+        "hashtrie.internal.collapse",
+    ),
+    (
+        "hashtrie.ht-removal-is-canonical",
+        "hashtrie.internal.remove",
+    ),
+    (
+        "hashtrie.ht-removal-is-canonical",
+        "hashtrie.internal.remove-here",
+    ),
+    (
+        "hashtrie.ht-removal-is-canonical",
+        "hashtrie.internal.remove-in",
+    ),
+    (
+        "hashtrie.ht-removal-is-canonical",
+        "hashtrie.internal.trie-remove",
+    ),
     ("heap.ops-stay-valid", "heap.internal.merge"),
     ("heap.ops-stay-valid", "heap.internal.merge-all"),
     ("heap.ops-stay-valid", "heap.internal.node"),
@@ -1719,6 +1907,40 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "fmt.fmt-pad-right",
         "(pad-right width #\\space s): adequacy has no mutant for a Char literal and every \
          argument swap changes a type; std.string's pad-right has its own spec",
+    ),
+    (
+        "hashtrie.ht-from-list",
+        "a fold of ht-put from ht-empty: no literal, condition or operator, and every variable or \
+         argument swap changes its type; ht-put's path (internal.trie-put, internal.put, …) is \
+         mutated through the ht-agrees-* laws (LAW_TARGETS)",
+    ),
+    (
+        "hashtrie.ht-get",
+        "(internal.trie-get internal.keys k t): every swap changes a type; the lookup is \
+         internal.trie-get, internal.get and internal.get-in, mutated through the ht-agrees-* laws \
+         (LAW_TARGETS)",
+    ),
+    (
+        "hashtrie.ht-put",
+        "(internal.trie-put internal.keys k v t): every swap changes a type; the insert is \
+         internal.trie-put, internal.put and its helpers, mutated through the ht-agrees-* and \
+         ht-keeps-stored-keys laws (LAW_TARGETS)",
+    ),
+    (
+        "hashtrie.ht-remove",
+        "(internal.trie-remove internal.keys k t): every swap changes a type; the removal is \
+         internal.trie-remove, internal.remove and its helpers, mutated through the ht-agrees-* \
+         and ht-removal-is-canonical laws (LAW_TARGETS)",
+    ),
+    (
+        "hashtrie.ht-size",
+        "a match returning the stored size: no literal, condition or operator, and the only \
+         variable swap changes its type",
+    ),
+    (
+        "hashtrie.ht-to-sorted-list",
+        "(sort-by internal.key-of (ht-to-list t)): no literal, condition or operator, and every \
+         variable or argument swap changes its type; ht-to-list and list.sort-by have specs",
     ),
     (
         "heap.heap-from-list",
@@ -2435,7 +2657,8 @@ fn the_version_is_the_manifest_version() {
 /// Map and Set are opaque, generated through their from-list and compared through their
 /// to-list (L1 spec §7); so is std.random's Gen, generated through random-from-seed and compared
 /// through its state, std.queue's Queue, through queue-from-list and queue-to-list, and
-/// std.heap's Heap, through heap-from-list and heap-to-sorted (N5a A18).
+/// std.heap's Heap, through heap-from-list and heap-to-sorted (N5a A18), and std.hashtrie's
+/// HashTrie, through ht-from-list and ht-to-sorted-list (N5b B19).
 #[test]
 fn std_opaque_types_are_opaque() {
     let env = image().env().unwrap();
@@ -2465,6 +2688,11 @@ fn std_opaque_types_are_opaque() {
             "lib.std.heap.heap-from-list",
             "lib.std.heap.heap-to-sorted",
         ),
+        (
+            "lib.std.hashtrie.HashTrie",
+            "lib.std.hashtrie.ht-from-list",
+            "lib.std.hashtrie.ht-to-sorted-list",
+        ),
     ] {
         let d = env.data(t).unwrap_or_else(|| panic!("no {t}"));
         assert!(d.opaque, "{t}");
@@ -2492,13 +2720,16 @@ fn std_opaque_types_are_opaque() {
             .as_deref(),
         Some("lib.std.regex.regex-source")
     );
-    // std.heap's tree and order, std.http's Server, std.regex's Match and std.hashmap's types are
-    // opaque with no via options: no property takes one (a HashMap holds functions, N5b Q1).
+    // std.heap's tree and order, std.http's Server, std.regex's Match, std.hashmap's types and
+    // std.hashtrie's node and key types are opaque with no via options: no property takes one (a
+    // HashMap holds functions, N5b Q1).
     for t in [
         "lib.std.hashmap.HashMap",
         "lib.std.hashmap.HashSlot",
         "lib.std.hashmap.HashTable",
         "lib.std.hashmap.Keys",
+        "lib.std.hashtrie.Keys",
+        "lib.std.hashtrie.TrieNode",
         "lib.std.heap.HeapTree",
         "lib.std.heap.HeapOrder",
         "lib.std.http.Server",
@@ -2614,6 +2845,48 @@ fn the_heap_s7_examples_are_equal() {
     }
 }
 
+/// S7 for hash tries (N5b B19): tries with the same bindings built in different orders, by a
+/// put and a remove, or by a union, are equal, compare as 0, hash alike and show alike; a trie
+/// shows as `(ht-from-list …)` of its bindings sorted by key.
+#[test]
+fn the_hashtrie_s7_examples_are_equal() {
+    let c = image();
+    let run = |e: &str| {
+        eval_in(
+            &c,
+            &format!("(use std.list) (use std.hashtrie) {e}"),
+            &Config::default(),
+        )
+    };
+    let shown = "(ht-from-list (Cons (Pair 1 10) (Cons (Pair 2 20) (Cons (Pair 3 30) (Nil)))))";
+    let a = "(ht-from-list (Cons (Pair 3 30) (Cons (Pair 1 10) (Cons (Pair 2 20) (Nil)))))";
+    for b in [
+        "(ht-put 1 10 (ht-put 3 30 (ht-put 2 20 ht-empty)))",
+        "(ht-remove 4 (ht-put 2 20 (ht-put 4 40 (ht-put 1 10 (ht-put 3 30 ht-empty)))))",
+        "(ht-put 2 20 (ht-from-list (Cons (Pair 1 10) (Cons (Pair 2 0) (Cons (Pair 3 30) (Nil))))))",
+        "(ht-union (ht-from-list (Cons (Pair 2 20) (Cons (Pair 3 0) (Nil)))) \
+           (ht-from-list (Cons (Pair 3 30) (Cons (Pair 1 10) (Nil)))))",
+    ] {
+        assert_eq!(run(&format!("(eq {a} {b})")), "true", "{b}");
+        assert_eq!(run(&format!("(compare {a} {b})")), "0", "{b}");
+        assert_eq!(run(&format!("(eq (hash {a}) (hash {b}))")), "true", "{b}");
+        assert_eq!(run(&format!("(show {a})")), format!("{shown:?}"), "{a}");
+        assert_eq!(run(&format!("(show {b})")), format!("{shown:?}"), "{b}");
+    }
+    // Different bindings are not equal: a value differs, or a key is missing.
+    for b in [
+        "(ht-put 2 21 (ht-from-list (Cons (Pair 1 10) (Cons (Pair 3 30) (Nil)))))",
+        "(ht-remove 2 (ht-from-list (Cons (Pair 1 10) (Cons (Pair 2 20) (Cons (Pair 3 30) (Nil))))))",
+    ] {
+        assert_eq!(run(&format!("(eq {a} {b})")), "false", "{b}");
+        assert_ne!(run(&format!("(compare {a} {b})")), "0", "{b}");
+    }
+    assert_eq!(
+        run("(show (ht-put 2 20 (ht-put 1 10 ht-empty)))"),
+        "\"(ht-from-list (Cons (Pair 1 10) (Cons (Pair 2 20) (Nil))))\""
+    );
+}
+
 /// The four caveats of a heap with its own order (N5a A28, A29), as the `heap.Heap` note states
 /// them: (1) a `-by` heap shows as `(heap-from-list …)` of its pop sequence, and pasting that
 /// back gives a compare-ordered heap; (2) a max-heap and a min-heap of the same elements are not
@@ -2714,6 +2987,7 @@ fn every_property_passes() {
             "lib.std.random.Gen/round-trip",
             "lib.std.queue.Queue/round-trip",
             "lib.std.heap.Heap/round-trip",
+            "lib.std.hashtrie.HashTrie/round-trip",
         ] {
             assert!(props.iter().any(|p| p == law), "no `{law}`: {props:?}");
         }
@@ -3413,6 +3687,13 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("hashmap.hm-remove", "subject-last", "k m"),
     ("hashmap.hm-update", "subject-last", "f k m"),
     ("hashmap.hm-fold", "already compliant", "f acc m"),
+    ("hashtrie.ht-put", "subject-last", "k v t"),
+    ("hashtrie.ht-get", "subject-last", "k t"),
+    ("hashtrie.ht-has", "subject-last", "k t"),
+    ("hashtrie.ht-remove", "subject-last", "k t"),
+    ("hashtrie.ht-fold", "already compliant", "f acc t"),
+    ("hashtrie.ht-map", "already compliant", "f t"),
+    ("hashtrie.ht-union", "exempt", "a b"),
     ("heap.heap-insert", "subject-last", "x h"),
     ("heap.heap-merge", "exempt", "h1 h2"),
     ("heap.heap-from-list-by", "already compliant", "cmp xs"),
@@ -3894,7 +4175,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // split and the reference model (the Piece type, 23 terms, 19 spec properties, 3 laws and 4
         // assumptions); then 68 for std.hashmap (the Keys, HashSlot, HashTable and HashMap types,
         // 36 terms, 23 spec properties: specs on find and reserve besides the twelve exports, and 5
-        // laws; no assumption).
+        // laws; no assumption); then 83 for std.hashtrie (the Keys, TrieNode and HashTrie types, 56
+        // terms, 19 spec properties on the twelve exports, and 5 laws; no assumption).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3903,7 +4185,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2506, 0, 1, 0),
+            (1, 2589, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");

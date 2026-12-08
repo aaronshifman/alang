@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @90c2ce7b3731153582e1e34bb663e63e3972b4f8cf5b3af94f72ea128fe5937e.0
+The trie with no bindings.

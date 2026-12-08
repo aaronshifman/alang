@@ -1,0 +1,2 @@
+(namespace hashtrie.internal)
+(def remove-in : (forall (k v) (-> (-> k (! [] Bool)) Int (List Int) Int (List (Pair Int (TrieNode k v))) (! [] (Option (List (Pair Int (TrieNode k v))))))) (fn (hit h ms c cs) (match cs ((Nil) (None)) ((Cons p r) (match p ((Pair j n) (if (eq j c) (match (remove hit h ms n) ((None) (None)) ((Some (None)) (Some r)) ((Some (Some n2)) (Some (Cons (set-child p n2) r)))) (match (remove-in hit h ms c r) ((None) (None)) ((Some r2) (Some (Cons p r2)))))))))))

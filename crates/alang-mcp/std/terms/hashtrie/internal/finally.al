@@ -1,0 +1,2 @@
+(namespace hashtrie.internal)
+(def finally : (-> (hashtrie.Keys Int) (HashTrie Int Int) (Map Int Int) (! [] Bool)) (fn (ks t m) (let ((u (ht-map (fn (v) (- 0 v)) t))) (all (fn (b) b) (Cons (eq (map (fn (j) (trie-get ks j t)) law-keys) (map (fn (j) (map-get j m)) law-keys)) (Cons (eq (ht-to-sorted-list t) (map-to-list m)) (Cons (in-trie-order ks (ht-to-list t)) (Cons (valid ks u) (Cons (eq (ht-to-sorted-list u) (map (fn (p) (match p ((Pair k v) (Pair k (- 0 v))))) (map-to-list m))) (Nil))))))))))

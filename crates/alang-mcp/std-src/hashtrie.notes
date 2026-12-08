@@ -1,0 +1,44 @@
+== hashtrie.HashTrie
+A persistent, pure hash map (a hash array mapped trie, after Bagwell): every operation returns a new trie and leaves the old one unchanged, sharing all but the one path it changed, and every row is `[]` (or the callback's, for ht-fold and ht-map), so a HashTrie can be generated, compared and used in properties like any value. Keys need `eq` and `hash` and, for ht-to-sorted-list (and so for `eq`/`compare`/`hash`/`show` on tries), `compare`. A key's builtin `hash` is multiplied by an odd constant and read 5 bits at a time from the top (13 levels, the last of 3 bits); each level is a list of at most 32 (chunk, child) pairs, and keys whose whole 63-bit mixed hash is equal share a collision bucket. ht-get, ht-has, ht-put and ht-remove are O(1) in the number of keys in practice (at most 13 levels, each a scan of at most 32 children, a bucket scanned linearly); ht-size is O(1); ht-to-list, ht-fold and ht-map are O(n); ht-to-sorted-list is O(n log n); ht-union is O(m) puts for a second trie of m bindings. In eval steps, on a 1,000-key trie of Int keys a get costs roughly 700 steps, a put of a new key roughly 830 and a put or remove of a bound key 850 to 1,000: the same order as std.map at that size (whose get is cheaper, about 430, and whose fresh put is dearer, about 1,250), since a level is a scan of up to 32 children (no pure array to index into). A key already bound keeps the key first stored (only the value changes), as in std.map. Opaque: build one with ht-empty, ht-put, ht-remove, ht-from-list, ht-map and ht-union. `eq`, `compare`, `hash` and `show` go through ht-to-sorted-list, so tries with the same bindings are equal however they were built, and a trie shows as `(ht-from-list …)` of its sorted bindings. Unlike std.map, ht-to-list and ht-fold go in trie order (by mixed hash, which is unspecified), not key order: use ht-to-sorted-list for a key order. Subject last: `(ht-put k v t)`, `(ht-get k t)`.
+
+== hashtrie.TrieNode
+Opaque, internal to hashtrie: a node of a HashTrie (a leaf, a collision bucket or a branch). Build tries with ht-empty, ht-put and ht-from-list.
+
+== hashtrie.Keys
+Opaque, internal to hashtrie: how a trie hashes and compares keys (the builtin `hash` and `eq` for every public function). Build tries with ht-empty, ht-put and ht-from-list.
+
+== hashtrie.ht-empty
+The trie with no bindings.
+
+== hashtrie.ht-put
+`(ht-put k v t)`: t with k bound to v. A key already bound keeps its stored key and takes the new value. t itself is unchanged.
+
+== hashtrie.ht-get
+`(ht-get k t)`: (Some v) for the value bound to k, (None) when k is not bound.
+
+== hashtrie.ht-has
+`(ht-has k t)`: whether k is bound in t.
+
+== hashtrie.ht-remove
+`(ht-remove k t)`: t without k (t itself when k is not bound). A trie that loses keys takes the same shape as one built with only the keys left.
+
+== hashtrie.ht-size
+The number of bindings. O(1): the trie stores it.
+
+== hashtrie.ht-fold
+`(ht-fold f acc t)`: f called as (f acc k v) on every binding, in trie order (by mixed hash, unspecified; not key order). For key order, fold over ht-to-sorted-list.
+
+== hashtrie.ht-map
+`(ht-map f t)`: t with f applied to every value; the keys and the shape stay. f is called once per binding, in trie order.
+
+== hashtrie.ht-union
+`(ht-union a b)`: every binding of a and b; on a key bound in both, b's value (with a's stored key). O(m) puts, m the size of b: put the smaller trie second when the choice is free.
+
+== hashtrie.ht-to-list
+The bindings in trie order (by mixed hash, unspecified; not key order). For key order, use ht-to-sorted-list.
+
+== hashtrie.ht-to-sorted-list
+The bindings sorted by key (by `compare`). It is the canonical view: `eq`, `compare`, `hash` and `show` on tries go through it, so they are O(n log n).
+
+== hashtrie.ht-from-list
+The bindings of a list of pairs; on a repeated key the later value wins (the first occurrence's key is stored).

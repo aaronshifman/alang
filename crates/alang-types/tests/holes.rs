@@ -35,10 +35,11 @@ fn a_hole_takes_its_contexts_type() {
     assert_eq!(r[0].paths, vec!["f/body/fn-body/arg[1]".to_string()]);
     assert_eq!(r[0].locals, locals(&[("x", "Int")]));
     assert_eq!(r[0].label(), "?1");
-    // The local, then one-argument fills (all exact: the hole is an Int), nearest first by text.
+    // The local, then one-argument fills (all exact: the hole is an Int), nearest first by
+    // text; `(f x)` would recurse, so it comes after every other fill and is cut.
     assert_eq!(
         texts(&r[0]),
-        ["x", "(bit-count x)", "(bit-not x)", "(f x)", "(hash x)"]
+        ["x", "(bit-count x)", "(bit-not x)", "(hash x)", "(% x x)"]
     );
 }
 
@@ -456,14 +457,21 @@ fn an_unannotated_definition_is_not_its_own_candidate() {
     let r = reports("(def f (fn (n) (+ 1 ?)))", "f");
     let t = texts(&r[0]);
     assert!(!t.contains(&"(f n)".to_string()), "{t:?}");
-    // An annotated one may recurse, where its row allows `div` (a row left out is inferred).
-    let r = reports("(def f : (-> Int Int) (fn (n) (+ 1 ?)))", "f");
+    // An annotated one may recurse, where its row allows `div` (a row left out is inferred);
+    // a type of its own keeps the other fills few enough that the recursion, last, shows.
+    let r = reports("(data T (T Int)) (def f : (-> T T) (fn (n) ?))", "f");
     let t = texts(&r[0]);
     assert!(t.contains(&"(f n)".to_string()), "{t:?}");
-    let r = reports("(def f : (-> Int (! [div] Int)) (fn (n) (+ 1 ?)))", "f");
+    let r = reports(
+        "(data T (T Int)) (def f : (-> T (! [div] T)) (fn (n) ?))",
+        "f",
+    );
     assert!(texts(&r[0]).contains(&"(f n)".to_string()), "{r:?}");
     // A pure one may not: the recursion has `div`.
-    let r = reports("(def f : (-> Int (! [] Int)) (fn (n) (+ 0 ?h)))", "f");
+    let r = reports(
+        "(data T (T Int)) (def f : (-> T (! [] T)) (fn (n) ?h))",
+        "f",
+    );
     assert!(!texts(&r[0]).contains(&"(f n)".to_string()), "{r:?}");
 }
 
@@ -620,9 +628,34 @@ fn recursive_fills_need_div() {
     assert!(!t.contains(&"(g n)".to_string()), "{t:?}");
     assert_fills_check(src);
     // Where `div` is allowed, recursion is a fill.
-    let src = "(def g : (-> Int Int) (fn (x) (f x)))
-               (def f : (-> Int (! [div] Int)) (fn (n) (+ 0 ?g)))";
+    let src = "(data T (T Int))
+               (def g : (-> T T) (fn (x) (f x)))
+               (def f : (-> T (! [div] T)) (fn (n) ?g))";
     assert!(texts(&reports(src, "f")[0]).contains(&"(g n)".to_string()));
+    assert_fills_check(src);
+}
+
+#[test]
+fn recursive_fills_come_last() {
+    // A fill that calls the definition (or a definition reaching it) may well loop: every fill
+    // that doesn't comes first, exact or not.
+    let src = "(def rigid : (forall (a) (-> a a)) (fn (acc) ?))";
+    assert_eq!(texts(&reports(src, "rigid")[0]), ["acc", "(rigid acc)"]);
+    assert_fills_check(src);
+    let src = "(data T (T Int))
+               (def g : (-> T T) (fn (x) (f x)))
+               (def f : (-> T (! [div] T)) (fn (n) ?g))";
+    assert_eq!(texts(&reports(src, "f")[0]), ["n", "(g n)", "(f n)"]);
+    // A `letrec`-bound local in its own body: `(go n)` is exact, `n` and `x` narrow the
+    // hole's type, and still come first.
+    let src = "(def k (fn (x) (letrec ((go (fn (n) (if (eq x n) ?r (go n))))) (go x))))";
+    let t = texts(&reports(src, "k")[0]);
+    assert_eq!(t[..2], ["n", "x"], "{t:?}");
+    assert!(!t.contains(&"(go n)".to_string()), "{t:?}");
+    assert_fills_check(src);
+    let src = "(data T (T Int))
+               (def k : (-> T T) (fn (x) (letrec ((go : (-> T (! [div] T)) (fn (n) ?r))) (go x))))";
+    assert_eq!(texts(&reports(src, "k")[0]), ["n", "x", "(go n)", "(k n)"]);
     assert_fills_check(src);
 }
 

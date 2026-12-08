@@ -13,6 +13,8 @@
 //!
 //! A data type names its via functions rather than depending on them, so a row never follows
 //! one: a type whose via function holds holes gets no row, and neither do its users through it.
+//! So `cached` and `ls` show a property whose holes are only reachable through a via function
+//! as plain "unchecked", not as waiting on holes.
 //! `build` also asks of every member it lowered whether it holds holes (`holed_labelled`).
 
 use std::collections::HashMap;
@@ -589,7 +591,9 @@ pub(crate) fn todo_items(conn: &Connection, names: &[(Kind, String)]) -> DbResul
     Ok(out)
 }
 
-/// `` `f` has 2 holes: ?1 : Int, ?acc : (List a) ``, from the checker's reports.
+/// `` `f` has 2 holes: ?1 : Int, ?acc : (List a) ``, from the checker's reports. The types
+/// print with full names, as the checker prints them (`geo.Shape`); hole reports (`HoleInfo`)
+/// shorten them as `view` would.
 pub(crate) fn summary(name: &str, holes: &[alang_types::HoleReport]) -> String {
     let n = holes.len();
     let list: Vec<String> = holes

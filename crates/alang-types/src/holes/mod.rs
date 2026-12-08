@@ -72,21 +72,14 @@ pub enum CandidateHead {
 impl HoleReport {
     /// `?acc` or `?3`.
     pub fn label(&self) -> String {
-        label(self.name.as_deref(), self.index)
+        alang_syntax::hole_label(self.name.as_deref(), self.index)
     }
 }
 
 impl HoleSite {
     /// `?acc` or `?3`.
     pub fn label(&self) -> String {
-        label(self.name.as_deref(), self.index)
-    }
-}
-
-fn label(name: Option<&str>, index: u32) -> String {
-    match name {
-        Some(n) => format!("?{n}"),
-        None => format!("?{index}"),
+        alang_syntax::hole_label(self.name.as_deref(), self.index)
     }
 }
 

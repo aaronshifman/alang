@@ -2811,12 +2811,18 @@ impl Codebase {
 
     /// The hole reports of the current terms `names` that hold holes, as `todo` gives them (TH1),
     /// by name; a name without holes, or whose reports can't be computed, is left out.
-    pub fn hole_infos(&self, names: &[String]) -> HashMap<String, Vec<crate::holes::HoleInfo>> {
+    pub(crate) fn hole_infos(
+        &self,
+        names: &[String],
+    ) -> HashMap<String, Vec<crate::holes::HoleInfo>> {
         if names.is_empty() {
             return HashMap::new();
         }
         match load_view(&self.conn, &[]) {
             Ok(view) => crate::holes::todo_infos(&self.conn, &Scope::from_env(&view.env), names),
+            // The mutation these reports go with has already committed: failing now would
+            // report an error for a change that was made. The todo entries still say which
+            // terms hold holes, just without their reports.
             Err(_) => HashMap::new(),
         }
     }

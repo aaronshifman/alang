@@ -35,6 +35,10 @@ struct Scored {
     exact: bool,
     /// A local applied to locals: after the plain locals, before other heads.
     local_head: bool,
+    /// A call that joins the definition's recursion (`needs_for`'s `div`): applied to the
+    /// locals as they are, it may well recurse forever, so it comes after every fill that
+    /// doesn't, exact ones included (`(go n)` in `go`'s own body is exact and loops).
+    recursive: bool,
     distance: usize,
     text: String,
 }
@@ -232,7 +236,8 @@ struct Head<'a> {
 
 /// Up to `MAX_CANDIDATES` fills for a hole, given its occurrences (`sites`, first first), best
 /// first (TH1 spec §2): locals, then locals, globals and builtins applied to 1..=`MAX_ARGS`
-/// locals. Every trial unifies in a copy of a store, thrown away.
+/// locals. Every trial unifies in a copy of a store, thrown away. Bare global constants and
+/// constructors are not candidates: only locals alone, and functions applied to locals, are.
 pub(crate) fn candidates(ck: &Checker, sites: &[&HoleSite]) -> Vec<Candidate> {
     let site = sites[0];
     let mut tr = Trials {
@@ -295,7 +300,7 @@ pub(crate) fn candidates(ck: &Checker, sites: &[&HoleSite]) -> Vec<Candidate> {
                 head: CandidateHead::Local(n.clone()),
                 args: vec![],
             };
-            out.push(scored(&tr.base, &tvs, &want.ty, cand, distance(n)));
+            out.push(scored(&tr.base, &tvs, &want.ty, cand, distance(n), false));
         }
     }
 
@@ -312,6 +317,7 @@ pub(crate) fn candidates(ck: &Checker, sites: &[&HoleSite]) -> Vec<Candidate> {
             tr.scheme(h.scheme)
         };
         let needs = needs_for(ck, &want, &h.head, &scheme, &recursive);
+        let rec = joins_recursion(&want, &h.head, &recursive);
         // The fewest arguments that fit; a cheap look at the scheme skips most heads.
         for n in 1..=MAX_ARGS {
             let Some(res) = peel(&tr.base, &scheme.ty, n) else {
@@ -326,7 +332,7 @@ pub(crate) fn candidates(ck: &Checker, sites: &[&HoleSite]) -> Vec<Candidate> {
                         head: h.head.clone(),
                         args,
                     };
-                    out.push(scored(&tr.base, &tvs, &want.ty, cand, h.distance));
+                    out.push(scored(&tr.base, &tvs, &want.ty, cand, h.distance, rec));
                     break;
                 }
                 None if search.budget == 0 => break,
@@ -337,7 +343,15 @@ pub(crate) fn candidates(ck: &Checker, sites: &[&HoleSite]) -> Vec<Candidate> {
     #[cfg(test)]
     WORK.with(|w| w.borrow_mut().push(MAX_TRIALS - search.budget));
     out.sort_by(|a, b| {
-        let key = |s: &Scored| (!s.exact, s.cand.args.len(), !s.local_head, s.distance);
+        let key = |s: &Scored| {
+            (
+                s.recursive,
+                !s.exact,
+                s.cand.args.len(),
+                !s.local_head,
+                s.distance,
+            )
+        };
         key(a).cmp(&key(b)).then_with(|| a.text.cmp(&b.text))
     });
     out.into_iter()
@@ -416,20 +430,34 @@ fn needs_for(
     scheme: &Scheme,
     recursive: &HashSet<&str>,
 ) -> Needs {
-    let div = |rec: bool| if rec { Labels::DIV } else { Labels::EMPTY };
+    let div = if joins_recursion(want, head, recursive) {
+        Labels::DIV
+    } else {
+        Labels::EMPTY
+    };
     match head {
-        CandidateHead::Local(n) => Needs {
-            labels: div(want.rec.contains(n)),
+        CandidateHead::Local(_) => Needs {
+            labels: div,
             heap_read: None,
         },
         CandidateHead::Global(n) => Needs {
-            labels: eval_labels(ck, n).union(div(recursive.contains(n.as_str()))),
+            labels: eval_labels(ck, n).union(div),
             heap_read: None,
         },
         CandidateHead::Builtin(n) => Needs {
             labels: Labels::EMPTY,
             heap_read: heap_read_var(n, scheme),
         },
+    }
+}
+
+/// Whether a call of `head` joins the definition's recursion: a batch definition reaching it
+/// (`reaching`, the definition itself included), or a `letrec`-bound local in its group's values.
+fn joins_recursion(want: &Want, head: &CandidateHead, recursive: &HashSet<&str>) -> bool {
+    match head {
+        CandidateHead::Local(n) => want.rec.contains(n),
+        CandidateHead::Global(n) => recursive.contains(n.as_str()),
+        CandidateHead::Builtin(_) => false,
     }
 }
 
@@ -570,7 +598,14 @@ fn head_name(h: &CandidateHead) -> &str {
     }
 }
 
-fn scored(base: &Tvs, after: &Tvs, want: &Ty, cand: Candidate, distance: usize) -> Scored {
+fn scored(
+    base: &Tvs,
+    after: &Tvs,
+    want: &Ty,
+    cand: Candidate,
+    distance: usize,
+    recursive: bool,
+) -> Scored {
     let name = head_name(&cand.head);
     let text = if cand.args.is_empty() {
         name.to_string()
@@ -581,6 +616,7 @@ fn scored(base: &Tvs, after: &Tvs, want: &Ty, cand: Candidate, distance: usize) 
     Scored {
         exact: renamed(&after.zonk(want), want, fresh, &mut HashMap::new()),
         local_head: matches!(cand.head, CandidateHead::Local(_)) && !cand.args.is_empty(),
+        recursive,
         distance,
         text,
         cand,
@@ -588,8 +624,11 @@ fn scored(base: &Tvs, after: &Tvs, want: &Ty, cand: Candidate, distance: usize) 
 }
 
 /// Whether `got` is `want` with some of its variables renamed, one to one, to variables made
-/// by the trial (numbered from `fresh`): the fill takes the hole's type as it is, narrowing
-/// none of its variables (to a type, or to another variable of the definition).
+/// by the trial (numbered from `fresh`). Only the hole's type is compared: a fill is exact when
+/// the trial narrows none of the variables in it (to a type, or to another variable of the
+/// definition). Variables that are only in the locals' types or the context rows are not
+/// looked at, so a fill that narrows a local's type (and so the definition's) still counts as
+/// exact.
 fn renamed(got: &Ty, want: &Ty, fresh: u32, map: &mut HashMap<TvId, TvId>) -> bool {
     match (got, want) {
         (Ty::Var(g), Ty::Var(w)) if g == w => true,

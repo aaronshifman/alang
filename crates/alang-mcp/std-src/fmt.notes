@@ -1,3 +1,6 @@
+== fmt.FmtError
+`(FmtError offset reason)`: the byte offset in the template where fmt-template found the problem, and the reason. Transparent: match it as `(FmtError i why)`.
+
 == fmt.fmt-int-pad
 `(fmt-int-pad width n)`: n in decimal, zero-padded to width chars, with the zeros after the sign and the sign counting toward the width, as printf's `%05d`: (fmt-int-pad 5 42) is "00042" and (fmt-int-pad 5 -42) is "-0042". A number already at least width chars long is not cut: (fmt-int-pad 2 1234) is "1234".
 

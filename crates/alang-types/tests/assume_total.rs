@@ -254,7 +254,7 @@ fn a_contravariant_type_argument_keeps_its_rows() {
         seen(&pre, &all, "hs"),
         "(forall (e) (-> (Sink (-> Int (! [div | e] Int))) Int (! e Int)))"
     );
-    // Twice contravariant: `hc` takes the sink's function from its caller.
+    // Twice contravariant: the function `hc` gives the sink comes from `hc`'s caller.
     assert_eq!(
         seen(&pre, &all, "hc"),
         "(forall (e) (-> (-> (Sink (-> Int (! e Int))) (! e Int)) (! e Int)))"
@@ -378,6 +378,92 @@ fn a_div_in_a_data_types_field_keeps_the_claims_div() {
             .unwrap_or_else(|| panic!("{src}: accepted"));
         assert_eq!(ds[0].code, "type.effect_mismatch", "{src}: {ds:#?}");
     }
+}
+
+/// A refining constructor's result arguments are written in the data type too: matching `TF`
+/// tells `h` its argument `x` is a function with a closed `[div]` row, which it may call.
+#[test]
+fn a_div_in_a_refining_constructors_result_keeps_the_claims_div() {
+    let pre = format!(
+        "(data (D a) (D (-> a (! [div] Int))))\n\
+         (data (T a) (TF : (T (-> Int (! [div] Int)))) (TD : (T (D Int))))\n{D}\n\
+         (def h : (forall (a) (-> (T a) a Int (! [div] Int))) \
+            (fn (t x k) (match t ((TF) (x k)) ((TD) (match x ((D f) (f k)))))))"
+    );
+    assert_eq!(
+        seen(&pre, &["h"], "h"),
+        "(forall (a) (-> (T a) a Int (! [div] Int)))"
+    );
+    let mut env = Env::new();
+    env.assumed.insert("h".into());
+    let env = check_program(&env, &parse_program(&pre).unwrap())
+        .unwrap()
+        .env;
+    for src in [
+        "(def top : (-> Int (! [] Int)) (fn (k) (h (TF) d k)))",
+        "(def top : (-> Int (! [] Int)) (fn (k) (h (TD) (D d) k)))",
+    ] {
+        let ds = check_program(&env, &parse_program(src).unwrap())
+            .err()
+            .unwrap_or_else(|| panic!("{src}: accepted"));
+        assert_eq!(ds[0].code, "type.effect_mismatch", "{src}: {ds:#?}");
+    }
+}
+
+/// More variance shapes: a phantom parameter holds nothing, so its rows are left alone and the
+/// claim stands; mutually recursive data types are followed to their fixpoint; a type
+/// parameter next to a row parameter is followed while the row argument is left as written;
+/// `Task` and `Code` count as invariant; a data type with a `div` field named by a label on the
+/// result spine keeps the claim's `div`.
+#[test]
+fn variance_through_phantom_mutual_and_mixed_parameters() {
+    let pre = format!(
+        "(data (P a) (P Int))\n\
+         (data (A a) (AN) (A (B a)))\n(data (B a) (BN) (B a (A a)))\n\
+         (data (M a e) (M (-> Unit (! e a))))\n\
+         (data (Tk a) (Tk (Task a)))\n\
+         (data (D a) (D (-> a (! [div] Int))))\n\
+         (effect (St s) (peek : (-> s)))\n{D}\n\
+         (def hp : (forall (e) (-> (P (-> Int (! [div | e] Int))) Int (! [div | e] Int))) \
+            (fn (p k) k))\n\
+         (def ha : (forall (e) (-> (A (-> Int (! [div | e] Int))) Int (! [div | e] Int))) \
+            (fn (x k) (match x ((A (B f _)) (f k)) (_ k))))\n\
+         (def hm : (forall (e r) (-> (M (-> Int (! [div | e] Int)) r) Int (! [div | e] Int))) \
+            (fn (m k) k))\n\
+         (def ht : (forall (e) (-> (Tk (-> Int (! [div | e] Int))) Int (! [div | e] Int))) \
+            (fn (t k) k))\n\
+         (def hs : (-> Int (! [div (St (D Int))] Int)) (fn (k) k))"
+    );
+    let all = ["hp", "ha", "hm", "ht", "hs"];
+    assert_eq!(
+        seen(&pre, &all, "hp"),
+        "(forall (e) (-> (P (-> Int (! [div | e] Int))) Int (! e Int)))"
+    );
+    assert_eq!(
+        seen(&pre, &all, "ha"),
+        "(forall (e) (-> (A (-> Int (! e Int))) Int (! e Int)))"
+    );
+    assert_eq!(
+        seen(&pre, &all, "hm"),
+        "(forall (e e1) (-> (M (-> Int (! e Int)) e1) Int (! e Int)))"
+    );
+    assert_eq!(
+        seen(&pre, &all, "ht"),
+        "(forall (e) (-> (Tk (-> Int (! [div | e] Int))) Int (! [div | e] Int)))"
+    );
+    assert_eq!(
+        seen(&pre, &all, "hs"),
+        "(-> Int (! [div (St (D Int))] Int))"
+    );
+    assert_eq!(
+        after(
+            &pre,
+            &all,
+            "(def a1 (fn (k) (ha (A (B d (AN))) k)))\n\
+             (def a2 (fn (k) (ha (A (B inc (AN))) k)))"
+        ),
+        pairs(&[("a1", "(-> Int (! [div] Int))"), ("a2", "(-> Int Int)"),])
+    );
 }
 
 /// A data type's row parameter carries an input row too, and an effect's label arguments flow

@@ -283,9 +283,11 @@ pub fn strip_div(env: &Env, s: &Scheme) -> Scheme {
 /// result spine) names a data type whose constructor fields, as written, hold `div`: a field
 /// `(-> a (! [div] Int))` is a function the definition may call whose `div` no row variable
 /// carries to the caller, like a closed `[div]` parameter row. Followed through the data types
-/// and effects those fields name, existential and refining constructors' fields as written.
+/// and effects those fields name, existential and refining constructors' fields as written, and
+/// a refining constructor's result arguments too: matching it hands the definition a value of
+/// the caller's at that type.
 fn field_div_input(env: &Env, t: &Ty) -> bool {
-    let mut seen = Vec::new();
+    let mut seen = Followed::default();
     let mut cur = t;
     while let Ty::Fun(a, e, r) = cur {
         if field_div(env, a, false, &mut seen) || field_div(env, e, false, &mut seen) {
@@ -296,10 +298,16 @@ fn field_div_input(env: &Env, t: &Ty) -> bool {
     false
 }
 
+/// The data types and effects `field_div` has followed.
+#[derive(Default)]
+struct Followed {
+    data: BTreeSet<String>,
+    effects: BTreeSet<String>,
+}
+
 /// Whether `t` names a data type whose constructor fields hold `div` (`field_div_input`).
-/// `in_field`: `t` is (part of) such a field, where any `div` counts. `seen` holds the data
-/// types (false) and effects (true) already followed.
-fn field_div(env: &Env, t: &Ty, in_field: bool, seen: &mut Vec<(bool, String)>) -> bool {
+/// `in_field`: `t` is (part of) such a field, where any `div` counts.
+fn field_div(env: &Env, t: &Ty, in_field: bool, seen: &mut Followed) -> bool {
     match t {
         Ty::Fun(a, e, r) => {
             field_div(env, a, in_field, seen)
@@ -310,27 +318,28 @@ fn field_div(env: &Env, t: &Ty, in_field: bool, seen: &mut Vec<(bool, String)>) 
             (in_field && l.contains(Labels::DIV))
                 || u.iter().any(|x| {
                     x.args.iter().any(|a| field_div(env, a, in_field, seen))
-                        || (!seen.contains(&(true, x.name.clone()))
-                            && env.effect(&x.name).is_some_and(|e| {
-                                seen.push((true, x.name.clone()));
-                                e.ops.iter().any(|op| {
+                        || env.effect(&x.name).is_some_and(|e| {
+                            seen.effects.insert(x.name.clone())
+                                && e.ops.iter().any(|op| {
                                     op.params
                                         .iter()
                                         .chain([&op.result])
                                         .any(|p| field_div(env, p, true, seen))
                                 })
-                            }))
+                        })
                 })
         }
         Ty::Con(n, xs) => {
             xs.iter().any(|x| field_div(env, x, in_field, seen))
-                || (!seen.contains(&(false, n.clone()))
-                    && env.data(n).is_some_and(|d| {
-                        seen.push((false, n.clone()));
-                        d.ctors
-                            .iter()
-                            .any(|c| c.fields.iter().any(|f| field_div(env, f, true, seen)))
-                    }))
+                || env.data(n).is_some_and(|d| {
+                    seen.data.insert(n.clone())
+                        && d.ctors.iter().any(|c| {
+                            c.fields
+                                .iter()
+                                .chain(&c.result)
+                                .any(|f| field_div(env, f, true, seen))
+                        })
+                })
         }
         Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::RowGen(_) => false,
     }

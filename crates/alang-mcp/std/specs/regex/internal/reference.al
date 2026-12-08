@@ -1,0 +1,2 @@
+(namespace regex.internal)
+(spec reference : (-> (List Int) (! [exn] (Option (Pair String (List Int))))) (prop examples (fn () (let ((go (fn (t) (reference (map char->int (chars t))))) (cs (fn (t) (map char->int (chars t))))) (list.all (fn (b) b) (Cons (eq (go "12x") (Some (Pair "12" (cs "x")))) (Cons (eq (go "0") (Some (Pair "0" (Nil)))) (Cons (eq (go "{n}x") (Some (Pair "n" (cs "x")))) (Cons (eq (go "{n") (None)) (Cons (eq (go "x1") (None)) (Cons (eq (go "xy}z") (None)) (Cons (eq (go "$") (None)) (Cons (eq (go "") (None)) (Nil))))))))))))))

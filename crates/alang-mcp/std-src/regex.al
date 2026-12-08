@@ -1783,3 +1783,372 @@
   (match (find (fn (p) (match p ((Pair k _) (eq k name)))) names)
     ((Some (Pair _ g)) (match-group g m))
     ((None) (None)))))))
+
+; ---------------------------------------------------------------- all matches
+
+; The byte after the scalar at i of s (length n), a char boundary; i + 1 at or past the end.
+(spec internal.after : (-> String Int Int (! [exn] Int))
+  (prop examples (fn () (eq (map (fn (i) (internal.after "aé😀" 7 i)) (Cons 0 (Cons 1 (Cons 3 (Cons 7 (Cons 8 (Nil)))))))
+                            (Cons 1 (Cons 3 (Cons 7 (Cons 8 (Cons 9 (Nil))))))))))
+(def internal.after : (-> String Int Int (! [exn] Int)) (fn (s n i) (+ i (internal.width (internal.at s n i)))))
+
+; The matches of re in s (length n, bytes b) from byte start on (pw: whether the scalar before
+; start is a word scalar), oldest first, after acc (newest first): successive leftmost-first
+; matches, each search starting where the last match ended, except that an empty match where the
+; search starts moves the next search one scalar on, and is skipped when the previous match ended
+; there too (adjacent) (Go's rule).
+(spec internal.all : (-> Regex String Bytes Int Int Bool Bool (List Match) (! [exn div] (List Match)))
+  (prop examples (fn () (all (fn (b) b) (map (fn (c) (match c ((Pair p (Pair s (Pair start (Pair adjacent want))))
+      (eq (map (fn (m) (Pair (match-start m) (match-end m)))
+               (internal.all (internal.re p) s (string->bytes s) (string-length s) start (internal.word? (internal.prev-scalar s start)) adjacent (Nil)))
+          want))))
+    (Cons (Pair "a*" (Pair "baac" (Pair 0 (Pair false (Cons (Pair 0 0) (Cons (Pair 1 3) (Cons (Pair 4 4) (Nil))))))))
+    (Cons (Pair "a*" (Pair "baac" (Pair 1 (Pair true (Cons (Pair 1 3) (Cons (Pair 4 4) (Nil)))))))
+    (Cons (Pair "a*" (Pair "baac" (Pair 3 (Pair true (Cons (Pair 4 4) (Nil))))))
+    (Cons (Pair "a*" (Pair "baac" (Pair 3 (Pair false (Cons (Pair 3 3) (Cons (Pair 4 4) (Nil)))))))
+    (Cons (Pair "a*" (Pair "baac" (Pair 4 (Pair true (Nil)))))
+    (Cons (Pair "a*" (Pair "baac" (Pair 4 (Pair false (Cons (Pair 4 4) (Nil))))))
+    (Cons (Pair "" (Pair "éa" (Pair 0 (Pair false (Cons (Pair 0 0) (Cons (Pair 2 2) (Cons (Pair 3 3) (Nil))))))))
+    (Cons (Pair "é|" (Pair "éé" (Pair 0 (Pair false (Cons (Pair 0 2) (Cons (Pair 2 4) (Nil)))))))
+    (Cons (Pair "x*" (Pair "éx" (Pair 0 (Pair false (Cons (Pair 0 0) (Cons (Pair 2 3) (Nil)))))))
+    (Cons (Pair "ab" (Pair "abab" (Pair 0 (Pair false (Cons (Pair 0 2) (Cons (Pair 2 4) (Nil)))))))
+    (Cons (Pair "\\b" (Pair "ab c" (Pair 0 (Pair false (Cons (Pair 0 0) (Cons (Pair 2 2) (Cons (Pair 3 3) (Cons (Pair 4 4) (Nil)))))))))
+    (Cons (Pair "\\b" (Pair "ab c" (Pair 1 (Pair false (Cons (Pair 2 2) (Cons (Pair 3 3) (Cons (Pair 4 4) (Nil))))))))
+    (Cons (Pair "\\bb|a" (Pair "ab" (Pair 0 (Pair false (Cons (Pair 0 1) (Nil))))))
+    (Cons (Pair "é|\\bb" (Pair "éb" (Pair 0 (Pair false (Cons (Pair 0 2) (Cons (Pair 2 3) (Nil)))))))
+    (Cons (Pair "\\bé|b" (Pair "bé" (Pair 0 (Pair false (Cons (Pair 0 1) (Cons (Pair 1 3) (Nil)))))))
+    (Cons (Pair "x" (Pair "abc" (Pair 0 (Pair false (Nil)))))
+    (Nil)))))))))))))))))))))
+  ; acc (newest first) comes first, in order
+  (prop keeps (fn () (eq (map match-text (internal.all (internal.re "b") "ab" (string->bytes "ab") 2 0 false false (reverse (regex-find-all (internal.re ".") "xy"))))
+                         (Cons "x" (Cons "y" (Cons "b" (Nil))))))))
+; total: start rises on every call that recurses (to the end of a match that ends past start, or
+; one scalar past start after an empty match there), and find-at finds nothing past n.
+(def internal.all : (-> Regex String Bytes Int Int Bool Bool (List Match) (! [exn div] (List Match))) (fn (re s b n start pw adjacent acc)
+  (match (match re ((RegexOf _ _ names _ _ _) (option-bind (fn (caps) (internal.to-match s names caps)) (internal.find-at re s start pw))))
+    ((None) (reverse acc))
+    ((Some m) (if (eq (match-end m) start)
+      (let ((c (internal.at s n start)))
+        (internal.all re s b n (+ start (internal.width c)) (internal.word? c) false (if adjacent acc (Cons m acc))))
+      ; the scalar before the end is a word scalar exactly when its last byte is one (ASCII)
+      (internal.all re s b n (match-end m) (internal.word? (bytes-get (- (match-end m) 1) b)) true (Cons m acc)))))))
+(assume-total internal.all)
+
+; Whether xs never falls (for the specs).
+(def internal.ascending : (-> (List Int) (! [] Bool)) (fn (xs) (match xs
+  ((Nil) true)
+  ((Cons x r) (match r ((Nil) true) ((Cons y _) (if (<= x y) (internal.ascending r) false)))))))
+
+(spec regex-find-all : (-> Regex String (! [exn] (List Match)))
+  (prop examples (fn () (all (fn (b) b) (map (fn (c) (match c ((Pair p (Pair s want))
+      (eq (map match-text (regex-find-all (internal.re p) s)) want))))
+    (Cons (Pair "\\d+" (Pair "a1b22c333" (Cons "1" (Cons "22" (Cons "333" (Nil))))))
+    (Cons (Pair "a*" (Pair "baac" (Cons "" (Cons "aa" (Cons "" (Nil))))))   ; the empty match after "aa" is skipped
+    (Cons (Pair "" (Pair "é" (Cons "" (Cons "" (Nil)))))
+    (Cons (Pair "é" (Pair "aéé" (Cons "é" (Cons "é" (Nil)))))
+    (Cons (Pair "x" (Pair "abc" (Nil)))
+    (Cons (Pair "\\ba" (Pair "a" (Cons "a" (Nil))))
+    (Cons (Pair "\\b\\w" (Pair "ab cé d" (Cons "a" (Cons "c" (Cons "d" (Nil))))))   ; \b after each match sees the scalar before it
+    (Nil))))))))))))
+  (prop spans (fn () (eq (map (fn (m) (Pair (match-start m) (match-end m))) (regex-find-all (internal.re "b*") "abbé"))
+                         (Cons (Pair 0 0) (Cons (Pair 1 3) (Cons (Pair 5 5) (Nil)))))))
+  (prop groups (fn () (eq (map (fn (m) (match-group 1 m)) (regex-find-all (internal.re "(a)|b") "ab"))
+                          (Cons (Some "a") (Cons (None) (Nil))))))
+  ; successive matches do not overlap, each found by a search from where the last one ended
+  (prop disjoint (fn (s) (let ((ms (regex-find-all (internal.re "a|b*") s)))
+    (internal.ascending (concat (map (fn (m) (Cons (match-start m) (Cons (match-end m) (Nil)))) ms))))))
+  (prop first (fn (s) (let ((re (internal.re "a|é+")))
+    (eq (internal.span (match (regex-find-all re s) ((Cons m _) (Some m)) ((Nil) (None)))) (internal.span (regex-find re s)))))))
+(def regex-find-all : (-> Regex String (! [exn] (List Match))) (fn (re s) (internal.all re s (string->bytes s) (string-length s) 0 false false (Nil))))
+
+; ---------------------------------------------------------------- replace, split
+
+; A replacement's pieces: literal text, and a group by number or name ($1, ${1}, ${name}).
+(data internal.Piece (PText String) (PRef String))
+
+; The text of scalars cs.
+(def internal.text : (-> (List Int) (! [exn] String)) (fn (cs) (from-chars (map int->char cs))))
+
+; The ASCII digits at the head of cs and the rest.
+(spec internal.digit-run : (-> (List Int) (List Int) (! [] (Pair (List Int) (List Int))))
+  (prop examples (fn () (all (fn (b) b)
+    (Cons (eq (internal.digit-run (Cons 49 (Cons 50 (Cons 97 (Nil)))) (Nil)) (Pair (Cons 49 (Cons 50 (Nil))) (Cons 97 (Nil))))
+    (Cons (eq (internal.digit-run (Cons 48 (Cons 57 (Nil))) (Nil)) (Pair (Cons 48 (Cons 57 (Nil))) (Nil)))
+    (Cons (eq (internal.digit-run (Cons 97 (Nil)) (Nil)) (Pair (Nil) (Cons 97 (Nil))))
+    (Nil))))))))
+(def internal.digit-run : (-> (List Int) (List Int) (! [] (Pair (List Int) (List Int)))) (fn (cs acc) (match cs
+  ((Cons c r) (if (internal.digit? c) (internal.digit-run r (Cons c acc)) (Pair (reverse acc) cs)))
+  ((Nil) (Pair (reverse acc) cs)))))
+
+; After ${: the name up to } (non-empty, ASCII word scalars only) and the rest after the }, else
+; None.
+(spec internal.upto-brace : (-> (List Int) (List Int) (! [exn] (Option (Pair String (List Int)))))
+  (prop examples (fn () (let ((go (fn (t) (internal.upto-brace (map char->int (chars t)) (Nil)))) (cs (fn (t) (map char->int (chars t)))))
+    (all (fn (b) b)
+      (Cons (eq (go "ab_1}x") (Some (Pair "ab_1" (cs "x"))))
+      (Cons (eq (go "12}") (Some (Pair "12" (Nil))))
+      (Cons (eq (go "Z}") (Some (Pair "Z" (Nil))))
+      (Cons (eq (go "}x") (None))
+      (Cons (eq (go "a b}") (None))
+      (Cons (eq (go "aé}") (None))
+      (Cons (eq (go "ab") (None))
+      (Cons (eq (go "") (None))
+      (Nil))))))))))))))
+(def internal.upto-brace : (-> (List Int) (List Int) (! [exn] (Option (Pair String (List Int))))) (fn (cs acc) (match cs
+  ((Cons c r) (cond
+    ((eq c 125) (match acc ((Nil) (None)) ((Cons _ _) (Some (Pair (internal.text (reverse acc)) r)))))
+    ((internal.word? c) (internal.upto-brace r (Cons c acc)))
+    (else (None))))
+  ((Nil) (None)))))
+
+; After a $: a group reference (digits, or ${…}) and the rest after it, else None.
+(spec internal.reference : (-> (List Int) (! [exn] (Option (Pair String (List Int)))))
+  (prop examples (fn () (let ((go (fn (t) (internal.reference (map char->int (chars t))))) (cs (fn (t) (map char->int (chars t)))))
+    (all (fn (b) b)
+      (Cons (eq (go "12x") (Some (Pair "12" (cs "x"))))
+      (Cons (eq (go "0") (Some (Pair "0" (Nil))))
+      (Cons (eq (go "{n}x") (Some (Pair "n" (cs "x"))))
+      (Cons (eq (go "{n") (None))
+      (Cons (eq (go "x1") (None))
+      (Cons (eq (go "xy}z") (None))
+      (Cons (eq (go "$") (None))
+      (Cons (eq (go "") (None))
+      (Nil))))))))))))))
+(def internal.reference : (-> (List Int) (! [exn] (Option (Pair String (List Int))))) (fn (cs) (match cs
+  ((Cons c r) (cond
+    ((internal.digit? c) (match (internal.digit-run cs (Nil)) ((Pair ds rest) (Some (Pair (internal.text ds) rest)))))
+    ((eq c 123) (internal.upto-brace r (Nil)))
+    (else (None))))
+  ((Nil) (None)))))
+
+; The pieces of a replacement's scalars cs, after acc (newest first); lit holds the literal
+; scalars since the last reference, newest first. $$ is a $, and a $ that starts no reference is
+; literal.
+(spec internal.pieces : (-> (List Int) (List Int) (List internal.Piece) (! [exn div] (List internal.Piece)))
+  (prop examples (fn () (let ((go (fn (t) (internal.pieces (map char->int (chars t)) (Nil) (Nil)))))
+    (all (fn (b) b)
+      (Cons (eq (go "") (Cons (PText "") (Nil)))
+      (Cons (eq (go "ab") (Cons (PText "ab") (Nil)))
+      (Cons (eq (go "a$1b") (Cons (PText "a") (Cons (PRef "1") (Cons (PText "b") (Nil)))))
+      (Cons (eq (go "$12$x") (Cons (PText "") (Cons (PRef "12") (Cons (PText "$x") (Nil)))))
+      (Cons (eq (go "${n}${1}") (Cons (PText "") (Cons (PRef "n") (Cons (PText "") (Cons (PRef "1") (Cons (PText "") (Nil)))))))
+      (Cons (eq (go "é$$$") (Cons (PText "é$$") (Nil)))
+      (Cons (eq (go "$$1") (Cons (PText "$1") (Nil)))
+      (Cons (eq (go "${x$") (Cons (PText "${x$") (Nil)))
+      (Nil))))))))))))))
+; total: every call that recurses passes on a strict tail of the finite list cs (at least the $ or
+; the literal scalar at its head is consumed).
+(def internal.pieces : (-> (List Int) (List Int) (List internal.Piece) (! [exn div] (List internal.Piece))) (fn (cs lit acc)
+  (match cs
+    ((Nil) (reverse (Cons (PText (internal.text (reverse lit))) acc)))
+    ((Cons c r) (if (eq c 36)
+      (match r
+        ((Cons 36 r2) (internal.pieces r2 (Cons 36 lit) acc))
+        (_ (match (internal.reference r)
+          ((Some (Pair name r2)) (internal.pieces r2 (Nil) (Cons (PRef name) (Cons (PText (internal.text (reverse lit))) acc))))
+          ((None) (internal.pieces r (Cons 36 lit) acc)))))
+      (internal.pieces r (Cons c lit) acc))))))
+(assume-total internal.pieces)
+
+; The replacement for match m: the pieces with each reference replaced by its group's text (empty
+; when the group did not take part or does not exist).
+(spec internal.expand : (-> (List internal.Piece) Match (! [exn] String))
+  (prop examples (fn () (match (regex-find (internal.re "(?<k>a)(b)?") "xa")
+    ((Some m) (all (fn (b) b)
+      (Cons (eq (internal.expand (Cons (PText "<") (Cons (PRef "1") (Cons (PText ">") (Nil)))) m) "<a>")
+      (Cons (eq (internal.expand (Cons (PRef "0") (Cons (PRef "k") (Cons (PRef "2") (Cons (PRef "3") (Cons (PRef "j") (Nil)))))) m) "aa")
+      (Cons (eq (internal.expand (Cons (PRef "01") (Cons (PRef "99999999999999999999") (Nil))) m) "a")
+      (Cons (eq (internal.expand (Nil) m) "")
+      (Nil)))))))
+    ((None) false)))))
+(def internal.expand : (-> (List internal.Piece) Match (! [exn] String)) (fn (ps m)
+  (join "" (map (fn (p) (match p
+    ((PText t) t)
+    ((PRef k) (unwrap-or "" (match (to-int k) ((Some g) (match-group g m)) ((None) (match-named k m))))))) ps))))
+
+(spec regex-replace : (-> Regex String String (! [exn] String))
+  (prop examples (fn () (all (fn (b) b) (map (fn (c) (match c ((Pair p (Pair rep (Pair s want)))
+      (eq (regex-replace (internal.re p) rep s) want))))
+    (Cons (Pair "(\\w+)@(\\w+)" (Pair "$2 at $1" (Pair "me@host, you@there" "host at me, there at you")))
+    (Cons (Pair "(?<n>\\d)" (Pair "<${n}>" (Pair "a1b2" "a<1>b<2>")))
+    (Cons (Pair "a" (Pair "$$" (Pair "banana" "b$n$n$")))
+    (Cons (Pair "a" (Pair "${1}x$9$" (Pair "ba" "bx$")))
+    (Cons (Pair "x*" (Pair "-" (Pair "abc" "-a-b-c-")))
+    (Cons (Pair "a*" (Pair "-" (Pair "baac" "-b-c-")))
+    (Cons (Pair "é" (Pair "e" (Pair "café" "cafe")))
+    (Cons (Pair "é+" (Pair "[$0]" (Pair "éaéé" "[é]a[éé]")))
+    (Cons (Pair "b" (Pair "é" (Pair "abba" "aééa")))
+    (Cons (Pair "(a)(b)?" (Pair "$2$1" (Pair "ab a" "ba a")))
+    (Cons (Pair "x" (Pair "y" (Pair "" "")))
+    (Nil))))))))))))))))
+  (prop identity (fn (s) (eq (regex-replace (internal.re "b+|é") "$0" s) s)))
+  ; with no match, the text is unchanged whatever the replacement
+  (prop none (fn (s t) (let ((u (from-chars (filter (fn (c) (not (eq c #\x))) (chars s)))))
+    (eq (regex-replace (internal.re "x") t u) u)))))
+(def regex-replace : (-> Regex String String (! [exn] String)) (fn (re rep s)
+  (let ((ps (internal.pieces (map char->int (chars rep)) (Nil) (Nil))))
+    (match (fold (fn (acc m) (match acc ((Pair at out)
+              (Pair (match-end m) (Cons (internal.expand ps m) (Cons (substring at (match-start m) s) out))))))
+            (Pair 0 (Nil)) (regex-find-all re s))
+      ((Pair at out) (join "" (reverse (Cons (substring at (string-length s) s) out))))))))
+
+; parts joined with the separators between them (one fewer separator than parts) (for the specs).
+(def internal.interleave : (-> (List String) (List String) (! [] String)) (fn (parts seps) (match parts
+  ((Nil) "")
+  ((Cons p r) (match seps
+    ((Nil) (join "" parts))
+    ((Cons x rest) (string-append p (string-append x (internal.interleave r rest)))))))))
+
+(spec regex-split : (-> Regex String (! [exn] (List String)))
+  ; joining the parts with the matched separators gives s back
+  (prop inverse (fn (s) (let ((re (internal.re ",|;+| |é*")))
+    (eq (internal.interleave (regex-split re s) (map match-text (regex-find-all re s))) s))))
+  (prop count (fn (s) (let ((re (internal.re "a")))
+    (eq (length (regex-split re s)) (+ 1 (length (regex-find-all re s)))))))
+  (prop examples (fn () (all (fn (b) b) (map (fn (c) (match c ((Pair p (Pair s want)) (eq (regex-split (internal.re p) s) want))))
+    (Cons (Pair "," (Pair "a,b,,c" (Cons "a" (Cons "b" (Cons "" (Cons "c" (Nil)))))))
+    (Cons (Pair "\\s+" (Pair " a  b " (Cons "" (Cons "a" (Cons "b" (Cons "" (Nil)))))))
+    (Cons (Pair "" (Pair "ab" (Cons "" (Cons "a" (Cons "b" (Cons "" (Nil)))))))
+    (Cons (Pair "x" (Pair "" (Cons "" (Nil))))
+    (Cons (Pair "é" (Pair "aéb" (Cons "a" (Cons "b" (Nil)))))
+    (Cons (Pair "x*" (Pair "éxé" (Cons "" (Cons "é" (Cons "é" (Cons "" (Nil)))))))
+    (Nil))))))))))))
+(def regex-split : (-> Regex String (! [exn] (List String))) (fn (re s)
+  (match (fold (fn (acc m) (match acc ((Pair at out) (Pair (match-end m) (Cons (substring at (match-start m) s) out)))))
+               (Pair 0 (Nil)) (regex-find-all re s))
+    ((Pair at out) (reverse (Cons (substring at (string-length s) s) out))))))
+
+; ---------------------------------------------------------------- the reference model
+
+; A backtracking matcher over the AST, in continuation-passing style, with B15's rules stated
+; directly: alternatives and repetitions try their options in priority order, and an unbounded
+; repetition's empty iterations follow Go (see bt-loop). Exponential in general, so it
+; runs on fuel: every node visited costs one, and with none left it gives up. A result is the fuel
+; left (negative: it gave up) and the slots of the match, if any. (k f i caps) continues after a
+; node matched up to byte i.
+; total (bt, bt-rep, bt-loop): every call to bt spends one unit of the finite fuel, and bt-rep and
+; bt-loop call only bt or their continuation.
+(def internal.bt : (-> String Int internal.Ast Int Int (List Int) (-> Int Int (List Int) (! [exn div] (Pair Int (Option (List Int))))) (! [exn div] (Pair Int (Option (List Int)))))
+  (fn (s n a fuel i caps k) (if (<= fuel 0) (Pair -1 (None)) (let ((f (- fuel 1))) (match a
+    ((AEmpty) (k f i caps))
+    ((AClass neg rs) (let ((c (internal.at s n i)))
+      (if (if (>= c 0) (internal.in-class? neg rs c) false) (k f (+ i (internal.width c)) caps) (Pair f (None)))))
+    ((AAssert t) (if (internal.holds t i n (internal.word? (internal.prev-scalar s i)) (internal.at s n i)) (k f i caps) (Pair f (None))))
+    ((ACat xs) (match xs
+      ((Nil) (k f i caps))
+      ((Cons x r) (internal.bt s n x f i caps (fn (f2 j cs) (internal.bt s n (ACat r) f2 j cs k))))))
+    ((AAlt xs) (match xs
+      ((Nil) (Pair f (None)))
+      ((Cons x r) (match (internal.bt s n x f i caps k)
+        ((Pair f2 (None)) (internal.bt s n (AAlt r) f2 i caps k))
+        (found found)))))
+    ((AGroup g x) (internal.bt s n x f i (internal.set-slot (* 2 g) i caps) (fn (f2 j cs) (k f2 j (internal.set-slot (+ 1 (* 2 g)) j cs)))))
+    ((ARep lo hi greedy x) (internal.bt-rep s n lo hi greedy x f i caps k)))))))
+; x repeated lo..hi times (hi < 0: unbounded), as Go compiles it: lo copies of x (lo - 1 before
+; an unbounded loop), then nested optional copies up to hi, or the loop.
+(def internal.bt-rep : (-> String Int Int Int Bool internal.Ast Int Int (List Int) (-> Int Int (List Int) (! [exn div] (Pair Int (Option (List Int))))) (! [exn div] (Pair Int (Option (List Int)))))
+  (fn (s n lo hi greedy x f i caps k)
+    (cond
+      ((> lo (if (< hi 0) 1 0))
+        (internal.bt s n x f i caps (fn (f2 j cs) (internal.bt-rep s n (- lo 1) (if (< hi 0) hi (- hi 1)) greedy x f2 j cs k))))
+      ((eq hi 0) (k f i caps))
+      (else (let ((more (fn (f1) (if (< hi 0) (internal.bt-loop s n true greedy x f1 i caps k)
+                                    (internal.bt s n x f1 i caps (fn (f2 j cs) (internal.bt-rep s n 0 (- hi 1) greedy x f2 j cs k))))))
+                  (stop (fn (f1) (k f1 i caps))))
+        (if (eq lo 1) (more f)
+          (match (if greedy (more f) (stop f))
+            ((Pair f2 (None)) (if greedy (stop f2) (more f2)))
+            (found found))))))))
+; An unbounded loop's iterations from byte i, at least one (B15, Go's rule): the first may match
+; the empty string, and then the loop ends; a later one that matches the empty string fails; after
+; one that consumed input, another iteration or the end, in priority order.
+(def internal.bt-loop : (-> String Int Bool Bool internal.Ast Int Int (List Int) (-> Int Int (List Int) (! [exn div] (Pair Int (Option (List Int))))) (! [exn div] (Pair Int (Option (List Int)))))
+  (fn (s n first greedy x f i caps k)
+    (internal.bt s n x f i caps (fn (f2 j cs)
+      (if (eq j i) (if first (k f2 j cs) (Pair f2 (None)))
+        (let ((again (fn (f3) (internal.bt-loop s n false greedy x f3 j cs k))) (stop (fn (f3) (k f3 j cs))))
+          (match (if greedy (again f2) (stop f2))
+            ((Pair f3 (None)) (if greedy (stop f3) (again f3)))
+            (found found))))))))
+(assume-total internal.bt)
+(assume-total internal.bt-rep)
+(assume-total internal.bt-loop)
+; The model's leftmost-first match: the first start (a char boundary, from byte i) where bt
+; succeeds, with slots for g groups.
+; total: i rises by at least one byte on every call and the scan stops past n.
+(def internal.bt-find : (-> String internal.Ast Int Int Int (! [exn div] (Pair Int (Option (List Int))))) (fn (s ast g fuel i)
+  (let ((n (string-length s)))
+    (if (> i n) (Pair fuel (None))
+      (match (internal.bt s n (AGroup 0 ast) fuel i (map (fn (_) -1) (range 0 (* 2 (+ g 1)))) (fn (f j cs) (Pair f (Some cs))))
+        ((Pair f (None)) (internal.bt-find s ast g f (internal.after s n i)))
+        (found found))))))
+(assume-total internal.bt-find)
+
+
+; ---------------------------------------------------------------- the corpus
+
+; Whether a holds an unbounded repetition (for the corpus).
+(def internal.loops? : (-> internal.Ast (! [] Bool)) (fn (a) (match a
+  ((ACat xs) (internal.loops-in? xs))
+  ((AAlt xs) (internal.loops-in? xs))
+  ((ARep _ hi _ x) (if (< hi 0) true (internal.loops? x)))
+  ((AGroup _ x) (internal.loops? x))
+  (_ false))))
+(def internal.loops-in? : (-> (List internal.Ast) (! [] Bool)) (fn (xs) (match xs
+  ((Nil) false)
+  ((Cons x r) (if (internal.loops? x) true (internal.loops-in? r))))))
+; A small AST over a, b, é and space from xs (each Int picks a node; fuel bounds the depth), and
+; the rest of xs; group numbers are not assigned here: printing and parsing number them. When
+; strict, the body of an unbounded repetition that holds another one cannot match the empty string
+; (a nullable one gets an a or é after it): there the Pike VM's visited set (Go's too) can end an
+; iteration where no rule over the AST does (on "abb", Go's (?:a+?|b*?)+ matches "ab": the next
+; iteration's b*? was already visited at that position; the rule would take "abb").
+; total: fuel falls on every call that recurses.
+(def internal.gen-ast : (-> Int Bool (List Int) (! [exn div] (Pair internal.Ast (List Int)))) (fn (fuel strict xs) (match xs
+  ((Nil) (Pair (internal.lit false 97) (Nil)))
+  ((Cons x r) (let ((pick (if (<= fuel 0) (abs (% x 6)) (+ 3 (abs (% x 10))))) (greedy (>= x 0))
+                    (sub (fn (u) (internal.gen-ast (- fuel 1) strict r)))
+                    (body (fn (a) (if (if strict (if (internal.nullable? a) (internal.loops? a) false) false)
+                                      (ACat (Cons a (Cons (internal.lit false (if greedy 97 233)) (Nil)))) a))))
+    (cond
+      ((eq pick 0) (Pair (internal.lit false 97) r))
+      ((eq pick 1) (Pair (internal.lit false 98) r))
+      ((eq pick 2) (Pair (internal.lit false 233) r))
+      ((eq pick 3) (Pair (AClass greedy (Cons (Pair 97 98) (Nil))) r))
+      ((eq pick 4) (Pair (AClass true (Cons (Pair 10 10) (Nil))) r))
+      ((eq pick 5) (Pair (AAssert (abs (% (/ x 13) 3))) r))
+      ((eq pick 6) (match (sub unit) ((Pair a r2) (match (internal.gen-ast (- fuel 1) strict r2) ((Pair b r3) (Pair (ACat (Cons a (Cons b (Nil)))) r3))))))
+      ((eq pick 7) (match (sub unit) ((Pair a r2) (match (internal.gen-ast (- fuel 1) strict r2) ((Pair b r3) (Pair (AAlt (Cons a (Cons b (Nil)))) r3))))))
+      ((eq pick 8) (match (sub unit) ((Pair a r2) (Pair (ARep 0 -1 greedy (body a)) r2))))
+      ((eq pick 9) (match (sub unit) ((Pair a r2) (Pair (ARep 1 -1 greedy (body a)) r2))))
+      ((eq pick 10) (match (sub unit) ((Pair a r2) (Pair (ARep 0 1 greedy a) r2))))
+      ((eq pick 11) (match (sub unit) ((Pair a r2) (let ((lo (abs (% (/ x 13) 3)))) (Pair (ARep lo (+ lo (abs (% (/ x 39) 3))) greedy a) r2)))))
+      (else (match (sub unit) ((Pair a r2) (Pair (AGroup 1 a) r2))))))))))
+(assume-total internal.gen-ast)
+; A pattern printed from a generated AST (for the laws).
+(def internal.gen-pattern : (-> Int Bool (List Int) (! [exn] String)) (fn (fuel strict xs)
+  (match (internal.gen-ast fuel strict xs) ((Pair a _) (internal.print-ast a)))))
+; An input of at most 8 scalars over a, b, é and space.
+(def internal.gen-input : (-> (List Int) (! [exn] String)) (fn (ys)
+  (join "" (map (fn (y) (let ((k (abs (% y 4)))) (cond ((eq k 0) "a") ((eq k 1) "b") ((eq k 2) "é") (else " ")))) (take 8 ys)))))
+
+; Printing a generated AST gives a pattern that parses, and printing the parse gives the same text.
+(law internal.print-parses (fn (xs) (let ((p (internal.gen-pattern 4 false xs)))
+  (match (internal.parse p)
+    ((Ok (Pair ast _)) (eq (internal.print-ast ast) p))
+    ((Err _) false)))))
+; The Pike VM agrees with backtracking: same match, same groups (spec §3.1). (A trial on which
+; the model runs out of fuel passes.)
+(def internal.bt-fuel : Int 5000)
+(law internal.agrees-with-backtracking (fn (xs ys) (let ((p (internal.gen-pattern 4 true xs)) (s (internal.gen-input ys)))
+  (match (internal.parse p)
+    ((Ok (Pair ast (Pair g _))) (match (regex-compile p)
+      ((Ok re) (match (internal.bt-find s ast g internal.bt-fuel 0)
+        ((Pair f want) (if (< f 0) true (eq (internal.find-at re s 0 false) want)))))
+      ((Err _) false)))
+    ((Err _) false)))))
+; Splitting inverts joining with the separators, on generated patterns.
+(law internal.split-inverts (fn (xs ys) (let ((p (internal.gen-pattern 3 false xs)) (s (internal.gen-input ys)))
+  (match (regex-compile p)
+    ((Ok re) (eq (internal.interleave (regex-split re s) (map match-text (regex-find-all re s))) s))
+    ((Err _) false)))))

@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @7dc0e488e947234368d4c9c759f6a8004e3793956d451fc5f2d7fe30e76b77bb.0
+`(regex-split re s)`: the text between the matches regex-find-all gives, as Python's re.split without groups: always one more part than matches, so joining the parts with the matched texts between them gives s back. (regex-split re "a,b,,c") is "a" "b" "" "c" for re = ","; an empty pattern splits around every scalar ("" "a" "b" "" for "ab"), and a text with no match is one part, s itself.

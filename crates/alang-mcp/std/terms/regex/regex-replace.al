@@ -1,0 +1,2 @@
+(namespace regex)
+(def regex-replace : (-> Regex String String (! [exn] String)) (fn (re rep s) (let ((ps (pieces (map char->int (chars rep)) (Nil) (Nil)))) (match (fold (fn (acc m) (match acc ((Pair at out) (Pair (match-end m) (Cons (expand ps m) (Cons (substring at (match-start m) s) out)))))) (Pair 0 (Nil)) (regex-find-all re s)) ((Pair at out) (join "" (reverse (Cons (substring at (string-length s) s) out))))))))

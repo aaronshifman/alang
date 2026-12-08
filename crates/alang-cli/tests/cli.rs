@@ -3216,16 +3216,18 @@ fn json_namespace_and_include_libs_are_refused_elsewhere() {
     let o = alang(&["eval", "--json", "--codebase", "x.db", "1"]);
     status(&o, 2);
     assert!(
-        stderr(&o)
-            .contains("only `define`, `update`, `view`, `ls`, `find` and `typeof` take `--json`"),
+        stderr(&o).contains(
+            "only `define`, `update`, `fill`, `view`, `ls`, `find` and `typeof` take `--json`"
+        ),
         "{}",
         stderr(&o)
     );
     let o = alang(&["check", "--json", "--codebase", "x.db"]);
     status(&o, 2);
     assert!(
-        stderr(&o)
-            .contains("only `define`, `update`, `view`, `ls`, `find` and `typeof` take `--json`"),
+        stderr(&o).contains(
+            "only `define`, `update`, `fill`, `view`, `ls`, `find` and `typeof` take `--json`"
+        ),
         "{}",
         stderr(&o)
     );
@@ -3639,6 +3641,95 @@ fn json_output_equals_the_mcp_result() {
         assert_eq!(reply.unwrap(), from_cli, "{args:?}");
     }
     drop(w);
+}
+
+/// `fill --json` prints exactly what the MCP `fill` tool replies, each on its own image with
+/// the same holed `f` (a mutation can't run twice on one image).
+#[test]
+fn fill_json_equals_the_mcp_result() {
+    let tmp = temp_dir("fill-json");
+    let dir = tmp.path();
+    std::fs::write(dir.join("f.al"), "(def f : (-> Int Int) (fn (x) (+ x ?)))").unwrap();
+    std::fs::write(dir.join("x.al"), "x").unwrap();
+    let dbs: Vec<String> = ["cli.db", "mcp.db"]
+        .iter()
+        .map(|n| dir.join(n).to_string_lossy().into_owned())
+        .collect();
+    for db in &dbs {
+        let o = alang(&[
+            "define",
+            "--codebase",
+            db,
+            dir.join("f.al").to_str().unwrap(),
+        ]);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    }
+    let o = alang(&[
+        "fill",
+        "--json",
+        "--codebase",
+        &dbs[0],
+        "f",
+        "1",
+        dir.join("x.al").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let from_cli: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let w = alang_mcp::Worker::open(PathBuf::from(&dbs[1])).unwrap();
+    let reply = w.call_blocking(|st| {
+        alang_mcp::tools::dispatch(
+            st,
+            "fill",
+            serde_json::json!({"name": "f", "hole": "1", "source": "x"}),
+        )
+    });
+    assert_eq!(reply.unwrap(), from_cli);
+    drop(w);
+}
+
+/// `define` and `view` print each hole's report; `fill` prints `update`'s lines.
+#[test]
+fn fill_prints_what_update_prints() {
+    let tmp = temp_dir("fill-text");
+    let dir = tmp.path();
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    let o = alang_with_stdin(
+        &["define", "--codebase", &db, "-"],
+        "(def f : (-> Int Int) (fn (x) (+ x ?)))",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("todo term f: type.hole: `f` has 1 hole: ?1 : Int")),
+        "{out}"
+    );
+    assert!(
+        out.lines().any(|l| l.starts_with("  ?1 : Int")
+            && l.contains("locals: x : Int")
+            && l.contains("try: x")),
+        "{out}"
+    );
+    let o = alang(&["view", "--codebase", &db, "f"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.lines().any(|l| l == "; holes:"), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("; ?1 : Int") && l.contains("line 1")),
+        "{out}"
+    );
+    let o = alang_with_stdin(&["fill", "--codebase", &db, "f", "?1", "-"], "x");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let first = out.lines().next().unwrap_or_default();
+    assert!(first.starts_with("moved term f "), "{out}");
+    assert!(!out.contains("todo "), "{out}");
+    let o = alang_with_stdin(&["fill", "--codebase", &db, "f", "1", "-"], "x");
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert_eq!(codes(&o), ["store.no_such_hole"], "{}", stderr(&o));
 }
 
 #[test]

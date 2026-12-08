@@ -4,7 +4,7 @@ use alang_check::CheckResult;
 use alang_mcp::tools::{
     DefineReport, FindReport, LsReport, MutationChecks, UpdateReport, ViewReport,
 };
-use alang_store::{Kind, MemberRef};
+use alang_store::{HoleInfo, Kind, MemberRef, TodoItem};
 
 /// The line `define`, `find` and `import` print for an item.
 pub fn item_line(i: &alang_store::Item) -> String {
@@ -89,8 +89,29 @@ fn warning_lines(warnings: &[alang_syntax::Diagnostic]) -> impl Iterator<Item = 
         .map(|w| format!("warning {}: {}", w.code, w.message))
 }
 
+/// A hole's report on one line (TH1): `?1 : Int  effects: [io]  locals: x : Int  try: x,
+/// (inc x)`, the locals and the candidate fills left out when there are none.
+fn hole_text(h: &HoleInfo) -> String {
+    let mut s = format!("{} : {}  effects: {}", h.label, h.expected, h.effects);
+    if !h.locals.is_empty() {
+        let locals: Vec<String> = h.locals.iter().map(|(n, t)| format!("{n} : {t}")).collect();
+        s.push_str(&format!("  locals: {}", locals.join(", ")));
+    }
+    if !h.candidates.is_empty() {
+        s.push_str(&format!("  try: {}", h.candidates.join(", ")));
+    }
+    s
+}
+
+/// A todo entry's lines: `todo KIND NAME: REASON`, then one indented line per hole (TH1).
+pub fn todo_lines(t: &TodoItem) -> Vec<String> {
+    let mut out = vec![format!("todo {} {}: {}", t.kind.as_str(), t.name, t.reason)];
+    out.extend(t.holes.iter().map(|h| format!("  {}", hole_text(h))));
+    out
+}
+
 /// `define`'s lines: each item (a Term whose effect row was inferred marked, Q1), then the
-/// warnings, then the checks.
+/// todo entries of names stored with holes or reaching one (TH1), the warnings and the checks.
 pub fn define_lines(r: &DefineReport) -> Vec<String> {
     let d = &r.defined;
     let mut out: Vec<String> = d
@@ -98,6 +119,7 @@ pub fn define_lines(r: &DefineReport) -> Vec<String> {
         .iter()
         .map(|i| inferred_mark(item_line(i), i.kind, &i.name, &d.effects_inferred))
         .collect();
+    out.extend(d.todo.iter().flat_map(todo_lines));
     out.extend(warning_lines(&d.warnings));
     out.extend(mutation_check_lines(&r.checks));
     out
@@ -105,7 +127,8 @@ pub fn define_lines(r: &DefineReport) -> Vec<String> {
 
 /// `update`'s lines (C6 spec §5.1): `moved KIND NAME OLD -> NEW` (`(new)` when there is no
 /// old hash; marked as `define` marks an item whose effect row was inferred), `todo KIND NAME:
-/// REASON`, the warnings, the check lines, and `refines LAW: mapped M1, M2`.
+/// REASON` (with its holes, as `todo_lines`), the warnings, the check lines, and
+/// `refines LAW: mapped M1, M2`. `fill` prints these too.
 pub fn update_lines(r: &UpdateReport) -> Vec<String> {
     let short = |m: &MemberRef| m.hash.short();
     let u = &r.updated;
@@ -120,9 +143,7 @@ pub fn update_lines(r: &UpdateReport) -> Vec<String> {
         );
         out.push(inferred_mark(line, m.kind, &m.name, &u.effects_inferred));
     }
-    for t in &u.todo {
-        out.push(format!("todo {} {}: {}", t.kind.as_str(), t.name, t.reason));
-    }
+    out.extend(u.todo.iter().flat_map(todo_lines));
     out.extend(warning_lines(&u.warnings));
     out.extend(mutation_check_lines(&r.checks));
     for f in &u.refines {
@@ -134,8 +155,9 @@ pub fn update_lines(r: &UpdateReport) -> Vec<String> {
 /// `view`'s lines (C6 spec §5.2): a `; KIND NAME : TYPE  #HASH8` header (a data type or effect
 /// shows its head instead; without a type, ` : TYPE` is left out), the source, then the spec
 /// with its checks and locks, a law's checks, an effect's or a handler's conformance rows
-/// (`; conformances:` or `; conforms:`), the item's lock, a splice's expansion and the
-/// notes marker. Every line that isn't source begins with `;`.
+/// (`; conformances:` or `; conforms:`), the item's lock, a splice's expansion, the holes
+/// (`; holes:`, each with its places in the source) and the notes marker. Every line that isn't
+/// source begins with `;`.
 pub fn view_lines(r: &ViewReport) -> Vec<String> {
     let i = &r.view.item;
     let mut out = vec![match i.kind {
@@ -194,6 +216,17 @@ pub fn view_lines(r: &ViewReport) -> Vec<String> {
         }
         Some(Err(d)) => out.push(format!("; expanded_error {}: {}", d.code, d.message)),
         None => {}
+    }
+    if !r.view.holes.is_empty() {
+        out.push("; holes:".into());
+        out.extend(r.view.holes.iter().map(|h| {
+            let at: Vec<String> = h
+                .spans
+                .iter()
+                .map(|s| format!("line {}, column {}", s.line, s.column))
+                .collect();
+            format!("; {}  at {}", hole_text(h), at.join("; "))
+        }));
     }
     if let Some(n) = &r.view.notes {
         out.push(format!("{} (read them with `alang notes`)", n.marker()));

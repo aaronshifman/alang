@@ -6,6 +6,7 @@
 //! alang serve  --codebase <file> [--allow-net] [--allow-fs]
 //! alang define --codebase <file> <source-file|-> [--json]
 //! alang update --codebase <file> <name> <source-file|-> [--json]
+//! alang fill   --codebase <file> <name> <hole> <source-file|-> [--json]
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
 //!              [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
@@ -55,7 +56,7 @@ use alang_syntax::Diagnostic;
 use serde_json::{Value, json};
 
 use alang_mcp::tools::{
-    self, DefineParams, FindParams, LsParams, NameParams, TypeofParams, UpdateParams,
+    self, DefineParams, FillParams, FindParams, LsParams, NameParams, TypeofParams, UpdateParams,
 };
 use alang_mcp::tree;
 
@@ -68,6 +69,7 @@ const USAGE: &str = "usage:
   alang serve  --codebase <file> [--allow-net] [--allow-fs]
   alang define --codebase <file> <source-file|-> [--json]
   alang update --codebase <file> <name> <source-file|-> [--json]
+  alang fill   --codebase <file> <name> <hole> <source-file|-> [--json]
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
                [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
@@ -156,8 +158,10 @@ one prints `passed (proved)`; any other keeps its evidence and adds `; proof: ST
 
 `lock` approves a spec's properties (or a law) as they are now: agents can no longer change or remove them. `check --adequacy` mutates the implementation and exits with 1 if a mutant survived, time ran out before every mutant was tried, or no mutant ran (mutants dropped because they did not fit or were equivalent, and those past the cap, are only counted; a subject with no mutants passes); it refuses a spec that does not already pass. `ALANG_CHECK_TIME_MS` also sets its time budget. `unlock` on a spec or law with nothing locked is not an error; on a name with no spec or law, it is. `lock` on a definition also locks its `(assume-total NAME)` claim. `assumptions` lists those claims, one `NAME<TAB>current|stale` line each, with `<TAB>locked` or `<TAB>drifted` when locked.
 
-`update` replaces one name (a spec by its target's name), as the MCP tool does. `view`, `ls`,
-`find` and `typeof` are the MCP tools; `--json` prints the tool's result as one JSON line.
+`update` replaces one name (a spec by its target's name), as the MCP tool does. `fill` replaces
+one typed hole (`?` or `?name`) of a definition, <hole> being its number or name as `view`
+shows it, and prints what `update` prints. `view`, `ls`, `find` and `typeof` are the MCP tools;
+`--json` prints the tool's result as one JSON line.
 `find` with a bare word matches names (substring), with a parenthesised pattern types; a bare
 capitalised type name does both. A prefix or pattern starting with `lib.` includes libraries;
 `--include-libs` includes them always.
@@ -185,7 +189,7 @@ const USAGE_ERROR: u8 = 2;
 const FAULT: u8 = 101;
 
 /// The commands that take `--json`.
-const JSON_COMMANDS: &[&str] = &["define", "update", "view", "ls", "find", "typeof"];
+const JSON_COMMANDS: &[&str] = &["define", "update", "fill", "view", "ls", "find", "typeof"];
 
 #[derive(Debug, Default)]
 struct Args {
@@ -232,7 +236,7 @@ struct Args {
     allow_net: bool,
     /// `--allow-fs` was given (`serve`'s eval and debug sessions use any path).
     allow_fs: bool,
-    /// `--json` was given (`define`, `update`, `view`, `ls`, `find` and `typeof` print the MCP
+    /// `--json` was given (`define`, `update`, `fill`, `view`, `ls`, `find` and `typeof` print the MCP
     /// tool's reply).
     json: bool,
     /// `--namespace <ns>` (`ls` and `find` look only in `ns`).
@@ -463,6 +467,26 @@ fn update(codebase: PathBuf, name: String, file: &str, json: bool) -> Result<Exi
         w,
         json,
         move |st| tools::update_report(st, UpdateParams { name, source }),
+        tools::update_json,
+        render::update_lines,
+    )
+}
+
+/// `alang fill`: fills a typed hole (TH1), printing what `update` prints.
+fn fill(
+    codebase: PathBuf,
+    name: String,
+    hole: String,
+    file: &str,
+    json: bool,
+) -> Result<ExitCode, ExitCode> {
+    // Opened before the text is read, as in `update`.
+    let w = open_existing(codebase)?;
+    let source = read_text(file)?;
+    report_command(
+        w,
+        json,
+        move |st| tools::fill_report(st, FillParams { name, hole, source }),
         tools::update_json,
         render::update_lines,
     )
@@ -995,7 +1019,9 @@ fn import_into(
 fn print_todo(codebase: &Path) -> Result<(), ExitCode> {
     let cb = alang_store::Codebase::open(codebase).map_err(|d| fail(&[d]))?;
     for t in cb.todo().map_err(|d| fail(&[d]))? {
-        println!("todo {} {}: {}", t.kind.as_str(), t.name, t.reason);
+        for l in render::todo_lines(&t) {
+            println!("{l}");
+        }
     }
     Ok(())
 }
@@ -1432,6 +1458,17 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             no_extra(&a, 2)?;
             only_codebase(&a)?;
             update(codebase, a.positional[0].clone(), &a.positional[1], a.json)
+        }
+        "fill" => {
+            no_extra(&a, 3)?;
+            only_codebase(&a)?;
+            fill(
+                codebase,
+                a.positional[0].clone(),
+                a.positional[1].clone(),
+                &a.positional[2],
+                a.json,
+            )
         }
         "eval" => {
             no_extra(&a, 1)?;

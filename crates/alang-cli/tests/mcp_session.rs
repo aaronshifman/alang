@@ -199,6 +199,7 @@ fn an_agent_session_over_stdio() {
         "dependencies",
         "dependents",
         "eval",
+        "fill",
         "find",
         "history",
         "lib_install",

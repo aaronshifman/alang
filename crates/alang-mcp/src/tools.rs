@@ -21,7 +21,7 @@ use alang_interp::{
     Config, EvalOutcome, Evaluated, FsPolicy, Halt, NetPolicy, Prepared, expansion, prepare_eval,
 };
 use alang_store::{
-    Codebase, HCore, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem,
+    Codebase, HCore, HoleInfo, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem,
 };
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::type_text;
@@ -55,6 +55,19 @@ pub struct UpdateParams {
     /// optional leading `(namespace NS)` must be `name`'s namespace, and `(use NS)` directives
     /// say where else to look up names. Dependents are re-checked against it; those that no
     /// longer check, or whose type changes, go to the todo list.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct FillParams {
+    /// The full current name of the definition that holds the hole, e.g. `geo.area`.
+    pub name: String,
+    /// The hole: its number as `todo` and `view` show it (`1` or `?1`) or its name (`acc` or
+    /// `?acc` for `?acc`).
+    pub hole: String,
+    /// The expression to put in its place, written as in `view`'s source; it may hold holes
+    /// itself.
     pub source: String,
 }
 
@@ -500,8 +513,39 @@ fn moved_json(m: &Moved) -> Value {
     })
 }
 
+/// A todo entry, with `holes` when it is a `type.hole` entry (TH1).
 fn todo_json(t: &TodoItem) -> Value {
-    json!({ "kind": t.kind.as_str(), "name": t.name, "reason": t.reason })
+    let mut v = json!({ "kind": t.kind.as_str(), "name": t.name, "reason": t.reason });
+    if !t.holes.is_empty() {
+        v["holes"] = holes_json(&t.holes);
+    }
+    v
+}
+
+/// Hole reports (TH1), each `{label, number, name, paths, spans, expected, effects, locals,
+/// candidates}`.
+fn holes_json(holes: &[HoleInfo]) -> Value {
+    json!(
+        holes
+            .iter()
+            .map(|h| json!({
+                "label": h.label,
+                "number": h.number,
+                "name": h.name,
+                "paths": h.paths,
+                "spans": h.spans.iter().map(|s| json!({
+                    "start": s.start,
+                    "end": s.end,
+                    "line": s.line,
+                    "column": s.column,
+                })).collect::<Vec<_>>(),
+                "expected": h.expected,
+                "effects": h.effects,
+                "locals": h.locals.iter().map(|(n, t)| json!({ "name": n, "type": t })).collect::<Vec<_>>(),
+                "candidates": h.candidates,
+            }))
+            .collect::<Vec<_>>()
+    )
 }
 
 /// A kind and a name, as `{kind, name}`.
@@ -726,10 +770,26 @@ fn caught(r: std::thread::Result<Result<Vec<CheckResult>, Diagnostic>>) -> Mutat
     }
 }
 
+/// Gives each `type.hole` entry of a mutation's `todo` its holes' reports, as the `todo` tool
+/// shows them (the store leaves a mutation's entries without them). Best effort: a failure to
+/// compute them leaves the entries as they are.
+fn hole_reports(st: &State, todo: &mut [TodoItem]) {
+    if !todo.iter().any(|t| t.reason.starts_with("type.hole:")) {
+        return;
+    }
+    let Ok(all) = st.cb.todo() else { return };
+    for t in todo.iter_mut() {
+        if let Some(full) = all.iter().find(|a| a.kind == t.kind && a.name == t.name) {
+            t.holes = full.holes.clone();
+        }
+    }
+}
+
 /// Defines `p.source` and runs the checks it left pending.
 pub fn define_report(st: &mut State, p: DefineParams) -> Result<DefineReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
-    let defined = st.cb.define(&p.source)?;
+    let mut defined = st.cb.define(&p.source)?;
+    hole_reports(st, &mut defined.todo);
     st.changed();
     let scope = Scope::touched(defined.items.iter().map(|i| (i.kind, i.name.as_str())));
     let checks = mutation_checks_report(st, scope);
@@ -769,6 +829,9 @@ pub fn define_json(r: &DefineReport) -> Value {
     let names = d.items.iter().map(|i| (i.kind, i.name.as_str()));
     mark_inferred(&mut out["items"], names, &d.effects_inferred);
     put_warnings(&mut out, &d.warnings);
+    if !d.todo.is_empty() {
+        out["todo"] = json!(d.todo.iter().map(todo_json).collect::<Vec<_>>());
+    }
     out["checks"] = checks_value(&r.checks);
     if !d.refines.is_empty() {
         out["refines"] = refines_json(&d.refines);
@@ -793,16 +856,29 @@ fn refines_json(rs: &[alang_store::Refinement]) -> Value {
 pub fn update_report(st: &mut State, p: UpdateParams) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
     let updated = st.cb.update(&p.name, &p.source)?;
+    Ok(updated_report(st, updated, p.name))
+}
+
+/// Fills hole `p.hole` of `p.name` with `p.source` (TH1), then as `update_report`.
+pub fn fill_report(st: &mut State, p: FillParams) -> Result<UpdateReport, Vec<Diagnostic>> {
+    bounded("source", &p.source)?;
+    let updated = st.cb.fill(&p.name, &p.hole, &p.source)?;
+    Ok(updated_report(st, updated, p.name))
+}
+
+/// The report of an `update` or a `fill` that replaced `name`: runs the checks it left pending.
+fn updated_report(st: &mut State, mut updated: alang_store::Updated, name: String) -> UpdateReport {
+    hole_reports(st, &mut updated.todo);
     st.changed();
     let scope = Scope::touched(
         updated
             .moved
             .iter()
             .map(|m| (m.kind, m.name.clone()))
-            .chain([(Kind::Term, p.name.clone())]),
+            .chain([(Kind::Term, name)]),
     );
     let checks = mutation_checks_report(st, scope);
-    Ok(UpdateReport { updated, checks })
+    UpdateReport { updated, checks }
 }
 
 /// The `update` tool's reply for a report.
@@ -825,6 +901,11 @@ pub fn update_json(r: &UpdateReport) -> Value {
 /// The `update` tool: `update_report` rendered by `update_json`.
 pub fn update(st: &mut State, p: UpdateParams) -> Reply {
     Ok(update_json(&update_report(st, p)?))
+}
+
+/// The `fill` tool: `fill_report` rendered by `update_json`, as `update` replies.
+pub fn fill(st: &mut State, p: FillParams) -> Reply {
+    Ok(update_json(&fill_report(st, p)?))
 }
 
 /// The call-level `check.no_solver` note (info, V5 A20) when `prove` found no solver for some
@@ -1559,6 +1640,9 @@ pub fn view_json(r: &ViewReport) -> Value {
     if let Some(s) = v.notes {
         out["notes"] = json!(s.marker());
     }
+    if !v.holes.is_empty() {
+        out["holes"] = holes_json(&v.holes);
+    }
     out
 }
 
@@ -2013,6 +2097,7 @@ pub fn build(st: &mut State, p: BuildParams) -> Reply {
 pub const TOOLS: &[&str] = &[
     "define",
     "update",
+    "fill",
     "eval",
     "typeof",
     "view",
@@ -2270,6 +2355,7 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
     match tool {
         "define" => run(st, tool, &input, define),
         "update" => run(st, tool, &input, update),
+        "fill" => run(st, tool, &input, fill),
         "eval" => run_answer(st, tool, &input, halt, eval),
         "typeof" => run(st, tool, &input, type_of),
         "view" => run(st, tool, &input, view),

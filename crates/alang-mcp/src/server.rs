@@ -81,7 +81,7 @@ Workflow:
      Locked properties (view shows lock) state a human's intent: you cannot change or remove them, only add new ones; a helper change marks them drifted for the human.
   2. `eval` expressions against them, e.g. (length (Cons 1 (Nil))) or (ev (IsZero (Lit 0))); `typeof` checks without running.
      eval's limits: 10000000 steps and 5 s by default, at most 1000000000 and 60 s (`max_steps`, `timeout_ms`), a heap of about 50000000 words, and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
-  3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; the ones that break go to `todo`, and the ones whose effect rows grow move with them.
+  3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; those that break go to `todo`, those whose effect rows grow move too. Holes: ? or ?name = unwritten code; todo/view show its type and fills; `fill` fills it; eval.hole if run.
   4. `build` a program's entry point, a definition of type (-> Unit Unit) such as (def main (fn () (println "hello"))), into a native executable.
   5. Debug: `debug_start {expr}` (or {replay: {property}}: re-run its failed check) pauses at the first expression; `debug_step` mode step/next/finish/continue; `debug_break {path, when?}` (any node path, server-wide; `debug_breaks`, `debug_unbreak`); `debug_frames` (tasks' frames and locals; locals and returned values raw, debug_eval and a run's final value canonical-via, as eval),
      `debug_eval {frame, expr}` (pure: io, async and unhandled declared effects refused, `debug.eval_effect`; exn, div, st on own refs fine; type variables take what the locals' values show); `debug_watch {expr, index?}` (pause after a write changes a held Ref, Array or element; `debug_unwatch`); `debug_end`. Faults (eval too) give their location and a backtrace. Any codebase change makes open sessions stale (`debug.stale`).
@@ -195,7 +195,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(effect …)` (it may end with laws, `(law NAME (fn (args) BOOL))`, over only its own operations, else `effect.law_effects`; they never run on their own), `(def …)`, `(spec …)` (rows `(prop NAME (fn (args) BOOL))` and `(requires NAME (fn (args) cond))`, a precondition: props that call the spec's subject on their own inputs are checked only where it holds, and callers must ensure it), `(law …)`, `(refines …)`, `(conforms HANDLER EFFECT)` (checks the handler, e.g. `(-> (-> Unit (! [E | e] a)) (! e a))`, against each of the effect's laws as a law row `HANDLER/LAW`, kept in step when either changes; `(conforms H E L)` names one law; a spec may run its subject under such a model handler, so the property stays pure) or `(assume-total NAME)` (a claim that the existing definition NAME terminates: it removes `div` from NAME's row; defining it again re-affirms it), all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"effect\"|\"term\"|\"spec\"|\"law\"|\"assumption\", \"name\", \"hash\", \"index\", \"type\", \"effects_inferred\"?: true (an annotated arrow without ! got its row from inference)}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\": [\"argument N\"|\"result\"]}], \"warnings\"?: [{code, message, path, hint, severity}] (e.g. effect.main_unhandled: a main that build and eval would refuse)}.", one_at_a_time!()),
+        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(effect …)` (it may end with laws, `(law NAME (fn (args) BOOL))`, over only its own operations, else `effect.law_effects`; they never run on their own), `(def …)`, `(spec …)` (rows `(prop NAME (fn (args) BOOL))` and `(requires NAME (fn (args) cond))`, a precondition: props that call the spec's subject on their own inputs are checked only where it holds, and callers must ensure it), `(law …)`, `(refines …)`, `(conforms HANDLER EFFECT)` (checks the handler, e.g. `(-> (-> Unit (! [E | e] a)) (! e a))`, against each of the effect's laws as a law row `HANDLER/LAW`, kept in step when either changes; `(conforms H E L)` names one law; a spec may run its subject under such a model handler, so the property stays pure) or `(assume-total NAME)` (a claim that the existing definition NAME terminates: it removes `div` from NAME's row; defining it again re-affirms it), all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"effect\"|\"term\"|\"spec\"|\"law\"|\"assumption\", \"name\", \"hash\", \"index\", \"type\", \"effects_inferred\"?: true (an annotated arrow without ! got its row from inference)}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\": [\"argument N\"|\"result\"]}], \"warnings\"?: [{code, message, path, hint, severity}] (e.g. effect.main_unhandled: a main that build and eval would refuse), \"todo\"?: [{\"kind\", \"name\", \"reason\", \"holes\"?}] (names stored with typed holes, or reaching one; see `fill`)}.", one_at_a_time!()),
         input_schema = schema::<tools::DefineParams>()
     )]
     async fn define(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -203,11 +203,19 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Replace an existing data type, effect, definition, spec or law (including a `(refines …)`) by name with one new form; `(assume-total NAME)` re-affirms NAME's existing assumption for its current version. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes other than in its effect rows, go on the todo list; callers whose rows grow (a function that now prints) move. A `handle` that no longer has one clause per operation of a changed effect goes to todo (`type.handler_ops`, naming the operation). Changing an effect's laws, or a handler, re-syncs its conformance rows (`HANDLER/LAW`): one that no longer elaborates goes to todo. Locked spec properties and laws are refused with `spec.locked`; an assumption about a changed definition goes to todo (`effect.assumption_stale`) and no longer applies. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\", \"effects_inferred\"?: true (as in define)}], \"todo\": [{\"kind\", \"name\", \"reason\"}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\"}], \"warnings\"?: [{code, message, path, hint, severity}] (as in define, for the updated main or one it moved)}.", one_at_a_time!()),
+        description = concat!("Replace an existing data type, effect, definition, spec or law (including a `(refines …)`) by name with one new form; `(assume-total NAME)` re-affirms NAME's existing assumption for its current version. Dependents are re-checked against it and moved to the new version; those that no longer type-check, or whose type changes other than in its effect rows, go on the todo list; callers whose rows grow (a function that now prints) move. A `handle` that no longer has one clause per operation of a changed effect goes to todo (`type.handler_ops`, naming the operation). Changing an effect's laws, or a handler, re-syncs its conformance rows (`HANDLER/LAW`): one that no longer elaborates goes to todo. Locked spec properties and laws are refused with `spec.locked`; an assumption about a changed definition goes to todo (`effect.assumption_stale`) and no longer applies. Result: {\"moved\": [{\"kind\", \"name\", \"old\", \"new\", \"effects_inferred\"?: true (as in define)}], \"todo\": [{\"kind\", \"name\", \"reason\", \"holes\"? (as in `todo`)}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\"}], \"warnings\"?: [{code, message, path, hint, severity}] (as in define, for the updated main or one it moved)}.", one_at_a_time!()),
         input_schema = schema::<tools::UpdateParams>()
     )]
     async fn update(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         self.run("update", args).await
+    }
+
+    #[tool(
+        description = concat!("Replace a typed hole in a definition with an expression. A hole, `?` or `?name`, stands for code not yet written: it type-checks as whatever its place needs, and the definition is stored but sits in `todo` (`type.hole`; its dependents: `type.hole_dependency`), where `todo` and `view` give each hole's number, expected type, effects, locals and candidate fills. Example: after (def inc : (-> Int Int) (fn (x) (+ x ?))), fill {name: \"inc\", hole: \"1\", source: \"1\"}. `hole` is a number (`1` or `?1`) or a name (`acc` or `?acc`); a named hole is replaced everywhere it occurs, and the fill may hold holes itself. The definition is then re-checked as `update` re-checks it, with the same reply as `update`; filling the last hole takes the definition and its dependents out of `todo`. A hole that is reached at run time faults with `eval.hole`, and `build` refuses one (`build.has_holes`). Result: as `update`'s.", one_at_a_time!()),
+        input_schema = schema::<tools::FillParams>()
+    )]
+    async fn fill(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("fill", args).await
     }
 
     #[tool(
@@ -232,7 +240,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a data type, effect or definition: its source and its item (a data type's options, `(opaque)`, `(generate-via f)` and `(canonical-via g)`, are in its source, and its item's `type` is its head with full names, then those options with names relative to its namespace). A definition's name shows the term, not its (assume-total NAME) claim; `assumptions` gives a claim's stale and lock state (viewing the claim's own hash, from `ls`, shows its lock too). A namespaced name is shown under a `(namespace …)` header with short names. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results, with evidence); a law gets \"checks\". An effect with laws gets \"laws\": [{\"name\", \"source\"}] and \"conformances\": [{\"handler\", \"law\", \"status\"}] (cached status, as `ls` shows it); a handler with conformance rows gets \"conforms\": [{\"effect\", \"law\", \"status\"}]. A locked spec property, law or assumption also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\", \"helpers_unknown\"? (true when the approved version is not in this codebase, as after an import; moved_helpers is then empty)}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. A definition whose body is (splice e) also gets \"expanded\": the source of the code it generates, with full names (expanded now if need be, within eval's default budget), or \"expanded_error\": {\"code\", \"message\"} if it cannot be expanded. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?: {\"source\", \"checks\", \"locks\"}, \"checks\"?, \"laws\"?, \"conformances\"?, \"conforms\"?, \"lock\"?, \"notes\"?, \"expanded\"?, \"expanded_error\"?}.", one_at_a_time!()),
+        description = concat!("Show a data type, effect or definition: its source and its item (a data type's options, `(opaque)`, `(generate-via f)` and `(canonical-via g)`, are in its source, and its item's `type` is its head with full names, then those options with names relative to its namespace). A definition's name shows the term, not its (assume-total NAME) claim; `assumptions` gives a claim's stale and lock state (viewing the claim's own hash, from `ls`, shows its lock too). A namespaced name is shown under a `(namespace …)` header with short names. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results, with evidence); a law gets \"checks\". An effect with laws gets \"laws\": [{\"name\", \"source\"}] and \"conformances\": [{\"handler\", \"law\", \"status\"}] (cached status, as `ls` shows it); a handler with conformance rows gets \"conforms\": [{\"effect\", \"law\", \"status\"}]. A locked spec property, law or assumption also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\", \"helpers_unknown\"? (true when the approved version is not in this codebase, as after an import; moved_helpers is then empty)}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. A definition whose body is (splice e) also gets \"expanded\": the source of the code it generates, with full names (expanded now if need be, within eval's default budget), or \"expanded_error\": {\"code\", \"message\"} if it cannot be expanded. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?: {\"source\", \"checks\", \"locks\"}, \"checks\"?, \"laws\"?, \"conformances\"?, \"conforms\"?, \"lock\"?, \"notes\"?, \"expanded\"?, \"expanded_error\"?, \"holes\"?: [hole report, as in `todo`; spans in this source]}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -308,7 +316,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type other than its effect rows), with the reason. It also lists `spec.unimplemented`, `spec.type_mismatch`, `spec.effectful_property` and `spec.failed` entries (a spec without an implementation, a definition that does not fit its spec, a property that would do IO, itself or through the definition it specifies, a failing property), which a `define` can create too. Fix `spec.unimplemented` with `define`, and the rest with `update`. `effect.assumption_stale`: an (assume-total NAME) claim was made for an older NAME; re-affirm it with define (or update) once you have checked that NAME still terminates, or remove it with `unassume`. `effect.law_effects`: an effect's law (`EFFECT/LAW`) now does more than the effect's operations (a helper it calls changed); `update` the effect or the helper. `conforms.*` (or a type error) on a conformance row `HANDLER/LAW`: the handler no longer handles the effect as the law needs; `update` the handler. A pending row was never bound: its reason says how it gets one. `spec.locked_drift`: a locked property's helper moved; revert the helper, or leave it for a human to re-approve (`alang lock`). `update` can't fix it. Result: {\"items\": [{\"kind\", \"name\", \"reason\"}]}.", one_at_a_time!()),
+        description = concat!("List the definitions an `update` left broken (no longer type-checking, or with a changed type other than its effect rows), with the reason. It also lists `spec.unimplemented`, `spec.type_mismatch`, `spec.effectful_property` and `spec.failed` entries (a spec without an implementation, a definition that does not fit its spec, a property that would do IO, itself or through the definition it specifies, a failing property), which a `define` can create too. Fix `spec.unimplemented` with `define`, and the rest with `update`. `effect.assumption_stale`: an (assume-total NAME) claim was made for an older NAME; re-affirm it with define (or update) once you have checked that NAME still terminates, or remove it with `unassume`. `effect.law_effects`: an effect's law (`EFFECT/LAW`) now does more than the effect's operations (a helper it calls changed); `update` the effect or the helper. `conforms.*` (or a type error) on a conformance row `HANDLER/LAW`: the handler no longer handles the effect as the law needs; `update` the handler. A pending row was never bound: its reason says how it gets one. `spec.locked_drift`: a locked property's helper moved; revert the helper, or leave it for a human to re-approve (`alang lock`). `update` can't fix it. `type.hole`: the definition has typed holes; `fill` them. `type.hole_dependency`: it reaches a definition with holes. Result: {\"items\": [{\"kind\", \"name\", \"reason\", \"holes\"?: [{\"label\", \"number\", \"name\", \"paths\", \"spans\": [{\"start\", \"end\", \"line\", \"column\"}], \"expected\", \"effects\", \"locals\": [{\"name\", \"type\"}], \"candidates\"}]}]}.", one_at_a_time!()),
         input_schema = schema::<tools::TodoParams>()
     )]
     async fn todo(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -834,5 +842,38 @@ mod tests {
         assert!(INSTRUCTIONS.contains("(refines "), "{INSTRUCTIONS}");
         assert!(INSTRUCTIONS.contains("via"));
         assert!(INSTRUCTIONS.lines().count() <= 65);
+    }
+
+    /// TH1's one clause on holes, in the step 3 line; the example is in `fill`'s description.
+    #[test]
+    fn instructions_mention_holes_and_fill() {
+        for want in ["`fill", "?name", "eval.hole"] {
+            assert!(INSTRUCTIONS.contains(want), "{want} missing");
+        }
+        assert_eq!(INSTRUCTIONS.lines().count(), INSTRUCTIONS_LINES_BEFORE_S1);
+    }
+
+    #[test]
+    fn fill_describes_its_example_and_reply() {
+        let dir = tempfile::Builder::new()
+            .prefix("alang-mcp-server-fill-")
+            .tempdir()
+            .unwrap();
+        let s = AlangServer::new(Worker::open(dir.path().join("code.db")).unwrap());
+        let tools = s.tool_router.list_all();
+        let d = tools
+            .iter()
+            .find(|t| t.name == "fill")
+            .and_then(|t| t.description.as_deref())
+            .expect("no description for fill");
+        for want in [
+            "(def inc : (-> Int Int) (fn (x) (+ x ?)))",
+            "fill {name: \"inc\", hole: \"1\", source: \"1\"}",
+            "replaced everywhere",
+            "dependents out of `todo`",
+            "same reply as `update`",
+        ] {
+            assert!(d.contains(want), "{want} missing");
+        }
     }
 }

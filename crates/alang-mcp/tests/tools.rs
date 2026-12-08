@@ -203,6 +203,87 @@ fn update_reports_moves_and_todo() {
     );
 }
 
+/// `fill` replies as `update` does, and filling the last hole empties `todo` (TH1).
+#[test]
+fn fill_tool_matches_update_reply_shape() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def f : (-> Int Int) (fn (x) (+ x ?)))"}),
+    );
+    let todo = f.ok("todo", json!({}));
+    let h = &todo["items"][0]["holes"][0];
+    assert_eq!(h["label"], "?1", "{todo}");
+    assert_eq!(h["number"], 1);
+    assert_eq!(h["name"], Value::Null);
+    assert_eq!(h["expected"], "Int");
+    assert_eq!(h["locals"][0], json!({"name": "x", "type": "Int"}));
+    assert_eq!(h["candidates"][0], "x");
+    assert!(h["effects"].is_string(), "{todo}");
+    assert!(h["paths"][0].is_string(), "{todo}");
+    let r = f.ok("fill", json!({"name": "f", "hole": "1", "source": "x"}));
+    let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort();
+    assert_eq!(keys, ["checks", "moved", "todo"], "{r}");
+    assert_eq!(r["moved"][0]["name"], "f", "{r}");
+    assert_eq!(f.ok("todo", json!({}))["items"], json!([]));
+    assert_eq!(
+        f.err("fill", json!({"name": "f", "hole": "1", "source": "x"})),
+        "store.no_such_hole"
+    );
+}
+
+/// `define` reports its todo entries, and `view` the holes with their spans (TH1).
+#[test]
+fn view_and_define_show_holes() {
+    let f = fx();
+    let d = f.ok("define", json!({"source": "(def f (fn (x) ?))\n(def k 1)"}));
+    assert_eq!(d["todo"][0]["name"], "f", "{d}");
+    assert!(
+        d["todo"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("type.hole"),
+        "{d}"
+    );
+    assert_eq!(d["todo"][0]["holes"][0]["label"], "?1", "{d}");
+    let v = f.ok("view", json!({"name": "f"}));
+    assert_eq!(v["holes"][0]["label"], "?1", "{v}");
+    let span = &v["holes"][0]["spans"][0];
+    for k in ["start", "end", "line", "column"] {
+        assert!(span[k].is_number(), "{k}: {v}");
+    }
+    // Nothing with no holes grows a `holes` or `todo` field.
+    assert!(f.ok("view", json!({"name": "k"})).get("holes").is_none());
+    assert!(
+        f.ok("define", json!({"source": "(def j 1)"}))
+            .get("todo")
+            .is_none()
+    );
+}
+
+/// A property over code with holes is `unchecked` ("has holes"); the others still run (TH1).
+#[test]
+fn check_summarises_a_holed_property_as_unchecked() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def f : (-> Int Int) (fn (x) (+ x ?)))\n(def g (fn (x) x))\n\
+                (law f-same (fn (x) (eq (f x) (f x))))\n(law g-id (fn (x) (eq (g x) x)))"}),
+    );
+    let v = f.ok("check", json!({}));
+    assert_eq!(v["summary"]["passed"], 1, "{v}");
+    assert_eq!(v["summary"]["unchecked"], json!(["f-same"]), "{v}");
+    let held = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["property"] == "f-same")
+        .unwrap();
+    assert_eq!(held["status"], "unchecked", "{v}");
+    assert_eq!(held["fault"], "has holes", "{v}");
+}
+
 /// A reader error in a single expression (eval, debug_eval, debug_start, a type pattern)
 /// names no top-level form; `define` of a source of forms still does (F2 Task 17).
 #[test]

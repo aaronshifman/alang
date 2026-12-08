@@ -436,7 +436,8 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "hashmap.hm-to-sorted-list",
         "lib.std.hashmap.hm-to-sorted-list/body/fn-body/arg[0]/fn-body/arm[0]/rhs",
         "- k\n+ p",
-        "equivalent: the bindings' keys are distinct, so ordering the pairs by the whole pair \
+        "equivalent: the bindings' keys are distinct under the default keys (the only ones \
+         hm-to-sorted-list's callers can build), so ordering the pairs by the whole pair \
          orders them by key",
     ),
     (
@@ -1648,7 +1649,7 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     (
         "hashmap.hm-new",
         "(internal.new-with internal.keys): nothing to mutate; the table is \
-         internal.empty-table's, checked by every spec through internal.valid",
+         internal.empty-table's, checked by the specs and laws that call internal.valid",
     ),
     (
         "hashmap.hm-size",
@@ -4177,7 +4178,7 @@ fn heap_operations_are_logarithmic() {
     }
 }
 
-/// A HashMap holds its key functions, so eq/show at it are refused when the code is checked
+/// A HashMap holds its key functions, so eq/compare/hash/show at it are refused when the code is checked
 /// (N5b Q1 (a)): two maps with the same bindings can sit in different slots, and a layout
 /// comparison would call them different. `hm-to-sorted-list` is the comparable view.
 #[test]
@@ -4186,6 +4187,8 @@ fn hashmaps_are_not_compared_or_shown() {
     for src in [
         "(use std.hashmap) (def bad-eq (fn (a b) (eq (the (HashMap Int Int) a) b)))",
         "(use std.hashmap) (def bad-show (fn (a) (show (the (HashMap Int Int) a))))",
+        "(use std.hashmap) (def bad-compare (fn (a b) (compare (the (HashMap Int Int) a) b)))",
+        "(use std.hashmap) (def bad-hash (fn (a) (hash (the (HashMap Int Int) a))))",
     ] {
         let ds = c.define(src).unwrap_err();
         assert!(

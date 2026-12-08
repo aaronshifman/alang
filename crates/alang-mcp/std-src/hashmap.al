@@ -1,13 +1,15 @@
 ; std.hashmap: mutable hash maps: open addressing with linear probing over an Array, the builtin
 ; hash mixed by an odd multiplication (N5b B12), resized at a load of 3/4. put, get, has, remove
 ; and update are O(1) on average, amortised over resizes. The map changes in place, so every
-; operation has st; reading a stored key or value back out of the table has div (a value of a type
-; variable read from mutable storage could be a function that calls back into the map). A key
+; operation has st; every one that reads the table out of the map's Ref has div (the table holds
+; keys and values of type variables, and one read from mutable storage could be a function that
+; calls back into the map). A key
 ; already bound keeps the stored key, as in std.map. The map holds its key functions, so
 ; eq/compare/hash/show at a HashMap are refused; compare hm-to-sorted-list instead (N5b Q1).
 ; Subject last (S1): keys, values and functions first, the map last.
-; Steps are sequenced with (let ((done A)) B), not (do A B): std's sources use none of Y1's
-; keywords, so migrate's check for them never stops at std (std.fs says the same).
+; Steps are sequenced with (let ((done A)) B), not (do A B): a stored source prints a sequence
+; as do, and alang migrate refuses an image older than format 8 whose library sources use do
+; (parse.reserved_word; alang-cli's migrate tests failed on it), as std.fs notes.
 (namespace std.hashmap)
 (use std.list)
 (use std.map)
@@ -89,7 +91,6 @@
 ; ---------------------------------------------------------------- growing
 
 (def internal.empty-table : (forall (k v) (-> Unit (! [st exn] (HashTable k v)))) (fn () (TableOf 0 0 3 (array-new 8 (SlotEmpty)))))
-; A table of 2^bits slots holding a's bindings (live of them), with no tombstones.
 ; Moves a's bindings from slot i on into b (2^bits slots, mask its last index).
 (def internal.move : (forall (k v) (-> (Array (HashSlot k v)) Int (Array (HashSlot k v)) Int Int (! [st exn div] Unit))) (fn (a i b bits mask)
   (if (>= i (array-length a)) unit
@@ -97,6 +98,7 @@
           ((SlotFull h x y) (array-set! (internal.free b mask (internal.home bits h)) (SlotFull h x y) b))
           (_ unit))))
         (internal.move a (+ i 1) b bits mask)))))
+; A table of 2^bits slots holding a's bindings (live of them), with no tombstones.
 (def internal.rebuild : (forall (k v) (-> Int (Array (HashSlot k v)) Int (! [st exn div] (HashTable k v)))) (fn (bits a live)
   (let ((b (array-new (shift-left bits 1) (SlotEmpty))))
     (let ((done (internal.move a 0 b bits (internal.mask b))))
@@ -268,7 +270,10 @@
 
 (spec hm-clear : (forall (k v) (-> (HashMap k v) (! [st exn] Unit)))
   (prop empties (fn (kvs k v) (let ((m (hm-from-list (the (List (Pair Int Int)) kvs))))
-    (let ((done (hm-clear m))) (if (eq (hm-size m) 0) (let ((done (hm-put k v m))) (eq (hm-to-list m) (Cons (Pair k v) (Nil)))) false))))))
+    (let ((done (hm-clear m)))
+      (if (if (eq (hm-size m) 0) (if (eq (internal.capacity m) 8) (internal.valid m) false) false)
+          (let ((done (hm-put k v m))) (eq (hm-to-list m) (Cons (Pair k v) (Nil))))
+          false))))))
 (def hm-clear : (forall (k v) (-> (HashMap k v) (! [st exn] Unit))) (fn (m) (match m ((HashMapOf _ r) (ref-set! (internal.empty-table) r)))))
 
 ; ---------------------------------------------------------------- laws

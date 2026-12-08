@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @ca56d0f8a9b520454222d06d2779a7887b646db2afce72050135a01f4a8ebba6.4
+## #1 2026-11-25T00:00:00Z @0f19144e41e0b8211fd4fb2e23137cbe63c0cae6e4df4f0acec4c79a22a2244b.4
 total: parse-alt, alt-rest, parse-cat, parse-atom and parse-group call each other on the rest of the finite pattern, and every cycle among them consumes at least one scalar: parse-cat consumes the atom's first scalar (or the four of (?i)) before it recurses, alt-rest consumes a |, and parse-group consumes the ( (and ?: or ?<name>) before it calls parse-alt.

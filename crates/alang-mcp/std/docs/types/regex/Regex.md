@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @63c5b7bc745ed97e3461ba0db7f1bd84f3c7bdb5ba889bd9021f8278ec84bd3e.0
+A compiled pattern. Opaque, with regex-source as its canonical view: `eq`, `compare`, `hash` and `show` see the pattern text, so two regexes are equal exactly when their sources are, and one shows as `(regex-source …)` of that text. There is no generate-via (compiling can fail), so a property cannot take a Regex as input: compile one inside the property. Compile once and reuse it: regex-compile parses and builds the whole program, about 110 eval steps per program instruction.

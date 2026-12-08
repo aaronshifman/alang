@@ -1,0 +1,2 @@
+(namespace regex.internal)
+(def step : (-> (Tree Inst) Int Int Int Bool (List (Pair Int (List Int))) Run (Option (List Int)) (! [exn div] (Pair Run (Option (List Int))))) (fn (prog n j c wb ts next matched) (match ts ((Nil) (Pair next matched)) ((Cons (Pair pc caps) r) (match (get pc prog) ((IClass neg rs) (if (if (>= c 0) (in-class? neg rs c) false) (step prog n j c wb r (add prog j n wb next (+ pc 1) caps) matched) (step prog n j c wb r next matched))) (_ (Pair next (Some caps))))))))

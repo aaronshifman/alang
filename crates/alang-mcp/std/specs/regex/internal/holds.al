@@ -1,0 +1,2 @@
+(namespace regex.internal)
+(spec holds : (-> Int Int Int Bool (! [] Bool)) (prop examples (fn () (eq (map (fn (c) (match c ((Pair k (Pair i wb)) (holds k i 3 wb)))) (Cons (Pair 0 (Pair 0 false)) (Cons (Pair 0 (Pair 1 true)) (Cons (Pair 0 (Pair 3 true)) (Cons (Pair 1 (Pair 3 false)) (Cons (Pair 1 (Pair 2 true)) (Cons (Pair 1 (Pair 0 true)) (Cons (Pair 2 (Pair 1 true)) (Cons (Pair 2 (Pair 0 false)) (Cons (Pair 2 (Pair 3 false)) (Nil))))))))))) (Cons true (Cons false (Cons false (Cons true (Cons false (Cons false (Cons true (Cons false (Cons false (Nil))))))))))))))

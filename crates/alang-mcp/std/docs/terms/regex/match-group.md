@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @0fb3d713bd55f5be904270687c9cb941a4cc54afd92ac8a90479cef27b9ed489.0
+`(match-group i m)`: the text group i captured, group 0 being the whole match: for "(\\d+)-(\\d+)(x)?" in "on 12-34", group 1 is (Some "12") and group 2 (Some "34"). (None) when the group did not take part in the match (group 3 here) or does not exist (any i above the group count, or negative). A group inside a repetition holds its text from the last iteration in which it took part: "(?:(a)|b)*" on "ab" gives group 1 (Some "a").

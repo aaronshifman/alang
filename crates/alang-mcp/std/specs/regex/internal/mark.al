@@ -1,0 +1,2 @@
+(namespace regex.internal)
+(spec mark : (-> Int (Tree Int) (! [exn] (Tree Int))) (prop examples (fn () (let ((t (TNode 1 (TLeaf 5) (TLeaf 0)))) (all (fn (x) x) (Cons (eq (mark 0 t) t) (Cons (eq (mark 1 t) (TNode 1 (TLeaf 7) (TLeaf 0))) (Cons (eq (mark 61 t) (TNode 1 (TLeaf 2305843009213693957) (TLeaf 0))) (Cons (eq (mark 62 t) (TNode 1 (TLeaf 5) (TLeaf 1))) (Cons (eq (mark 63 t) (TNode 1 (TLeaf 5) (TLeaf 2))) (Nil)))))))))))

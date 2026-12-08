@@ -24,3 +24,63 @@ total: it calls parse-group only for a ( it has consumed (see parse-alt: the par
 
 == regex.internal.parse-group
 total: it calls parse-alt only on the rest after the ( and any ?: or ?<name> (see parse-alt: the parser group consumes at least one scalar on every cycle).
+
+== regex.Regex
+A compiled pattern. Opaque, with regex-source as its canonical view: `eq`, `compare`, `hash` and `show` see the pattern text, so two regexes are equal exactly when their sources are, and one shows as `(regex-source …)` of that text. There is no generate-via (compiling can fail), so a property cannot take a Regex as input: compile one inside the property. Compile once and reuse it: regex-compile parses and builds the whole program, about 110 eval steps per program instruction.
+
+== regex.Match
+One match: where it is in the subject and what its groups captured. Opaque: read it with match-start, match-end, match-text, match-group and match-named. Every offset is a byte offset into the subject string, as everywhere in std.
+
+== regex.regex-compile
+The pattern src compiled (RE2 syntax, a subset): (Ok re), or (Err (RegexError offset reason)) with a byte offset into src: (regex-compile "a)") is (Err (RegexError 1 "unmatched )")). Literals match themselves, over Unicode scalar values; `.` is any scalar but \n; classes `[a-z]`, `[^…]` (a ] first is literal); \d \w \s are ASCII ([0-9], [0-9A-Za-z_], [\t\n\f\r ]) and \D \W \S their complements over all scalars; ^ and $ match only at the start and end of the text (no multiline mode); \b is an ASCII word boundary. Escapes: \n \t \r \f \v, \xHH, \x{H…} (1 to 6 hex digits naming a scalar value) and any escaped ASCII punctuation; any other escaped letter or digit is an error. Repetition: * + ? {m} {m,} {m,n} (counts up to 1000), each lazy with a ? after it (a+?); a { that does not start a valid count is a literal; a repetition of a repetition (a**) is an error. Groups: (…) captures, numbered from 1 by their ( from the left; (?:…) does not; (?<name>…) captures under a name ([A-Za-z_][A-Za-z0-9_]*, unique); (?i) turns on ASCII case folding up to the end of its enclosing group. No backreferences or lookaround. Counted repetitions expand as RE2 expands them (x{2,4} is xx(?:x(?:x)?)?), and a pattern whose program would exceed 10,000 instructions is refused: (Err (RegexError 0 "pattern too large: N states (the limit is 10000)")); (?:a{1000}){10} is 10,003.
+
+== regex.regex-source
+The pattern text a Regex was compiled from: (regex-source re) of (regex-compile "x+") is "x+". It is Regex's canonical view, so `eq` and `show` on regexes use it.
+
+== regex.regex-match
+`(regex-match re s)`: whether re matches anywhere in s (Rust's is_match, Go's MatchString): (regex-match re "abc") is true for re = "b". Anchor with ^…$ for a whole-string match: "^b" does not match "abc". Same cost as regex-find.
+
+== regex.regex-find
+`(regex-find re s)`: the leftmost-first match of re in s, or (None). Leftmost-first, as RE2 and Go (not POSIX leftmost-longest): the earliest starting position with any match wins, and there alternatives and repetitions prefer in written order (greedy more, lazy fewer), so "a|ab" finds "a" in "ab" and "ab|a" finds "ab". An unbounded repetition stops when an iteration matches the empty string, so (a*)*b on "aab" matches "aab". Matching runs a Pike VM over the compiled program: no backtracking, time linear in the input, O(n · m · (log m + k)) for n bytes, m instructions and k group slots, so no pattern takes exponential time ("(a|a)*b" on 300 a's is about 0.8M steps). The constant is large: about 500 to 3,200 eval steps per byte of s scanned, depending on the pattern (about 500 for a literal that never matches, 1,700 for "[a-z]+@[a-z]+\\.com" over plain words, 2,600 for "(a|a)*b" and 3,200 for "(?:a+)+b" over a's), so eval's default budget of 10,000,000 steps scans a few kilobytes (a 10 kB text costs that email pattern about 17M steps); pass a larger max_steps for more.
+
+== regex.match-start
+The byte offset in the subject where the match starts: for "b+" in "abbc", 1.
+
+== regex.match-end
+The byte offset in the subject just past the match: for "b+" in "abbc", 3. An empty match has match-start = match-end.
+
+== regex.match-text
+The matched text, (substring (match-start m) (match-end m) subject): for "é+" in "aééb", "éé".
+
+== regex.match-group
+`(match-group i m)`: the text group i captured, group 0 being the whole match: for "(\\d+)-(\\d+)(x)?" in "on 12-34", group 1 is (Some "12") and group 2 (Some "34"). (None) when the group did not take part in the match (group 3 here) or does not exist (any i above the group count, or negative). A group inside a repetition holds its text from the last iteration in which it took part: "(?:(a)|b)*" on "ab" gives group 1 (Some "a").
+
+== regex.match-named
+`(match-named name m)`: the text the group (?<name>…) captured: for "(?<k>\\w+)=(?<v>\\w*)" in "x a=1", (match-named "k" m) is (Some "a"). (None) when no group has that name or it did not take part.
+
+== regex.internal.emit
+total: emit, emit-cat, emit-alt, emit-rep and emit-opt call each other on strict subtrees of the finite pattern tree (emit on a node's children, emit-cat and emit-alt on the tail of a node's list), except emit-rep and emit-opt, which recurse on the same subtree with the copy count lo, or the optional count k, one lower, and stop at 0.
+
+== regex.internal.emit-cat
+total: it recurses on the rest of the list and calls emit on its head, a strict subtree (see emit: the emitter group recurses on strict subtrees or counts down to 0).
+
+== regex.internal.emit-alt
+total: it recurses on the rest of the alternatives and calls emit on its head, a strict subtree (see emit: the emitter group recurses on strict subtrees or counts down to 0).
+
+== regex.internal.emit-rep
+total: it recurses with lo one lower until lo is 0, then calls emit on its body x, a strict subtree of the repetition, or emit-opt (see emit: the emitter group recurses on strict subtrees or counts down to 0).
+
+== regex.internal.emit-opt
+total: it recurses with k one lower and stops at k <= 0, calling emit only on its body x, a strict subtree of the repetition (see emit: the emitter group recurses on strict subtrees or counts down to 0).
+
+== regex.internal.build
+total: every call with k >= 2 recurses on k/2 and k - k/2, both below k, and k <= 1 returns.
+
+== regex.internal.add
+total: each call returns, or marks its pc as visited before it recurses, and returns at once on a visited pc; the visited set grows on every recursion, and a program has finitely many pcs.
+
+== regex.internal.step
+total: it recurses on the tail of the finite thread list ts, and add (assumed total) is the only other call.
+
+== regex.internal.search
+total: every call that recurses moves i forward by the UTF-8 width of the scalar at i (at least 1), and the search stops at the end of the finite string (c < 0 at i >= n).

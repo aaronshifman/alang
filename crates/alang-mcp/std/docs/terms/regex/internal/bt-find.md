@@ -1,2 +1,2 @@
 ## #1 2026-11-25T00:00:00Z @687bce201fc02780529edb202c5ba3e9b411db368725cb9c8b53df97785a1e96.0
-total: i moves forward by the UTF-8 width of a scalar (at least one byte) on every call and the scan stops past the end of the finite string; bt (assumed total) runs on fuel.
+total: i moves forward by the UTF-8 width of a scalar (at least one byte) on every call and the scan stops past the end of the finite string. bt, bt-rep and bt-loop, which it calls, run on fuel: every call to bt spends one unit of the finite fuel and stops at once when none is left, and bt-rep and bt-loop call only bt or their continuation (and the continuations they build call bt or the one they were given), so they come out total without an assumption.

@@ -58,10 +58,7 @@ const ASSUMPTIONS: &[&str] = &[
     "regex.internal.add",
     "regex.internal.all",
     "regex.internal.alt-rest",
-    "regex.internal.bt",
     "regex.internal.bt-find",
-    "regex.internal.bt-loop",
-    "regex.internal.bt-rep",
     "regex.internal.build",
     "regex.internal.char-start",
     "regex.internal.class-items",
@@ -1821,6 +1818,12 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "regex.internal.normalize",
         "(merge-ranges (sort rs)): no literal, condition or operator, and no other argument to \
          swap in; merge-ranges has a spec",
+    ),
+    (
+        "regex.internal.expand",
+        "joins each piece's text: the arms read different fields, so swapping arm bodies leaves a \
+         variable unbound; the only literal is \"\" (no lit.string mutant); every argument swap \
+         changes a type",
     ),
     (
         "string.from-int",
@@ -3749,8 +3752,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // properties: specs on the scanning, class, parser and printer internals, and 8
         // assumptions); then 111 for its compiler and Pike VM (the Inst, Tree, Regex, Match and
         // Run types, 44 terms, 54 spec properties: specs on the emitter, tree, visited-set and VM
-        // internals besides the eight exports, and 8 assumptions); then 53 for find-all, replace,
-        // split and the reference model (the Piece type, 23 terms, 19 spec properties, 3 laws and 7
+        // internals besides the eight exports, and 8 assumptions); then 50 for find-all, replace,
+        // split and the reference model (the Piece type, 23 terms, 19 spec properties, 3 laws and 4
         // assumptions).
         assert_eq!(
             (
@@ -3760,7 +3763,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2441, 0, 1, 0),
+            (1, 2438, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
@@ -4210,26 +4213,56 @@ fn fmt_template_handles_100_kb() {
 /// worst of the three patterns measured on 1,000 a's ((a|a)*b about 2,070 steps a byte, (a*)*b
 /// about 1,850, (?:a+)+b about 1,140; compiling and building the input included).
 const PER_BYTE: usize = 3_100;
+/// The same for `regex-find-all` of `x*` on n a's (an empty match at every byte, so a search
+/// from every position): about 1,330 steps a byte, times 1.5.
+const FIND_ALL_PER_BYTE: usize = 2_000;
+/// The same for `regex-replace` of `a` by `<$0>` on n a's (a match at every byte): about 1,870
+/// steps a byte, times 1.5.
+const REPLACE_PER_BYTE: usize = 2_800;
 
 /// Regex matching is linear in the input (N5b spec §3.1): `(a|a)*b`, `(a*)*b` and `(?:a+)+b` on n
 /// a's with no b stay within the same steps a byte at n = 1,000 and n = 8,000. A backtracking
-/// matcher takes exponential time on these; a quadratic one exceeds the budget at 8,000.
+/// matcher takes exponential time on these; a quadratic one exceeds the budget at 8,000. So do
+/// find-all and replace with a match at every position (each search resumes where the last
+/// stopped).
 #[test]
 fn regex_matching_is_linear() {
-    for pattern in ["(a|a)*b", "(a*)*b", "(?:a+)+b"] {
-        for n in [1_000usize, 8_000] {
-            let expr = format!(
-                "(use std.regex) (use std.string) \
-                 (match (regex-compile \"{pattern}\") ((Ok re) (regex-match re (repeat {n} \"a\"))) ((Err _) true))"
-            );
-            let cfg = Config {
-                max_steps: (PER_BYTE * n) as u64,
-                timeout: Duration::from_secs(120),
-                ..Config::default()
-            };
-            let got = big_stack(move || eval_in(&image(), &expr, &cfg));
-            assert_eq!(got, "false", "{pattern} on {n} a's");
+    let mut cases: Vec<(String, usize, String)> = Vec::new();
+    for n in [1_000usize, 8_000] {
+        for pattern in ["(a|a)*b", "(a*)*b", "(?:a+)+b"] {
+            cases.push((
+                format!(
+                    "(match (regex-compile \"{pattern}\") ((Ok re) (regex-match re (repeat {n} \"a\"))) ((Err _) true))"
+                ),
+                PER_BYTE * n,
+                "false".into(),
+            ));
         }
+        cases.push((
+            format!(
+                "(match (regex-compile \"x*\") ((Ok re) (length (regex-find-all re (repeat {n} \"a\")))) ((Err _) -1))"
+            ),
+            FIND_ALL_PER_BYTE * n,
+            (n + 1).to_string(),
+        ));
+        cases.push((
+            format!(
+                "(match (regex-compile \"a\") ((Ok re) (string-length (regex-replace re \"<$0>\" (repeat {n} \"a\")))) ((Err _) -1))"
+            ),
+            REPLACE_PER_BYTE * n,
+            (3 * n).to_string(),
+        ));
+    }
+    for (body, budget, want) in cases {
+        let expr = format!("(use std.regex) (use std.string) (use std.list) {body}");
+        let cfg = Config {
+            max_steps: budget as u64,
+            timeout: Duration::from_secs(120),
+            ..Config::default()
+        };
+        let shown = expr.clone();
+        let got = big_stack(move || eval_in(&image(), &expr, &cfg));
+        assert_eq!(got, want, "{shown} within {budget} steps");
     }
 }
 
@@ -4239,7 +4272,7 @@ fn regex_matching_is_linear() {
 fn regex_offsets_are_bytes() {
     let got = eval_std(
         "",
-        "(use std.regex) (use std.list) (use std.option) \
+        "(use std.regex) (use std.list) \
          (match (regex-compile \"b\") ((Ok re) (match (regex-find re \"ééb\") \
            ((Some m) (Pair (match-start m) (match-end m))) ((None) (Pair -1 -1)))) ((Err _) (Pair -2 -2)))",
     );

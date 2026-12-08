@@ -1863,8 +1863,9 @@
 
 ; ---------------------------------------------------------------- replace, split
 
-; A replacement's pieces: literal text, and a group by number or name ($1, ${1}, ${name}).
-(data internal.Piece (PText String) (PRef String))
+; A replacement's pieces: literal text, a group by number ($1, ${1}) and a group by name
+; (${name}).
+(data internal.Piece (PText String) (PGroup Int) (PName String))
 
 ; The text of scalars cs.
 (def internal.text : (-> (List Int) (! [exn] String)) (fn (cs) (from-chars (map int->char cs))))
@@ -1923,19 +1924,21 @@
 
 ; The pieces of a replacement's scalars cs, after acc (newest first); lit holds the literal
 ; scalars since the last reference, newest first. $$ is a $, and a $ that starts no reference is
-; literal.
+; literal. A reference that reads as a number is a group number (leading zeros allowed); one too
+; large for an Int stays a name, which no group has.
 (spec internal.pieces : (-> (List Int) (List Int) (List internal.Piece) (! [exn div] (List internal.Piece)))
   (prop examples (fn () (let ((go (fn (t) (internal.pieces (map char->int (chars t)) (Nil) (Nil)))))
     (all (fn (b) b)
       (Cons (eq (go "") (Cons (PText "") (Nil)))
       (Cons (eq (go "ab") (Cons (PText "ab") (Nil)))
-      (Cons (eq (go "a$1b") (Cons (PText "a") (Cons (PRef "1") (Cons (PText "b") (Nil)))))
-      (Cons (eq (go "$12$x") (Cons (PText "") (Cons (PRef "12") (Cons (PText "$x") (Nil)))))
-      (Cons (eq (go "${n}${1}") (Cons (PText "") (Cons (PRef "n") (Cons (PText "") (Cons (PRef "1") (Cons (PText "") (Nil)))))))
+      (Cons (eq (go "a$1b") (Cons (PText "a") (Cons (PGroup 1) (Cons (PText "b") (Nil)))))
+      (Cons (eq (go "$012$x") (Cons (PText "") (Cons (PGroup 12) (Cons (PText "$x") (Nil)))))
+      (Cons (eq (go "${n}${1}") (Cons (PText "") (Cons (PName "n") (Cons (PText "") (Cons (PGroup 1) (Cons (PText "") (Nil)))))))
+      (Cons (eq (go "$99999999999999999999") (Cons (PText "") (Cons (PName "99999999999999999999") (Cons (PText "") (Nil)))))
       (Cons (eq (go "é$$$") (Cons (PText "é$$") (Nil)))
       (Cons (eq (go "$$1") (Cons (PText "$1") (Nil)))
       (Cons (eq (go "${x$") (Cons (PText "${x$") (Nil)))
-      (Nil))))))))))))))
+      (Nil)))))))))))))))
 ; total: every call that recurses passes on a strict tail of the finite list cs (at least the $ or
 ; the literal scalar at its head is consumed).
 (def internal.pieces : (-> (List Int) (List Int) (List internal.Piece) (! [exn div] (List internal.Piece))) (fn (cs lit acc)
@@ -1945,7 +1948,8 @@
       (match r
         ((Cons 36 r2) (internal.pieces r2 (Cons 36 lit) acc))
         (_ (match (internal.reference r)
-          ((Some (Pair name r2)) (internal.pieces r2 (Nil) (Cons (PRef name) (Cons (PText (internal.text (reverse lit))) acc))))
+          ((Some (Pair name r2)) (internal.pieces r2 (Nil)
+            (Cons (match (to-int name) ((Some g) (PGroup g)) ((None) (PName name))) (Cons (PText (internal.text (reverse lit))) acc))))
           ((None) (internal.pieces r (Cons 36 lit) acc)))))
       (internal.pieces r (Cons c lit) acc))))))
 (assume-total internal.pieces)
@@ -1955,16 +1959,17 @@
 (spec internal.expand : (-> (List internal.Piece) Match (! [exn] String))
   (prop examples (fn () (match (regex-find (internal.re "(?<k>a)(b)?") "xa")
     ((Some m) (all (fn (b) b)
-      (Cons (eq (internal.expand (Cons (PText "<") (Cons (PRef "1") (Cons (PText ">") (Nil)))) m) "<a>")
-      (Cons (eq (internal.expand (Cons (PRef "0") (Cons (PRef "k") (Cons (PRef "2") (Cons (PRef "3") (Cons (PRef "j") (Nil)))))) m) "aa")
-      (Cons (eq (internal.expand (Cons (PRef "01") (Cons (PRef "99999999999999999999") (Nil))) m) "a")
+      (Cons (eq (internal.expand (Cons (PText "<") (Cons (PGroup 1) (Cons (PText ">") (Nil)))) m) "<a>")
+      (Cons (eq (internal.expand (Cons (PGroup 0) (Cons (PName "k") (Cons (PGroup 2) (Cons (PGroup 3) (Cons (PName "j") (Nil)))))) m) "aa")
+      (Cons (eq (internal.expand (Cons (PGroup -1) (Cons (PName "99999999999999999999") (Nil))) m) "")
       (Cons (eq (internal.expand (Nil) m) "")
       (Nil)))))))
     ((None) false)))))
 (def internal.expand : (-> (List internal.Piece) Match (! [exn] String)) (fn (ps m)
   (join "" (map (fn (p) (match p
     ((PText t) t)
-    ((PRef k) (unwrap-or "" (match (to-int k) ((Some g) (match-group g m)) ((None) (match-named k m))))))) ps))))
+    ((PGroup g) (unwrap-or "" (match-group g m)))
+    ((PName k) (unwrap-or "" (match-named k m))))) ps))))
 
 (spec regex-replace : (-> Regex String String (! [exn] String))
   (prop examples (fn () (all (fn (b) b) (map (fn (c) (match c ((Pair p (Pair rep (Pair s want)))
@@ -1979,8 +1984,9 @@
     (Cons (Pair "é+" (Pair "[$0]" (Pair "éaéé" "[é]a[éé]")))
     (Cons (Pair "b" (Pair "é" (Pair "abba" "aééa")))
     (Cons (Pair "(a)(b)?" (Pair "$2$1" (Pair "ab a" "ba a")))
+    (Cons (Pair "(a)" (Pair "$01${01}" (Pair "a" "aa")))
     (Cons (Pair "x" (Pair "y" (Pair "" "")))
-    (Nil))))))))))))))))
+    (Nil)))))))))))))))))
   (prop identity (fn (s) (eq (regex-replace (internal.re "b+|é") "$0" s) s)))
   ; with no match, the text is unchanged whatever the replacement
   (prop none (fn (s t) (let ((u (from-chars (filter (fn (c) (not (eq c #\x))) (chars s)))))
@@ -2026,8 +2032,6 @@
 ; runs on fuel: every node visited costs one, and with none left it gives up. A result is the fuel
 ; left (negative: it gave up) and the slots of the match, if any. (k f i caps) continues after a
 ; node matched up to byte i.
-; total (bt, bt-rep, bt-loop): every call to bt spends one unit of the finite fuel, and bt-rep and
-; bt-loop call only bt or their continuation.
 (def internal.bt : (-> String Int internal.Ast Int Int (List Int) (-> Int Int (List Int) (! [exn div] (Pair Int (Option (List Int))))) (! [exn div] (Pair Int (Option (List Int)))))
   (fn (s n a fuel i caps k) (if (<= fuel 0) (Pair -1 (None)) (let ((f (- fuel 1))) (match a
     ((AEmpty) (k f i caps))
@@ -2070,12 +2074,11 @@
           (match (if greedy (again f2) (stop f2))
             ((Pair f3 (None)) (if greedy (stop f3) (again f3)))
             (found found))))))))
-(assume-total internal.bt)
-(assume-total internal.bt-rep)
-(assume-total internal.bt-loop)
 ; The model's leftmost-first match: the first start (a char boundary, from byte i) where bt
 ; succeeds, with slots for g groups.
-; total: i rises by at least one byte on every call and the scan stops past n.
+; total: i rises by at least one byte on every call and the scan stops past n; bt, bt-rep and
+; bt-loop run on fuel: every call to bt spends one unit, and the other two call only bt or their
+; continuation.
 (def internal.bt-find : (-> String internal.Ast Int Int Int (! [exn div] (Pair Int (Option (List Int))))) (fn (s ast g fuel i)
   (let ((n (string-length s)))
     (if (> i n) (Pair fuel (None))
@@ -2083,7 +2086,6 @@
         ((Pair f (None)) (internal.bt-find s ast g f (internal.after s n i)))
         (found found))))))
 (assume-total internal.bt-find)
-
 
 ; ---------------------------------------------------------------- the corpus
 
@@ -2102,27 +2104,30 @@
 ; strict, the body of an unbounded repetition that holds another one cannot match the empty string
 ; (a nullable one gets an a or é after it): there the Pike VM's visited set (Go's too) can end an
 ; iteration where no rule over the AST does (on "abb", Go's (?:a+?|b*?)+ matches "ab": the next
-; iteration's b*? was already visited at that position; the rule would take "abb").
+; iteration's b*? was already visited at that position; the rule would take "abb"). Literals a, b
+; and é appear only as leaves at the depth limit (fuel 0); above it a leaf is a class, . or an
+; assertion. x's sign picks one more bit of each node: whether a repetition is greedy, whether
+; [a-b] is negated, and the literal after a nullable loop body.
 ; total: fuel falls on every call that recurses.
 (def internal.gen-ast : (-> Int Bool (List Int) (! [exn div] (Pair internal.Ast (List Int)))) (fn (fuel strict xs) (match xs
   ((Nil) (Pair (internal.lit false 97) (Nil)))
-  ((Cons x r) (let ((pick (if (<= fuel 0) (abs (% x 6)) (+ 3 (abs (% x 10))))) (greedy (>= x 0))
+  ((Cons x r) (let ((pick (if (<= fuel 0) (abs (% x 6)) (+ 3 (abs (% x 10))))) (sign (>= x 0))
                     (sub (fn (u) (internal.gen-ast (- fuel 1) strict r)))
                     (body (fn (a) (if (if strict (if (internal.nullable? a) (internal.loops? a) false) false)
-                                      (ACat (Cons a (Cons (internal.lit false (if greedy 97 233)) (Nil)))) a))))
+                                      (ACat (Cons a (Cons (internal.lit false (if sign 97 233)) (Nil)))) a))))
     (cond
       ((eq pick 0) (Pair (internal.lit false 97) r))
       ((eq pick 1) (Pair (internal.lit false 98) r))
       ((eq pick 2) (Pair (internal.lit false 233) r))
-      ((eq pick 3) (Pair (AClass greedy (Cons (Pair 97 98) (Nil))) r))
+      ((eq pick 3) (Pair (AClass sign (Cons (Pair 97 98) (Nil))) r))
       ((eq pick 4) (Pair (AClass true (Cons (Pair 10 10) (Nil))) r))
       ((eq pick 5) (Pair (AAssert (abs (% (/ x 13) 3))) r))
       ((eq pick 6) (match (sub unit) ((Pair a r2) (match (internal.gen-ast (- fuel 1) strict r2) ((Pair b r3) (Pair (ACat (Cons a (Cons b (Nil)))) r3))))))
       ((eq pick 7) (match (sub unit) ((Pair a r2) (match (internal.gen-ast (- fuel 1) strict r2) ((Pair b r3) (Pair (AAlt (Cons a (Cons b (Nil)))) r3))))))
-      ((eq pick 8) (match (sub unit) ((Pair a r2) (Pair (ARep 0 -1 greedy (body a)) r2))))
-      ((eq pick 9) (match (sub unit) ((Pair a r2) (Pair (ARep 1 -1 greedy (body a)) r2))))
-      ((eq pick 10) (match (sub unit) ((Pair a r2) (Pair (ARep 0 1 greedy a) r2))))
-      ((eq pick 11) (match (sub unit) ((Pair a r2) (let ((lo (abs (% (/ x 13) 3)))) (Pair (ARep lo (+ lo (abs (% (/ x 39) 3))) greedy a) r2)))))
+      ((eq pick 8) (match (sub unit) ((Pair a r2) (Pair (ARep 0 -1 sign (body a)) r2))))
+      ((eq pick 9) (match (sub unit) ((Pair a r2) (Pair (ARep 1 -1 sign (body a)) r2))))
+      ((eq pick 10) (match (sub unit) ((Pair a r2) (Pair (ARep 0 1 sign a) r2))))
+      ((eq pick 11) (match (sub unit) ((Pair a r2) (let ((lo (abs (% (/ x 13) 3)))) (Pair (ARep lo (+ lo (abs (% (/ x 39) 3))) sign a) r2)))))
       (else (match (sub unit) ((Pair a r2) (Pair (AGroup 1 a) r2))))))))))
 (assume-total internal.gen-ast)
 ; A pattern printed from a generated AST (for the laws).
@@ -2137,9 +2142,10 @@
   (match (internal.parse p)
     ((Ok (Pair ast _)) (eq (internal.print-ast ast) p))
     ((Err _) false)))))
+; The model's fuel per trial: the corpus used at most 911 of these 5,000 (measured, 32,000 trials).
+(def internal.bt-fuel : Int 5000)
 ; The Pike VM agrees with backtracking: same match, same groups (spec §3.1). (A trial on which
 ; the model runs out of fuel passes.)
-(def internal.bt-fuel : Int 5000)
 (law internal.agrees-with-backtracking (fn (xs ys) (let ((p (internal.gen-pattern 4 true xs)) (s (internal.gen-input ys)))
   (match (internal.parse p)
     ((Ok (Pair ast (Pair g _))) (match (regex-compile p)

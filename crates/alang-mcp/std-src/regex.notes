@@ -86,10 +86,10 @@ total: every call that recurses moves i forward by the UTF-8 width of the scalar
 `(regex-find-all re s)`: every match of re in s, left to right, as Go's FindAll: each search starts where the previous match ended, and an empty match right where the previous match ended is skipped (the search moves one scalar on), so "a*" on "baac" gives "", "aa" and "" (at 0, 1 and 4; not the empty match at 3, right after "aa"). Matches never overlap. Each search is regex-find's from that point, so a text with many matches can cost up to quadratic steps on an adversarial pattern (as Rust's and Go's iterators can); for an ordinary pattern the whole scan is about as costly as one regex-find over s.
 
 == regex.regex-replace
-`(regex-replace re rep s)`: s with every match of re (the matches regex-find-all gives) replaced by rep (Go's ReplaceAllString). In rep, $1 or ${1} inserts group 1's text ($0 the whole match), ${name} a named group's, and $$ a $; a group that did not take part or does not exist inserts nothing, and a $ followed by anything else is literal. $ followed by digits takes them all ($12 is group 12; write ${1}2 for group 1 then 2). (regex-replace re "$2 at $1" "me@host") is "host at me" for re = "(\\w+)@(\\w+)". To insert text with no $ interpretation, double each $ in it.
+`(regex-replace re rep s)`: s with every match of re (the matches regex-find-all gives) replaced by rep (Go's ReplaceAllString). In rep, $1 or ${1} inserts group 1's text ($0 the whole match), ${name} a named group's, and $$ a $; a group that did not take part or does not exist inserts nothing, and a $ followed by anything else is literal. $ followed by digits takes them all ($12 is group 12; write ${1}2 for group 1 then 2), read as a number: $01 and ${01} are group 1. (regex-replace re "$2 at $1" "me@host") is "host at me" for re = "(\\w+)@(\\w+)". To insert text with no $ interpretation, double each $ in it.
 
 == regex.regex-split
-`(regex-split re s)`: the text between the matches regex-find-all gives, as Python's re.split without groups: always one more part than matches, so joining the parts with the matched texts between them gives s back. (regex-split re "a,b,,c") is "a" "b" "" "c" for re = ","; an empty pattern splits around every scalar ("" "a" "b" "" for "ab"), and a text with no match is one part, s itself.
+`(regex-split re s)`: the text between the matches regex-find-all gives (Go's FindAll rule for empty matches, so an empty match right after a non-empty one is not a split point, where Python's re.split makes it one): always one more part than matches, so joining the parts with the matched texts between them gives s back. (regex-split re "a,b,,c") is "a" "b" "" "c" for re = ","; an empty pattern splits around every scalar ("" "a" "b" "" for "ab"), and a text with no match is one part, s itself.
 
 == regex.internal.all
 total: every call that recurses moves start forward: to the end of a match that ends past start, or one scalar past start after an empty match there; and the scan stops once no match is left, which is so once start passes the end of the finite string (find-at finds nothing there).
@@ -97,17 +97,7 @@ total: every call that recurses moves start forward: to the end of a match that 
 == regex.internal.pieces
 total: every call that recurses passes on a strict tail of the finite list cs (the $ and its reference, or the scalar at its head, are consumed).
 
-== regex.internal.bt
-total: every call to bt spends one unit of its finite fuel and stops at once when none is left; bt-rep and bt-loop call only bt or the continuation, and the continuations bt, bt-rep and bt-loop build call bt (spending fuel) or the continuation they were given.
-
-== regex.internal.bt-rep
-total: it calls bt, which spends one unit of the finite fuel on every call (see bt), or its continuation; it recurses on itself only inside a continuation passed to bt.
-
-== regex.internal.bt-loop
-total: it calls bt, which spends one unit of the finite fuel on every call (see bt); it recurses on itself only inside a continuation passed to bt.
-
 == regex.internal.bt-find
-total: i moves forward by the UTF-8 width of a scalar (at least one byte) on every call and the scan stops past the end of the finite string; bt (assumed total) runs on fuel.
-
+total: i moves forward by the UTF-8 width of a scalar (at least one byte) on every call and the scan stops past the end of the finite string. bt, bt-rep and bt-loop, which it calls, run on fuel: every call to bt spends one unit of the finite fuel and stops at once when none is left, and bt-rep and bt-loop call only bt or their continuation (and the continuations they build call bt or the one they were given), so they come out total without an assumption.
 == regex.internal.gen-ast
 total: every call that recurses passes fuel minus one, and a call with fuel at or below 0 picks a leaf (no recursion).

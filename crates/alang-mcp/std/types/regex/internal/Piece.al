@@ -1,2 +1,2 @@
 (namespace regex.internal)
-(data Piece (PText String) (PRef String))
+(data Piece (PText String) (PGroup Int) (PName String))

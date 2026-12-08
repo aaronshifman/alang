@@ -3653,7 +3653,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // FmtError type, 13 terms and 27 spec properties: specs on magnitude, drop-zeros, radix and
         // signed besides the six exports); then 56 for its floats (19 terms and 37 spec properties:
         // specs on cut, strip, decimal, incr, scale, places, pad-digits, text, fixed-text and
-        // sci-text besides the three exports); then 23 for its templates (6 terms, 16 spec
+        // sci-text besides the three exports); then 25 for its templates (6 terms, 18 spec
         // properties: specs on at? and scan besides the two exports, and scan's assumption).
         assert_eq!(
             (
@@ -3663,7 +3663,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2125, 0, 1, 0),
+            (1, 2127, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
@@ -4083,15 +4083,30 @@ fn alang_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// fmt-template is linear (N5b Task 3): a 100 KB template with 2,000 holes fills within the
-/// default eval budget, where a substring per byte or a fold of string-append would not.
+/// fmt-template is linear in steps (N5b Task 3), under the default eval budget (10M steps): a
+/// 104 kB template (2,001 runs of 50 plain bytes between 2,000 holes, built here and passed as a
+/// literal) fills in about 2.5M steps, about 2.45M of them in fmt-template itself (building the
+/// arguments takes about 0.07M), so about 24 steps a template byte. The scanner reads the
+/// template's bytes (`string->bytes`, then `bytes-get`) and cuts one substring per hole or
+/// escape, never one per byte. The wall timeout is a generous 60 s so load can't trip it.
 #[test]
 fn fmt_template_handles_100_kb() {
-    let expr = "(use std.list) (use std.string) (use std.fmt) \
-        (let ((t (join \"{}\" (map (fn (_) (repeat 50 \"a\")) (range 0 2001))))) \
-          (match (fmt-template t (map (fn (i) (show i)) (range 0 2000))) \
-            ((Ok s) (string-length s)) ((Err _) -1)))";
-    assert_eq!(eval_std("", expr), "106940");
+    let tmpl = vec!["a".repeat(50); 2001].join("{}");
+    assert_eq!(tmpl.len(), 104_050);
+    let expr = format!(
+        "(use std.list) (use std.fmt) \
+         (match (fmt-template {} (map (fn (i) (show i)) (range 0 2000))) \
+           ((Ok s) (string-length s)) ((Err _) -1))",
+        alang_string(&tmpl)
+    );
+    let patient = Config {
+        timeout: Duration::from_secs(60),
+        ..Config::default()
+    };
+    assert_eq!(
+        big_stack(move || eval_in(&image(), &expr, &patient)),
+        "106940"
+    );
 }
 
 /// std.json parses in steps linear in the text (N5a Task 10), under the default eval budget (10M

@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @c1ade110215d8a39b9403d542644d9023f64b63ed89ec6dea99e2f403f83ee83.2
+## #1 2026-11-25T00:00:00Z @19042ad169f02284dc8df5224c7a13dc3a9392faa9726fd108959c24b5bae3a1.1
 total: emit, emit-cat, emit-alt, emit-rep and emit-opt call each other on strict subtrees of the finite pattern tree (emit on a node's children, emit-cat and emit-alt on the tail of a node's list), except emit-rep and emit-opt, which recurse on the same subtree with the copy count lo, or the optional count k, one lower, and stop at 0.

@@ -236,9 +236,13 @@
 
 ; Whether c is an ASCII word scalar ([0-9A-Za-z_]).
 (spec internal.word? : (-> Int (! [] Bool))
-  (prop examples (fn () (eq (map internal.word? (Cons 47 (Cons 48 (Cons 57 (Cons 58 (Cons 64 (Cons 65 (Cons 90 (Cons 91 (Cons 94 (Cons 95 (Cons 96 (Cons 97 (Cons 122 (Cons 123 (Cons 233 (Nil)))))))))))))))))
-    (Cons false (Cons true (Cons true (Cons false (Cons false (Cons true (Cons true (Cons false (Cons false (Cons true (Cons false (Cons true (Cons true (Cons false (Cons false (Nil))))))))))))))))))))
-(def internal.word? : (-> Int (! [] Bool)) (fn (c) (internal.in-class? false internal.word-ranges c)))
+  (prop examples (fn () (eq (map internal.word? (Cons -1 (Cons 0 (Cons 47 (Cons 48 (Cons 57 (Cons 58 (Cons 64 (Cons 65 (Cons 90 (Cons 91 (Cons 94 (Cons 95 (Cons 96 (Cons 97 (Cons 122 (Cons 123 (Cons 233 (Nil)))))))))))))))))))
+    (Cons false (Cons false (Cons false (Cons true (Cons true (Cons false (Cons false (Cons true (Cons true (Cons false (Cons false (Cons true (Cons false (Cons true (Cons true (Cons false (Cons false (Nil))))))))))))))))))))))
+(def internal.word? : (-> Int (! [] Bool)) (fn (c) (cond
+  ((< c 65) (if (>= c 48) (<= c 57) false))
+  ((<= c 90) true)
+  ((eq c 95) true)
+  (else (if (>= c 97) (<= c 122) false)))))
 
 ; One scalar, folded under (?i).
 (spec internal.lit : (-> Bool Int (! [] internal.Ast))
@@ -1035,15 +1039,16 @@
   (ISave Int)
   (IAssert Int)
   (IMatch))
-; A complete binary tree of the values at 0..k-1: a TNode holds the first index of its right half.
-; The program (pc -> instruction) and the VM's visited set (62 pcs a word) are trees: a pure
-; lookup in log steps, with Int comparisons only.
+; A balanced binary tree of the values at 0..k-1: a TNode holds the first index of its right
+; half. The program (pc -> instruction) and the VM's visited set (62 pcs a word) are trees: a
+; pure lookup in log steps, with Int comparisons only.
 (data (internal.Tree a) (TLeaf a) (TNode Int (internal.Tree a) (internal.Tree a)))
 
-; A compiled pattern: its source, group count, names (group order), program (pc -> instruction)
-; and an empty visited set sized for it. Opaque (L1): eq and show see the source.
+; A compiled pattern: its source, group count, names (group order), program (pc -> instruction),
+; an empty visited set sized for it, and whether it is anchored at the start (^ first). Opaque
+; (L1): eq and show see the source.
 (data Regex (opaque) (canonical-via regex-source)
-  (RegexOf String Int (List (Pair String Int)) (internal.Tree internal.Inst) (internal.Tree Int)))
+  (RegexOf String Int (List (Pair String Int)) (internal.Tree internal.Inst) (internal.Tree Int) Bool))
 ; A match: the subject, its start and end, every group's (start end) from group 0 (None when the
 ; group did not take part), and the names.
 (data Match (opaque) (MatchOf String Int Int (List (Option (Pair Int Int))) (List (Pair String Int))))
@@ -1056,7 +1061,8 @@
                             (Cons 0 (Cons 7 (Cons 1000000 (Cons 1000000 (Cons 1000000 (Nil))))))))))
 (def internal.cap : (-> Int (! [] Int)) (fn (s) (min s 1000000)))
 
-; The number of instructions a node compiles to.
+; The number of instructions a node compiles to. (The parser builds an AAlt of two or more
+; alternatives, hence the -2: each alternative but the last adds a split and a jump.)
 (spec internal.size : (-> internal.Ast (! [] Int))
   ; as many as emit gives, for a few shapes
   (prop emits (fn (x y z) (let ((a (internal.lit false (internal.gen-scalar x))) (lo (abs (% y 4))) (k (abs (% z 3)))
@@ -1068,12 +1074,12 @@
       (eq (map internal.size
             (Cons (AEmpty) (Cons a (Cons (AAssert 2) (Cons (ACat (Nil)) (Cons (ACat (Cons a (Cons (AAssert 0) (Nil))))
             (Cons (AAlt (Cons a (Cons a (Nil)))) (Cons (AAlt (Cons a (Cons (AEmpty) (Cons a (Nil)))))
-            (Cons (ARep 0 -1 true a) (Cons (ARep 1 -1 true a) (Cons (ARep 0 1 true a) (Cons (ARep 2 4 true a)
+            (Cons (ARep 0 -1 true a) (Cons (ARep 1 -1 true a) (Cons (ARep 0 1 true a) (Cons (ARep 2 4 true a) (Cons (ARep 3 -1 true a) (Cons (ARep 0 -1 true (AEmpty))
             (Cons (ARep 0 0 true a) (Cons (ARep 3 3 true a) (Cons (AGroup 1 a)
             (Cons (ARep 1000 1000 true (ARep 1000 1000 true a)) (Cons big (Cons (AGroup 1 big)
-            (Cons (ACat (Cons big (Cons a (Nil)))) (Cons (AAlt (Cons big (Cons a (Nil)))) (Nil)))))))))))))))))))))
-          (Cons 0 (Cons 1 (Cons 1 (Cons 0 (Cons 2 (Cons 4 (Cons 6 (Cons 3 (Cons 4 (Cons 2 (Cons 6 (Cons 0 (Cons 3 (Cons 3
-            (Cons 1000000 (Cons 1000000 (Cons 1000000 (Cons 1000000 (Cons 1000000 (Nil))))))))))))))))))))))))))
+            (Cons (ACat (Cons big (Cons a (Nil)))) (Cons (AAlt (Cons big (Cons a (Nil)))) (Nil)))))))))))))))))))))))
+          (Cons 0 (Cons 1 (Cons 1 (Cons 0 (Cons 2 (Cons 4 (Cons 6 (Cons 3 (Cons 2 (Cons 2 (Cons 6 (Cons 4 (Cons 2 (Cons 0 (Cons 3 (Cons 3
+            (Cons 1000000 (Cons 1000000 (Cons 1000000 (Cons 1000000 (Cons 1000000 (Nil))))))))))))))))))))))))))))
 (def internal.size : (-> internal.Ast (! [] Int)) (fn (a) (match a
   ((AEmpty) 0)
   ((AClass _ _) 1)
@@ -1081,7 +1087,7 @@
   ((ACat xs) (internal.cap (internal.size-all 0 xs)))
   ((AAlt xs) (internal.cap (- (internal.size-all 2 xs) 2)))
   ((ARep lo hi _ x) (let ((s (internal.size x)))
-    (internal.cap (+ (* lo s) (if (< hi 0) (+ s 2) (* (- hi lo) (+ s 1)))))))
+    (internal.cap (+ (* lo s) (if (< hi 0) (if (> lo 0) 1 (+ s 2)) (* (- hi lo) (+ s 1)))))))
   ((AGroup _ x) (internal.cap (+ 2 (internal.size x)))))))
 ; The sizes of xs, each plus k (an alternative's split and jump).
 (spec internal.size-all : (-> Int (List internal.Ast) (! [] Int))
@@ -1117,7 +1123,7 @@
                 (Cons (ISplit 1 3) (Cons ia (Cons (IJmp 7) (Cons (ISplit 4 6) (Cons ib (Cons (IJmp 7) (Cons ic (Nil)))))))))
       (Cons (eq (e 2 (ARep 0 -1 true a)) (Cons (ISplit 3 5) (Cons ia (Cons (IJmp 2) (Nil)))))
       (Cons (eq (e 2 (ARep 0 -1 false a)) (Cons (ISplit 5 3) (Cons ia (Cons (IJmp 2) (Nil)))))
-      (Cons (eq (e 0 (ARep 1 -1 true a)) (Cons ia (Cons (ISplit 2 4) (Cons ia (Cons (IJmp 1) (Nil))))))
+      (Cons (eq (e 0 (ARep 1 -1 true a)) (Cons ia (Cons (ISplit 0 2) (Nil))))
       (Cons (eq (e 0 (ARep 2 4 true a)) (Cons ia (Cons ia (Cons (ISplit 3 6) (Cons ia (Cons (ISplit 5 6) (Cons ia (Nil))))))))
       (Cons (eq (e 0 (ARep 0 2 false a)) (Cons (ISplit 4 1) (Cons ia (Cons (ISplit 4 3) (Cons ia (Nil))))))
       (Cons (eq (e 0 (ARep 0 0 true a)) (Nil))
@@ -1146,7 +1152,8 @@
   ((Nil) acc)
   ((Cons x r) (internal.emit-cat (+ pc (internal.size x)) r (internal.emit pc x acc))))))
 
-; a|b|c: split a (rest); a; jmp end; then the rest the same way, the last alternative bare.
+; a|b|c: split a (rest); a; jmp end; then the rest the same way, the last alternative bare (an
+; AAlt holds two or more alternatives).
 (spec internal.emit-alt : (-> Int (List internal.Ast) (List internal.Inst) (! [div] (List internal.Inst)))
   (prop examples (fn () (let ((a (AGroup 1 (internal.lit false 97))) (b (internal.lit false 98)))
     (all (fn (x) x)
@@ -1166,31 +1173,78 @@
       (internal.emit-alt (+ pc (+ 2 sx)) r
         (Cons (IJmp end) (internal.emit (+ pc 1) x (Cons (ISplit (+ pc 1) (+ pc (+ 2 sx))) acc)))))))))))
 
-; x{lo,hi}: lo copies, then a star (hi < 0: L: split body exit; body; jmp L) or hi - lo nested
-; optionals that all skip to the same end (RE2's expansion).
+; Whether a can match the empty string.
+(spec internal.nullable? : (-> internal.Ast (! [] Bool))
+  (prop examples (fn () (let ((a (internal.lit false 97)))
+    (eq (map internal.nullable?
+          (Cons (AEmpty) (Cons a (Cons (AAssert 0) (Cons (ACat (Cons (AAssert 1) (Cons (AEmpty) (Nil)))) (Cons (ACat (Cons (AEmpty) (Cons a (Nil))))
+          (Cons (AAlt (Cons a (Cons (AEmpty) (Nil)))) (Cons (AAlt (Cons a (Cons a (Nil)))) (Cons (ARep 0 3 true a) (Cons (ARep 1 -1 true a)
+          (Cons (ARep 2 -1 true (AAssert 2)) (Cons (AGroup 1 a) (Cons (AGroup 1 (AEmpty)) (Nil))))))))))))))
+        (Cons true (Cons false (Cons true (Cons true (Cons false (Cons true (Cons false (Cons true (Cons false (Cons true (Cons false (Cons true (Nil))))))))))))))))))
+(def internal.nullable? : (-> internal.Ast (! [] Bool)) (fn (a) (match a
+  ((AEmpty) true)
+  ((AClass _ _) false)
+  ((AAssert _) true)
+  ((ACat xs) (internal.all-nullable? xs))
+  ((AAlt xs) (internal.any-nullable? xs))
+  ((ARep lo _ _ x) (if (eq lo 0) true (internal.nullable? x)))
+  ((AGroup _ x) (internal.nullable? x)))))
+; Whether every node of xs can match the empty string.
+(spec internal.all-nullable? : (-> (List internal.Ast) (! [] Bool))
+  (prop examples (fn () (let ((a (internal.lit false 97)))
+    (eq (map internal.all-nullable? (Cons (Nil) (Cons (Cons (AEmpty) (Cons (AEmpty) (Nil))) (Cons (Cons a (Cons (AEmpty) (Nil))) (Cons (Cons (AEmpty) (Cons a (Nil))) (Nil))))))
+        (Cons true (Cons true (Cons false (Cons false (Nil))))))))))
+(def internal.all-nullable? : (-> (List internal.Ast) (! [] Bool)) (fn (xs) (match xs
+  ((Nil) true)
+  ((Cons x r) (if (internal.nullable? x) (internal.all-nullable? r) false)))))
+; Whether some node of xs can match the empty string.
+(spec internal.any-nullable? : (-> (List internal.Ast) (! [] Bool))
+  (prop examples (fn () (let ((a (internal.lit false 97)))
+    (eq (map internal.any-nullable? (Cons (Nil) (Cons (Cons a (Cons a (Nil))) (Cons (Cons a (Cons (AEmpty) (Nil))) (Cons (Cons (AEmpty) (Cons a (Nil))) (Nil))))))
+        (Cons false (Cons false (Cons true (Cons true (Nil))))))))))
+(def internal.any-nullable? : (-> (List internal.Ast) (! [] Bool)) (fn (xs) (match xs
+  ((Nil) false)
+  ((Cons x r) (if (internal.nullable? x) true (internal.any-nullable? r))))))
+
+; x{lo,hi}, as Go compiles it (Go's simplify, then its compiler): bounded, lo copies and hi - lo
+; nested optionals that all skip to the same end (x{2,4} is xx(?:x(?:x)?)?); unbounded, lo - 1
+; copies and then x+ (x; split back to x or out), or for lo = 0 x* (L: split body out; body;
+; jmp L), or (?:x+)? when x can match the empty string (Go issue 46123). So an iteration that
+; matches the empty string is taken once and ends the loop: the split's way back finds x's
+; first instruction already visited at that position.
 (spec internal.emit-rep : (-> Int Int Int Bool internal.Ast (List internal.Inst) (! [div] (List internal.Inst)))
   (prop examples (fn () (let ((a (ACat (Cons (internal.lit false 97) (Cons (internal.lit false 98) (Nil))))) (ia (internal.ic 97)) (ib (internal.ic 98))
-                              (alt (AAlt (Cons (internal.lit false 97) (Cons (internal.lit false 98) (Nil))))))
+                              (alt (AAlt (Cons (internal.lit false 97) (Cons (internal.lit false 98) (Nil)))))
+                              (opt (ARep 0 1 true (internal.lit false 97))) (ia2 (internal.ic 97)))
     (all (fn (x) x)
       (Cons (eq (internal.emit-rep 3 0 0 true a (Cons (IMatch) (Nil))) (Cons (IMatch) (Nil)))
       (Cons (eq (reverse (internal.emit-rep 2 0 -1 true (internal.lit false 97) (Nil))) (Cons (ISplit 3 5) (Cons ia (Cons (IJmp 2) (Nil)))))
-      (Cons (eq (reverse (internal.emit-rep 3 2 -1 false a (Nil)))
-                (Cons ia (Cons ib (Cons ia (Cons ib (Cons (ISplit 11 8) (Cons ia (Cons ib (Cons (IJmp 7) (Nil))))))))))
+      (Cons (eq (reverse (internal.emit-rep 3 2 -1 false a (Nil))) (Cons ia (Cons ib (Cons ia (Cons ib (Cons (ISplit 8 5) (Nil)))))))
+      (Cons (eq (reverse (internal.emit-rep 3 0 -1 true opt (Nil))) (Cons (ISplit 4 7) (Cons (ISplit 5 6) (Cons ia2 (Cons (ISplit 4 7) (Nil))))))
+      (Cons (eq (reverse (internal.emit-rep 3 0 -1 false opt (Nil))) (Cons (ISplit 7 4) (Cons (ISplit 5 6) (Cons ia2 (Cons (ISplit 7 4) (Nil))))))
+      (Cons (eq (reverse (internal.emit-rep 3 3 -1 true (internal.lit false 97) (Nil))) (Cons ia2 (Cons ia2 (Cons ia2 (Cons (ISplit 5 7) (Nil))))))
+      (Cons (eq (reverse (internal.emit-rep 5 2 -1 true alt (Nil)))
+                (Cons (ISplit 6 8) (Cons ia (Cons (IJmp 9) (Cons ib (Cons (ISplit 10 12) (Cons ia (Cons (IJmp 13) (Cons ib (Cons (ISplit 9 14) (Nil)))))))))))
+      (Cons (eq (reverse (internal.emit-rep 3 0 -1 true alt (Nil)))
+                (Cons (ISplit 4 9) (Cons (ISplit 5 7) (Cons ia (Cons (IJmp 8) (Cons ib (Cons (IJmp 3) (Nil))))))))
       (Cons (eq (reverse (internal.emit-rep 3 1 3 true a (Nil)))
                 (Cons ia (Cons ib (Cons (ISplit 6 11) (Cons ia (Cons ib (Cons (ISplit 9 11) (Cons ia (Cons ib (Nil))))))))))
       (Cons (eq (reverse (internal.emit-rep 3 2 3 true alt (Nil)))
                 (Cons (ISplit 4 6) (Cons ia (Cons (IJmp 7) (Cons ib (Cons (ISplit 8 10) (Cons ia (Cons (IJmp 11) (Cons ib
                 (Cons (ISplit 12 16) (Cons (ISplit 13 15) (Cons ia (Cons (IJmp 16) (Cons ib (Nil)))))))))))))))
       (Cons (eq (reverse (internal.emit-rep 3 1 -1 false alt (Nil)))
-                (Cons (ISplit 4 6) (Cons ia (Cons (IJmp 7) (Cons ib (Cons (ISplit 13 8) (Cons (ISplit 9 11) (Cons ia (Cons (IJmp 12) (Cons ib (Cons (IJmp 7) (Nil))))))))))))
-      (Nil))))))))))))
+                (Cons (ISplit 4 6) (Cons ia (Cons (IJmp 7) (Cons ib (Cons (ISplit 8 3) (Nil)))))))
+      (Nil)))))))))))))))))
 (def internal.emit-rep : (-> Int Int Int Bool internal.Ast (List internal.Inst) (! [div] (List internal.Inst))) (fn (pc lo hi greedy x acc)
   (let ((sx (internal.size x)))
-    (if (> lo 0)
-        (internal.emit-rep (+ pc sx) (- lo 1) (- hi 1) greedy x (internal.emit pc x acc))   ; hi < 0 stays < 0
-        (if (< hi 0)
-            (Cons (IJmp pc) (internal.emit (+ pc 1) x (Cons (internal.split greedy (+ pc 1) (+ pc (+ sx 2))) acc)))
-            (internal.emit-opt pc hi greedy x (+ pc (* hi (+ sx 1))) acc))))))
+    (cond
+      ((>= hi 0) (if (> lo 0) (internal.emit-rep (+ pc sx) (- lo 1) (- hi 1) greedy x (internal.emit pc x acc))
+                     (internal.emit-opt pc hi greedy x (+ pc (* hi (+ sx 1))) acc)))
+      ((> lo 1) (internal.emit-rep (+ pc sx) (- lo 1) hi greedy x (internal.emit pc x acc)))
+      ((eq lo 1) (Cons (internal.split greedy pc (+ pc (+ sx 1))) (internal.emit pc x acc)))
+      ((internal.nullable? x) (let ((loop (internal.split greedy (+ pc 1) (+ pc (+ sx 2)))))
+        (Cons loop (internal.emit (+ pc 1) x (Cons loop acc)))))
+      (else (Cons (IJmp pc) (internal.emit (+ pc 1) x (Cons (internal.split greedy (+ pc 1) (+ pc (+ sx 2))) acc))))))))
 
 ; k nested optionals of x at pc, each skipping to end.
 (spec internal.emit-opt : (-> Int Int Bool internal.Ast Int (List internal.Inst) (! [div] (List internal.Inst)))
@@ -1265,6 +1319,10 @@
 
 ; t with the value at index i replaced by x.
 (spec internal.put : (forall (a) (-> Int a (internal.Tree a) (! [] (internal.Tree a))))
+  ; the value at i is x, and every other index keeps its value
+  (prop replaces (fn (k i x) (let ((n (+ 1 (abs (% k 40)))))
+    (let ((at (abs (% i n))) (t (match (internal.build 0 n 0 (range 0 n)) ((Pair t _) t))))
+      (eq (map (fn (j) (internal.get j (internal.put at x t))) (range 0 n)) (map (fn (j) (if (eq j at) x j)) (range 0 n)))))))
   (prop examples (fn () (let ((t (TNode 2 (TNode 1 (TLeaf 10) (TLeaf 11)) (TNode 3 (TLeaf 12) (TLeaf 13)))))
     (all (fn (x) x)
       (Cons (eq (internal.put 1 7 t) (TNode 2 (TNode 1 (TLeaf 10) (TLeaf 7)) (TNode 3 (TLeaf 12) (TLeaf 13))))
@@ -1279,10 +1337,11 @@
 
 ; An empty visited set for a program of size pcs (62 a word).
 (spec internal.no-pcs : (-> Int (! [exn] (internal.Tree Int)))
-  ; a marked pc is the only one seen
+  ; a visited pc is the only one seen
   (prop marks (fn (k p q) (let ((size (+ 3 (abs (% k 300)))) (a (abs (% p size))) (b (abs (% q size))))
-    (let ((seen (internal.mark a (internal.no-pcs size))))
-      (if (internal.seen? a seen) (eq (internal.seen? b seen) (eq a b)) false)))))
+    (match (internal.visit a (internal.no-pcs size))
+      ((Some t) (eq (is-some (internal.visit b t)) (not (eq a b))))
+      ((None) false)))))
   (prop examples (fn () (all (fn (x) x)
     (Cons (eq (internal.no-pcs 3) (TLeaf 0))
     (Cons (eq (internal.no-pcs 62) (TLeaf 0))
@@ -1293,29 +1352,26 @@
 (def internal.no-pcs : (-> Int (! [exn] (internal.Tree Int))) (fn (size)
   (match (internal.build 0 (/ (+ size 61) 62) 0 (Nil)) ((Pair t _) t))))
 
-; Whether pc is in the visited set.
-(spec internal.seen? : (-> Int (internal.Tree Int) (! [exn] Bool))
-  (prop examples (fn () (all (fn (x) x)
-    (Cons (eq (map (fn (pc) (internal.seen? pc (TNode 1 (TLeaf 5) (TLeaf 6)))) (Cons 0 (Cons 1 (Cons 2 (Cons 61 (Cons 62 (Cons 63 (Cons 64 (Cons 123 (Nil))))))))))
-              (Cons true (Cons false (Cons true (Cons false (Cons false (Cons true (Cons true (Cons false (Nil))))))))))
-    (Cons (eq (map (fn (pc) (internal.seen? pc (TNode 1 (TLeaf 2305843009213693952) (TLeaf 1)))) (Cons 0 (Cons 60 (Cons 61 (Cons 62 (Cons 123 (Nil)))))))
-              (Cons false (Cons false (Cons true (Cons true (Cons false (Nil)))))))
-    (Nil)))))))
-(def internal.seen? : (-> Int (internal.Tree Int) (! [exn] Bool)) (fn (pc t)
-  (eq (% (shift-right-logical (% pc 62) (internal.get (/ pc 62) t)) 2) 1)))
-
-; The visited set with pc in it.
-(spec internal.mark : (-> Int (internal.Tree Int) (! [exn] (internal.Tree Int)))
-  (prop examples (fn () (let ((t (TNode 1 (TLeaf 5) (TLeaf 0))))
+; The visited set with pc added, or None when pc is already in it (one test-and-set).
+(spec internal.visit : (-> Int (internal.Tree Int) (! [exn] (Option (internal.Tree Int))))
+  (prop examples (fn () (let ((t (TNode 1 (TLeaf 5) (TLeaf 1))))
     (all (fn (x) x)
-      (Cons (eq (internal.mark 0 t) t)
-      (Cons (eq (internal.mark 1 t) (TNode 1 (TLeaf 7) (TLeaf 0)))
-      (Cons (eq (internal.mark 61 t) (TNode 1 (TLeaf 2305843009213693957) (TLeaf 0)))
-      (Cons (eq (internal.mark 62 t) (TNode 1 (TLeaf 5) (TLeaf 1)))
-      (Cons (eq (internal.mark 63 t) (TNode 1 (TLeaf 5) (TLeaf 2)))
-      (Nil)))))))))))
-(def internal.mark : (-> Int (internal.Tree Int) (! [exn] (internal.Tree Int))) (fn (pc t)
-  (let ((w (/ pc 62))) (internal.put w (bit-or (internal.get w t) (shift-left (% pc 62) 1)) t))))
+      (Cons (eq (internal.visit 0 t) (None))
+      (Cons (eq (internal.visit 1 t) (Some (TNode 1 (TLeaf 7) (TLeaf 1))))
+      (Cons (eq (internal.visit 2 t) (None))
+      (Cons (eq (internal.visit 60 t) (Some (TNode 1 (TLeaf 1152921504606846981) (TLeaf 1))))
+      (Cons (eq (internal.visit 61 t) (Some (TNode 1 (TLeaf 2305843009213693957) (TLeaf 1))))
+      (Cons (eq (internal.visit 62 t) (None))
+      (Cons (eq (internal.visit 63 t) (Some (TNode 1 (TLeaf 5) (TLeaf 3))))
+      (Cons (eq (internal.visit 123 t) (Some (TNode 1 (TLeaf 5) (TLeaf 2305843009213693953))))
+      (Cons (eq (internal.visit 61 (TLeaf 2305843009213693952)) (None))
+      (Cons (eq (internal.visit 62 (TNode 1 (TLeaf 1) (TLeaf 0))) (Some (TNode 1 (TLeaf 1) (TLeaf 1))))
+      (Nil))))))))))))))))
+(def internal.visit : (-> Int (internal.Tree Int) (! [exn] (Option (internal.Tree Int)))) (fn (pc t)
+  (let ((w (/ pc 62)) (b (% pc 62)))
+    (let ((x (internal.get w t)))
+      (if (eq (% (shift-right-logical b x) 2) 1) (None)
+          (Some (internal.put w (bit-or x (shift-left b 1)) t)))))))
 
 ; Threads (pc, slots), lowest priority first (consing appends), and the pcs already reached at
 ; this position.
@@ -1334,140 +1390,149 @@
   ((Nil) (Nil))
   ((Cons c r) (if (eq k 0) (Cons v r) (Cons c (internal.set-slot (- k 1) v r)))))))
 
-; Whether a word boundary (\b) lies between scalars prev and next (-1 at the ends).
-(spec internal.boundary? : (-> Int Int (! [] Bool))
-  (prop examples (fn () (eq (map (fn (p) (match p ((Pair a b) (internal.boundary? a b))))
-      (Cons (Pair -1 97) (Cons (Pair 97 -1) (Cons (Pair 97 32) (Cons (Pair 32 97) (Cons (Pair 97 98) (Cons (Pair 32 33) (Cons (Pair -1 32) (Cons (Pair -1 -1) (Nil))))))))))
-      (Cons true (Cons true (Cons true (Cons true (Cons false (Cons false (Cons false (Cons false (Nil)))))))))))))
-(def internal.boundary? : (-> Int Int (! [] Bool)) (fn (prev next) (not (eq (internal.word? prev) (internal.word? next)))))
-
-; Whether assertion k holds at byte i of n (wb: whether a word boundary lies at i).
-(spec internal.holds : (-> Int Int Int Bool (! [] Bool))
-  (prop examples (fn () (eq (map (fn (c) (match c ((Pair k (Pair i wb)) (internal.holds k i 3 wb))))
-      (Cons (Pair 0 (Pair 0 false)) (Cons (Pair 0 (Pair 1 true)) (Cons (Pair 0 (Pair 3 true))
-      (Cons (Pair 1 (Pair 3 false)) (Cons (Pair 1 (Pair 2 true)) (Cons (Pair 1 (Pair 0 true))
-      (Cons (Pair 2 (Pair 1 true)) (Cons (Pair 2 (Pair 0 false)) (Cons (Pair 2 (Pair 3 false)) (Nil)))))))))))
-      (Cons true (Cons false (Cons false (Cons true (Cons false (Cons false (Cons true (Cons false (Cons false (Nil))))))))))))))
-(def internal.holds : (-> Int Int Int Bool (! [] Bool)) (fn (k i n wb) (cond
+; Whether assertion k holds at byte i of n, between a scalar before it (pw: whether that is a
+; word scalar) and the scalar next (-1 at the end). Only \b reads pw and next.
+(spec internal.holds : (-> Int Int Int Bool Int (! [] Bool))
+  (prop examples (fn () (eq (map (fn (c) (match c ((Pair k (Pair i (Pair pw next))) (internal.holds k i 3 pw next))))
+      (Cons (Pair 0 (Pair 0 (Pair false 32))) (Cons (Pair 0 (Pair 1 (Pair true 97)))
+      (Cons (Pair 1 (Pair 3 (Pair false 32))) (Cons (Pair 1 (Pair 2 (Pair true -1)))
+      (Cons (Pair 2 (Pair 1 (Pair true 32))) (Cons (Pair 2 (Pair 1 (Pair false 97))) (Cons (Pair 2 (Pair 3 (Pair true -1)))
+      (Cons (Pair 2 (Pair 1 (Pair true 98))) (Cons (Pair 2 (Pair 1 (Pair false 32))) (Cons (Pair 2 (Pair 0 (Pair false -1))) (Nil))))))))))))
+      (Cons true (Cons false (Cons true (Cons false (Cons true (Cons true (Cons true (Cons false (Cons false (Cons false (Nil)))))))))))))))
+(def internal.holds : (-> Int Int Int Bool Int (! [] Bool)) (fn (k i n pw next) (cond
   ((eq k 0) (eq i 0))
   ((eq k 1) (eq i n))
-  (else wb))))
+  (else (if pw (not (internal.word? next)) (internal.word? next))))))
 
-; A pattern's program and empty visited set, and a visited set holding pcs, for the specs.
-(def internal.prog-of : (-> String (! [exn] (internal.Tree internal.Inst))) (fn (src) (match (internal.re src) ((RegexOf _ _ _ prog _) prog))))
-(def internal.none-of : (-> String (! [exn] internal.Run)) (fn (src) (match (internal.re src) ((RegexOf _ _ _ _ none) (Run (Nil) none)))))
+; A pattern's program, its empty visited set (as a Run), its anchoring, and a visited set holding
+; pcs, for the specs.
+(def internal.prog-of : (-> String (! [exn] (internal.Tree internal.Inst))) (fn (src) (match (internal.re src) ((RegexOf _ _ _ prog _ _) prog))))
+(def internal.none-of : (-> String (! [exn] internal.Run)) (fn (src) (match (internal.re src) ((RegexOf _ _ _ _ none _) (Run (Nil) none)))))
 (def internal.pcs : (-> String (List Int) (! [exn] (internal.Tree Int))) (fn (src pcs)
-  (match (internal.re src) ((RegexOf _ _ _ _ none) (fold (fn (t pc) (internal.mark pc t)) none pcs)))))
+  (match (internal.re src) ((RegexOf _ _ _ _ none _) (fold (fn (t pc) (unwrap-or t (internal.visit pc t))) none pcs)))))
 
-; Pike's addthread: thread (pc, caps) at byte i of n (wb: a word boundary at i), following jumps,
-; splits (first target first), saves and assertions to the consuming instructions and IMatch,
-; each pc once per position.
-(spec internal.add : (-> (internal.Tree internal.Inst) Int Int Bool internal.Run Int (List Int) (! [exn div] internal.Run))
+; Pike's addthread: thread (pc, caps) at byte i of n (pw: the scalar before i is a word scalar;
+; next: the scalar at i), following jumps, splits (first target first), saves and assertions to
+; the consuming instructions and IMatch, each pc once per position.
+(spec internal.add : (-> (internal.Tree internal.Inst) Int Int Bool Int internal.Run Int (List Int) (! [exn div] internal.Run))
   (prop examples (fn () (let ((c2 (Cons -1 (Cons -1 (Nil)))) (c0 (Cons 0 (Cons -1 (Nil))))
                               (t (fn (pc a b) (Pair pc (Cons a (Cons b (Nil))))))
-                              (go (fn (p i n wb pc caps) (internal.add (internal.prog-of p) i n wb (internal.none-of p) pc caps)))
+                              (go (fn (p i n pw next pc caps) (internal.add (internal.prog-of p) i n pw next (internal.none-of p) pc caps)))
                               (seen (fn (p pcs ts) (Run ts (internal.pcs p pcs)))))
     (all (fn (x) x)
       ; a|b: 0 save, 1 split 2 4, 2 a, 3 jmp 5, 4 b, 5 save, 6 match
-      (Cons (eq (go "a|b" 2 5 false 0 c2) (seen "a|b" (Cons 0 (Cons 1 (Cons 2 (Cons 4 (Nil))))) (Cons (t 4 2 -1) (Cons (t 2 2 -1) (Nil)))))
-      (Cons (eq (internal.add (internal.prog-of "a|b") 2 5 false (Run (Nil) (internal.pcs "a|b" (Cons 4 (Nil)))) 0 c2)
+      (Cons (eq (go "a|b" 2 5 false 32 0 c2) (seen "a|b" (Cons 0 (Cons 1 (Cons 2 (Cons 4 (Nil))))) (Cons (t 4 2 -1) (Cons (t 2 2 -1) (Nil)))))
+      (Cons (eq (internal.add (internal.prog-of "a|b") 2 5 false 32 (Run (Nil) (internal.pcs "a|b" (Cons 4 (Nil)))) 0 c2)
                 (seen "a|b" (Cons 0 (Cons 1 (Cons 2 (Cons 4 (Nil))))) (Cons (t 2 2 -1) (Nil))))
-      (Cons (eq (internal.add (internal.prog-of "a|b") 2 5 false (Run (Nil) (internal.pcs "a|b" (Cons 0 (Nil)))) 0 c2)
+      (Cons (eq (internal.add (internal.prog-of "a|b") 2 5 false 32 (Run (Nil) (internal.pcs "a|b" (Cons 0 (Nil)))) 0 c2)
                 (seen "a|b" (Cons 0 (Nil)) (Nil)))
-      (Cons (eq (go "a|b" 1 5 false 5 c0) (seen "a|b" (Cons 5 (Cons 6 (Nil))) (Cons (t 6 0 1) (Nil))))
+      (Cons (eq (go "a|b" 1 5 false 32 5 c0) (seen "a|b" (Cons 5 (Cons 6 (Nil))) (Cons (t 6 0 1) (Nil))))
       ; (?:a|b*)\b$: 0 save, 1 split 2 4, 2 a, 3 jmp 7, 4 split 5 7, 5 b, 6 jmp 4, 7 \b, 8 $, 9 save, 10 match
-      (Cons (eq (go "(?:a|b*)\\b$" 1 1 true 3 c0) (seen "(?:a|b*)\\b$" (Cons 3 (Cons 7 (Cons 8 (Cons 9 (Cons 10 (Nil)))))) (Cons (t 10 0 1) (Nil))))
-      (Cons (eq (go "(?:a|b*)\\b$" 1 2 true 3 c0) (seen "(?:a|b*)\\b$" (Cons 3 (Cons 7 (Cons 8 (Nil)))) (Nil)))
-      (Cons (eq (go "(?:a|b*)\\b$" 1 1 false 3 c0) (seen "(?:a|b*)\\b$" (Cons 3 (Cons 7 (Nil))) (Nil)))
-      (Cons (eq (go "(?:a|b*)\\b$" 1 2 true 4 c0) (seen "(?:a|b*)\\b$" (Cons 4 (Cons 5 (Cons 7 (Cons 8 (Nil))))) (Cons (t 5 0 -1) (Nil))))
-      (Cons (eq (go "(?:a|b*)\\b$" 1 1 true 4 c0) (seen "(?:a|b*)\\b$" (Cons 4 (Cons 5 (Cons 7 (Cons 8 (Cons 9 (Cons 10 (Nil)))))))
-                                                     (Cons (t 10 0 1) (Cons (t 5 0 -1) (Nil)))))
+      (Cons (eq (go "(?:a|b*)\\b$" 1 1 false 97 3 c0) (seen "(?:a|b*)\\b$" (Cons 3 (Cons 7 (Cons 8 (Cons 9 (Cons 10 (Nil)))))) (Cons (t 10 0 1) (Nil))))
+      (Cons (eq (go "(?:a|b*)\\b$" 1 2 false 97 3 c0) (seen "(?:a|b*)\\b$" (Cons 3 (Cons 7 (Cons 8 (Nil)))) (Nil)))
+      (Cons (eq (go "(?:a|b*)\\b$" 1 1 true 97 3 c0) (seen "(?:a|b*)\\b$" (Cons 3 (Cons 7 (Nil))) (Nil)))
+      (Cons (eq (go "(?:a|b*)\\b$" 1 2 false 97 4 c0) (seen "(?:a|b*)\\b$" (Cons 4 (Cons 5 (Cons 7 (Cons 8 (Nil))))) (Cons (t 5 0 -1) (Nil))))
+      (Cons (eq (go "(?:a|b*)\\b$" 1 1 false 97 4 c0) (seen "(?:a|b*)\\b$" (Cons 4 (Cons 5 (Cons 7 (Cons 8 (Cons 9 (Cons 10 (Nil)))))))
+                                                          (Cons (t 10 0 1) (Cons (t 5 0 -1) (Nil)))))
       ; (?:$|\b): 0 save, 1 split 2 4, 2 $, 3 jmp 5, 4 \b, 5 save, 6 match
-      (Cons (eq (go "(?:$|\\b)" 3 3 false 1 c0) (seen "(?:$|\\b)" (Cons 1 (Cons 2 (Cons 3 (Cons 5 (Cons 6 (Cons 4 (Nil))))))) (Cons (t 6 0 3) (Nil))))
-      (Cons (eq (go "(?:$|\\b)" 2 3 true 1 c0) (seen "(?:$|\\b)" (Cons 1 (Cons 2 (Cons 4 (Cons 5 (Cons 6 (Nil)))))) (Cons (t 6 0 2) (Nil))))
+      (Cons (eq (go "(?:$|\\b)" 3 3 false 32 1 c0) (seen "(?:$|\\b)" (Cons 1 (Cons 2 (Cons 3 (Cons 5 (Cons 6 (Cons 4 (Nil))))))) (Cons (t 6 0 3) (Nil))))
+      (Cons (eq (go "(?:$|\\b)" 2 3 true 32 1 c0) (seen "(?:$|\\b)" (Cons 1 (Cons 2 (Cons 4 (Cons 5 (Cons 6 (Nil)))))) (Cons (t 6 0 2) (Nil))))
       ; ()|a: 0 save, 1 split 2 5, 2 save 2, 3 save 3, 4 jmp 6, 5 a, 6 save, 7 match
-      (Cons (eq (go "()|a" 2 5 false 1 (Cons 0 (Cons -1 (Cons -1 (Cons -1 (Nil))))))
+      (Cons (eq (go "()|a" 2 5 false 32 1 (Cons 0 (Cons -1 (Cons -1 (Cons -1 (Nil))))))
                 (seen "()|a" (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Cons 6 (Cons 7 (Cons 5 (Nil))))))))
                   (Cons (Pair 5 (Cons 0 (Cons -1 (Cons -1 (Cons -1 (Nil)))))) (Cons (Pair 7 (Cons 0 (Cons 2 (Cons 2 (Cons 2 (Nil)))))) (Nil)))))
       ; $: 0 save, 1 $, 2 save, 3 match; ^ the same with ^
-      (Cons (eq (go "$" 3 3 false 0 c2) (seen "$" (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Nil))))) (Cons (t 3 3 3) (Nil))))
-      (Cons (eq (go "$" 2 3 false 0 c2) (seen "$" (Cons 0 (Cons 1 (Nil))) (Nil)))
-      (Cons (eq (go "^" 0 3 false 0 c2) (seen "^" (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Nil))))) (Cons (t 3 0 0) (Nil))))
-      (Cons (eq (go "^" 1 3 false 0 c2) (seen "^" (Cons 0 (Cons 1 (Nil))) (Nil)))
-      (Nil))))))))))))))))))))))
+      (Cons (eq (go "$" 3 3 false -1 0 c2) (seen "$" (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Nil))))) (Cons (t 3 3 3) (Nil))))
+      (Cons (eq (go "$" 2 3 false -1 0 c2) (seen "$" (Cons 0 (Cons 1 (Nil))) (Nil)))
+      (Cons (eq (go "^" 0 3 false 97 0 c2) (seen "^" (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Nil))))) (Cons (t 3 0 0) (Nil))))
+      (Cons (eq (go "^" 1 3 false 97 0 c2) (seen "^" (Cons 0 (Cons 1 (Nil))) (Nil)))
+      ; \b after a save, a split's first way and an assertion reads the scalar next
+      (Cons (eq (go "()\\b" 0 3 false 97 0 (Cons -1 (Cons -1 (Cons -1 (Cons -1 (Nil))))))
+                (seen "()\\b" (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Cons 5 (Nil))))))) (Cons (Pair 5 (Cons 0 (Cons 0 (Cons 0 (Cons 0 (Nil)))))) (Nil))))
+      (Cons (eq (go "(?:\\b|x)" 0 3 false 97 1 c0) (seen "(?:\\b|x)" (Cons 1 (Cons 2 (Cons 3 (Cons 5 (Cons 6 (Cons 4 (Nil))))))) (Cons (t 4 0 -1) (Cons (t 6 0 0) (Nil)))))
+      (Cons (eq (go "^\\b" 0 3 false 97 0 c2) (seen "^\\b" (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Nil)))))) (Cons (t 4 0 0) (Nil))))
+      (Nil)))))))))))))))))))))))))
 ; total: each call either returns or marks a new pc as seen before recursing, and a program has
 ; finitely many pcs.
-(def internal.add : (-> (internal.Tree internal.Inst) Int Int Bool internal.Run Int (List Int) (! [exn div] internal.Run))
-  (fn (prog i n wb run pc caps) (match run ((Run ts seen)
-    (if (internal.seen? pc seen) run
-      (let ((seen2 (internal.mark pc seen)))
-        (let ((run2 (Run ts seen2)))
-          (match (internal.get pc prog)
-            ((IJmp x) (internal.add prog i n wb run2 x caps))
-            ((ISplit x y) (internal.add prog i n wb (internal.add prog i n wb run2 x caps) y caps))
-            ((ISave k) (internal.add prog i n wb run2 (+ pc 1) (internal.set-slot k i caps)))
-            ((IAssert k) (if (internal.holds k i n wb) (internal.add prog i n wb run2 (+ pc 1) caps) run2))
-            (_ (Run (Cons (Pair pc caps) ts) seen2))))))))))
+(def internal.add : (-> (internal.Tree internal.Inst) Int Int Bool Int internal.Run Int (List Int) (! [exn div] internal.Run))
+  (fn (prog i n pw next run pc caps) (match run ((Run ts seen)
+    (match (internal.visit pc seen)
+      ((None) run)
+      ((Some seen2) (let ((run2 (Run ts seen2)))
+        (match (internal.get pc prog)
+          ((IJmp x) (internal.add prog i n pw next run2 x caps))
+          ((ISplit x y) (internal.add prog i n pw next (internal.add prog i n pw next run2 x caps) y caps))
+          ((ISave k) (internal.add prog i n pw next run2 (+ pc 1) (internal.set-slot k i caps)))
+          ((IAssert k) (if (internal.holds k i n pw next) (internal.add prog i n pw next run2 (+ pc 1) caps) run2))
+          (_ (Run (Cons (Pair pc caps) ts) seen2))))))))))
 (assume-total internal.add)
 
-; One step: ts (highest priority first) on scalar c; next collects the threads at byte j of n,
-; after c (wb: a word boundary at j). An IMatch records its slots and cuts the threads after it.
-; (Threads stand only on IClass and IMatch.)
-(spec internal.step : (-> (internal.Tree internal.Inst) Int Int Int Bool (List (Pair Int (List Int))) internal.Run (Option (List Int)) (! [exn div] (Pair internal.Run (Option (List Int)))))
+; One step: ts (highest priority first) on scalar c (cw: whether it is a word scalar); next
+; collects the threads at byte j of n, after c, where the scalar is c2. An IMatch records its
+; slots and cuts the threads after it. (Threads stand only on IClass and IMatch.)
+(spec internal.step : (-> (internal.Tree internal.Inst) Int Int Int Bool Int (List (Pair Int (List Int))) internal.Run (Option (List Int)) (! [exn] (Pair internal.Run (Option (List Int)))))
   (prop examples (fn () (let ((c0 (Cons 0 (Cons -1 (Nil)))) (c1 (Cons 0 (Cons 1 (Nil)))) (old (Some (Cons 7 (Nil))))
-                              (go (fn (p n j c wb ts m) (internal.step (internal.prog-of p) n j c wb ts (internal.none-of p) m)))
+                              (go (fn (p n j c cw c2 ts m) (internal.step (internal.prog-of p) n j c cw c2 ts (internal.none-of p) m)))
                               (seen (fn (p pcs ts) (Run ts (internal.pcs p pcs)))))
     (all (fn (x) x)
       ; a$|a\b: 0 save, 1 split 2 5, 2 a, 3 $, 4 jmp 7, 5 a, 6 \b, 7 save, 8 match
-      (Cons (eq (go "a$|a\\b" 1 1 97 true (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
+      (Cons (eq (go "a$|a\\b" 1 1 97 true -1 (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
                 (Pair (seen "a$|a\\b" (Cons 3 (Cons 4 (Cons 7 (Cons 8 (Cons 6 (Nil)))))) (Cons (Pair 8 c1) (Nil))) (None)))
-      (Cons (eq (go "a$|a\\b" 2 1 97 true (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
+      (Cons (eq (go "a$|a\\b" 2 1 97 true -1 (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
                 (Pair (seen "a$|a\\b" (Cons 3 (Cons 6 (Cons 7 (Cons 8 (Nil))))) (Cons (Pair 8 c1) (Nil))) (None)))
-      (Cons (eq (go "a$|a\\b" 2 1 97 false (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
+      (Cons (eq (go "a$|a\\b" 2 1 97 true 98 (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
                 (Pair (seen "a$|a\\b" (Cons 3 (Cons 6 (Nil))) (Nil)) (None)))
-      ; b|a$: 0 save, 1 split 2 4, 2 b, 3 jmp 6, 4 a, 5 $, 6 save, 7 match
       ; a\b|a$: 0 save, 1 split 2 5, 2 a, 3 \b, 4 jmp 7, 5 a, 6 $, 7 save, 8 match
-      (Cons (eq (go "a\\b|a$" 1 1 97 false (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
+      (Cons (eq (go "a\\b|a$" 1 1 97 true 98 (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
                 (Pair (seen "a\\b|a$" (Cons 3 (Cons 6 (Cons 7 (Cons 8 (Nil))))) (Cons (Pair 8 c1) (Nil))) (None)))
-      (Cons (eq (go "a\\b|a$" 2 1 97 false (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
+      (Cons (eq (go "a\\b|a$" 2 1 97 true 98 (Cons (Pair 2 c0) (Cons (Pair 5 c0) (Nil))) (None))
                 (Pair (seen "a\\b|a$" (Cons 3 (Cons 6 (Nil))) (Nil)) (None)))
-      (Cons (eq (go "[^a]" 1 1 0 false (Cons (Pair 1 c0) (Nil)) (None))
+      (Cons (eq (go "[^a]" 1 1 0 false 32 (Cons (Pair 1 c0) (Nil)) (None))
                 (Pair (seen "[^a]" (Cons 2 (Cons 3 (Nil))) (Cons (Pair 3 c1) (Nil))) (None)))
       ; b|a\b: 0 save, 1 split 2 4, 2 b, 3 jmp 6, 4 a, 5 \b, 6 save, 7 match
-      (Cons (eq (go "b|a\\b" 5 1 97 true (Cons (Pair 2 c0) (Cons (Pair 4 c0) (Nil))) (None))
+      (Cons (eq (go "b|a\\b" 5 1 97 true -1 (Cons (Pair 2 c0) (Cons (Pair 4 c0) (Nil))) (None))
                 (Pair (seen "b|a\\b" (Cons 5 (Cons 6 (Cons 7 (Nil)))) (Cons (Pair 7 c1) (Nil))) (None)))
-      (Cons (eq (go "b|a$" 1 1 97 false (Cons (Pair 2 c0) (Cons (Pair 4 c0) (Nil))) (None))
+      (Cons (eq (go "b|a\\b" 5 1 97 false 98 (Cons (Pair 2 c0) (Cons (Pair 4 c0) (Nil))) (None))
+                (Pair (seen "b|a\\b" (Cons 5 (Cons 6 (Cons 7 (Nil)))) (Cons (Pair 7 c1) (Nil))) (None)))
+      ; b|a$: 0 save, 1 split 2 4, 2 b, 3 jmp 6, 4 a, 5 $, 6 save, 7 match
+      (Cons (eq (go "b|a$" 1 1 97 true 98 (Cons (Pair 2 c0) (Cons (Pair 4 c0) (Nil))) (None))
                 (Pair (seen "b|a$" (Cons 5 (Cons 6 (Cons 7 (Nil)))) (Cons (Pair 7 c1) (Nil))) (None)))
-      (Cons (eq (go "b|a$" 2 1 97 false (Cons (Pair 2 c0) (Cons (Pair 4 c0) (Nil))) (None))
+      (Cons (eq (go "b|a$" 2 1 97 true 98 (Cons (Pair 2 c0) (Cons (Pair 4 c0) (Nil))) (None))
                 (Pair (seen "b|a$" (Cons 5 (Nil)) (Nil)) (None)))
-      (Cons (eq (go "b|a$" 2 1 99 false (Cons (Pair 2 c0) (Cons (Pair 4 c0) (Nil))) old) (Pair (internal.none-of "b|a$") old))
-      (Cons (eq (go "b|a$" 2 1 98 false (Cons (Pair 7 c0) (Cons (Pair 2 c0) (Nil))) old) (Pair (internal.none-of "b|a$") (Some c0)))
-      (Cons (eq (go "b|a$" 2 1 98 false (Cons (Pair 2 c0) (Cons (Pair 7 c1) (Cons (Pair 4 c0) (Nil)))) (None))
+      (Cons (eq (go "b|a$" 2 1 99 true 98 (Cons (Pair 2 c0) (Cons (Pair 4 c0) (Nil))) old) (Pair (internal.none-of "b|a$") old))
+      (Cons (eq (go "b|a$" 2 1 98 true 98 (Cons (Pair 7 c0) (Cons (Pair 2 c0) (Nil))) old) (Pair (internal.none-of "b|a$") (Some c0)))
+      (Cons (eq (go "b|a$" 2 1 98 true 98 (Cons (Pair 2 c0) (Cons (Pair 7 c1) (Cons (Pair 4 c0) (Nil)))) (None))
                 (Pair (seen "b|a$" (Cons 3 (Cons 6 (Cons 7 (Nil)))) (Cons (Pair 7 c1) (Nil))) (Some c1)))
-      (Cons (eq (go "b|a$" 2 1 98 false (Nil) old) (Pair (internal.none-of "b|a$") old))
-      (Cons (eq (go "[^a]" 0 0 -1 false (Cons (Pair 1 c0) (Nil)) (None)) (Pair (internal.none-of "[^a]") (None)))
-      (Nil))))))))))))))))))))
-; total: ts shrinks on every call.
-(def internal.step : (-> (internal.Tree internal.Inst) Int Int Int Bool (List (Pair Int (List Int))) internal.Run (Option (List Int)) (! [exn div] (Pair internal.Run (Option (List Int)))))
-  (fn (prog n j c wb ts next matched) (match ts
+      (Cons (eq (go "b|a$" 2 1 98 true 98 (Nil) old) (Pair (internal.none-of "b|a$") old))
+      (Cons (eq (go "[^a]" 0 0 -1 false -1 (Cons (Pair 1 c0) (Nil)) (None)) (Pair (internal.none-of "[^a]") (None)))
+      (Nil)))))))))))))))))))))
+(def internal.step : (-> (internal.Tree internal.Inst) Int Int Int Bool Int (List (Pair Int (List Int))) internal.Run (Option (List Int)) (! [exn] (Pair internal.Run (Option (List Int)))))
+  (fn (prog n j c cw c2 ts next matched) (match ts
     ((Nil) (Pair next matched))
     ((Cons (Pair pc caps) r) (match (internal.get pc prog)
       ((IClass neg rs)
         (if (if (>= c 0) (internal.in-class? neg rs c) false)
-            (internal.step prog n j c wb r (internal.add prog j n wb next (+ pc 1) caps) matched)
-            (internal.step prog n j c wb r next matched)))
+            (internal.step prog n j c cw c2 r (internal.add prog j n cw c2 next (+ pc 1) caps) matched)
+            (internal.step prog n j c cw c2 r next matched)))
       (_ (Pair next (Some caps))))))))
-(assume-total internal.step)
 
-; The search from byte i (prev: the scalar before it; none: an empty visited set): while nothing
-; has matched, a new thread starts at each position at the lowest priority; it stops at the end,
-; or once a match is recorded and no thread that could beat it is left (so a match early in a long
-; text costs no more than its own length). The best match's slots, or None.
-(spec internal.search : (-> (internal.Tree internal.Inst) (internal.Tree Int) (List Int) String Int Int Int internal.Run (Option (List Int)) (! [exn div] (Option (List Int))))
+; The search from byte i, where the scalar is c (pw: whether the scalar before i is a word
+; scalar; none: an empty visited set; anch: the pattern is anchored at the start). While more
+; holds, a new thread starts at each position at the lowest priority; more ends once a match is
+; recorded, or after the first position of an anchored pattern. It stops at the end, or when no
+; thread is left and none can start (so a match early in a long text, or an anchored pattern
+; that fails early, costs no more than the bytes it reads). The best match's slots, or None.
+(spec internal.search : (-> (internal.Tree internal.Inst) (internal.Tree Int) (List Int) String Int Bool Int Bool Int Bool internal.Run (Option (List Int)) (! [exn div] (Option (List Int))))
   (prop examples (fn () (let ((caps (Cons -1 (Cons -1 (Nil))))
                               (sp (fn (a b) (Some (Cons a (Cons b (Nil))))))
-                              (go (fn (p s i prev m) (match (internal.none-of p) ((Run _ none)
-                                (internal.search (internal.prog-of p) none caps s (string-length s) i prev (Run (Nil) none) m))))))
+                              (go (fn (p s i prev m) (match (internal.re p) ((RegexOf _ _ _ prog none anch)
+                                (internal.search prog none caps s (string-length s) anch i (internal.word? prev) (internal.at s (string-length s) i)
+                                                 (is-none m) (Run (Nil) none) m)))))
+                              ; 65,536 x's, built in 12 doublings
+                              (big (let ((x1 (string-append "xxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxx")) (x2 (string-append x1 x1)) (x3 (string-append x2 x2))
+                                         (x4 (string-append x3 x3)) (x5 (string-append x4 x4)) (x6 (string-append x5 x5)) (x7 (string-append x6 x6))
+                                         (x8 (string-append x7 x7)) (x9 (string-append x8 x8)) (x10 (string-append x9 x9)) (x11 (string-append x10 x10)))
+                                     x11)))
     (all (fn (x) x)
       (Cons (eq (go "ab" "xab" 0 -1 (None)) (sp 1 3))
       (Cons (eq (go "ab" "xab" 2 97 (None)) (None))
@@ -1483,45 +1548,81 @@
       (Cons (eq (go "a\\b" "a b" 0 -1 (None)) (sp 0 1))
       (Cons (eq (go "a" (string-append (internal.text-of 0) "a") 0 -1 (None)) (sp 1 2))
       (Cons (eq (go "\\bb" "ab" 0 -1 (None)) (None))
+      (Cons (eq (go "b" "aaab" 0 -1 (None)) (sp 3 4))
+      (Cons (eq (go " \\b" " a" 0 -1 (None)) (sp 0 1))
+      (Cons (eq (go "\\ba" " a" 0 -1 (None)) (sp 1 2))
+      (Cons (eq (go "^a" "aa" 0 -1 (None)) (sp 0 1))
+      (Cons (eq (go "^a" "ba" 0 -1 (None)) (None))
+      (Cons (eq (go "^a*" "aab" 0 -1 (None)) (sp 0 2))
       ; a thread that starts after a match is recorded could only lose to it
       (Cons (eq (go "a(?:bcd)?|b" "abcb" 0 -1 (None)) (sp 0 1))
-      ; it stops once nothing can beat the match: scanning the 131 kB after it would cost millions
-      ; of steps
-      (Cons (let ((x1 (string-append "xxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxx")) (x2 (string-append x1 x1)) (x3 (string-append x2 x2))
-                  (x4 (string-append x3 x3)) (x5 (string-append x4 x4)) (x6 (string-append x5 x5)) (x7 (string-append x6 x6))
-                  (x8 (string-append x7 x7)) (x9 (string-append x8 x8)) (x10 (string-append x9 x9)) (x11 (string-append x10 x10))
-                  (x12 (string-append x11 x11)))
-              (eq (go "a" (string-append "a" x12) 0 -1 (None)) (sp 0 1)))
-      (Nil))))))))))))))))))))))
+      ; it stops once nothing can beat the match, or an anchored pattern has failed: scanning the
+      ; 65,536 bytes after either would cost tens of millions of steps
+      (Cons (eq (go "a" (string-append "a" big) 0 -1 (None)) (sp 0 1))
+      (Cons (eq (go "^b" (string-append "a" big) 0 -1 (None)) (None))
+      (Cons (eq (go "^ab" (string-append "a" big) 0 -1 (None)) (None))
+      (Nil))))))))))))))))))))))))))))))
 ; total: i rises by the width of a scalar (at least 1) on every call that recurses and stops at n.
-(def internal.search : (-> (internal.Tree internal.Inst) (internal.Tree Int) (List Int) String Int Int Int internal.Run (Option (List Int)) (! [exn div] (Option (List Int))))
-  (fn (prog none init s n i prev run matched)
+(def internal.search : (-> (internal.Tree internal.Inst) (internal.Tree Int) (List Int) String Int Bool Int Bool Int Bool internal.Run (Option (List Int)) (! [exn div] (Option (List Int))))
+  (fn (prog none init s n anch i pw c more run matched)
     (match run ((Run ts _)
-      (if (if (is-some matched) (eq ts (Nil)) false) matched
-        (let ((c (internal.at s n i)))
-          (let ((run1 (match matched ((None) (internal.add prog i n (internal.boundary? prev c) run 0 init)) ((Some _) run))))
+      (if (if (eq ts (Nil)) (not more) false) matched
+        (let ((j (+ i (internal.width c))) (cw (internal.word? c)))
+          (let ((c2 (internal.at s n j)) (run1 (if more (internal.add prog i n pw c run 0 init) run)))
             (match run1 ((Run rts _)
-              (let ((j (+ i (internal.width c))))
-                (match (internal.step prog n j c (internal.boundary? c (internal.at s n j)) (reverse rts) (Run (Nil) none) matched)
-                  ((Pair next m2) (if (< c 0) m2 (internal.search prog none init s n j c next m2))))))))))))))
+              (match (internal.step prog n j c cw c2 (reverse rts) (Run (Nil) none) matched)
+                ((Pair next m2) (if (< c 0) m2
+                  (internal.search prog none init s n anch j cw c2 (if anch false (is-none m2)) next m2)))))))))))))
 (assume-total internal.search)
 
-; The leftmost-first match of re in s starting the search at byte start (a char boundary): its
-; slots.
-(spec internal.find-at : (-> Regex String Int (! [exn] (Option (List Int))))
+; Whether a pattern can match only at the start of the text: it begins with ^ (through the first
+; node of a concatenation and through groups).
+(spec internal.anchored? : (-> internal.Ast (! [] Bool))
+  (prop examples (fn () (eq (map (fn (p) (match (internal.parse p) ((Ok (Pair a _)) (internal.anchored? a)) ((Err _) false)))
+      (Cons "^a" (Cons "(^a)b" (Cons "(?:^)b" (Cons "^" (Cons "a^" (Cons "^a|b" (Cons "" (Cons "$" (Cons "\\b" (Cons "a" (Nil))))))))))))
+      (Cons true (Cons true (Cons true (Cons true (Cons false (Cons false (Cons false (Cons false (Cons false (Cons false (Nil))))))))))))))
+  (prop empty (fn () (not (internal.anchored? (ACat (Nil)))))))
+(def internal.anchored? : (-> internal.Ast (! [] Bool)) (fn (a) (match a
+  ((AAssert k) (eq k 0))
+  ((ACat xs) (match xs ((Cons x _) (internal.anchored? x)) ((Nil) false)))
+  ((AGroup _ x) (internal.anchored? x))
+  (_ false))))
+
+; The leftmost-first match of re in s starting the search at byte start (a char boundary; None
+; past the end), where pw says whether the scalar before start is a word scalar (false at 0):
+; its slots.
+(spec internal.find-at : (-> Regex String Int Bool (! [exn] (Option (List Int))))
   (prop examples (fn () (all (fn (x) x)
-    (Cons (eq (internal.find-at (internal.re "a") "aba" 1) (Some (Cons 2 (Cons 3 (Nil)))))
-    (Cons (eq (internal.find-at (internal.re "a") "aba" 3) (None))
-    (Cons (eq (internal.find-at (internal.re "") "aba" 3) (Some (Cons 3 (Cons 3 (Nil)))))
-    (Cons (eq (internal.find-at (internal.re "^a") "aa" 1) (None))
-    (Cons (eq (internal.find-at (internal.re "\\bb") "ab" 1) (None))
-    (Cons (eq (internal.find-at (internal.re "\\bb") "éb" 2) (Some (Cons 2 (Cons 3 (Nil)))))
-    (Cons (eq (internal.find-at (internal.re "(a)|b") "xb" 0) (Some (Cons 1 (Cons 2 (Cons -1 (Cons -1 (Nil)))))))
-    (Cons (eq (internal.find-at (internal.re "(a)(b)?") "xa" 0) (Some (Cons 1 (Cons 2 (Cons 1 (Cons 2 (Cons -1 (Cons -1 (Nil)))))))))
-    (Nil)))))))))))))
-(def internal.find-at : (-> Regex String Int (! [exn] (Option (List Int)))) (fn (re s start) (match re ((RegexOf _ g _ prog none)
-  (internal.search prog none (map (fn (_) -1) (range 0 (* 2 (+ g 1)))) s (string-length s) start
-                   (internal.prev-scalar s start) (Run (Nil) none) (None))))))
+    (Cons (eq (internal.find-at (internal.re "a") "aba" 1 false) (Some (Cons 2 (Cons 3 (Nil)))))
+    (Cons (eq (internal.find-at (internal.re "a") "aba" 3 false) (None))
+    (Cons (eq (internal.find-at (internal.re "") "aba" 3 false) (Some (Cons 3 (Cons 3 (Nil)))))
+    (Cons (eq (internal.find-at (internal.re "") "aba" 4 false) (None))
+    (Cons (eq (internal.find-at (internal.re "^a") "aa" 1 true) (None))
+    (Cons (eq (internal.find-at (internal.re "b") "aab" 1 true) (Some (Cons 2 (Cons 3 (Nil)))))
+    (Cons (eq (internal.find-at (internal.re "\\bb") "ab" 1 true) (None))
+    (Cons (eq (internal.find-at (internal.re "\\bb") "éb" 2 false) (Some (Cons 2 (Cons 3 (Nil)))))
+    (Cons (eq (internal.find-at (internal.re "\\bb") "ab" 1 false) (Some (Cons 1 (Cons 2 (Nil)))))
+    (Cons (eq (internal.find-at (internal.re "(a)|b") "xb" 0 false) (Some (Cons 1 (Cons 2 (Cons -1 (Cons -1 (Nil)))))))
+    (Cons (eq (internal.find-at (internal.re "(a)(b)?") "xa" 0 false) (Some (Cons 1 (Cons 2 (Cons 1 (Cons 2 (Cons -1 (Cons -1 (Nil)))))))))
+    (Nil)))))))))))))))
+  ; an iteration of an unbounded repetition that matches the empty string is taken once and ends
+  ; the loop, as in Go (spans and groups as Go 1.26's FindStringSubmatchIndex gives them)
+  (prop empty-iterations (fn () (all (fn (b) b) (map (fn (c) (match c ((Pair p (Pair s want)) (eq (internal.find-at (internal.re p) s 0 false) want))))
+    (Cons (Pair "(a*?)+" (Pair "aa" (Some (Cons 0 (Cons 0 (Cons 0 (Cons 0 (Nil))))))))
+    (Cons (Pair "([a-b]|é??)*" (Pair "é ba aé " (Some (Cons 0 (Cons 0 (Cons 0 (Cons 0 (Nil))))))))
+    (Cons (Pair "(a*)*" (Pair "b" (Some (Cons 0 (Cons 0 (Cons 0 (Cons 0 (Nil))))))))
+    (Cons (Pair "(|a)+" (Pair "a" (Some (Cons 0 (Cons 0 (Cons 0 (Cons 0 (Nil))))))))
+    (Cons (Pair "()*" (Pair "a " (Some (Cons 0 (Cons 0 (Cons 0 (Cons 0 (Nil))))))))
+    (Cons (Pair "(a|b*)+c" (Pair "bbc" (Some (Cons 0 (Cons 3 (Cons 0 (Cons 2 (Nil))))))))
+    (Cons (Pair "(a*)+$" (Pair "ab" (Some (Cons 2 (Cons 2 (Cons 2 (Cons 2 (Nil))))))))
+    (Cons (Pair "(a*)*b" (Pair "aab" (Some (Cons 0 (Cons 3 (Cons 0 (Cons 2 (Nil))))))))
+    (Cons (Pair "(?:(a)|b)*" (Pair "ab" (Some (Cons 0 (Cons 2 (Cons 0 (Cons 1 (Nil))))))))
+    (Nil)))))))))))))))
+(def internal.find-at : (-> Regex String Int Bool (! [exn] (Option (List Int)))) (fn (re s start pw) (match re ((RegexOf _ g _ prog none anch)
+  (let ((n (string-length s)))
+    (if (> start n) (None)
+      (internal.search prog none (map (fn (_) -1) (range 0 (* 2 (+ g 1)))) s n anch start pw
+                       (internal.at s n start) true (Run (Nil) none) (None))))))))
 
 ; Slots as (start end) pairs, None for a group that did not take part (its start unset).
 (spec internal.pairs : (-> (List Int) (! [] (List (Option (Pair Int Int)))))
@@ -1565,7 +1666,8 @@
 (def internal.states : (-> internal.Ast (! [] (Result Int RegexError))) (fn (ast)
   (let ((size (+ 3 (internal.size ast))))
     (if (> size internal.max-states)
-        (Err (RegexError 0 (string-append "pattern too large: " (string-append (show size) " states (the limit is 10000)"))))
+        (Err (RegexError 0 (string-append "pattern too large: " (string-append (show size)
+               (string-append " states (the limit is " (string-append (show internal.max-states) ")"))))))
         (Ok size)))))
 
 (spec regex-compile : (-> String (! [exn] (Result Regex RegexError)))
@@ -1582,12 +1684,13 @@
     (Cons (eq (regex-compile "a{1000}{1000}") (Err (RegexError 7 "bad repetition operator: a repetition of a repetition")))
     (Nil))))))
   ; the compiled program runs: slots for every group, and a program past one visited-set word
-  (prop runs (fn () (let ((go (fn (p s) (match (regex-compile p) ((Ok re) (internal.find-at re s 0)) ((Err _) (None))))))
+  (prop runs (fn () (let ((go (fn (p s) (match (regex-compile p) ((Ok re) (internal.find-at re s 0 false)) ((Err _) (None))))))
     (all (fn (x) x)
       (Cons (eq (go "(a)|b" "xb") (Some (Cons 1 (Cons 2 (Cons -1 (Cons -1 (Nil)))))))
       (Cons (eq (go "x(a|b)*" "xab") (Some (Cons 0 (Cons 3 (Cons 2 (Cons 3 (Nil)))))))
       (Cons (eq (go "a{61}b|c" (string-append (repeat 60 "a") "c")) (Some (Cons 60 (Cons 61 (Nil)))))
-      (Nil))))))))
+      (Cons (eq (go "^b" (string-append "a" (repeat 20 "b"))) (None))
+      (Nil)))))))))
   (prop fits (fn () (match (regex-compile "a{1000}b{1000}(?:cd){1000}x{999}") ((Ok _) true) ((Err _) false)))))
 (def regex-compile : (-> String (! [exn] (Result Regex RegexError))) (fn (src)
   (match (internal.parse src)
@@ -1595,11 +1698,11 @@
     ((Ok (Pair ast (Pair g names))) (match (internal.states ast)
       ((Err e) (Err e))
       ((Ok size) (match (internal.build 0 size (IMatch) (internal.program ast)) ((Pair prog _)
-        (Ok (RegexOf src g names prog (internal.no-pcs size)))))))))))
+        (Ok (RegexOf src g names prog (internal.no-pcs size) (internal.anchored? ast)))))))))))
 
 (spec regex-source : (-> Regex (! [] String))
   (prop example (fn () (match (regex-compile "x+") ((Ok re) (eq (regex-source re) "x+")) ((Err _) false)))))
-(def regex-source : (-> Regex (! [] String)) (fn (re) (match re ((RegexOf src _ _ _ _) src))))
+(def regex-source : (-> Regex (! [] String)) (fn (re) (match re ((RegexOf src _ _ _ _ _) src))))
 
 ; A compiled pattern for the specs (they cannot take a Regex: it has no generate-via).
 (def internal.re : (-> String (! [exn] Regex)) (fn (src) (match (regex-compile src)
@@ -1627,7 +1730,8 @@
     (Cons (Pair "(a*)*b" (Pair "aab" (Some (Pair 0 3))))
     (Cons (Pair "a[^b]" (Pair "a" (None)))
     (Cons (Pair "" (Pair "" (Some (Pair 0 0))))
-    (Nil))))))))))))))))))))))
+    (Cons (Pair "\\ba" (Pair "a" (Some (Pair 0 1))))
+    (Nil)))))))))))))))))))))))
   (prop groups (fn () (match (regex-find (internal.re "(?<y>\\d{4})-(\\d\\d)(x)?") "on 2026-12-02")
     ((Some m) (all (fn (b) b) (Cons (eq (match-group 0 m) (Some "2026-12"))
       (Cons (eq (match-group 1 m) (Some "2026")) (Cons (eq (match-group 2 m) (Some "12"))
@@ -1636,15 +1740,16 @@
     ((None) false))))
   ; a pathological pattern for backtracking (2^300 paths) stays cheap: 300 a's with no b
   (prop linear (fn () (eq (regex-find (internal.re "(a|a)*b") (repeat 300 "a")) (None)))))
-(def regex-find : (-> Regex String (! [exn] (Option Match))) (fn (re s) (match re ((RegexOf _ _ names _ _)
-  (match (internal.find-at re s 0)
+(def regex-find : (-> Regex String (! [exn] (Option Match))) (fn (re s) (match re ((RegexOf _ _ names _ _ _)
+  (match (internal.find-at re s 0 false)
     ((Some caps) (internal.to-match s names caps))
     ((None) (None)))))))
 
 (spec regex-match : (-> Regex String (! [exn] Bool))
   (prop is-find (fn (s) (let ((re (internal.re "a(b|é)*"))) (eq (regex-match re s) (is-some (regex-find re s))))))
-  (prop examples (fn () (if (regex-match (internal.re "b") "abc") (not (regex-match (internal.re "^b") "abc")) false))))
-(def regex-match : (-> Regex String (! [exn] Bool)) (fn (re s) (is-some (internal.find-at re s 0))))
+  (prop examples (fn () (all (fn (b) b)
+    (Cons (regex-match (internal.re "b") "abc") (Cons (not (regex-match (internal.re "^b") "abc")) (Cons (regex-match (internal.re "\\ba") "a") (Nil))))))))
+(def regex-match : (-> Regex String (! [exn] Bool)) (fn (re s) (is-some (internal.find-at re s 0 false))))
 
 (spec match-start : (-> Match (! [] Int))
   (prop example (fn () (match (regex-find (internal.re "b+") "abbc") ((Some m) (eq (match-start m) 1)) ((None) false)))))

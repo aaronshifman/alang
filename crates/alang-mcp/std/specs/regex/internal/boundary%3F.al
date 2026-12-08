@@ -1,2 +1,0 @@
-(namespace regex.internal)
-(spec boundary? : (-> Int Int (! [] Bool)) (prop examples (fn () (eq (map (fn (p) (match p ((Pair a b) (boundary? a b)))) (Cons (Pair -1 97) (Cons (Pair 97 -1) (Cons (Pair 97 32) (Cons (Pair 32 97) (Cons (Pair 97 98) (Cons (Pair 32 33) (Cons (Pair -1 32) (Cons (Pair -1 -1) (Nil)))))))))) (Cons true (Cons true (Cons true (Cons true (Cons false (Cons false (Cons false (Cons false (Nil)))))))))))))

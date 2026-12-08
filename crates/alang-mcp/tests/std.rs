@@ -71,7 +71,6 @@ const ASSUMPTIONS: &[&str] = &[
     "regex.internal.parse-group",
     "regex.internal.scalars-from",
     "regex.internal.search",
-    "regex.internal.step",
     "string.internal.chars-from",
     "string.internal.concat",
     "task.internal.race-all",
@@ -861,24 +860,10 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: min is commutative",
     ),
     (
-        "regex.internal.mark",
-        "lib.std.regex.internal.mark/body/fn-body/let-body/arg[1]",
-        "- (bit-or (lib.std.regex.internal.get w t) (shift-left (% pc 62) 1))\n+ (bit-or (shift-left (% pc 62) 1) (lib.std.regex.internal.get w t))",
+        "regex.internal.visit",
+        "lib.std.regex.internal.visit/body/fn-body/let-body/let-body/else/arg[0]/arg[1]",
+        "- (bit-or x (shift-left b 1))\n+ (bit-or (shift-left b 1) x)",
         "equivalent: bit-or is commutative",
-    ),
-    (
-        "regex.internal.search",
-        "lib.std.regex.internal.search/body/fn-body/arm[0]/rhs/else/let-body/bind[0]/arm[0]/rhs/arg[3]",
-        "- (lib.std.regex.internal.boundary? prev c)\n+ (lib.std.regex.internal.boundary? c prev)",
-        "equivalent: boundary? is symmetric (whether exactly one of the two scalars is a word \
-         scalar, an eq of their word? values)",
-    ),
-    (
-        "regex.internal.search",
-        "lib.std.regex.internal.search/body/fn-body/arm[0]/rhs/else/let-body/let-body/arm[0]/rhs/let-body/scrutinee/arg[4]",
-        "- (lib.std.regex.internal.boundary? c (lib.std.regex.internal.at s n j))\n+ (lib.std.regex.internal.boundary? (lib.std.regex.internal.at s n j) c)",
-        "equivalent: boundary? is symmetric (whether exactly one of the two scalars is a word \
-         scalar, an eq of their word? values)",
     ),
     (
         "regex.internal.hex-escape",
@@ -3752,9 +3737,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // properties: specs on at? and scan besides the two exports, and scan's assumption);
         // then 150 for std.regex's parser (the RegexError, Ast and St types, 63 terms, 76 spec
         // properties: specs on the scanning, class, parser and printer internals, and 8
-        // assumptions); then 105 for its compiler and Pike VM (the Inst, Tree, Regex, Match and
-        // Run types, 42 terms, 49 spec properties: specs on the emitter, tree, visited-set and VM
-        // internals besides the eight exports, and 9 assumptions).
+        // assumptions); then 111 for its compiler and Pike VM (the Inst, Tree, Regex, Match and
+        // Run types, 44 terms, 54 spec properties: specs on the emitter, tree, visited-set and VM
+        // internals besides the eight exports, and 8 assumptions).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3763,7 +3748,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2382, 0, 1, 0),
+            (1, 2388, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");

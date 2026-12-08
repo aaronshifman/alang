@@ -1046,3 +1046,157 @@ fn a_handlers_session() {
     drop(s.stdin.take());
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
 }
+
+/// A typed-hole lifecycle (TH1): a spec and a holed implementation go to todo with the hole's
+/// report; checks skip it, eval faults at it, build refuses it; filling it with the top
+/// candidate clears todo, the property passes and the build gets past the refusal.
+#[test]
+fn a_typed_holes_session() {
+    let tmp = tempfile::Builder::new()
+        .prefix("alang-mcp-holes-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
+    let mut s = Session::start(&dir.join("app.alang"));
+    s.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-holes-test", "version": "0" }
+        }),
+    );
+    s.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let first_code = |b: &Value| {
+        b["errors"][0]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    // 1. A spec, then an implementation with a hole and a `main` that uses it. The holed
+    // definition is in todo with its report; `main` is there for depending on it.
+    s.ok(
+        "define",
+        json!({ "source": "(spec double : (-> Int Int) (prop twice (fn (x) (eq (double x) (+ x x)))))" }),
+    );
+    let d = s.ok(
+        "define",
+        json!({ "source": "(def double (fn (x) (+ x ?)))\n\
+                           (def main (fn () (println (show (double 21)))))" }),
+    );
+    assert_eq!(names(&d["items"]), ["double", "main"], "{d}");
+    let entry = |todo: &Value, name: &str| {
+        todo.as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not in todo: {todo}"))
+            .clone()
+    };
+    let double = entry(&d["todo"], "double");
+    assert!(
+        double["reason"].as_str().unwrap().starts_with("type.hole"),
+        "{d}"
+    );
+    assert_eq!(double["holes"][0]["label"], "?1", "{d}");
+    let main = entry(&d["todo"], "main");
+    assert!(
+        main["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("type.hole_dependency"),
+        "{d}"
+    );
+
+    // 2. `todo` shows the hole: its type, the local in scope and the candidates.
+    let todo = s.ok("todo", json!({}));
+    let mut listed = names(&todo["items"]);
+    listed.sort_unstable();
+    assert_eq!(listed, ["double", "main"], "{todo}");
+    let h = entry(&todo["items"], "double")["holes"][0].clone();
+    assert_eq!(h["label"], "?1", "{todo}");
+    assert_eq!(h["expected"], "Int", "{todo}");
+    assert_eq!(
+        h["locals"][0],
+        json!({ "name": "x", "type": "Int" }),
+        "{todo}"
+    );
+    let top = h["candidates"][0].as_str().unwrap().to_string();
+    assert_eq!(top, "x", "{todo}");
+
+    // 3. The spec's property is not run over code with holes.
+    let v = s.ok("check", json!({}));
+    assert_eq!(v["summary"]["passed"], 0, "{v}");
+    let twice = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["property"].as_str().unwrap().contains("twice"))
+        .unwrap_or_else(|| panic!("no twice in {v}"))
+        .clone();
+    assert_eq!(twice["status"], "unchecked", "{v}");
+    assert_eq!(twice["fault"], "has holes", "{v}");
+
+    // 4. Evaluating it reaches the hole: `eval.hole`, at the hole's path.
+    let b = s.call("eval", json!({ "expr": "(double 21)" }));
+    assert_eq!(first_code(&b), "eval.hole", "{b}");
+    assert!(
+        b["errors"][0]["message"].as_str().unwrap().contains("?1"),
+        "{b}"
+    );
+    assert_eq!(b["errors"][0]["path"], "double/body/fn-body/arg[1]", "{b}");
+
+    // 5. Build refuses before compiling anything.
+    let out = dir.join("double");
+    let build = json!({ "main": "main", "output": out.to_str().unwrap() });
+    let b = s.call("build", build.clone());
+    assert_eq!(first_code(&b), "build.has_holes", "{b}");
+    assert!(
+        b["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("double (?1)"),
+        "{b}"
+    );
+    assert!(!out.exists());
+
+    // 6. Fill the hole with the top candidate: it replies as `update` does.
+    let f = s.ok(
+        "fill",
+        json!({ "name": "double", "hole": "1", "source": top }),
+    );
+    // `main` moves with it, onto the filled version; the fill re-runs the property.
+    assert_eq!(names(&f["moved"]), ["double", "main"], "{f}");
+    assert_eq!(f["checks"][0]["property"], "double/twice", "{f}");
+    assert_eq!(f["checks"][0]["status"], "passed", "{f}");
+    assert_eq!(f["todo"], json!([]), "{f}");
+    assert_eq!(
+        s.ok("view", json!({ "name": "double" }))["source"],
+        "(def double (fn (x) (+ x x)))"
+    );
+
+    // 7. Nothing is left in todo.
+    assert_eq!(s.ok("todo", json!({}))["items"], json!([]));
+
+    // 8. The property now runs, and passes.
+    let v = s.ok("check", json!({}));
+    assert_eq!(v["summary"]["passed"], 1, "{v}");
+    assert_eq!(v["summary"]["unchecked"], json!([]), "{v}");
+    let e = s.ok("eval", json!({ "expr": "(double 21)" }));
+    assert_eq!(e["value"], "42", "{e}");
+
+    // 9. Build gets past the refusal: it builds, or only lacks clang.
+    let b = s.call("build", build);
+    if b["errors"] == json!([]) {
+        let binary = b["ok"]["binary"].as_str().unwrap();
+        let run = Command::new(binary).output().unwrap();
+        assert_eq!(run.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+    } else {
+        assert_eq!(first_code(&b), "build.no_clang", "{b}");
+    }
+
+    drop(s.stdin.take());
+    assert_eq!(s.child.wait().unwrap().code(), Some(0));
+}

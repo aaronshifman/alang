@@ -378,36 +378,3 @@ fn group_sites(members: &[GroupFn<'_>]) -> HashSet<String> {
     }
     out
 }
-
-/// The paths (as text) of the `fn`s on the result spine of the expression `e` at `path`: the
-/// lambdas whose bodies are what applying the definition runs, reached through `the`, `fn`,
-/// `let` and `letrec` bodies, and branches. A `letrec` group's `div` that a reference inside
-/// any other lambda could hide (an argument to an assumed-total callee) is owned by the
-/// innermost of these around it (LR1).
-pub(crate) fn spine_fns(e: &Expr, path: &AstPath) -> HashSet<String> {
-    fn go(e: &Expr, path: AstPath, out: &mut HashSet<String>) {
-        match e {
-            Expr::The(_, inner) => go(inner, path.expr(), out),
-            Expr::Fn(_, body) => {
-                let body_path = path.fn_body();
-                out.insert(path.to_string());
-                go(body, body_path, out);
-            }
-            Expr::Let(_, body) => go(body, path.let_body(), out),
-            Expr::LetRec(lr) => go(&lr.body, path.let_body(), out),
-            Expr::If(_, t, el) => {
-                go(t, path.then_branch(), out);
-                go(el, path.else_branch(), out);
-            }
-            Expr::Match(_, arms) => {
-                for (i, a) in arms.iter().enumerate() {
-                    go(&a.rhs, path.arm(i).rhs(), out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = HashSet::new();
-    go(e, path.clone(), &mut out);
-    out
-}

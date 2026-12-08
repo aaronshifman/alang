@@ -459,10 +459,19 @@ fn an_assumed_total_callee_does_not_absorb_a_local_groups_div() {
         pairs(&[("bad", "(-> Int (! [div] Int))")])
     );
     // A local group's `div` reaches its owner however the group is reached: `assume-total h`
-    // does not cover `go` (LR1 §2). Each of these loops when called.
+    // does not cover `go` (LR1 §2), and an argument's `div` flows out of `h`'s call. Each of
+    // these loops when called.
     for src in [
         // A member called in a lambda passed to `h`.
         "(def bad (fn (k) (letrec ((go (fn (x) (+ 1 (go x))))) (h (fn (y) (go y)) k))))",
+        // The same lambda bound by a `let` first, or returned by the group.
+        "(def bad (fn (k) (letrec ((go (fn (x) (+ 1 (go x))))) (let ((f (fn (y) (go y)))) (h f k)))))",
+        "(def bad (fn (k) (let ((r (letrec ((go (fn (x) (+ 1 (go x))))) (fn (y) (go y))))) (h r k))))",
+        // A value definition whose group is used by the function it evaluates to.
+        "(def bad (letrec ((go (fn (x) (+ 1 (go x))))) (fn (k) (h (fn (y) (go y)) k))))",
+        // A member whose own arrow gets another member's `div` through `h`, passed to `h`.
+        "(def bad (fn (k) (letrec ((a (fn (x) (h (fn (y) (b y)) x))) (b (fn (n) (+ 1 (b n))))) \
+                          (h a k))))",
         // A member passed to `h` itself.
         "(def bad (fn (k) (letrec ((go (fn (x) (h go x)))) (h go k))))",
         // The whole group inside a lambda passed to `h`.
@@ -548,13 +557,14 @@ fn a_local_groups_div_stays_where_it_was_when_nothing_absorbs_it() {
 }
 
 #[test]
-fn a_returned_member_costs_its_owner_div() {
-    // `b`'s `div` reaches `a`'s own arrow through `h`'s call; returning `a` also costs the
-    // owner: the function's outer arrow, or a value definition's evaluation.
+fn a_returned_member_keeps_its_div_on_its_own_arrow() {
+    // `b`'s `div` reaches `a`'s own arrow through `h`'s call, so returning `a` costs nothing
+    // more: building the group runs none of it, neither for a function's outer arrow nor for a
+    // value definition's evaluation.
     let group = "(letrec ((a (fn (x) (h (fn (y) (b y)) x))) (b (fn (n) (+ 1 (b n))))) a)";
     assert_eq!(
         after_assumed_h(&format!("(def pa (fn (k) {group}))")),
-        pairs(&[("pa", "(forall (a) (-> a (! [div] (-> Int (! [div] Int)))))")])
+        pairs(&[("pa", "(forall (a) (-> a Int (! [div] Int)))")])
     );
     let mut env = Env::new();
     env.assumed.insert("h".into());
@@ -565,5 +575,5 @@ fn a_returned_member_costs_its_owner_div() {
         type_text(&c.defs[0].scheme.to_surface()),
         "(-> Int (! [div] Int))"
     );
-    assert!(c.defs[0].effects.contains(Labels::DIV));
+    assert!(!c.defs[0].effects.contains(Labels::DIV));
 }

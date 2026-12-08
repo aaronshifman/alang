@@ -130,16 +130,6 @@ pub(crate) struct Checker<'e> {
     /// The locals bound by a `letrec` group with a non-structural reference (LR1): a refused call
     /// to one says why it has `div`. `LocalId`s are never reused, so this is never cleared.
     pub letrec_locals: HashSet<LocalId>,
-    /// The row that owns a `letrec` group's `div` (LR1): the body row of the innermost `fn` on
-    /// the definition's result spine (`spine_fns`) around the expression being checked, or the
-    /// row the definition's body was started with (`begin_body`); a quote's body is one too.
-    owner_eff: Option<Ty>,
-    /// The owners' `div`s still to add, from `owner_div`: `(owner, member, reference)`.
-    owner_divs: Vec<(Ty, String, AstPath)>,
-    /// The `owner_eff`s of enclosing stages, as `outer_effs`.
-    outer_owners: Vec<Option<Ty>>,
-    /// The current definition's `spine_fns`, and those of the quotes in it so far.
-    spine_fns: HashSet<String>,
     /// The members of the `letrec` groups whose values are being checked: a reference to one
     /// of them is inside its own group (TH1: a fill there calling one recurses).
     in_group: HashSet<LocalId>,
@@ -277,10 +267,6 @@ impl<'e> Checker<'e> {
             effects_done: HashMap::new(),
             div_sites: HashSet::new(),
             letrec_locals: HashSet::new(),
-            owner_eff: None,
-            outer_owners: Vec::new(),
-            owner_divs: Vec::new(),
-            spine_fns: HashSet::new(),
             in_group: HashSet::new(),
             lambda_arity: HashMap::new(),
             closed_rows: HashSet::new(),
@@ -322,14 +308,6 @@ impl<'e> Checker<'e> {
             .map_err(|e| effect_error(&self.tvs, &ctx, row, e, path))
     }
 
-    /// Starts checking a definition's (or an expression's) body `e` at `path`, in the current
-    /// context row: the row that owns its `letrec` groups' `div` until a spine lambda's body.
-    pub fn begin_body(&mut self, e: &Expr, path: &AstPath) {
-        self.owner_eff = Some(self.eff.clone());
-        self.spine_fns = crate::total::spine_fns(e, path);
-        self.owner_divs.clear();
-    }
-
     /// Requires the context to allow `labels` (and anything else).
     pub fn add_labels(&mut self, labels: Labels, path: &AstPath) -> Result<(), Diagnostic> {
         if labels.is_empty() {
@@ -337,35 +315,6 @@ impl<'e> Checker<'e> {
         }
         let row = Ty::open_row(labels, self.tvs.fresh_row(self.level));
         self.unify_effect(&row, path)
-    }
-
-    /// A reference, from outside its group, to the member `name` of a `letrec` group that may
-    /// recurse forever (LR1): the owner (`owner_eff`) gets `div`, as a top-level definition's
-    /// own row does, and `assume-total` does not cover a local group. Since `strip_div` passes an
-    /// argument's `div` on, this is a second line of defence against a callee absorbing it.
-    /// Applied by `finish_body`, so a refused call into the group is reported at the call first.
-    /// Every such reference counts, a bare one too: a member's own arrow may have lost its `div`
-    /// to an absorbing callee inside the group, so returning the member (or a closure over it)
-    /// costs the owner `div`, an evaluation `div` for a value definition.
-    fn owner_div(&mut self, name: &str, path: &AstPath) {
-        if let Some(owner) = self.owner_eff.clone() {
-            self.owner_divs
-                .push((owner, name.to_string(), path.clone()));
-        }
-    }
-
-    /// Ends a body started by `begin_body`: adds the owners' `div` (`owner_div`).
-    pub fn finish_body(&mut self) -> Result<(), Diagnostic> {
-        for (owner, name, path) in std::mem::take(&mut self.owner_divs) {
-            let ctx = std::mem::replace(&mut self.eff, owner);
-            let row = Ty::open_row(Labels::DIV, self.tvs.fresh_row(self.level));
-            let r = self
-                .unify_effect(&row, &path)
-                .map_err(|d| self.explain_div(Some(letrec_div_why(&name)), &row, d));
-            self.eff = ctx;
-            r?;
-        }
-        Ok(())
     }
 
     /// A use of the group member `name` (a lambda with `lambda_arity`), at the type `ty` (H39).
@@ -632,9 +581,6 @@ impl<'e> Checker<'e> {
                     d.hint("this reference to a letrec function may recurse forever (it is not a call on a strict subterm of a parameter), so it has `div`; recurse structurally, or move the function to a top-level definition to claim (assume-total NAME)")
                 })?;
             }
-            if self.letrec_locals.contains(&id) && !self.in_group.contains(&id) {
-                self.owner_div(name, path);
-            }
             return Ok((Core::Local { id, inst }, ty));
         }
         if let Some(scheme) = self.batch.get(name).cloned() {
@@ -803,16 +749,9 @@ impl<'e> Checker<'e> {
                 let quoted = self.tvs.fresh_row(self.level);
                 let outer = std::mem::replace(&mut self.eff, quoted);
                 self.outer_effs.push(outer);
-                // Quoted code runs where it is spliced in: it owns its groups' `div` as a body
-                // does, in the discarded row or on its own spine.
-                self.spine_fns
-                    .extend(crate::total::spine_fns(inner, &path.quoted()));
-                let owner = self.owner_eff.replace(self.eff.clone());
-                self.outer_owners.push(owner);
                 self.stage += 1;
                 let r = self.synth(inner, body_expected.as_ref(), &path.quoted());
                 self.stage -= 1;
-                self.owner_eff = self.outer_owners.pop().expect("pushed above");
                 self.eff = self.outer_effs.pop().expect("pushed above");
                 let (c, t) = r?;
                 if body_expected.is_some() {
@@ -863,15 +802,11 @@ impl<'e> Checker<'e> {
                 // The splice runs when the enclosing quote is built: the outer stage's effects.
                 let outer = self.outer_effs.pop().expect("a quote is open at stage > 0");
                 let inner_eff = std::mem::replace(&mut self.eff, outer);
-                let owner = self.outer_owners.pop().expect("pushed with the row");
-                let inner_owner = std::mem::replace(&mut self.owner_eff, owner);
                 self.stage -= 1;
                 let r = self.synth(inner, Some(&code), &path.spliced());
                 self.stage += 1;
                 let outer = std::mem::replace(&mut self.eff, inner_eff);
                 self.outer_effs.push(outer);
-                let owner = std::mem::replace(&mut self.owner_eff, inner_owner);
-                self.outer_owners.push(owner);
                 let c = r?.0;
                 self.done(Core::Splice(Box::new(c)), t, expected, path)
             }
@@ -1289,18 +1224,9 @@ impl<'e> Checker<'e> {
         if assumed.is_some() {
             self.refined_stages.push((self.stage, self.level));
         }
-        // A lambda on the definition's result spine owns the `div` of the groups used inside it.
-        let owner = if self.spine_fns.contains(&path.to_string()) {
-            Some(self.owner_eff.replace(body_eff.clone()))
-        } else {
-            None
-        };
         let saved = std::mem::replace(&mut self.eff, body_eff);
         let r = self.synth(body, Some(&ret), &path.fn_body());
         self.eff = saved;
-        if let Some(o) = owner {
-            self.owner_eff = o;
-        }
         if let Some(m) = assumed {
             self.tvs.restore_local(m);
             self.refined_stages.truncate(stages);

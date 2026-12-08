@@ -1,0 +1,2 @@
+## #1 2026-11-25T00:00:00Z @e889e1f00ec40a3904ec77dcb66f5596cff32755b9f040e80d72535b823bc6b8.0
+`(fmt-template! tmpl args)`: fmt-template's text, for a template known to be right. It faults (panics) where fmt-template gives an Err, with "fmt-template!: REASON at byte N": (fmt-template! "{} {}" (Cons "x" (Nil))) panics with "fmt-template!: more holes than arguments at byte 3". A `requires` row cannot state the condition (std's requires rows are pure and cannot read a string), so when the template is data, check it with fmt-template.

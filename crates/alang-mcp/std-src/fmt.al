@@ -492,3 +492,117 @@
       (let ((f (internal.places digits)))
         (string-append (internal.fixed-text neg f (internal.scale (+ (+ e 2) f) ds)) "%"))))
     (show x))))
+
+; ---------------------------------------------------------------- templates
+
+; s with every brace doubled: a template that prints s (for the specs).
+(def internal.escape : (-> String (! [exn] String)) (fn (s) (replace "}" "}}" (replace "{" "{{" s))))
+; pieces interleaved with args, one fewer arg than pieces (the model for the specs).
+(def internal.fill-model : (-> (List String) (List String) (! [] String)) (fn (ps args) (match ps
+  ((Nil) "")
+  ((Cons p r) (match args
+    ((Nil) (join "" ps))
+    ((Cons a rest) (string-append p (string-append a (internal.fill-model r rest)))))))))
+
+; Whether byte i of b (length n) is c.
+(spec internal.at? : (-> Int Int Bytes Int (! [exn] Bool))
+  ; inside the text, the byte read is the one at i; at or past its end, nothing is
+  (prop inside (fn (s i) (let ((b (string->bytes s)) (n (string-length s)))
+    (if (> n 0) (let ((k (abs (% i n)))) (internal.at? k (bytes-get k b) b n)) true))))
+  (prop past (fn (s c k) (let ((n (string-length s)))
+    (not (internal.at? (+ n (abs (% k 4))) c (string->bytes s) n)))))
+  (prop examples (fn () (all (fn (b) b)
+    (Cons (internal.at? 1 125 (string->bytes "{}") 2)
+    (Cons (not (internal.at? 0 125 (string->bytes "{}") 2))
+    (Cons (not (internal.at? 2 125 (string->bytes "{}") 2))
+    (Cons (not (internal.at? 0 123 (string->bytes "") 0)) (Nil)))))))))
+(def internal.at? : (-> Int Int Bytes Int (! [exn] Bool)) (fn (i c b n) (if (< i n) (eq (bytes-get i b) c) false)))
+
+; The pieces of template t (bytes b, length n) from byte i on, start being where the current
+; literal run began; acc holds the output pieces, newest first. The literal run is cut with one
+; substring per hole or escape, never per byte.
+(spec internal.scan : (-> String Bytes Int Int Int (List String) (List String) (! [exn div] (Result String FmtError)))
+  ; a template made of escaped pieces with holes between them takes args in order
+  (prop fills (fn (ps a) (let ((args (map (fn (p) (string-append "<" p)) ps)) (t (join "{}" (map internal.escape (Cons a ps)))))
+    (eq (internal.scan t (string->bytes t) (string-length t) 0 0 args (Nil)) (Ok (internal.fill-model (Cons a ps) args))))))
+  ; escapes right before and right after a hole
+  (prop braces (fn (s u a) (let ((t (string-append (internal.escape (string-append s "{")) (string-append "{}" (internal.escape (string-append "}" u))))))
+    (eq (internal.scan t (string->bytes t) (string-length t) 0 0 (Cons a (Nil)) (Nil))
+        (Ok (string-append s (string-append "{" (string-append a (string-append "}" u)))))))))
+  (prop too-few (fn (s) (let ((t (string-append (internal.escape s) "{}")))
+    (eq (internal.scan t (string->bytes t) (string-length t) 0 0 (Nil) (Nil))
+        (Err (FmtError (- (string-length t) 2) "more holes than arguments"))))))
+  (prop too-many (fn (s a) (let ((t (internal.escape s)))
+    (eq (internal.scan t (string->bytes t) (string-length t) 0 0 (Cons a (Nil)) (Nil))
+        (Err (FmtError (string-length t) "more arguments than holes"))))))
+  ; from a later byte and start, with pieces already out: the rest of the text is appended
+  (prop resumes (fn (s u) (let ((t (string-append s (internal.escape u))) (k (string-length s)))
+    (eq (internal.scan t (string->bytes t) (string-length t) k k (Nil) (Cons "x" (Nil))) (Ok (string-append "x" u))))))
+  (prop examples (fn () (all (fn (b) b)
+    (Cons (eq (internal.scan "a{}b" (string->bytes "a{}b") 4 0 0 (Cons "1" (Nil)) (Nil)) (Ok "a1b"))
+    (Cons (eq (internal.scan "{{}}" (string->bytes "{{}}") 4 0 0 (Nil) (Nil)) (Ok "{}"))
+    (Cons (eq (internal.scan "a}b" (string->bytes "a}b") 3 0 0 (Nil) (Nil)) (Err (FmtError 1 "a } must be doubled: }}")))
+    (Cons (eq (internal.scan "}" (string->bytes "}") 1 0 0 (Nil) (Nil)) (Err (FmtError 0 "a } must be doubled: }}")))
+    (Cons (eq (internal.scan "x{0}" (string->bytes "x{0}") 4 0 0 (Nil) (Nil)) (Err (FmtError 1 "a { starts a hole {} or an escape {{")))
+    (Cons (eq (internal.scan "{" (string->bytes "{") 1 0 0 (Nil) (Nil)) (Err (FmtError 0 "a { starts a hole {} or an escape {{")))
+    (Nil)))))))))))
+(def internal.scan : (-> String Bytes Int Int Int (List String) (List String) (! [exn div] (Result String FmtError)))
+  (fn (t b n i start args acc)
+    (if (>= i n)
+        (match args
+          ((Nil) (Ok (join "" (reverse (Cons (substring start n t) acc)))))
+          ((Cons _ _) (Err (FmtError n "more arguments than holes"))))
+        (let ((c (bytes-get i b)))
+          (cond
+            ((eq c 123)
+              (cond
+                ((internal.at? (+ i 1) 123 b n)
+                  (internal.scan t b n (+ i 2) (+ i 2) args (Cons "{" (Cons (substring start i t) acc))))
+                ((internal.at? (+ i 1) 125 b n)
+                  (match args
+                    ((Cons a r) (internal.scan t b n (+ i 2) (+ i 2) r (Cons a (Cons (substring start i t) acc))))
+                    ((Nil) (Err (FmtError i "more holes than arguments")))))
+                (else (Err (FmtError i "a { starts a hole {} or an escape {{")))))
+            ((eq c 125)
+              (if (internal.at? (+ i 1) 125 b n)
+                  (internal.scan t b n (+ i 2) (+ i 2) args (Cons "}" (Cons (substring start i t) acc)))
+                  (Err (FmtError i "a } must be doubled: }}"))))
+            (else (internal.scan t b n (+ i 1) start args acc)))))))
+(assume-total internal.scan)
+
+(spec fmt-template : (-> String (List String) (! [exn] (Result String FmtError)))
+  ; a template made of escaped pieces with holes between them takes args in order
+  (prop fills (fn (ps a) (let ((args (map (fn (p) (string-append "<" p)) ps)))
+    (eq (fmt-template (join "{}" (map internal.escape (Cons a ps))) args)
+        (Ok (internal.fill-model (Cons a ps) args))))))
+  (prop escapes (fn (s) (eq (fmt-template (internal.escape s) (Nil)) (Ok s))))
+  (prop too-few (fn (s) (eq (fmt-template (string-append (internal.escape s) "{}") (Nil))
+                             (Err (FmtError (string-length (internal.escape s)) "more holes than arguments")))))
+  (prop too-many (fn (s a) (let ((t (internal.escape s)))
+    (eq (fmt-template t (Cons a (Nil))) (Err (FmtError (string-length t) "more arguments than holes"))))))
+  (prop examples (fn () (all (fn (b) b)
+    (Cons (eq (fmt-template "{} + {} = {}" (Cons "1" (Cons "2" (Cons "3" (Nil))))) (Ok "1 + 2 = 3"))
+    (Cons (eq (fmt-template "{{{}}}" (Cons "x" (Nil))) (Ok "{x}"))
+    (Cons (eq (fmt-template "é{}" (Cons "{}" (Nil))) (Ok "é{}"))
+    (Cons (eq (fmt-template "" (Nil)) (Ok ""))
+    (Cons (eq (fmt-template "a}b" (Nil)) (Err (FmtError 1 "a } must be doubled: }}")))
+    (Cons (eq (fmt-template "é{0}" (Cons "x" (Nil))) (Err (FmtError 2 "a { starts a hole {} or an escape {{")))
+    (Cons (eq (fmt-template "{" (Nil)) (Err (FmtError 0 "a { starts a hole {} or an escape {{")))
+    (Nil))))))))))))
+(def fmt-template : (-> String (List String) (! [exn] (Result String FmtError))) (fn (tmpl args)
+  (internal.scan tmpl (string->bytes tmpl) (string-length tmpl) 0 0 args (Nil))))
+
+(spec fmt-template! : (-> String (List String) (! [exn] String))
+  (prop agrees (fn (ps a) (let ((args (map (fn (p) (string-append "<" p)) ps)))
+    (eq (fmt-template! (join "{}" (map internal.escape (Cons a ps))) args) (internal.fill-model (Cons a ps) args)))))
+  (prop examples (fn () (all (fn (b) b)
+    (Cons (eq (fmt-template! "{}/{}" (Cons "a" (Cons "b" (Nil)))) "a/b")
+    (Cons (eq (catch-fault (fn () (fmt-template! "{} {}" (Cons "x" (Nil)))))
+              (Err (Pair "eval.panic" "fmt-template!: more holes than arguments at byte 3")))
+    (Cons (eq (catch-fault (fn () (fmt-template! "}" (Nil))))
+              (Err (Pair "eval.panic" "fmt-template!: a } must be doubled: }} at byte 0")))
+    (Nil))))))))
+(def fmt-template! : (-> String (List String) (! [exn] String)) (fn (tmpl args)
+  (match (fmt-template tmpl args)
+    ((Ok s) s)
+    ((Err (FmtError i why)) (panic (string-append "fmt-template!: " (string-append why (string-append " at byte " (show i)))))))))

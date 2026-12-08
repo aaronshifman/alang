@@ -31,6 +31,7 @@ const ASSUMPTIONS: &[&str] = &[
     "bytes.internal.concat",
     "bytes.internal.index-from",
     "bytes.internal.map-strided",
+    "fmt.internal.scan",
     "heap.internal.merge",
     "heap.internal.merge-all",
     "http.internal.index-from",
@@ -351,6 +352,20 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: (>= s 1) differs from (>= s 0) only at s = 0, where the rounding arm keeps \
          all (length ds) digits (take gives ds, nth gives None) and adds nothing, as appending \
          no zeros does",
+    ),
+    (
+        "fmt.internal.scan",
+        "lib.std.fmt.internal.scan/body/fn-body/then/arm[0]/rhs/arg[0]/arg[1]/arg[0]/arg[0]/arg[1]",
+        "- n\n+ i",
+        "equivalent: i starts at 0 and grows by 1, or by 2 only when byte i + 1 exists (at? \
+         checks i + 1 < n), so the recursion stops at the first i >= n with i = n here",
+    ),
+    (
+        "fmt.internal.scan",
+        "lib.std.fmt.internal.scan/body/fn-body/then/arm[1]/rhs/arg[0]/arg[0]",
+        "- n\n+ i",
+        "equivalent: i starts at 0 and grows by 1, or by 2 only when byte i + 1 exists (at? \
+         checks i + 1 < n), so the recursion stops at the first i >= n with i = n here",
     ),
     (
         "fs.internal.below",
@@ -3169,6 +3184,8 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("fmt.fmt-percent", "already compliant", "digits x"),
     ("fmt.fmt-pad-left", "subject-last", "width s"),
     ("fmt.fmt-pad-right", "subject-last", "width s"),
+    ("fmt.fmt-template", "subject-last", "tmpl args"),
+    ("fmt.fmt-template!", "subject-last", "tmpl args"),
     ("fs.io-error-message", "already compliant", "p e"),
     ("fs.write-lines", "subject-last", "xs p"),
     ("fs.append-lines", "subject-last", "xs p"),
@@ -3636,7 +3653,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // FmtError type, 13 terms and 27 spec properties: specs on magnitude, drop-zeros, radix and
         // signed besides the six exports); then 56 for its floats (19 terms and 37 spec properties:
         // specs on cut, strip, decimal, incr, scale, places, pad-digits, text, fixed-text and
-        // sci-text besides the three exports).
+        // sci-text besides the three exports); then 23 for its templates (6 terms, 16 spec
+        // properties: specs on at? and scan besides the two exports, and scan's assumption).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3645,7 +3663,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2102, 0, 1, 0),
+            (1, 2125, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
@@ -4063,6 +4081,17 @@ fn json_objects(n: usize) -> String {
 /// strings may hold raw newlines and controls).
 fn alang_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// fmt-template is linear (N5b Task 3): a 100 KB template with 2,000 holes fills within the
+/// default eval budget, where a substring per byte or a fold of string-append would not.
+#[test]
+fn fmt_template_handles_100_kb() {
+    let expr = "(use std.list) (use std.string) (use std.fmt) \
+        (let ((t (join \"{}\" (map (fn (_) (repeat 50 \"a\")) (range 0 2001))))) \
+          (match (fmt-template t (map (fn (i) (show i)) (range 0 2000))) \
+            ((Ok s) (string-length s)) ((Err _) -1)))";
+    assert_eq!(eval_std("", expr), "106940");
 }
 
 /// std.json parses in steps linear in the text (N5a Task 10), under the default eval budget (10M

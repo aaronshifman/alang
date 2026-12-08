@@ -180,7 +180,8 @@ pub(crate) fn spine_user_labels(t: &Ty) -> Vec<ULabel> {
 /// that may diverge puts `div` in their tail, which the result spine shares. Nothing is
 /// removed when an input holds a `div` that cannot go that way: in a closed row (no tail), or
 /// under a type constructor (whose parameters' variance is not followed here), or in an
-/// effect label's arguments or its operations' signatures anywhere (they flow both ways). Nor
+/// effect label's arguments or its operations' signatures anywhere (they flow both ways), or
+/// in a data type's constructor fields (`field_div_input`: never in the scheme at all). Nor
 /// when an input may hand the definition a cell holding a function (`cell_input`): its own
 /// read of that function has `div`, and the caller may have stored a closure that calls the
 /// definition (Landin's knot).
@@ -240,12 +241,69 @@ pub fn strip_div(env: &Env, s: &Scheme) -> Scheme {
             _ => false,
         }
     }
-    if label_div(env, &s.ty) || cell_input(env, &s.ty) {
+    if label_div(env, &s.ty) || cell_input(env, &s.ty) || field_div_input(env, &s.ty) {
         return s.clone();
     }
     match go(&s.ty) {
         Some(ty) => Scheme { ty, ..s.clone() },
         None => s.clone(),
+    }
+}
+
+/// Whether an input of a function of scheme type `t` (a parameter, or a label on a row of its
+/// result spine) names a data type whose constructor fields, as written, hold `div`: a field
+/// `(-> a (! [div] Int))` is a function the definition may call whose `div` no row variable
+/// carries to the caller, like a closed `[div]` parameter row. Followed through the data types
+/// and effects those fields name, existential and refining constructors' fields as written.
+fn field_div_input(env: &Env, t: &Ty) -> bool {
+    let mut seen = Vec::new();
+    let mut cur = t;
+    while let Ty::Fun(a, e, r) = cur {
+        if field_div(env, a, false, &mut seen) || field_div(env, e, false, &mut seen) {
+            return true;
+        }
+        cur = r;
+    }
+    false
+}
+
+/// Whether `t` names a data type whose constructor fields hold `div` (`field_div_input`).
+/// `in_field`: `t` is (part of) such a field, where any `div` counts. `seen` holds the data
+/// types (false) and effects (true) already followed.
+fn field_div(env: &Env, t: &Ty, in_field: bool, seen: &mut Vec<(bool, String)>) -> bool {
+    match t {
+        Ty::Fun(a, e, r) => {
+            field_div(env, a, in_field, seen)
+                || field_div(env, e, in_field, seen)
+                || field_div(env, r, in_field, seen)
+        }
+        Ty::Row(l, u, _) => {
+            (in_field && l.contains(Labels::DIV))
+                || u.iter().any(|x| {
+                    x.args.iter().any(|a| field_div(env, a, in_field, seen))
+                        || (!seen.contains(&(true, x.name.clone()))
+                            && env.effect(&x.name).is_some_and(|e| {
+                                seen.push((true, x.name.clone()));
+                                e.ops.iter().any(|op| {
+                                    op.params
+                                        .iter()
+                                        .chain([&op.result])
+                                        .any(|p| field_div(env, p, true, seen))
+                                })
+                            }))
+                })
+        }
+        Ty::Con(n, xs) => {
+            xs.iter().any(|x| field_div(env, x, in_field, seen))
+                || (!seen.contains(&(false, n.clone()))
+                    && env.data(n).is_some_and(|d| {
+                        seen.push((false, n.clone()));
+                        d.ctors
+                            .iter()
+                            .any(|c| c.fields.iter().any(|f| field_div(env, f, true, seen)))
+                    }))
+        }
+        Ty::Var(_) | Ty::Skolem(..) | Ty::Gen(_) | Ty::RowGen(_) => false,
     }
 }
 

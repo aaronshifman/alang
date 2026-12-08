@@ -211,6 +211,54 @@ fn a_contravariant_type_parameter_keeps_its_div() {
     assert_eq!(ds[0].code, "type.effect_mismatch", "{ds:#?}");
 }
 
+/// A closed `[div]` row written in a data type's constructor field never shows in the
+/// callee's scheme, so no row variable carries a function's `div` from it to the caller: the
+/// claim removes nothing. Before, `h` lost its `div` and `top` typed total, though it loops.
+/// The field's `div` need not involve the type's arguments (`E`), may sit in a data type a
+/// field names (`Deep`), or in a label's argument or an operation's signature.
+#[test]
+fn a_div_in_a_data_types_field_keeps_the_claims_div() {
+    let pre = format!(
+        "(data (D a) (D (-> a (! [div] Int))))\n\
+         (data (E a) (E a (-> Int (! [div] Int))))\n\
+         (data (Deep a) (Deep (Option (D a))))\n\
+         (data (Rec a) (Leaf) (Node (Rec a) (-> Int (! [div] Int))))\n\
+         (effect Ask (ask : (-> (D Int))))\n{D}\n\
+         (def h : (-> (D Int) Int (! [div] Int)) (fn (b k) (match b ((D f) (f k)))))\n\
+         (def h2 : (forall (a) (-> (E a) Int (! [div] Int))) (fn (b k) (match b ((E _ f) (f k)))))\n\
+         (def h3 : (-> (Deep Int) Int (! [div] Int)) \
+            (fn (b k) (match b ((Deep (Some (D f))) (f k)) ((Deep (None)) k))))\n\
+         (def h4 : (-> (Rec Int) Int (! [div] Int)) \
+            (fn (b k) (match b ((Leaf) k) ((Node _ f) (f k)))))\n\
+         (def h5 : (-> Int (! [div Ask] Int)) (fn (k) (match (ask) ((D f) (f k)))))"
+    );
+    let all = ["h", "h2", "h3", "h4", "h5"];
+    assert_eq!(seen(&pre, &all, "h"), "(-> (D Int) Int (! [div] Int))");
+    assert_eq!(
+        seen(&pre, &all, "h2"),
+        "(forall (a) (-> (E a) Int (! [div] Int)))"
+    );
+    assert_eq!(seen(&pre, &all, "h3"), "(-> (Deep Int) Int (! [div] Int))");
+    assert_eq!(seen(&pre, &all, "h4"), "(-> (Rec Int) Int (! [div] Int))");
+    assert_eq!(seen(&pre, &all, "h5"), "(-> Int (! [div Ask] Int))");
+    let mut env = Env::new();
+    for n in all {
+        env.assumed.insert(n.into());
+    }
+    let env = check_program(&env, &parse_program(&pre).unwrap())
+        .unwrap()
+        .env;
+    for src in [
+        "(def top : (-> Int (! [] Int)) (fn (k) (h (D d) k)))",
+        "(def top : (-> Int (! [] Int)) (fn (k) (h2 (E 0 d) k)))",
+    ] {
+        let ds = check_program(&env, &parse_program(src).unwrap())
+            .err()
+            .unwrap_or_else(|| panic!("{src}: accepted"));
+        assert_eq!(ds[0].code, "type.effect_mismatch", "{src}: {ds:#?}");
+    }
+}
+
 /// A data type's row parameter carries an input row too, and an effect's label arguments flow
 /// both ways: the claim cannot route their `div`, so it removes nothing.
 #[test]

@@ -1,0 +1,2 @@
+(namespace regex.internal)
+(def class-escape : (-> Int (! [] (Option (Pair Bool (List (Pair Int Int)))))) (fn (c) (if (eq c 100) (Some (Pair false digit-ranges)) (if (eq c 68) (Some (Pair true digit-ranges)) (if (eq c 119) (Some (Pair false word-ranges)) (if (eq c 87) (Some (Pair true word-ranges)) (if (eq c 115) (Some (Pair false space-ranges)) (if (eq c 83) (Some (Pair true space-ranges)) (None)))))))))

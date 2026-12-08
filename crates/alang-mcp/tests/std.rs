@@ -55,6 +55,14 @@ const ASSUMPTIONS: &[&str] = &[
     "net.internal.find-from",
     "random.internal.draw-below",
     "random.internal.draw-within",
+    "regex.internal.alt-rest",
+    "regex.internal.char-start",
+    "regex.internal.class-items",
+    "regex.internal.parse-alt",
+    "regex.internal.parse-atom",
+    "regex.internal.parse-cat",
+    "regex.internal.parse-group",
+    "regex.internal.scalars-from",
     "string.internal.chars-from",
     "string.internal.concat",
     "task.internal.race-all",
@@ -830,6 +838,20 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: sorting by the pair (Pair k x) instead of its key k orders by k first, and \
          the keys are distinct (successive draws of one stream never repeat), so x is never \
          compared and the order is the same",
+    ),
+    (
+        "regex.internal.merge-ranges",
+        "lib.std.regex.internal.merge-ranges/body/fn-body/arg[0]/arg[0]/fn-body/arm[0]/rhs/arm[0]/rhs/then/arg[0]/arg[1]",
+        "- (lib.std.int.max d b)\n+ (lib.std.int.max b d)",
+        "equivalent: max is commutative",
+    ),
+    (
+        "regex.internal.hex-escape",
+        "lib.std.regex.internal.hex-escape/body/fn-body/arm[0]/rhs/then/arg[2]",
+        "- 0\n+ -4611686018427387904",
+        "equivalent: hex-braced's first digit takes v to v * 16 + h, and -2^62 * 16 = -2^66 wraps \
+         to 0 in 63-bit arithmetic, so every value after it is the same; with no digit, v is \
+         never read (\\x{} is an error on k = 0)",
     ),
     (
         "task.internal.start",
@@ -1752,6 +1774,11 @@ const NO_MUTANTS: &[(&str, &str)] = &[
     (
         "set.set-to-list",
         "unwraps the set and calls map-keys on its map: no literal, condition or operator, and every variable or argument swap changes its type; map-keys has a spec",
+    ),
+    (
+        "regex.internal.normalize",
+        "(merge-ranges (sort rs)): no literal, condition or operator, and no other argument to \
+         swap in; merge-ranges has a spec",
     ),
     (
         "string.from-int",
@@ -3654,7 +3681,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // signed besides the six exports); then 56 for its floats (19 terms and 37 spec properties:
         // specs on cut, strip, decimal, incr, scale, places, pad-digits, text, fixed-text and
         // sci-text besides the three exports); then 25 for its templates (6 terms, 18 spec
-        // properties: specs on at? and scan besides the two exports, and scan's assumption).
+        // properties: specs on at? and scan besides the two exports, and scan's assumption);
+        // then 150 for std.regex's parser (the RegexError, Ast and St types, 63 terms, 76 spec
+        // properties: specs on the scanning, class, parser and printer internals, and 8
+        // assumptions).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3663,7 +3693,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2127, 0, 1, 0),
+            (1, 2277, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");

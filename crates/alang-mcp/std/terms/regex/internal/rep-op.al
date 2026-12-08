@@ -1,0 +1,2 @@
+(namespace regex.internal)
+(def rep-op : (-> (List (Pair Int Int)) (! [] (Option (Pair Int (Pair (Pair Int Int) (List (Pair Int Int))))))) (fn (cs) (match cs ((Cons (Pair at c) r) (if (eq c 42) (Some (Pair at (Pair (Pair 0 -1) r))) (if (eq c 43) (Some (Pair at (Pair (Pair 1 -1) r))) (if (eq c 63) (Some (Pair at (Pair (Pair 0 1) r))) (if (eq c 123) (match (counts r) ((Some (Pair b r2)) (Some (Pair at (Pair b r2)))) ((None) (None))) (None)))))) ((Nil) (None)))))

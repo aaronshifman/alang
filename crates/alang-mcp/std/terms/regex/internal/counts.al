@@ -1,0 +1,2 @@
+(namespace regex.internal)
+(def counts : (-> (List (Pair Int Int)) (! [] (Option (Pair (Pair Int Int) (List (Pair Int Int)))))) (fn (cs) (match (number cs) ((None) (None)) ((Some (Pair m r)) (match r ((Cons (Pair _ c) r2) (if (eq c 125) (Some (Pair (Pair m m) r2)) (if (eq c 44) (if (next-is? 125 r2) (Some (Pair (Pair m -1) (drop 1 r2))) (match (number r2) ((Some (Pair k r3)) (if (next-is? 125 r3) (Some (Pair (Pair m k) (drop 1 r3))) (None))) ((None) (None)))) (None)))) ((Nil) (None)))))))

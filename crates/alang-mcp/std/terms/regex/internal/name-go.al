@@ -1,0 +1,2 @@
+(namespace regex.internal)
+(def name-go : (-> Int (List (Pair Int Int)) (List Int) (! [exn] (Result (Pair String (List (Pair Int Int))) RegexError))) (fn (at cs acc) (match cs ((Nil) (err at "missing > after the group name")) ((Cons (Pair at1 c) r) (if (eq c 62) (match (reverse acc) ((Nil) (err at1 "empty group name")) ((Cons d rest) (if (digit? d) (err at "a group name starts with a letter or _") (Ok (Pair (from-chars (map int->char (Cons d rest))) r))))) (if (word? c) (name-go at r (Cons c acc)) (err at1 "a group name holds letters, digits and _ only")))))))

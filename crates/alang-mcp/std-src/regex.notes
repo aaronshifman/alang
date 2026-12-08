@@ -1,0 +1,26 @@
+== regex.RegexError
+`(RegexError offset reason)`: the byte offset into the pattern where regex-compile found the problem, and the reason, as JsonError and FmtError give theirs. Transparent: match it as `(RegexError i why)`.
+
+== regex.internal.scalars-from
+total: i rises by the UTF-8 width of the scalar at i (at least 1) on every call and stops at n, the byte length of the finite string.
+
+== regex.internal.char-start
+total: j falls by 1 on every call and stops at 0, or earlier at a byte that is not a UTF-8 continuation byte.
+
+== regex.internal.class-items
+total: every call that recurses has consumed at least one scalar of the finite list cs (an item, or an item, a - and the range's end), and passes on the rest.
+
+== regex.internal.parse-alt
+total: parse-alt, alt-rest, parse-cat, parse-atom and parse-group call each other on the rest of the finite pattern, and every cycle among them consumes at least one scalar: parse-cat consumes the atom's first scalar (or the four of (?i)) before it recurses, alt-rest consumes a |, and parse-group consumes the ( (and ?: or ?<name>) before it calls parse-alt.
+
+== regex.internal.alt-rest
+total: it recurses only after consuming a | and the concatenation after it (see parse-alt: the parser group consumes at least one scalar on every cycle).
+
+== regex.internal.parse-cat
+total: it recurses only after consuming (?i), or an atom (at least one scalar) and its repetition operator (see parse-alt: the parser group consumes at least one scalar on every cycle).
+
+== regex.internal.parse-atom
+total: it calls parse-group only for a ( it has consumed (see parse-alt: the parser group consumes at least one scalar on every cycle).
+
+== regex.internal.parse-group
+total: it calls parse-alt only on the rest after the ( and any ?: or ?<name> (see parse-alt: the parser group consumes at least one scalar on every cycle).

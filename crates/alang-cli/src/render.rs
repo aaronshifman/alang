@@ -90,9 +90,13 @@ fn warning_lines(warnings: &[alang_syntax::Diagnostic]) -> impl Iterator<Item = 
 }
 
 /// A hole's report on one line (TH1): `?1 : Int  effects: [io]  locals: x : Int  try: x,
-/// (inc x)`, the locals and the candidate fills left out when there are none.
+/// (inc x)`, the effects left out when the row is empty, and the locals and candidate fills
+/// when there are none.
 fn hole_text(h: &HoleInfo) -> String {
-    let mut s = format!("{} : {}  effects: {}", h.label, h.expected, h.effects);
+    let mut s = format!("{} : {}", h.label, h.expected);
+    if h.effects != "[]" {
+        s.push_str(&format!("  effects: {}", h.effects));
+    }
     if !h.locals.is_empty() {
         let locals: Vec<String> = h.locals.iter().map(|(n, t)| format!("{n} : {t}")).collect();
         s.push_str(&format!("  locals: {}", locals.join(", ")));
@@ -225,7 +229,11 @@ pub fn view_lines(r: &ViewReport) -> Vec<String> {
                 .iter()
                 .map(|s| format!("line {}, column {}", s.line, s.column))
                 .collect();
-            format!("; {}  at {}", hole_text(h), at.join("; "))
+            if at.is_empty() {
+                format!("; {}", hole_text(h))
+            } else {
+                format!("; {}  at {}", hole_text(h), at.join("; "))
+            }
         }));
     }
     if let Some(n) = &r.view.notes {

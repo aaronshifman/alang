@@ -169,7 +169,7 @@ capitalised type name does both. A prefix or pattern starting with `lib.` includ
 `export` writes one source file per name under <dir> (for git; a namespaced name under a `(namespace …)` header with short names), and notes as
 Markdown under <dir>/docs, and locks in <dir>/locks.txt; each installed library goes to
 <dir>/libs/<mount segments>/ as a bundle instead of per-name files. It refuses while `todo` has
-entries, and while a library migrate kept has a name a later built-in now hides
+entries other than holes' (`type.hole`, `type.hole_dependency`), and while a library migrate kept has a name a later built-in now hides
 (`resolve.reserved_name`; upgrade it first). `import` builds a new codebase file from such a
 directory, installing its libraries first.
 

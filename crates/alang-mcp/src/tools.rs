@@ -770,26 +770,10 @@ fn caught(r: std::thread::Result<Result<Vec<CheckResult>, Diagnostic>>) -> Mutat
     }
 }
 
-/// Gives each `type.hole` entry of a mutation's `todo` its holes' reports, as the `todo` tool
-/// shows them (the store leaves a mutation's entries without them). Best effort: a failure to
-/// compute them leaves the entries as they are.
-fn hole_reports(st: &State, todo: &mut [TodoItem]) {
-    if !todo.iter().any(|t| t.reason.starts_with("type.hole:")) {
-        return;
-    }
-    let Ok(all) = st.cb.todo() else { return };
-    for t in todo.iter_mut() {
-        if let Some(full) = all.iter().find(|a| a.kind == t.kind && a.name == t.name) {
-            t.holes = full.holes.clone();
-        }
-    }
-}
-
 /// Defines `p.source` and runs the checks it left pending.
 pub fn define_report(st: &mut State, p: DefineParams) -> Result<DefineReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
-    let mut defined = st.cb.define(&p.source)?;
-    hole_reports(st, &mut defined.todo);
+    let defined = st.cb.define(&p.source)?;
     st.changed();
     let scope = Scope::touched(defined.items.iter().map(|i| (i.kind, i.name.as_str())));
     let checks = mutation_checks_report(st, scope);
@@ -867,8 +851,7 @@ pub fn fill_report(st: &mut State, p: FillParams) -> Result<UpdateReport, Vec<Di
 }
 
 /// The report of an `update` or a `fill` that replaced `name`: runs the checks it left pending.
-fn updated_report(st: &mut State, mut updated: alang_store::Updated, name: String) -> UpdateReport {
-    hole_reports(st, &mut updated.todo);
+fn updated_report(st: &mut State, updated: alang_store::Updated, name: String) -> UpdateReport {
     st.changed();
     let scope = Scope::touched(
         updated

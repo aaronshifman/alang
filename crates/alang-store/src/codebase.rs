@@ -2418,7 +2418,9 @@ impl Codebase {
     /// may use definitions from the same batch. The source may start with `(namespace …)` and
     /// `(use …)`.
     pub fn define(&mut self, source: &str) -> Res<Defined> {
-        self.define_batches(&[source])
+        let mut out = self.define_batches(&[source])?;
+        self.attach_hole_infos(&mut out.todo);
+        Ok(out)
     }
 
     /// `define` for several sources at once, each with its own directives (an imported tree has
@@ -2802,7 +2804,37 @@ impl Codebase {
     /// reaches the replaced member only through an alias (and is in todo, still pointing at an
     /// old version) can be absorbed and make the update fail. Workaround: fix that name first.
     pub fn update(&mut self, name: &str, source: &str) -> Res<Updated> {
-        self.update_capped(name, source, None)
+        let mut out = self.update_capped(name, source, None)?;
+        self.attach_hole_infos(&mut out.todo);
+        Ok(out)
+    }
+
+    /// The hole reports of the current terms `names` that hold holes, as `todo` gives them (TH1),
+    /// by name; a name without holes, or whose reports can't be computed, is left out.
+    pub fn hole_infos(&self, names: &[String]) -> HashMap<String, Vec<crate::holes::HoleInfo>> {
+        if names.is_empty() {
+            return HashMap::new();
+        }
+        match load_view(&self.conn, &[]) {
+            Ok(view) => crate::holes::todo_infos(&self.conn, &Scope::from_env(&view.env), names),
+            Err(_) => HashMap::new(),
+        }
+    }
+
+    /// Gives each term's own `type.hole` entry in a mutation's `todo` its holes' reports. Runs
+    /// after the mutation committed, so it never fails it.
+    fn attach_hole_infos(&self, todo: &mut [TodoItem]) {
+        let holed: Vec<String> = todo
+            .iter()
+            .filter(|t| t.kind == Kind::Term && crate::holes::is_own_hole_reason(&t.reason))
+            .map(|t| t.name.clone())
+            .collect();
+        let mut infos = self.hole_infos(&holed);
+        for t in todo.iter_mut().filter(|t| t.kind == Kind::Term) {
+            if let Some(h) = infos.remove(&t.name) {
+                t.holes = h;
+            }
+        }
     }
 
     /// Replaces hole `hole` of the term `name` with the expression `source` and re-checks it,

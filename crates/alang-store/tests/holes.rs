@@ -32,6 +32,9 @@ fn a_definition_with_holes_is_stored_in_todo() {
     assert!(t.starts_with("type.hole: `f` has 1 hole: ?1 : Int"), "{t}");
     assert_eq!(d.todo.iter().filter(|t| t.name == "f").count(), 1);
     assert_eq!(d.todo[0].reason, t);
+    // The mutation's own entry carries the reports `todo` gives.
+    assert_eq!(d.todo[0].holes, todo[0].holes);
+    assert_eq!(d.todo[0].holes[0].label, "?1");
 }
 
 #[test]

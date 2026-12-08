@@ -3582,8 +3582,13 @@ fn json_output_equals_the_mcp_result() {
     use serde_json::{Value, json};
     let (tmp, db) = spec_codebase("json-mcp");
     let dir = tmp.path();
-    // A law, and a lock on `f`'s spec, so `view` shows checks and locks.
-    std::fs::write(dir.join("law.al"), "(law f-id (fn (x) (eq (f x) x)))").unwrap();
+    // A law, and a lock on `f`'s spec, so `view` shows checks and locks; and a definition
+    // with holes, so `view` shows their reports (TH1).
+    std::fs::write(
+        dir.join("law.al"),
+        "(law f-id (fn (x) (eq (f x) x)))\n(def holed (fn (x) (+ x (* ? ?y))))",
+    )
+    .unwrap();
     let o = alang(&[
         "define",
         "--codebase",
@@ -3596,8 +3601,9 @@ fn json_output_equals_the_mcp_result() {
     let o = alang(&["view", "--json", "--codebase", &db, "f"]);
     let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).unwrap();
     assert_eq!(v["spec"]["locks"][0]["state"], "locked", "{v}");
-    let runs: [(&[&str], &str, Value); 9] = [
+    let runs: [(&[&str], &str, Value); 10] = [
         (&["view", "f"], "view", json!({ "name": "f" })),
+        (&["view", "holed"], "view", json!({ "name": "holed" })),
         (&["view", "f-id"], "view", json!({ "name": "f-id" })),
         (&["view", "f/p"], "view", json!({ "name": "f/p" })),
         (&["ls"], "ls", json!({})),
@@ -3727,6 +3733,19 @@ fn fill_prints_what_update_prints() {
     let first = out.lines().next().unwrap_or_default();
     assert!(first.starts_with("moved term f "), "{out}");
     assert!(!out.contains("todo "), "{out}");
+    // Byte for byte what `update` prints for the same change on a twin image.
+    let twin = dir.join("twin.db").to_string_lossy().into_owned();
+    let o = alang_with_stdin(
+        &["define", "--codebase", &twin, "-"],
+        "(def f : (-> Int Int) (fn (x) (+ x ?)))",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = alang_with_stdin(
+        &["update", "--codebase", &twin, "f", "-"],
+        "(def f : (-> Int Int) (fn (x) (+ x x)))",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), out);
     let o = alang_with_stdin(&["fill", "--codebase", &db, "f", "1", "-"], "x");
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert_eq!(codes(&o), ["store.no_such_hole"], "{}", stderr(&o));

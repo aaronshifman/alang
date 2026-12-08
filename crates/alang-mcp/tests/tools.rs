@@ -233,6 +233,28 @@ fn fill_tool_matches_update_reply_shape() {
     );
 }
 
+/// A fill that leaves a hole replies with its report, numbered as `todo` then numbers it.
+#[test]
+fn a_fill_that_leaves_a_hole_reports_it() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def g : (-> Int Int Int) (fn (x y) (+ ? (* ? y))))"}),
+    );
+    let r = f.ok("fill", json!({"name": "g", "hole": "1", "source": "x"}));
+    assert_eq!(r["todo"][0]["name"], "g", "{r}");
+    let h = &r["todo"][0]["holes"][0];
+    assert_eq!(h["label"], "?1", "{r}");
+    assert_eq!(h["expected"], "Int", "{r}");
+    let todo = f.ok("todo", json!({}));
+    assert_eq!(todo["items"][0]["holes"], r["todo"][0]["holes"], "{todo}");
+    let v = f.ok("view", json!({"name": "g"}));
+    assert_eq!(
+        v["source"], "(def g : (-> Int Int Int) (fn (x y) (+ x (* ? y))))",
+        "{v}"
+    );
+}
+
 /// `define` reports its todo entries, and `view` the holes with their spans (TH1).
 #[test]
 fn view_and_define_show_holes() {

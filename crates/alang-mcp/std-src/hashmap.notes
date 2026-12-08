@@ -1,0 +1,47 @@
+== hashmap.HashMap
+A mutable hash map: open addressing with linear probing over an Array of 2^b slots (8 at first), the builtin `hash` of the key multiplied by an odd constant so that the home slot, the product's top b bits, depends on every bit of the hash. Before a put would take the live bindings plus tombstones past 3/4 of the slots, the table is rebuilt: at twice the size when the live bindings alone would pass half of it, else at the same size (clearing the tombstones a removal leaves). hm-put, hm-get, hm-has, hm-remove and hm-update are O(1) on average, amortised over rebuilds; in eval steps, a put driven by a fold costs about 315 steps (rebuilds included) and a get or a removal about 175, so roughly 30,000 puts, or 55,000 gets, fit in eval's default budget of 10,000,000 steps. Every operation changes or reads the map in place, so it has `st`. Every operation that reads a binding back out of the table also has `div` (hm-new and hm-clear do not): a key or value of a type variable read from mutable storage may be a function that calls back into its reader through the map (Landin's knot), the reason std.array's array-to-list has `div`. The map holds its key functions (hash and equality), so it is not first-order: `eq`, `compare`, `hash` and `show` at a HashMap are refused when the code is checked (`type.not_first_order`). Two maps with the same bindings can sit in different slots, so a layout comparison would call them different; compare `(hm-to-sorted-list a)` with `(hm-to-sorted-list b)` instead. A key already bound keeps the stored key, as in std.map. hm-to-list and hm-fold go in table order, which is unspecified. A key holding an Array or Ref is hashed by its contents when it goes in, so mutating it afterwards can lose its binding (use immutable keys). Subject last: `(hm-put k v m)`, `(hm-get k m)`.
+
+== hashmap.hm-new
+A new, empty map. Each call makes a separate map: putting into one leaves the others alone.
+
+== hashmap.hm-put
+`(hm-put k v m)`: binds k to v in m, in place, replacing any value k had; a key already bound keeps the stored key and changes only the value, as map-put does. O(1) on average, amortised over rebuilds.
+
+== hashmap.hm-get
+`(hm-get k m)`: (Some v) when k is bound to v in m, else (None). O(1) on average.
+
+== hashmap.hm-has
+`(hm-has k m)`: whether k is bound in m. O(1) on average.
+
+== hashmap.hm-remove
+`(hm-remove k m)`: unbinds k in m, in place; nothing happens when k is not bound. The slot becomes a tombstone that later puts reuse and the next rebuild clears. O(1) on average.
+
+== hashmap.hm-size
+The number of bindings. O(1): the table stores it.
+
+== hashmap.hm-update
+`(hm-update f k m)`: f gets k's current value ((Some v) or (None)); (Some w) binds k to w, (None) unbinds k. f is called exactly once, before m changes, and may itself use m.
+
+== hashmap.hm-fold
+`(hm-fold f acc m)`: folds f over the bindings, `(f acc k v)` for each, in table order (unspecified). It folds a snapshot taken at the call (hm-to-list's bindings), so f may change m and still sees every binding m had, once.
+
+== hashmap.hm-to-list
+The bindings, in table order (unspecified: it depends on the hashes and the history of puts and removals). hm-to-sorted-list gives them in key order. O(capacity).
+
+== hashmap.hm-to-sorted-list
+The bindings in ascending key order (by `compare` on keys). The comparable view of a map: HashMap itself has no `eq` or `show` (see HashMap), so compare or print this. O(n log n).
+
+== hashmap.hm-from-list
+A new map with the bindings of the list; a later pair for the same key wins, as in map-from-list.
+
+== hashmap.hm-clear
+Removes every binding, in place, and shrinks the table back to its initial size.
+
+== hashmap.Keys
+Opaque, internal to hashmap: a map's hash and equality functions. Build maps with hm-new and hm-from-list.
+
+== hashmap.HashSlot
+Opaque, internal to hashmap: one slot of a map's table. Build maps with hm-new and hm-from-list.
+
+== hashmap.HashTable
+Opaque, internal to hashmap: a map's table (its counts and slots). Build maps with hm-new and hm-from-list.

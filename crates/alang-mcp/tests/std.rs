@@ -96,6 +96,35 @@ const DIVERGENT: &[(&str, &str)] = &[
          cycles end in an ELOOP error), which the checker cannot see",
     ),
     (
+        "hashmap.hm-get",
+        "reads a binding of type variables out of the map's mutable table: a stored key or value \
+         could be a function that calls back into the map (Landin's knot), as array-to-list's",
+    ),
+    (
+        "hashmap.hm-has",
+        "reads stored keys out of the mutable table, as hm-get",
+    ),
+    (
+        "hashmap.hm-put",
+        "reads stored keys out of the mutable table, as hm-get",
+    ),
+    (
+        "hashmap.hm-remove",
+        "reads stored keys out of the mutable table, as hm-get",
+    ),
+    (
+        "hashmap.hm-size",
+        "reads the table, which holds keys and values of type variables, out of its Ref",
+    ),
+    ("hashmap.hm-update", "hm-get then hm-put or hm-remove"),
+    ("hashmap.hm-fold", "folds over hm-to-list"),
+    (
+        "hashmap.hm-to-list",
+        "reads every binding out of the mutable table, as hm-get",
+    ),
+    ("hashmap.hm-to-sorted-list", "sorts hm-to-list"),
+    ("hashmap.hm-from-list", "hm-put of every pair"),
+    (
         "http.get",
         "request's read loop: it ends when the response is complete or the peer closes, \
          which rests on the peer",
@@ -402,6 +431,31 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
         "equivalent: here k starts with u, which is d with a / added unless d already ends with \
          one; so (eq k d) is (eq k u) when d ends with / and false otherwise, and (eq k u) is \
          always false (see the entry above)",
+    ),
+    (
+        "hashmap.hm-to-sorted-list",
+        "lib.std.hashmap.hm-to-sorted-list/body/fn-body/arg[0]/fn-body/arm[0]/rhs",
+        "- k\n+ p",
+        "equivalent: the bindings' keys are distinct, so ordering the pairs by the whole pair \
+         orders them by key",
+    ),
+    (
+        "hashmap.internal.find",
+        "lib.std.hashmap.internal.find/body/fn-body/arm[1]/rhs/arg[5]",
+        "- (bit-and (+ i 1) mask)\n+ (bit-and mask (+ i 1))",
+        "equivalent: bit-and is commutative",
+    ),
+    (
+        "hashmap.internal.find",
+        "lib.std.hashmap.internal.find/body/fn-body/arm[2]/rhs/else/arg[5]",
+        "- (bit-and (+ i 1) mask)\n+ (bit-and mask (+ i 1))",
+        "equivalent: bit-and is commutative",
+    ),
+    (
+        "hashmap.internal.free",
+        "lib.std.hashmap.internal.free/body/fn-body/arm[0]/rhs/arg[2]",
+        "- (bit-and (+ i 1) mask)\n+ (bit-and mask (+ i 1))",
+        "equivalent: bit-and is commutative",
     ),
     (
         "heap.heap-insert",
@@ -946,6 +1000,59 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("fs.with-memory-fs/list-after-write", "fs.internal.mem-list"),
     ("fs.with-memory-fs/write-read", "fs.internal.mem-read"),
     ("fs.with-memory-fs/write-read", "fs.internal.mem-write"),
+    // std.hashmap's probing and growing, under the std.map model with the default keys
+    // and with keys forced to collide, and under the resizing law.
+    ("hashmap.hm-agrees-with-map", "hashmap.internal.find"),
+    ("hashmap.hm-agrees-with-map", "hashmap.internal.free"),
+    ("hashmap.hm-agrees-with-map", "hashmap.internal.reserve"),
+    ("hashmap.hm-agrees-with-map", "hashmap.internal.rebuild"),
+    ("hashmap.hm-agrees-with-map", "hashmap.internal.move"),
+    (
+        "hashmap.hm-agrees-with-map",
+        "hashmap.internal.insert-fresh",
+    ),
+    ("hashmap.hm-agrees-with-map", "hashmap.internal.where"),
+    ("hashmap.hm-agrees-with-map", "hashmap.internal.home"),
+    ("hashmap.hm-agrees-with-map", "hashmap.internal.mask"),
+    (
+        "hashmap.hm-agrees-under-collisions",
+        "hashmap.internal.find",
+    ),
+    (
+        "hashmap.hm-agrees-under-collisions",
+        "hashmap.internal.free",
+    ),
+    (
+        "hashmap.hm-agrees-under-collisions",
+        "hashmap.internal.reserve",
+    ),
+    (
+        "hashmap.hm-agrees-under-collisions",
+        "hashmap.internal.rebuild",
+    ),
+    (
+        "hashmap.hm-agrees-under-collisions",
+        "hashmap.internal.move",
+    ),
+    (
+        "hashmap.hm-agrees-under-collisions",
+        "hashmap.internal.insert-fresh",
+    ),
+    (
+        "hashmap.hm-agrees-under-collisions",
+        "hashmap.internal.where",
+    ),
+    (
+        "hashmap.hm-agrees-under-collisions",
+        "hashmap.internal.home",
+    ),
+    (
+        "hashmap.hm-agrees-under-collisions",
+        "hashmap.internal.mask",
+    ),
+    ("hashmap.hm-survives-resizing", "hashmap.internal.reserve"),
+    ("hashmap.hm-survives-resizing", "hashmap.internal.rebuild"),
+    ("hashmap.hm-survives-resizing", "hashmap.internal.move"),
     ("heap.ops-stay-valid", "heap.internal.merge"),
     ("heap.ops-stay-valid", "heap.internal.merge-all"),
     ("heap.ops-stay-valid", "heap.internal.node"),
@@ -1527,6 +1634,26 @@ const NO_MUTANTS: &[(&str, &str)] = &[
          operator, and every variable swap changes its type; the walk is internal.walk and \
          internal.entries, mutated through walk-lists-every-file and walk-reports-errors \
          (LAW_TARGETS)",
+    ),
+    (
+        "hashmap.hm-clear",
+        "a ref-set! of a fresh empty table: no literal, condition or operator, and its two \
+         argument swaps change its type",
+    ),
+    (
+        "hashmap.hm-from-list",
+        "a fold of hm-put over the list into hm-new: no literal, condition or operator, and \
+         every variable or argument swap changes its type; hm-put has a spec",
+    ),
+    (
+        "hashmap.hm-new",
+        "(internal.new-with internal.keys): nothing to mutate; the table is \
+         internal.empty-table's, checked by every spec through internal.valid",
+    ),
+    (
+        "hashmap.hm-size",
+        "a match that returns the table's live count: no literal, condition or operator, and \
+         its one variable swap changes its type; the count is checked by internal.valid",
     ),
     (
         "list.dedup",
@@ -2364,9 +2491,13 @@ fn std_opaque_types_are_opaque() {
             .as_deref(),
         Some("lib.std.regex.regex-source")
     );
-    // std.heap's tree and order, std.http's Server and std.regex's Match are opaque with no via
-    // options: no property takes one.
+    // std.heap's tree and order, std.http's Server, std.regex's Match and std.hashmap's types are
+    // opaque with no via options: no property takes one (a HashMap holds functions, N5b Q1).
     for t in [
+        "lib.std.hashmap.HashMap",
+        "lib.std.hashmap.HashSlot",
+        "lib.std.hashmap.HashTable",
+        "lib.std.hashmap.Keys",
         "lib.std.heap.HeapTree",
         "lib.std.heap.HeapOrder",
         "lib.std.http.Server",
@@ -3275,6 +3406,12 @@ const ORDER: &[(&str, &str, &str)] = &[
     ("fs.io-error-message", "already compliant", "p e"),
     ("fs.write-lines", "subject-last", "xs p"),
     ("fs.append-lines", "subject-last", "xs p"),
+    ("hashmap.hm-put", "subject-last", "k v m"),
+    ("hashmap.hm-get", "subject-last", "k m"),
+    ("hashmap.hm-has", "subject-last", "k m"),
+    ("hashmap.hm-remove", "subject-last", "k m"),
+    ("hashmap.hm-update", "subject-last", "f k m"),
+    ("hashmap.hm-fold", "already compliant", "f acc m"),
     ("heap.heap-insert", "subject-last", "x h"),
     ("heap.heap-merge", "exempt", "h1 h2"),
     ("heap.heap-from-list-by", "already compliant", "cmp xs"),
@@ -3754,7 +3891,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // Run types, 44 terms, 54 spec properties: specs on the emitter, tree, visited-set and VM
         // internals besides the eight exports, and 8 assumptions); then 50 for find-all, replace,
         // split and the reference model (the Piece type, 23 terms, 19 spec properties, 3 laws and 4
-        // assumptions).
+        // assumptions); then 68 for std.hashmap (the Keys, HashSlot, HashTable and HashMap types,
+        // 36 terms, 23 spec properties: specs on find and reserve besides the twelve exports, and 5
+        // laws; no assumption).
         assert_eq!(
             (
                 u.changed.len(),
@@ -3763,7 +3902,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2438, 0, 1, 0),
+            (1, 2506, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
@@ -4036,6 +4175,45 @@ fn heap_operations_are_logarithmic() {
         });
         eprintln!("heap: {what} in {t:?} (eval only)");
     }
+}
+
+/// A HashMap holds its key functions, so eq/show at it are refused when the code is checked
+/// (N5b Q1 (a)): two maps with the same bindings can sit in different slots, and a layout
+/// comparison would call them different. `hm-to-sorted-list` is the comparable view.
+#[test]
+fn hashmaps_are_not_compared_or_shown() {
+    let mut c = image();
+    for src in [
+        "(use std.hashmap) (def bad-eq (fn (a b) (eq (the (HashMap Int Int) a) b)))",
+        "(use std.hashmap) (def bad-show (fn (a) (show (the (HashMap Int Int) a))))",
+    ] {
+        let ds = c.define(src).unwrap_err();
+        assert!(
+            ds.iter().any(|d| d.code == "type.not_first_order"),
+            "{src}: {ds:#?}"
+        );
+    }
+    c.define(
+        "(use std.hashmap) (def same (fn (a b) (eq (hm-to-sorted-list (the (HashMap Int Int) a)) \
+         (hm-to-sorted-list b))))",
+    )
+    .unwrap_or_else(|ds| panic!("{ds:#?}"));
+}
+
+/// std.hashmap is O(1) amortised (N5b Task 7): 10,000 puts, a removal of every even key and
+/// 10,000 gets in one eval under the default budget (10M steps). About 5.8M steps: about 315 a
+/// put (rebuilds and the fold over range included) and about 175 a removal or a get. 20,000 of
+/// each would take about 11.5M, past the budget, so the size is 10,000. A table that never
+/// grew fills up, and one that rebuilt on every put needs O(n) steps a put; either runs out.
+/// The sum is 2 × (1 + 3 + … + 9,999) = 2 × 5,000² = 50,000,000.
+#[test]
+fn hashmap_operations_are_amortised_constant() {
+    let expr = "(use std.list) (use std.hashmap) \
+        (let ((m (hm-new))) (do \
+          (fold (fn (u i) (hm-put i (* i 2) m)) unit (range 0 10000)) \
+          (fold (fn (u i) (hm-remove (* 2 i) m)) unit (range 0 5000)) \
+          (fold (fn (acc i) (match (hm-get i m) ((Some v) (+ acc v)) ((None) acc))) 0 (range 0 10000))))";
+    assert_eq!(eval_std("", expr), "50000000");
 }
 
 /// A document for `json_printing_is_linear`: 2,000 objects of 7 values each (14,000 values),

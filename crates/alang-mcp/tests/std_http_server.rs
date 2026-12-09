@@ -4,7 +4,8 @@
 //! internal.sock-io) on loopback: against the alang client in one eval, and against raw Rust
 //! clients while the eval runs on a thread of its own, under seeds 0..3. Task 10: chunked
 //! streaming (a Chunks body to HTTP/1.1 and 1.0, a fault mid-stream, HEAD) and the lingering close
-//! after a refusal.
+//! after a refusal. N7b: effect-style handlers (http-handler) over sockets and in the native
+//! session.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -351,7 +352,11 @@ fn server_cfg(seed: u64) -> Config {
 /// on `entered` (a Chan of 64, bound with `n`: the handler has started), then sleeps; /big is
 /// 1 MiB; /a and /a7 redirect (303 and 307) to /b, which answers its method and body. /stream
 /// streams "ab", an empty piece and 300 x's through a Ref; /midfault streams "a", then panics ("mid");
-/// /never streams from a producer that panics ("called") if it is ever called.
+/// /never streams from a producer that panics ("called") if it is ever called. Effect style
+/// (http-handler, N7b): /r/stream answers as /stream does; /r/late writes "a", then sets a header
+/// (an abort); /r/never commits its head with an empty write, then panics ("called") if it is
+/// ever resumed; /r/slow writes "a", sleeps 300 ms and writes "b"; /r/forever writes "a" every
+/// 5 ms for about 500 s; /r/many writes "a" 20,000 times.
 const APP: &str = "(router-handler (routes
   (Cons (route-get \"/peer\" (fn (req) (text 200 (match (req-peer req) ((Pair h p) (string-append h (string-append \":\" (from-int p))))))))
   (Cons (route-post \"/echo/:id\" (fn (req) (text 200 (string-append (unwrap-or \"\" (req-param \"id\" req)) (string-append \":\" (unwrap-or \"?\" (bytes->string (req-body req))))))))
@@ -370,7 +375,14 @@ const APP: &str = "(router-handler (routes
   (Cons (route-get \"/midfault\" (fn (req) (let ((k (ref 0)))
     (stream 200 \"text/plain\" (fn () (if (eq (ref-get k) 0) (let ((u (ref-set! 1 k))) (Some (string->bytes \"a\"))) (panic \"mid\")))))))
   (Cons (route-get \"/never\" (fn (req) (stream 200 \"text/plain\" (fn () (panic \"called\")))))
-  (Nil))))))))))))))))))";
+  (Cons (route-get \"/r/stream\" (http-handler (fn (req) (let ((u (set-header \"Content-Type\" \"text/plain\")) (u (write #x\"6162\")) (u (write #x\"\")))
+    (write (fold (fn (b i) (bytes-append b #x\"78\")) #x\"\" (range 0 300)))))))
+  (Cons (route-get \"/r/late\" (http-handler (fn (req) (let ((u (set-header \"Content-Type\" \"text/plain\")) (u (write #x\"61\"))) (set-header \"X\" \"1\")))))
+  (Cons (route-get \"/r/never\" (http-handler (fn (req) (let ((u (set-header \"Content-Type\" \"text/plain\")) (u (write #x\"\"))) (panic \"called\")))))
+  (Cons (route-get \"/r/slow\" (http-handler (fn (req) (let ((u (write #x\"61\")) (u (sleep 300))) (write #x\"62\")))))
+  (Cons (route-get \"/r/forever\" (http-handler (fn (req) (fold (fn (u i) (let ((v (write #x\"61\"))) (sleep 5))) unit (range 0 100000)))))
+  (Cons (route-get \"/r/many\" (http-handler (fn (req) (fold (fn (u i) (write #x\"61\")) unit (range 0 20000)))))
+  (Nil))))))))))))))))))))))))";
 
 /// An eval that serves `app` (an expression that may use `n`) under `opts` on 127.0.0.1:0,
 /// binds `base` ("http://127.0.0.1:PORT"), `port` and a client `cl`, gives `client`'s value,
@@ -1396,12 +1408,133 @@ fn a_lingering_close_drains_within_its_bounds() {
     }
 }
 
+// ---------------------------------------------------------------- Respond (N7b)
+
+#[test]
+fn a_respond_stream_is_byte_identical_to_a_plain_one() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        assert_eq!(
+            exchange(
+                &live,
+                b"GET /r/stream HTTP/1.1\r\nHost: h\r\n\r\nGET /say/z HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+            ),
+            format!("{}{SAY_Z_CLOSE}", stream_response("")),
+            "seed {seed}"
+        );
+        live.stop();
+    }
+}
+
+#[test]
+fn a_late_set_header_aborts_the_respond_stream() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        assert_eq!(
+            exchange(
+                &live,
+                b"GET /r/late HTTP/1.1\r\nHost: h\r\n\r\nGET /say/z HTTP/1.1\r\nHost: h\r\n\r\n"
+            ),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n",
+            "seed {seed}"
+        );
+        let (_, err) = live.stop();
+        assert_eq!(
+            err.matches("abort GET /r/late: eval.panic: set-header: after the first write")
+                .count(),
+            1,
+            "seed {seed}: {err}"
+        );
+    }
+}
+
+#[test]
+fn head_on_a_respond_stream_runs_the_body_to_its_first_write_only() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        assert_eq!(
+            exchange(
+                &live,
+                b"HEAD /r/never HTTP/1.1\r\nHost: h\r\n\r\nGET /say/z HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n{SAY_Z_CLOSE}"
+            ),
+            "seed {seed}"
+        );
+        let (_, err) = live.stop();
+        assert!(!err.contains("called"), "seed {seed}: {err}");
+    }
+}
+
+/// request-timeout covers a Respond body up to its first write only (plan B8): /r/slow sleeps
+/// 300 ms after it under a 100 ms request-timeout and still sends both pieces.
+#[test]
+fn a_respond_stream_outlives_request_timeout() {
+    for seed in SEEDS {
+        let live = start("(server-opts 16384 1048576 100 5000 16)", seed);
+        assert_eq!(
+            exchange(
+                &live,
+                b"GET /r/slow HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+            ),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n",
+            "seed {seed}"
+        );
+        live.stop();
+    }
+}
+
+/// A client that drops an endless Respond stream: the server drops the suspended body and serves
+/// the next connection.
+#[test]
+fn a_client_dropping_a_respond_stream_doesnt_stop_the_server() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        {
+            let mut s = live.connect();
+            s.write_all(b"GET /r/forever HTTP/1.1\r\nHost: h\r\n\r\n")
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "seed {seed}");
+        }
+        assert_eq!(
+            exchange(
+                &live,
+                b"GET /say/z HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+            ),
+            SAY_Z_CLOSE,
+            "seed {seed}"
+        );
+        live.stop();
+    }
+}
+
+/// 20,000 writes: each resumes the body once; nothing grows per piece.
+#[test]
+fn a_long_respond_stream_completes() {
+    let live = start("server-defaults", 0);
+    let got = exchange(
+        &live,
+        b"GET /r/many HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    );
+    let want_body = "1\r\na\r\n".repeat(20000);
+    assert!(
+        got.ends_with(&format!("{want_body}0\r\n\r\n")),
+        "{}",
+        &got[..200.min(got.len())]
+    );
+    live.stop();
+}
+
 // ---------------------------------------------------------------- the native differential
 
 /// The server session the native differential runs (`t.main`): a server and the alang client
 /// in one scope. Two keep-alive requests on one client, three pipelined ones over a raw
 /// connection (tcp-write; the last asks to close), a chunked stream, a 404, a 405 and a 500
-/// (logged to stderr), then a stop with one request in flight (a /hold handler that has
+/// (logged to stderr), an effect-style (http-handler) response by GET and by a raw HEAD (whose
+/// body is dropped at its first write), then a stop with one request in flight (a /hold handler that has
 /// signalled it started); then a second server whose 60 s /hold handler outlasts a 100 ms grace,
 /// so its stop cancels it and gives false. The transcript is printed once everything has been
 /// joined.
@@ -1415,7 +1548,8 @@ const SESSION: &str = r#"(namespace t)
   (Cons (route-get "/boom" (fn (req) (let ((u (panic "boom"))) (text 200 "unreachable"))))
   (Cons (route-get "/stream" (fn (req) (let ((left (ref (Cons #x"6162" (Cons #x"" (Cons (string->bytes "cde") (Nil)))))))
     (stream 200 "text/plain" (fn () (match (ref-get left) ((Nil) (None)) ((Cons p more) (let ((u (ref-set! more left))) (Some p)))))))))
-  (Nil)))))))))
+  (Cons (route-get "/r" (http-handler (fn (req) (let ((u (set-status 201)) (u (set-header "X-R" "1")) (u (write-text "r1"))) (write-text "r2")))))
+  (Nil))))))))))
 (def shown (fn (r) (match r
   ((Ok (HttpResponse st _ _ b)) (string-append (from-int st) (string-append " " (unwrap-or "?" (bytes->string b)))))
   ((Err e) (string-append "error " (show e))))))
@@ -1441,13 +1575,19 @@ const SESSION: &str = r#"(namespace t)
           (let ((r5 (shown (get (string-append base "/nope") cl))))
           (let ((r6 (shown (post (string-append base "/say/a") "text/plain" #x"" cl))))
           (let ((r7 (shown (get (string-append base "/boom") cl))))
+          (let ((r10 (shown (get (string-append base "/r") cl))))
+          (let ((r11 (match (tcp-connect "127.0.0.1" port)
+                       ((Err e) "connect failed")
+                       ((Ok c) (let ((w (tcp-write (string->bytes "HEAD /r HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n") c)))
+                         (let ((all (read-all c #x"")))
+                           (let ((v (tcp-close c))) (show (unwrap-or "?" (bytes->string all))))))))))
           (let ((late (spawn (fn () (shown (get (string-append base "/hold/200") (client-new unit)))) s)))
             (let ((u (recv entered)))
               (let ((stopped (server-stop 30000 srv)))
                 (let ((r8 (await late)))
                   (let ((r9 (await t)))
-                    (Cons r1 (Cons r2 (Cons r3 (Cons r4 (Cons r5 (Cons r6 (Cons r7 (Cons r8
-                      (Cons (string-append "stop " (show stopped)) (Cons (string-append "run " (show r9)) (Nil))))))))))))))))))))))))))))))))
+                    (Cons r1 (Cons r2 (Cons r3 (Cons r4 (Cons r5 (Cons r6 (Cons r7 (Cons r10 (Cons r11 (Cons r8
+                      (Cons (string-append "stop " (show stopped)) (Cons (string-append "run " (show r9)) (Nil))))))))))))))))))))))))))))))))))))
 (def second (fn (s) (match (tcp-listen "127.0.0.1" 0)
   ((Err e) (Cons "listen failed" (Nil)))
   ((Ok l) (let ((entered (chan 4)))
@@ -1490,10 +1630,11 @@ fn native_and_interpreter_agree_on_a_server_session() {
     );
     let want = format!(
         "200 a\n200 b\n{:?}\n200 abcde\n404 Not Found\n405 Method Not Allowed\n\
-         500 Internal Server Error\n200 held\nstop true\nrun (Ok unit)\nlate cut off\nstop false\nrun (Ok unit)\n",
+         500 Internal Server Error\n201 r1r2\n{:?}\n200 held\nstop true\nrun (Ok unit)\nlate cut off\nstop false\nrun (Ok unit)\n",
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\n\r\nx\
          HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\n\r\ny\
-         HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\nConnection: close\r\n\r\nz"
+         HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\nConnection: close\r\n\r\nz",
+        "HTTP/1.1 201 Created\r\nX-R: 1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
     );
     assert_eq!(interp.stdout, want, "the interpreter's transcript");
     let dir = scratch("native");

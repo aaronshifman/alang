@@ -71,7 +71,7 @@ Namespaces: names may be dotted (geo.area); a data type's constructors share its
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
   is private to geo. Tools that take a name (view, update, rename, dependents, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float) (`notes` also takes a unique short name).
 Libraries: `libs` lists them; `lib_install`/`lib_upgrade`/`lib_remove` manage them (bundle `builtin` = the std this server embeds; every new image has it). Names under lib.NAME are read-only (`lib.read_only`); lib.NAME.lib.… are hidden from short names. After `lib_upgrade` or a reinstall, fix `todo` (`lib.upgraded`, `lib.installed`, `lib.removed`).
-  std (lib.std): list option result string char int map set array path fs (effect Fs: with-real-fs, with-memory-fs) json random queue heap float bytes task net http. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get, json-parse, random-int…; argument order, builtins and std alike: an operation on a value takes that value last; functions and configuration come first; math and comparison operators and symmetric combiners keep their natural order: (take n xs) (map-put k v m) (split sep s) (send v ch) (spawn f s) (substring start end s), but (- a b) (string-append a b) (append xs ys); an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
+  std (lib.std): list option result string char int map set array path fs (effect Fs: with-real-fs, with-memory-fs) json random queue heap float bytes fmt regex hashmap hashtrie task net http. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get, json-parse, regex-find, hm-put…; argument order, builtins and std alike: an operation on a value takes that value last; functions and configuration come first; math and comparison operators and symmetric combiners keep their natural order: (take n xs) (map-put k v m) (split sep s) (send v ch) (spawn f s) (substring start end s), but (- a b) (string-append a b) (append xs ys); an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
 
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
@@ -602,6 +602,18 @@ mod tests {
         ] {
             assert!(INSTRUCTIONS.contains(want), "{want} missing");
         }
+    }
+
+    #[test]
+    fn instructions_mention_n5b() {
+        for want in [
+            "bytes fmt regex hashmap hashtrie task net http",
+            "regex-find",
+            "hm-put",
+        ] {
+            assert!(INSTRUCTIONS.contains(want), "{want} missing");
+        }
+        assert!(INSTRUCTIONS.lines().count() <= 65);
     }
 
     #[test]

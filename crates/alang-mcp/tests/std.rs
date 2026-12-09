@@ -2651,7 +2651,7 @@ fn the_version_is_the_manifests() {
 /// L1 makes Map and Set opaque, which changes std's API (A11).
 #[test]
 fn the_version_is_the_manifest_version() {
-    assert_eq!(std_bundle().manifest.version, "0.11.0");
+    assert_eq!(std_bundle().manifest.version, "0.12.0");
 }
 
 /// Map and Set are opaque, generated through their from-list and compared through their
@@ -3938,7 +3938,7 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
         assert!(c.todo().unwrap().is_empty());
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.12.0");
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.map.Map"),
             "{:?}",
@@ -4003,7 +4003,7 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
         assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.12.0");
         let changed: BTreeSet<&str> = u.changed.iter().map(|ch| ch.name.as_str()).collect();
         for name in [
             "lib.std.http.url-parse",
@@ -4069,7 +4069,7 @@ fn an_image_with_std_0_9_0_upgrades_to_fs_over_an_effect() {
         let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.12.0");
         assert!(
             u.changed
                 .iter()
@@ -4188,7 +4188,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
             (1, 2589, 0, 1, 0),
             "{u:?}"
         );
-        assert_eq!(c.libs().unwrap()[0].version, "0.11.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.12.0");
         assert!(u.removed.is_empty(), "{:?}", u.removed);
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.version"),
@@ -4212,6 +4212,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
             "lib.std.heap.heap-insert",
             "lib.std.float.float-abs",
             "lib.std.bytes.to-base64",
+            "lib.std.fmt.fmt-template",
+            "lib.std.regex.regex-find",
+            "lib.std.hashmap.hm-put",
+            "lib.std.hashtrie.ht-put",
         ] {
             assert!(
                 u.added.iter().any(|(_, n)| n == name),
@@ -4232,7 +4236,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
-    assert_eq!(eval("banner")["value"], "\"v0.11.0\"");
+    assert_eq!(eval("banner")["value"], "\"v0.12.0\"");
     assert_eq!(eval("three")["value"], "3");
     // Exactly one library, the embedded std: same version and the same content state.
     let libs = w
@@ -4244,13 +4248,13 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         json!([{
             "mount": "lib.std",
             "name": "std",
-            "version": "0.11.0",
+            "version": "0.12.0",
             "state": b.manifest.state.to_string(),
             "source": BUILTIN,
         }]),
         "{libs:#}"
     );
-    assert_eq!(b.manifest.version, "0.11.0");
+    assert_eq!(b.manifest.version, "0.12.0");
     drop(w);
 }
 

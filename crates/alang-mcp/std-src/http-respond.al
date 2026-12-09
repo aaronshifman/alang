@@ -172,10 +172,10 @@
               (Pair (internal.expect-text 500 "Internal Server Error" false) (Cons "500 GET /: eval.panic: set-header: the header name is not a token" (Nil))))
     (Cons (eq (run (internal.get-text "/") (http-handler (fn (req) (set-header "X" "\r"))))
               (Pair (internal.expect-text 500 "Internal Server Error" false) (Cons "500 GET /: eval.panic: set-header: a control byte in the value of X" (Nil))))
-    (Cons (eq (Pair (run "HEAD / HTTP/1.1\r\nHost: h\r\n\r\n" (http-handler (fn (req) (let ((u (write #x"61")) (u (ref-set! 1 after))) (write #x"62"))))) (ref-get after))
-              (Pair (Pair (string->bytes h1) (Nil)) 0))
-    (Cons (eq (Pair (run (internal.get-text "/") (http-handler (fn (req) (let ((u (set-status 204)) (u (write #x"61")) (u (ref-set! 1 after204))) (write #x"62"))))) (ref-get after204))
-              (Pair (Pair (string->bytes "HTTP/1.1 204 No Content\r\n\r\n") (Nil)) 0))
+    (Cons (let ((o (run "HEAD / HTTP/1.1\r\nHost: h\r\n\r\n" (http-handler (fn (req) (let ((u (write #x"61")) (u (ref-set! 1 after))) (write #x"62")))))))
+            (eq (Pair o (ref-get after)) (Pair (Pair (string->bytes h1) (Nil)) 0)))
+    (Cons (let ((o (run (internal.get-text "/") (http-handler (fn (req) (let ((u (set-status 204)) (u (write #x"61")) (u (ref-set! 1 after204))) (write #x"62")))))))
+            (eq (Pair o (ref-get after204)) (Pair (Pair (string->bytes "HTTP/1.1 204 No Content\r\n\r\n") (Nil)) 0)))
     (Nil))))))))))))
 
 ; The producer itself (plan B5, B6): it gives a write's bytes before the body runs on (a body
@@ -191,15 +191,15 @@
     (Cons (eq (pull (fn (req) (let ((u (write #x"61"))) (panic "late"))) 3)
               (Cons (Ok (Some #x"61")) (Cons (Err (Pair "eval.panic" "late"))
                 (Cons (Err (Pair "eval.panic" "http-handler: the body faulted on an earlier call")) (Nil)))))
-    (Cons (eq (Pair (pull (fn (req) (let ((u (write #x"61")) (u (write #x"62")) (u (finish)) (u (ref-set! 1 ran)))
-                                      (write #x"63"))) 4)
-                    (ref-get ran))
-              (Pair (Cons (Ok (Some #x"61")) (Cons (Ok (Some #x"62")) (Cons (Ok (None)) (Cons (Ok (None)) (Nil))))) 0))
+    (Cons (let ((o (pull (fn (req) (let ((u (write #x"61")) (u (write #x"62")) (u (finish)) (u (ref-set! 1 ran)))
+                                     (write #x"63"))) 4)))
+            (eq (Pair o (ref-get ran))
+                (Pair (Cons (Ok (Some #x"61")) (Cons (Ok (Some #x"62")) (Cons (Ok (None)) (Cons (Ok (None)) (Nil))))) 0)))
     (Cons (eq (pull (fn (req) (write #x"61")) 3) (Cons (Ok (Some #x"61")) (Cons (Ok (None)) (Cons (Ok (None)) (Nil)))))
     (Nil))))))))
 
-; timeout-each (and so request-timeout) covers the body up to its first write: a body that sleeps
-; before it is cut (504); one that sleeps after it streams every piece.
+; timeout-each covers the body up to its first write: a body that sleeps before it is cut (504);
+; one that sleeps after it streams every piece.
 (law internal.respond-timeout-covers-the-head (fn () (let ((h (fn (before) (http-handler (fn (req) (let ((u (sleep before)) (u (write #x"61")) (u (sleep 50))) (write #x"62")))))))
   (all (fn (x) x)
     (Cons (eq (resp-status ((timeout-each 10 (h 50)) (internal.get "/"))) 504)
@@ -214,8 +214,9 @@
               (internal.client-reads "GET" (http-test (internal.get (string-append "/p/" s)) r)))
         (Pair (Some (Pair 200 (string->bytes s))) (Some (Pair 200 (string->bytes s)))))))))
 
-; A long stream: 490 writes resume the body 490 times without growing anything that fails (490
-; is about what a property's step budget allows; a socket test streams 20,000).
-(law internal.respond-long-streams (fn () (let ((xs (map (fn (i) #x"61") (range 0 490))))
+; A long stream: 250 writes (half of the ~500 a property's step budget allows) resume the body 250
+; times without the stack or the continuation chain growing per piece; std_http_server.rs streams
+; 20,000.
+(law internal.respond-long-streams (fn () (let ((xs (map (fn (i) #x"61") (range 0 250))))
   (eq (internal.respond-test false (http-handler (fn (req) (fold (fn (u b) (write b)) unit xs))))
       (internal.respond-test false (internal.respond-plain 200 (Nil) xs))))))

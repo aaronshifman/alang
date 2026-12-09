@@ -1714,6 +1714,10 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.respond-finish-ends-the-body",
         "http.http-handler",
     ),
+    (
+        "http.internal.respond-finish-ends-the-body",
+        "http.internal.respond-feed",
+    ),
     ("http.internal.respond-examples", "http.http-handler"),
     (
         "http.internal.respond-examples",
@@ -1729,6 +1733,14 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ),
     (
         "http.internal.respond-producer-examples",
+        "http.internal.respond-feed",
+    ),
+    (
+        "http.internal.respond-timeout-covers-the-head",
+        "http.http-handler",
+    ),
+    (
+        "http.internal.respond-timeout-covers-the-head",
         "http.internal.respond-feed",
     ),
     ("http.internal.url-examples", "http.internal.authority"),

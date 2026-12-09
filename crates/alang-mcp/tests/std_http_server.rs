@@ -355,8 +355,9 @@ fn server_cfg(seed: u64) -> Config {
 /// /never streams from a producer that panics ("called") if it is ever called. Effect style
 /// (http-handler, N7b): /r/stream answers as /stream does; /r/late writes "a", then sets a header
 /// (an abort); /r/never commits its head with an empty write, then panics ("called") if it is
-/// ever resumed; /r/slow writes "a", sleeps 300 ms and writes "b"; /r/forever writes "a" every
-/// 5 ms for about 500 s; /r/many writes "a" 20,000 times.
+/// ever resumed; /r/slow writes "a", sleeps 1000 ms and writes "b"; /r/forever writes "a" every
+/// 5 ms for about 500 s; /r/many writes "a" 20,000 times; /r/empty sets status 201 and a header
+/// and never writes.
 const APP: &str = "(router-handler (routes
   (Cons (route-get \"/peer\" (fn (req) (text 200 (match (req-peer req) ((Pair h p) (string-append h (string-append \":\" (from-int p))))))))
   (Cons (route-post \"/echo/:id\" (fn (req) (text 200 (string-append (unwrap-or \"\" (req-param \"id\" req)) (string-append \":\" (unwrap-or \"?\" (bytes->string (req-body req))))))))
@@ -379,10 +380,11 @@ const APP: &str = "(router-handler (routes
     (write (fold (fn (b i) (bytes-append b #x\"78\")) #x\"\" (range 0 300)))))))
   (Cons (route-get \"/r/late\" (http-handler (fn (req) (let ((u (set-header \"Content-Type\" \"text/plain\")) (u (write #x\"61\"))) (set-header \"X\" \"1\")))))
   (Cons (route-get \"/r/never\" (http-handler (fn (req) (let ((u (set-header \"Content-Type\" \"text/plain\")) (u (write #x\"\"))) (panic \"called\")))))
-  (Cons (route-get \"/r/slow\" (http-handler (fn (req) (let ((u (write #x\"61\")) (u (sleep 300))) (write #x\"62\")))))
+  (Cons (route-get \"/r/slow\" (http-handler (fn (req) (let ((u (write #x\"61\")) (u (sleep 1000))) (write #x\"62\")))))
   (Cons (route-get \"/r/forever\" (http-handler (fn (req) (fold (fn (u i) (let ((v (write #x\"61\"))) (sleep 5))) unit (range 0 100000)))))
   (Cons (route-get \"/r/many\" (http-handler (fn (req) (fold (fn (u i) (write #x\"61\")) unit (range 0 20000)))))
-  (Nil))))))))))))))))))))))))";
+  (Cons (route-get \"/r/empty\" (http-handler (fn (req) (let ((u (set-status 201))) (set-header \"X-E\" \"1\")))))
+  (Nil)))))))))))))))))))))))))";
 
 /// An eval that serves `app` (an expression that may use `n`) under `opts` on 127.0.0.1:0,
 /// binds `base` ("http://127.0.0.1:PORT"), `port` and a client `cl`, gives `client`'s value,
@@ -1468,11 +1470,11 @@ fn head_on_a_respond_stream_runs_the_body_to_its_first_write_only() {
 }
 
 /// request-timeout covers a Respond body up to its first write only (plan B8): /r/slow sleeps
-/// 300 ms after it under a 100 ms request-timeout and still sends both pieces.
+/// 1000 ms after it under a 200 ms request-timeout and still sends both pieces.
 #[test]
 fn a_respond_stream_outlives_request_timeout() {
     for seed in SEEDS {
-        let live = start("(server-opts 16384 1048576 100 5000 16)", seed);
+        let live = start("(server-opts 16384 1048576 200 5000 16)", seed);
         assert_eq!(
             exchange(
                 &live,
@@ -1486,11 +1488,12 @@ fn a_respond_stream_outlives_request_timeout() {
 }
 
 /// A client that drops an endless Respond stream: the server drops the suspended body and serves
-/// the next connection.
+/// the next connection. The server takes one connection at a time, so the next one is served
+/// only once the dropped stream's connection is released.
 #[test]
 fn a_client_dropping_a_respond_stream_doesnt_stop_the_server() {
     for seed in SEEDS {
-        let live = start("server-defaults", seed);
+        let live = start("(server-opts 16384 1048576 120000 120000 1)", seed);
         {
             let mut s = live.connect();
             s.write_all(b"GET /r/forever HTTP/1.1\r\nHost: h\r\n\r\n")
@@ -1511,7 +1514,8 @@ fn a_client_dropping_a_respond_stream_doesnt_stop_the_server() {
     }
 }
 
-/// 20,000 writes: each resumes the body once; nothing grows per piece.
+/// 20,000 writes, each resuming the body once, complete within server_cfg's max_steps (about
+/// 1,050 steps a write). One seed only, for cost.
 #[test]
 fn a_long_respond_stream_completes() {
     let live = start("server-defaults", 0);
@@ -1519,13 +1523,61 @@ fn a_long_respond_stream_completes() {
         &live,
         b"GET /r/many HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
     );
-    let want_body = "1\r\na\r\n".repeat(20000);
+    let want = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{}0\r\n\r\n",
+        "1\r\na\r\n".repeat(20000)
+    );
     assert!(
-        got.ends_with(&format!("{want_body}0\r\n\r\n")),
-        "{}",
-        &got[..200.min(got.len())]
+        got == want,
+        "got {} bytes, want {}; its tail: {:?}",
+        got.len(),
+        want.len(),
+        &got[got.len().saturating_sub(200)..]
     );
     live.stop();
+}
+
+#[test]
+fn a_respond_stream_to_http_1_0_is_close_delimited() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        let want = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nab{}",
+            "x".repeat(300)
+        );
+        assert_eq!(
+            exchange(&live, b"GET /r/stream HTTP/1.0\r\n\r\n"),
+            want,
+            "seed {seed}"
+        );
+        assert_eq!(
+            exchange(
+                &live,
+                b"GET /r/stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /say/z HTTP/1.0\r\n\r\n"
+            ),
+            want,
+            "seed {seed}"
+        );
+        live.stop();
+    }
+}
+
+/// A Respond body that never writes (plan B7): its head with an empty body, Content-Length: 0,
+/// and the connection stays open for the next request.
+#[test]
+fn a_respond_body_that_never_writes_is_content_length_0() {
+    for seed in SEEDS {
+        let live = start("server-defaults", seed);
+        assert_eq!(
+            exchange(
+                &live,
+                b"GET /r/empty HTTP/1.1\r\nHost: h\r\n\r\nGET /say/z HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+            ),
+            format!("HTTP/1.1 201 Created\r\nX-E: 1\r\nContent-Length: 0\r\n\r\n{SAY_Z_CLOSE}"),
+            "seed {seed}"
+        );
+        live.stop();
+    }
 }
 
 // ---------------------------------------------------------------- the native differential

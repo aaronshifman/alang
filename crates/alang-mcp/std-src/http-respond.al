@@ -103,16 +103,16 @@
 ; The producer of a body stopped at its first write, of b, with next to run the rest: b on the
 ; first call; then each call runs the body to its next write (that write's bytes) or its end
 ; (None, and None again after that). A write's bytes go out before the body runs on (plan B5).
-; While a call runs the body, st holds a thunk that panics, so a call after one that faulted (or
+; While a call runs the body, rest holds a thunk that panics, so a call after one that faulted (or
 ; a call from inside the body) does not resume a spent continuation.
 (def internal.respond-feed : (forall (e) (-> Bytes (-> Unit (! [div exn st | e] (internal.RespondStep [st | e]))) (! [st] (-> Unit (! [div exn st | e] (Option Bytes))))))
   (fn (b next)
-    (let ((st (ref (the (-> Unit (! [div exn st | e] (internal.RespondStep [st | e]))) (fn () (internal.RespondPiece b next))))))
-      (fn () (let ((f (ref-get st))
-                   (u (ref-set! (fn () (panic "http-handler: the body faulted on an earlier call")) st)))
+    (let ((rest (ref (the (-> Unit (! [div exn st | e] (internal.RespondStep [st | e]))) (fn () (internal.RespondPiece b next))))))
+      (fn () (let ((f (ref-get rest))
+                   (u (ref-set! (fn () (panic "http-handler: the body faulted on an earlier call")) rest)))
         (match (f unit)
-          ((internal.RespondEnd) (let ((u (ref-set! (fn () (internal.RespondEnd)) st))) (None)))
-          ((internal.RespondPiece x more) (let ((u (ref-set! more st))) (Some x)))))))))
+          ((internal.RespondEnd) (let ((u (ref-set! (fn () (internal.RespondEnd)) rest))) (None)))
+          ((internal.RespondPiece x more) (let ((u (ref-set! more rest))) (Some x)))))))))
 
 ; (http-handler body): a handler that runs (body req) under a handler for Respond (plan B3–B9).
 ; Handlers are deep: set-status and set-header resume at once; write does not resume, so handle
@@ -155,12 +155,13 @@
 
 ; Byte for byte on one connection (plan B3, B5, B9): the head of a late set-header or set-status
 ; has gone out, so the response is aborted after the first piece and logged once; a fault before
-; the first write (a bad set-header among them) is a 500; HEAD, or a 204 status, runs the body to
-; its first write only.
+; the first write (a bad set-header among them) is a 500; HEAD, or a 204 or 304 status, runs the
+; body to its first write only.
 (law internal.respond-examples (fn () (let ((h1 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
                                             (run (fn (s app) (internal.run-conn (internal.gots (Cons s (Nil))) app)))
                                             (after (ref 0))
-                                            (after204 (ref 0)))
+                                            (after204 (ref 0))
+                                            (after304 (ref 0)))
   (all (fn (x) x)
     (Cons (eq (run (internal.get-text "/") (http-handler (fn (req) (let ((u (write #x"61"))) (set-header "X" "1")))))
               (Pair (string->bytes (string-append h1 "1\r\na\r\n")) (Cons "abort GET /: eval.panic: set-header: after the first write (the head has gone out)" (Nil))))
@@ -176,7 +177,9 @@
             (eq (Pair o (ref-get after)) (Pair (Pair (string->bytes h1) (Nil)) 0)))
     (Cons (let ((o (run (internal.get-text "/") (http-handler (fn (req) (let ((u (set-status 204)) (u (write #x"61")) (u (ref-set! 1 after204))) (write #x"62")))))))
             (eq (Pair o (ref-get after204)) (Pair (Pair (string->bytes "HTTP/1.1 204 No Content\r\n\r\n") (Nil)) 0)))
-    (Nil))))))))))))
+    (Cons (let ((o (run (internal.get-text "/") (http-handler (fn (req) (let ((u (set-status 304)) (u (write #x"61")) (u (ref-set! 1 after304))) (write #x"62")))))))
+            (eq (Pair o (ref-get after304)) (Pair (Pair (string->bytes "HTTP/1.1 304 Not Modified\r\n\r\n") (Nil)) 0)))
+    (Nil)))))))))))))
 
 ; The producer itself (plan B5, B6): it gives a write's bytes before the body runs on (a body
 ; that panics after its first write still gives that piece); after finish, or the body's end, it

@@ -4711,7 +4711,7 @@ fn shortest(f: f64) -> (String, i32) {
 }
 
 /// How many of show's digits of `f` precede the cut after `d` places (fixed) or `d` digits after
-/// the first significant one (sci).
+/// the first significant one (sci); negative when the cut is left of the first digit.
 fn kept(f: f64, d: i32, sci: bool) -> i32 {
     let (_, e) = shortest(f);
     if sci { d + 1 } else { e + 1 + d }
@@ -4722,15 +4722,76 @@ fn kept(f: f64, d: i32, sci: bool) -> i32 {
 fn tie_at(f: f64, d: i32, sci: bool) -> bool {
     let (digits, _) = shortest(f);
     let keep = kept(f, d, sci);
-    keep >= 0 && (keep as usize) < digits.len() && &digits[keep as usize..] == "5"
+    keep >= 0 && keep < digits.len() as i32 && &digits[keep as usize..] == "5"
 }
 
-/// fmt-float-fixed and fmt-float-sci agree with Rust's `{:.N}` and `{:.Ne}` (which round the
-/// exact binary value, half to even) wherever the cut falls inside show's shortest digits,
-/// except where those digits have an exact tie at the cut (N5b Q3 (a)): there std.fmt rounds
-/// the shown digits away from zero. Past show's digits std.fmt pads them with zeros where Rust
-/// prints the binary value's further digits (-8.451138195280555e18 at 0 places: std.fmt's
-/// -8451138195280555000, Rust's -8451138195280555008); both read back as the same double.
+/// `ds` (decimal digits, most significant first) plus one; a carry out of the top adds a digit.
+fn increment(ds: &mut Vec<u8>) {
+    for d in ds.iter_mut().rev() {
+        if *d == 9 {
+            *d = 0;
+        } else {
+            *d += 1;
+            return;
+        }
+    }
+    ds.insert(0, 1);
+}
+
+/// What std.fmt prints for a finite, non-zero `f` under N5b Q3 (a) (the plan's Appendix A):
+/// show's shortest digits cut as `kept` says, rounded half away from zero (the first dropped
+/// digit 5 or more rounds up), and padded with zeros past the last one.
+fn shown_rounded(f: f64, d: usize, sci: bool) -> String {
+    let (digits, mut e) = shortest(f);
+    let mut ds: Vec<u8> = digits.bytes().map(|b| b - b'0').collect();
+    let keep = kept(f, d as i32, sci);
+    if keep < 0 {
+        ds.clear();
+    } else if (keep as usize) < ds.len() {
+        let up = ds[keep as usize] >= 5;
+        ds.truncate(keep as usize);
+        if up {
+            increment(&mut ds);
+        }
+    } else {
+        ds.resize(keep as usize, 0);
+    }
+    let sign = if f < 0.0 { "-" } else { "" };
+    if sci {
+        // A carry out of the top (9.995 → 10.00) moves the exponent up one.
+        if ds.len() > d + 1 {
+            ds.pop();
+            e += 1;
+        }
+        let m: String = ds.iter().map(|d| char::from(b'0' + d)).collect();
+        let frac = if d > 0 {
+            format!(".{}", &m[1..])
+        } else {
+            String::new()
+        };
+        format!("{sign}{}{frac}e{e}", &m[..1])
+    } else {
+        // ds is the value times 10^d: at least d + 1 digits, the last d after the point.
+        while ds.len() < d + 1 {
+            ds.insert(0, 0);
+        }
+        let n: String = ds.iter().map(|d| char::from(b'0' + d)).collect();
+        let (int, frac) = n.split_at(n.len() - d);
+        if d > 0 {
+            format!("{sign}{int}.{frac}")
+        } else {
+            format!("{sign}{int}")
+        }
+    }
+}
+
+/// fmt-float-fixed and fmt-float-sci print show's shortest digits rounded half away from zero
+/// (N5b Q3 (a); `shown_rounded`), and agree with Rust's `{:.N}` and `{:.Ne}` (which round the
+/// exact binary value, half to even) wherever the cut falls inside show's digits, except where
+/// those digits have an exact tie at the cut: 2.675 at 2 places is 2.68 here, 2.67 in Rust. Past
+/// show's digits std.fmt pads them with zeros where Rust prints the binary value's further
+/// digits (-8.451138195280555e18 at 0 places: std.fmt's -8451138195280555000, Rust's
+/// -8451138195280555008).
 #[test]
 fn fmt_floats_match_rust_except_at_shortest_ties() {
     // Deterministic doubles: a 64-bit LCG's bit patterns that are finite, plus decimal-looking ones.
@@ -4747,6 +4808,7 @@ fn fmt_floats_match_rust_except_at_shortest_ties() {
     }
     // 1e15 + 0.25 (exact) lies halfway between two 17-digit decimals: show (and Rust's `{:?}`)
     // print …0.3, so std.fmt's one place is …0.3 where Rust's is …0.2 (past show's digits).
+    // 9.995 ties at 2 places and carries (10.00, and 1.00e1 in sci).
     xs.extend([
         2.675,
         2.5,
@@ -4754,6 +4816,7 @@ fn fmt_floats_match_rust_except_at_shortest_ties() {
         0.125,
         1.005,
         99.995,
+        9.995,
         0.1,
         1e21,
         123456.789,
@@ -4780,12 +4843,18 @@ fn fmt_floats_match_rust_except_at_shortest_ties() {
         eval_in(&image(), &expr, &cfg)
     });
     let ours: Vec<String> = parse_string_list(&got);
-    assert_eq!(ours.len(), xs.len() * digits.len() * 2);
+    assert_eq!(
+        ours.len(),
+        xs.len() * digits.len() * 2,
+        "one fixed and one sci string per value and digit count: {got}"
+    );
     let (mut ties, mut padded) = (Vec::new(), 0);
     let mut i = 0;
     for &f in &xs {
         for &d in &digits {
             for (sci, ours) in [(false, &ours[i]), (true, &ours[i + 1])] {
+                let what = format!("{} {d} of {f:?}", if sci { "sci" } else { "fixed" });
+                assert_eq!(*ours, shown_rounded(f, d, sci), "{what}");
                 let rust = if sci {
                     format!("{f:.d$e}")
                 } else {
@@ -4794,15 +4863,8 @@ fn fmt_floats_match_rust_except_at_shortest_ties() {
                 if *ours == rust {
                     continue;
                 }
-                let what = format!(
-                    "{} {d} of {f:?}: ours {ours}, Rust {rust}",
-                    if sci { "sci" } else { "fixed" }
-                );
-                if kept(f, d as i32, sci) as usize >= shortest(f).0.len() {
-                    assert!(
-                        ours.parse::<f64>() == Ok(f) && ours.len() == rust.len(),
-                        "{what}"
-                    );
+                let what = format!("{what}: ours {ours}, Rust {rust}");
+                if kept(f, d as i32, sci) >= shortest(f).0.len() as i32 {
                     padded += 1;
                 } else {
                     assert!(tie_at(f, d as i32, sci), "{what}");
@@ -4817,8 +4879,23 @@ fn fmt_floats_match_rust_except_at_shortest_ties() {
         ties.len(),
         ties.join("\n  ")
     );
-    // The decimal-looking values that tie: 2.675, 2.5 and -2.5, 0.125, 1.005 (fixed and sci).
-    assert!(ties.len() >= 10, "{ties:#?}");
+    // The decimal-looking ties, by name (each differs from Rust's).
+    for tie in [
+        "fixed 2 of 2.675: ours 2.68, Rust 2.67",
+        "sci 2 of 2.675: ours 2.68e0, Rust 2.67e0",
+        "fixed 0 of 2.5: ours 3, Rust 2",
+        "sci 0 of 2.5: ours 3e0, Rust 2e0",
+        "fixed 0 of -2.5: ours -3, Rust -2",
+        "sci 0 of -2.5: ours -3e0, Rust -2e0",
+        "fixed 2 of 0.125: ours 0.13, Rust 0.12",
+        "sci 1 of 0.125: ours 1.3e-1, Rust 1.2e-1",
+        "fixed 2 of 1.005: ours 1.01, Rust 1.00",
+        "sci 2 of 1.005: ours 1.01e0, Rust 1.00e0",
+        "fixed 2 of 9.995: ours 10.00, Rust 9.99",
+        "sci 2 of 9.995: ours 1.00e1, Rust 9.99e0",
+    ] {
+        assert!(ties.iter().any(|t| t == tie), "{tie} not among {ties:#?}");
+    }
 }
 
 /// Eval steps a byte that regex matching may take in `regex_matching_is_linear`: 1.5 times the

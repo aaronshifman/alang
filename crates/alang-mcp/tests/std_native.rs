@@ -219,7 +219,8 @@ fn std_random_matches_natively() {
     );
 }
 
-/// `text` as an alang string literal: `\` and `"` escaped, every other char as it is.
+/// `text` as an alang string literal: `\` and `"` escaped, every other char as it is (alang
+/// strings may hold raw newlines and controls).
 fn alang_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -418,12 +419,15 @@ fn std_regex_matches_natively() {
     else {
         return;
     };
-    assert_eq!(out.lines().filter(|l| l.starts_with("(Ok ")).count(), 40);
+    assert_eq!(
+        out.lines().filter(|l| l.starts_with("(Ok ")).count(),
+        PATTERNS.len()
+    );
     assert_eq!(
         out.lines()
             .filter(|l| l.starts_with("(Err (RegexError "))
             .count(),
-        10
+        BAD_PATTERNS.len()
     );
     for line in [
         // (?<word>[a-z]+)(?<num>\d+) on "abc123 def_45 !?".
@@ -477,22 +481,23 @@ fn std_hash_maps_match_natively() {
   ((Get k) (match (hm-get k m) ((Some v) v) ((None) 0)))
   ((Upd k) (let ((u (hm-update bump k m))) 0))
   ((Clr) (let ((u (hm-clear m))) 0)))))
-(def report (fn (i hits m t) (say
-  (Cons (show (Pair i (Pair hits (Pair (hm-size m) (ht-size t)))))
+(def report (fn (i clears hits m t) (say
+  (Cons (show (Pair i (Pair clears (Pair hits (Pair (hm-size m) (ht-size t))))))
   (Cons (show (hm-to-sorted-list m))
   (Cons (show (ht-to-sorted-list t))
   (Cons (show (hm-to-list m))
   (Cons (show (ht-to-list t))
   (Cons (show t)
   (Cons (show (hash t)) (Nil)))))))))))
-(def run (fn (i ops m t hits) (match ops
+(def is-clear (fn (op) (match op ((Clr) 1) (_ 0))))
+(def run (fn (i ops m t clears hits) (match ops
   ((Nil) unit)
-  ((Cons op rest) (let ((h (+ hits (map-step op m))) (t2 (trie-step op t)))
-    (let ((u (if (eq (% i 100) 99) (report i h m t2) unit)))
-      (run (+ i 1) rest m t2 h)))))))
+  ((Cons op rest) (let ((h (+ hits (map-step op m))) (t2 (trie-step op t)) (c (+ clears (is-clear op))))
+    (let ((u (if (eq (% i 100) 99) (report i c h m t2) unit)))
+      (run (+ i 1) rest m t2 c h)))))))
 (def main (fn () (let (
-  (u1 (run 0 (gen-ops int-key 2000 (random-from-seed 11)) (hm-new) ht-empty 0))
-  (u2 (run 0 (gen-ops show 2000 (random-from-seed 11)) (hm-new) ht-empty 0))
+  (u1 (run 0 (gen-ops int-key 2000 (random-from-seed 11)) (hm-new) ht-empty 0 0))
+  (u2 (run 0 (gen-ops show 2000 (random-from-seed 11)) (hm-new) ht-empty 0 0))
   ) unit)))"
     );
     let Some(out) = same_output("std_hash_maps_match_natively", &src) else {
@@ -505,38 +510,40 @@ fn std_hash_maps_match_natively() {
     for r in lines.chunks(7) {
         assert_eq!(r[1], r[2], "{}", r[0]);
     }
+    // Each run clears the map at least once: its last report, (Pair 1999 (Pair CLEARS …)).
+    for r in lines.chunks(7 * 20) {
+        let last = r[7 * 19];
+        let clears: u32 = last.split_whitespace().nth(3).unwrap().parse().unwrap();
+        assert!(last.starts_with("(Pair 1999 ") && clears >= 1, "{last}");
+    }
 }
 
-/// Builds `src`'s `t.main` natively, runs it three times, and returns the fastest run and its
-/// stdout (each run must exit 0 with no stderr and print the same).
-fn best_of_three(name: &str, src: &str) -> (Duration, String) {
+/// Builds `src`'s `t.main` natively into a fresh temporary directory (kept alive by the
+/// returned guard).
+fn native_binary(name: &str, src: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::Builder::new()
         .prefix("alang-std-native-")
         .tempdir()
         .unwrap();
     let out = dir.path().join(name);
     alang_llvm::build(&image(src), "t.main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
-    let mut best: Option<(Duration, String)> = None;
-    for _ in 0..3 {
-        let started = Instant::now();
-        let o = Command::new(&out).output().unwrap();
-        let t = started.elapsed();
-        assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{name}");
-        assert_eq!(o.status.code(), Some(0), "{name}");
-        let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
-        if let Some((_, s)) = &best {
-            assert_eq!(*s, stdout, "{name}: runs differ");
-        }
-        if best.as_ref().is_none_or(|(b, _)| t < *b) {
-            best = Some((t, stdout));
-        }
-    }
-    best.unwrap()
+    (dir, out)
+}
+
+/// Runs `bin` once; its wall time and stdout (it must exit 0 with no stderr).
+fn timed_run(name: &str, bin: &std::path::Path) -> (Duration, String) {
+    let started = Instant::now();
+    let o = Command::new(bin).output().unwrap();
+    let t = started.elapsed();
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{name}");
+    assert_eq!(o.status.code(), Some(0), "{name}");
+    (t, String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 /// The HashMap beats std.map natively (N5b spec §4): 100,000 puts then 100,000 gets of
-/// pseudo-random keys, timed as the best of three runs of each native binary. Prints both
-/// times; the plan's Execution notes record them.
+/// pseudo-random keys, timed as the best of three runs of each native binary. The runs
+/// alternate (HashMap, std.map, three times), so a load spike slows both sides alike. Prints
+/// both times; the plan's Execution notes record them.
 #[test]
 fn hashmap_beats_map_natively() {
     if alang_llvm::find_clang().is_none() {
@@ -562,14 +569,19 @@ fn hashmap_beats_map_natively() {
         "(map-get (key i) m2)",
         "map-empty",
     );
-    let (t_hm, out_hm) = best_of_three("hashmap", &hm);
-    let (t_map, out_map) = best_of_three("map", &tree);
+    let (_hm_dir, hm_bin) = native_binary("hashmap", &hm);
+    let (_map_dir, map_bin) = native_binary("map", &tree);
     // The keys are distinct (multiplying by an odd number permutes the low 30 bits), so every
     // get finds its value: 0 + 1 + … + 99,999.
-    assert_eq!(
-        (out_hm.as_str(), out_map.as_str()),
-        ("4999950000\n", "4999950000\n")
-    );
+    let (mut t_hm, mut t_map) = (Duration::MAX, Duration::MAX);
+    for _ in 0..3 {
+        let (t, out) = timed_run("hashmap", &hm_bin);
+        assert_eq!(out, "4999950000\n", "hashmap");
+        t_hm = t_hm.min(t);
+        let (t, out) = timed_run("map", &map_bin);
+        assert_eq!(out, "4999950000\n", "map");
+        t_map = t_map.min(t);
+    }
     eprintln!("100k puts + gets natively: HashMap {t_hm:?}, std.map {t_map:?}");
     assert!(
         t_hm < t_map,

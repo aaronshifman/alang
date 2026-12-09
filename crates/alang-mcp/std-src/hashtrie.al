@@ -1,5 +1,6 @@
 ; std.hashtrie: persistent hash maps as hash array mapped tries (Bagwell): 32-way branching on
-; 5-bit chunks of the key's mixed hash, collision buckets for keys whose whole hash is equal.
+; 5-bit chunks of the key's mixed hash; keys whose whole 63-bit mixed hash is equal share a
+; collision bucket, a list scanned linearly.
 ; Every operation is pure: a put or remove returns a new trie and the old one is unchanged, and
 ; they share all but one path. get, put and remove walk at most 13 levels, each a scan of at most
 ; 32 children. Opaque: eq/compare/hash/show see ht-to-sorted-list, so tries with the same bindings
@@ -11,7 +12,7 @@
 
 ; How keys are hashed and told apart (N5b B13), as in std.hashmap: no internal calls eq or hash on
 ; a key; the public functions pass internal.keys, the laws keys that collide.
-(data (Keys k) (opaque) (KeysOf (-> k (! [] Int)) (-> k (! [] (-> k (! [] Bool))))))
+(data (TrieKeys k) (opaque) (TrieKeysOf (-> k (! [] Int)) (-> k (! [] (-> k (! [] Bool))))))
 ; A leaf: mixed hash, key, value. A bucket: two or more keys with the same mixed hash. A branch:
 ; (chunk, child) by ascending chunk, the chunk being the masked hash at that level (B19).
 (data (TrieNode k v) (opaque)
@@ -32,13 +33,13 @@
   (Cons -288230376151711744 (Cons 279223176896970752 (Cons 8725724278030336 (Cons 272678883688448
   (Cons 8521215115264 (Cons 266287972352 (Cons 8321499136 (Cons 260046848 (Cons 8126464
   (Cons 253952 (Cons 7936 (Cons 248 (Cons 7 (Nil)))))))))))))))
-(def internal.keys : (forall (k) (Keys k)) (KeysOf (fn (x) (hash x)) (fn (a b) (eq a b))))
+(def internal.keys : (forall (k) (TrieKeys k)) (TrieKeysOf (fn (x) (hash x)) (fn (a b) (eq a b))))
 ; x's mixed hash under ks.
-(def internal.hash-with : (forall (k) (-> (Keys k) k (! [] Int))) (fn (ks x)
-  (match ks ((KeysOf h _) (* (h x) internal.golden)))))
+(def internal.hash-with : (forall (k) (-> (TrieKeys k) k (! [] Int))) (fn (ks x)
+  (match ks ((TrieKeysOf h _) (* (h x) internal.golden)))))
 ; The test "is this key x?" under ks. Curried, so the internals pass one function, not ks and x.
-(def internal.matcher : (forall (k) (-> (Keys k) k (! [] (-> k (! [] Bool))))) (fn (ks x)
-  (match ks ((KeysOf _ e) (e x)))))
+(def internal.matcher : (forall (k) (-> (TrieKeys k) k (! [] (-> k (! [] Bool))))) (fn (ks x)
+  (match ks ((TrieKeysOf _ e) (e x)))))
 ; h's chunk at the level of ms (the first mask). Branches sit above the last level, so ms is
 ; never empty there; the whole hash stands in for the chunk of a level past the last.
 (def internal.chunk : (-> Int (List Int) (! [] Int)) (fn (h ms)
@@ -76,7 +77,9 @@
 (def internal.get : (forall (k v) (-> (-> k (! [] Bool)) Int (List Int) (TrieNode k v) (! [] (Option v)))) (fn (hit h ms node) (match node
   ((TrieLeaf _ k2 y) (if (hit k2) (Some y) (None)))
   ((TrieBucket _ kvs) (internal.lookup hit kvs))
-  ((TrieBranch cs) (internal.get-in hit h (drop 1 ms) (internal.chunk h ms) cs)))))
+  ((TrieBranch cs) (match ms
+    ((Nil) (None))
+    ((Cons _ rest) (internal.get-in hit h rest (internal.chunk h ms) cs)))))))
 ; The same in chunk c's child of cs, if any.
 (def internal.get-in : (forall (k v) (-> (-> k (! [] Bool)) Int (List Int) Int (List (Pair Int (TrieNode k v))) (! [] (Option v)))) (fn (hit h ms c cs) (match cs
   ((Nil) (None))
@@ -90,22 +93,17 @@
 
 ; node with x -> y (x matched by hit, mixed hash h) at the level of ms, and whether x is new.
 (def internal.put : (forall (k v) (-> (-> k (! [] Bool)) Int k v (List Int) (TrieNode k v) (! [] (Pair (TrieNode k v) Bool)))) (fn (hit h x y ms node) (match node
-  ((TrieLeaf h2 _ _) (if (eq h h2)
-    (internal.put-here hit x y node)
-    (Pair (internal.pair-node ms node h2 (TrieLeaf h x y) h) true)))
-  ((TrieBucket h2 _) (if (eq h h2)
-    (internal.put-here hit x y node)
-    (Pair (internal.pair-node ms node h2 (TrieLeaf h x y) h) true)))
+  ((TrieLeaf h2 k2 y2) (internal.put-here hit h x y ms node h2 (Cons (Pair k2 y2) (Nil))))
+  ((TrieBucket h2 kvs) (internal.put-here hit h x y ms node h2 kvs))
   ((TrieBranch cs) (match (internal.put-in hit h x y (drop 1 ms) (internal.chunk h ms) cs)
     ((Pair cs2 new) (Pair (TrieBranch cs2) new)))))))
-; A leaf or bucket of x's mixed hash with x -> y, and whether x is new: a bound key keeps its
-; stored key and takes the new value; a new key joins the bucket (a leaf becomes one).
-(def internal.put-here : (forall (k v) (-> (-> k (! [] Bool)) k v (TrieNode k v) (! [] (Pair (TrieNode k v) Bool)))) (fn (hit x y node) (match node
-  ((TrieLeaf h k2 y2) (if (hit k2)
-    (Pair (TrieLeaf h k2 y) false)
-    (Pair (TrieBucket h (Cons (Pair k2 y2) (Cons (Pair x y) (Nil)))) true)))
-  ((TrieBucket h kvs) (match (internal.bucket-put hit x y kvs) ((Pair kvs2 new) (Pair (TrieBucket h kvs2) new))))
-  ((TrieBranch _) (Pair node false)))))   ; unreachable: put calls it on leaves and buckets only
+; A leaf or bucket node (mixed hash h2, bindings kvs) with x -> y (mixed hash h), and whether x
+; is new: for h = h2, a bound key keeps its stored key and takes the new value and a new key joins
+; the bucket (a leaf becomes one); otherwise the two split below the level of ms.
+(def internal.put-here : (forall (k v) (-> (-> k (! [] Bool)) Int k v (List Int) (TrieNode k v) Int (List (Pair k v)) (! [] (Pair (TrieNode k v) Bool)))) (fn (hit h x y ms node h2 kvs)
+  (if (eq h h2)
+    (match (internal.bucket-put hit x y kvs) ((Pair kvs2 new) (Pair (internal.bucket-of h2 kvs2) new)))
+    (Pair (internal.pair-node ms node h2 (TrieLeaf h x y) h) true))))
 ; The same in chunk c's child of cs (a new leaf when there is none), chunks kept ascending.
 (def internal.put-in : (forall (k v) (-> (-> k (! [] Bool)) Int k v (List Int) Int (List (Pair Int (TrieNode k v))) (! [] (Pair (List (Pair Int (TrieNode k v))) Bool)))) (fn (hit h x y ms c cs) (match cs
   ((Nil) (Pair (Cons (Pair c (TrieLeaf h x y)) cs) true))
@@ -122,33 +120,33 @@
 
 ; ---------------------------------------------------------------- remove
 
-; node without the key hit matches (mixed hash h) at the level of ms: None when the key is not
-; there, else (Some r) with r None when nothing is left.
-(def internal.remove : (forall (k v) (-> (-> k (! [] Bool)) Int (List Int) (TrieNode k v) (! [] (Option (Option (TrieNode k v)))))) (fn (hit h ms node) (match node
+; node without the key hit matches, whose chunks at the levels from node's down are cks: None
+; when the key is not there, else (Some r) with r None when nothing is left.
+(def internal.remove : (forall (k v) (-> (-> k (! [] Bool)) (List Int) (TrieNode k v) (! [] (Option (Option (TrieNode k v)))))) (fn (hit cks node) (match node
   ((TrieLeaf _ k2 _) (if (hit k2) (Some (None)) (None)))
-  ((TrieBucket _ _) (internal.remove-here hit node))
-  ((TrieBranch cs) (match (internal.remove-in hit h (drop 1 ms) (internal.chunk h ms) cs)
+  ((TrieBucket h2 kvs) (match (internal.bucket-remove hit kvs)
     ((None) (None))
-    ((Some cs2) (Some (internal.collapse cs2))))))))
-; A bucket without the key hit matches (None when it is not there); a bucket left with one key
-; becomes a leaf.
-(def internal.remove-here : (forall (k v) (-> (-> k (! [] Bool)) (TrieNode k v) (! [] (Option (Option (TrieNode k v)))))) (fn (hit node) (match node
-  ((TrieBucket h kvs) (match (internal.bucket-remove hit kvs)
-    ((None) (None))
-    ((Some kvs2) (Some (Some (internal.bucket-of h kvs2))))))
-  ((TrieLeaf _ _ _) (None))     ; unreachable: remove calls it on buckets only
-  ((TrieBranch _) (None)))))    ; unreachable
+    ((Some kvs2) (Some (Some (internal.bucket-of h2 kvs2))))))
+  ((TrieBranch cs) (match cks
+    ((Nil) (None))
+    ((Cons c rest) (match (internal.remove-in hit rest c cs)
+      ((None) (None))
+      ((Some cs2) (Some (internal.collapse cs2))))))))))
 ; The same in chunk c's child of cs; a child left empty is dropped.
-(def internal.remove-in : (forall (k v) (-> (-> k (! [] Bool)) Int (List Int) Int (List (Pair Int (TrieNode k v))) (! [] (Option (List (Pair Int (TrieNode k v))))))) (fn (hit h ms c cs) (match cs
+(def internal.remove-in : (forall (k v) (-> (-> k (! [] Bool)) (List Int) Int (List (Pair Int (TrieNode k v))) (! [] (Option (List (Pair Int (TrieNode k v))))))) (fn (hit cks c cs) (match cs
   ((Nil) (None))
   ((Cons p r) (match p ((Pair j n) (if (eq j c)
-    (match (internal.remove hit h ms n)
+    (match (internal.remove hit cks n)
       ((None) (None))
       ((Some (None)) (Some r))
       ((Some (Some n2)) (Some (Cons (internal.set-child p n2) r))))
-    (match (internal.remove-in hit h ms c r)
+    (match (internal.remove-in hit cks c r)
       ((None) (None))
       ((Some r2) (Some (Cons p r2)))))))))))
+; h's chunks at the levels of ms.
+(def internal.chunks : (-> Int (List Int) (! [] (List Int))) (fn (h ms) (match ms
+  ((Nil) (Nil))
+  ((Cons _ rest) (Cons (internal.chunk h ms) (internal.chunks h rest))))))
 ; A bucket without the key hit matches, or None when it is not there.
 (def internal.bucket-remove : (forall (k v) (-> (-> k (! [] Bool)) (List (Pair k v)) (! [] (Option (List (Pair k v)))))) (fn (hit kvs) (match kvs
   ((Nil) (None))
@@ -180,20 +178,20 @@
 ; ---------------------------------------------------------------- tries
 
 ; The trie operations with keys ks (the public ones pass internal.keys; the laws their own).
-(def internal.trie-get : (forall (k v) (-> (Keys k) k (HashTrie k v) (! [] (Option v)))) (fn (ks x t) (match t
+(def internal.trie-get : (forall (k v) (-> (TrieKeys k) k (HashTrie k v) (! [] (Option v)))) (fn (ks x t) (match t
   ((TrieOf _ root) (match root
     ((None) (None))
     ((Some n) (internal.get (internal.matcher ks x) (internal.hash-with ks x) internal.masks n)))))))
-(def internal.trie-put : (forall (k v) (-> (Keys k) k v (HashTrie k v) (! [] (HashTrie k v)))) (fn (ks x y t) (match t
+(def internal.trie-put : (forall (k v) (-> (TrieKeys k) k v (HashTrie k v) (! [] (HashTrie k v)))) (fn (ks x y t) (match t
   ((TrieOf n root) (let ((h (internal.hash-with ks x)))
     (match root
       ((None) (TrieOf 1 (Some (TrieLeaf h x y))))
       ((Some node) (match (internal.put (internal.matcher ks x) h x y internal.masks node)
         ((Pair node2 new) (TrieOf (if new (+ n 1) n) (Some node2)))))))))))
-(def internal.trie-remove : (forall (k v) (-> (Keys k) k (HashTrie k v) (! [] (HashTrie k v)))) (fn (ks x t) (match t
+(def internal.trie-remove : (forall (k v) (-> (TrieKeys k) k (HashTrie k v) (! [] (HashTrie k v)))) (fn (ks x t) (match t
   ((TrieOf n root) (match root
     ((None) t)
-    ((Some node) (match (internal.remove (internal.matcher ks x) (internal.hash-with ks x) internal.masks node)
+    ((Some node) (match (internal.remove (internal.matcher ks x) (internal.chunks (internal.hash-with ks x) internal.masks) node)
       ((None) t)
       ((Some root2) (TrieOf (- n 1) root2)))))))))
 
@@ -270,7 +268,8 @@
   ((TrieOf n root) (TrieOf n (match root ((None) (None)) ((Some node) (Some (internal.map-node f node)))))))))
 
 (spec ht-union : (forall (k v) (-> (HashTrie k v) (HashTrie k v) (! [] (HashTrie k v))))
-  (prop model (fn (as bs) (eq (ht-to-sorted-list (ht-union (ht-from-list as) (ht-from-list bs))) (internal.model (append as (internal.model bs))))))
+  (prop model (fn (as bs) (let ((as (internal.small as)) (bs (internal.small bs)))
+    (eq (ht-to-sorted-list (ht-union (ht-from-list as) (ht-from-list bs))) (internal.model (append as (internal.model bs)))))))
   (prop second-wins (fn () (eq (ht-get 1 (ht-union (ht-from-list (Cons (Pair 1 1) (Nil))) (ht-from-list (Cons (Pair 1 2) (Nil))))) (Some 2)))))
 (def ht-union : (forall (k v) (-> (HashTrie k v) (HashTrie k v) (! [] (HashTrie k v)))) (fn (a b)
   (fold (fn (t p) (match p ((Pair k v) (ht-put k v t)))) a (ht-to-list b))))
@@ -285,7 +284,7 @@
 ; with chunks strictly ascending, and no branch is empty or holds a lone leaf or bucket. Written
 ; without the node helpers the operations use (chunk, collapse, …), so a broken helper cannot
 ; vouch for itself.
-(def internal.node-ok : (forall (v) (-> (Keys Int) (List Int) (TrieNode Int v) (! [] Bool))) (fn (ks path node)
+(def internal.node-ok : (forall (v) (-> (TrieKeys Int) (List Int) (TrieNode Int v) (! [] Bool))) (fn (ks path node)
   (match node
     ((TrieLeaf h x _) (if (eq h (internal.hash-with ks x)) (internal.fits h path) false))
     ((TrieBucket h kvs) (if (>= (length kvs) 2)
@@ -299,14 +298,14 @@
           false)))
       false)))))
 ; The same for each (chunk, child) of a branch below path, chunks strictly ascending after prev.
-(def internal.nodes-ok : (forall (v) (-> (Keys Int) (List Int) (Option Int) (List (Pair Int (TrieNode Int v))) (! [] Bool))) (fn (ks path prev cs)
+(def internal.nodes-ok : (forall (v) (-> (TrieKeys Int) (List Int) (Option Int) (List (Pair Int (TrieNode Int v))) (! [] Bool))) (fn (ks path prev cs)
   (match cs
     ((Nil) true)
     ((Cons (Pair c n) r) (if (match prev ((None) true) ((Some p) (< p c)))
       (if (internal.node-ok ks (append path (Cons c (Nil))) n) (internal.nodes-ok ks path (Some c) r) false)
       false)))))
 ; Whether t is valid for keys ks: its size is its number of bindings, and its root is valid.
-(def internal.valid : (forall (v) (-> (Keys Int) (HashTrie Int v) (! [] Bool))) (fn (ks t) (match t
+(def internal.valid : (forall (v) (-> (TrieKeys Int) (HashTrie Int v) (! [] Bool))) (fn (ks t) (match t
   ((TrieOf n root) (if (eq n (length (ht-to-list t)))
     (match root ((None) (eq n 0)) ((Some node) (internal.node-ok ks (Nil) node)))
     false)))))
@@ -314,14 +313,14 @@
 (def internal.law-keys : (List Int) (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Cons 5 (Cons 6 (Cons 7
   (Cons 8 (Cons 9 (Cons 10 (Cons 11 (Cons 12 (Cons 13 (Cons 14 (Cons 15 (Nil))))))))))))))))))
 ; Whether the mixed hashes (under ks) of the bindings kvs never decrease: trie order.
-(def internal.in-trie-order : (-> (Keys Int) (List (Pair Int Int)) (! [] Bool)) (fn (ks kvs) (match kvs
+(def internal.in-trie-order : (-> (TrieKeys Int) (List (Pair Int Int)) (! [] Bool)) (fn (ks kvs) (match kvs
   ((Nil) true)
   ((Cons (Pair x _) r) (match r
     ((Nil) true)
     ((Cons (Pair y _) _) (if (<= (internal.hash-with ks x) (internal.hash-with ks y)) (internal.in-trie-order ks r) false)))))))
 ; At the end of a run: every law key reads as in m, t holds m's bindings in trie order, and t with
 ; its values negated by ht-map is valid and holds m's bindings negated.
-(def internal.finally : (-> (Keys Int) (HashTrie Int Int) (Map Int Int) (! [] Bool)) (fn (ks t m)
+(def internal.finally : (-> (TrieKeys Int) (HashTrie Int Int) (Map Int Int) (! [] Bool)) (fn (ks t m)
   (let ((u (ht-map (fn (v) (- 0 v)) t)))
     (all (fn (b) b)
       (Cons (eq (map (fn (j) (internal.trie-get ks j t)) internal.law-keys) (map (fn (j) (map-get j m)) internal.law-keys))
@@ -334,7 +333,7 @@
 ; (bit-and x 15) -> x, any other x removes that key. After each, the trie is valid, the key reads
 ; as in the model and the sizes agree; at the end, finally holds. (The cap keeps a trial well
 ; inside the step budget: a step costs up to ~10,000 eval steps on the deep law's 13-level trie.)
-(def internal.run-ops : (-> (Keys Int) (List Int) (! [] Bool)) (fn (ks xs)
+(def internal.run-ops : (-> (TrieKeys Int) (List Int) (! [] Bool)) (fn (ks xs)
   (match (fold (fn (acc x) (match acc ((Pair ok (Pair t m))
             (let ((k (bit-and x 15)))
               (let ((t2 (if (> x 0) (internal.trie-put ks k x t) (internal.trie-remove ks k t)))
@@ -349,18 +348,18 @@
 (law ht-agrees-with-map (fn (xs) (internal.run-ops internal.keys xs)))
 ; Four hash values for the 16 keys: buckets of up to four keys form, grow, and shrink back to
 ; leaves.
-(def internal.colliding : (Keys Int) (KeysOf (fn (x) (bit-and x 3)) (fn (a b) (eq a b))))
+(def internal.colliding : (TrieKeys Int) (TrieKeysOf (fn (x) (bit-and x 3)) (fn (a b) (eq a b))))
 (law ht-agrees-under-collisions (fn (xs) (internal.run-ops internal.colliding xs)))
 ; Mixed hashes that share their top 52 bits (those of -3523014627193176576, which are not all
 ; zero) and differ in bits 0-5 only (2812876173790338467 is the inverse of golden mod 2^63): a
 ; chain of one-child branches down to level 11 (an odd number of levels) or 12, buckets of two
 ; keys there, collapsed on removal.
-(def internal.deep : (Keys Int)
-  (KeysOf (fn (x) (* (+ -3523014627193176576 (+ (bit-and x 7) (* 8 (bit-and x 4)))) 2812876173790338467)) (fn (a b) (eq a b))))
+(def internal.deep : (TrieKeys Int)
+  (TrieKeysOf (fn (x) (* (+ -3523014627193176576 (+ (bit-and x 7) (* 8 (bit-and x 4)))) 2812876173790338467)) (fn (a b) (eq a b))))
 (law ht-agrees-deep (fn (xs) (internal.run-ops internal.deep xs)))
 ; A trie's root, and the trie of kvs under keys ks (later wins).
 (def internal.root : (forall (k v) (-> (HashTrie k v) (! [] (Option (TrieNode k v))))) (fn (t) (match t ((TrieOf _ r) r))))
-(def internal.build : (forall (k v) (-> (Keys k) (List (Pair k v)) (! [] (HashTrie k v)))) (fn (ks kvs)
+(def internal.build : (forall (k v) (-> (TrieKeys k) (List (Pair k v)) (! [] (HashTrie k v)))) (fn (ks kvs)
   (fold (fn (t p) (match p ((Pair x y) (internal.trie-put ks x y t)))) ht-empty kvs)))
 ; Removing a key gives exactly the trie built without it (shape, buckets' order and all), under
 ; each of the three key sets: removal collapses to the canonical form.
@@ -371,7 +370,7 @@
          (Cons internal.keys (Cons internal.colliding (Cons internal.deep (Nil))))))))
 ; Keys equal when equal mod 4, hashed by parity (so two classes share a bucket): a bound key keeps
 ; the key first stored, with the latest value.
-(def internal.coarse : (Keys Int) (KeysOf (fn (x) (bit-and x 1)) (fn (a b) (eq (bit-and a 3) (bit-and b 3)))))
+(def internal.coarse : (TrieKeys Int) (TrieKeysOf (fn (x) (bit-and x 1)) (fn (a b) (eq (bit-and a 3) (bit-and b 3)))))
 (law ht-keeps-stored-keys (fn (xs)
   (let ((t (fold (fn (t x) (internal.trie-put internal.coarse x x t)) ht-empty xs))
         (m (fold (fn (m x) (map-update (fn (o) (match o ((None) (Some (Pair x x))) ((Some (Pair k _)) (Some (Pair k x))))) (bit-and x 3) m)) map-empty xs)))

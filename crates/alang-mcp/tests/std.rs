@@ -472,10 +472,9 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "hashtrie.internal.put-here",
-        "lib.std.hashtrie.internal.put-here/body/fn-body/arm[2]/rhs/arg[1]",
-        "- false\n+ true",
-        "equivalent: unreachable; put calls put-here only on a leaf or a bucket (its TrieLeaf and \
-         TrieBucket arms), never on a branch",
+        "lib.std.hashtrie.internal.put-here/body/fn-body/then/arm[0]/rhs/arg[0]/arg[0]",
+        "- h2\n+ h",
+        "equivalent: the then arm runs only when (eq h h2)",
     ),
     (
         "heap.heap-insert",
@@ -1074,6 +1073,7 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("hashmap.hm-survives-resizing", "hashmap.internal.rebuild"),
     ("hashmap.hm-survives-resizing", "hashmap.internal.move"),
     ("hashtrie.ht-agrees-with-map", "hashtrie.internal.chunk"),
+    ("hashtrie.ht-agrees-with-map", "hashtrie.internal.chunks"),
     ("hashtrie.ht-agrees-with-map", "hashtrie.internal.collapse"),
     ("hashtrie.ht-agrees-with-map", "hashtrie.internal.get"),
     ("hashtrie.ht-agrees-with-map", "hashtrie.internal.get-in"),
@@ -1106,6 +1106,10 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     (
         "hashtrie.ht-agrees-under-collisions",
         "hashtrie.internal.chunk",
+    ),
+    (
+        "hashtrie.ht-agrees-under-collisions",
+        "hashtrie.internal.chunks",
     ),
     (
         "hashtrie.ht-agrees-under-collisions",
@@ -1149,10 +1153,6 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ),
     (
         "hashtrie.ht-agrees-under-collisions",
-        "hashtrie.internal.remove-here",
-    ),
-    (
-        "hashtrie.ht-agrees-under-collisions",
         "hashtrie.internal.remove-in",
     ),
     (
@@ -1179,6 +1179,7 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.bucket-put"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.bucket-remove"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.chunk"),
+    ("hashtrie.ht-agrees-deep", "hashtrie.internal.chunks"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.collapse"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.get"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.get-in"),
@@ -1189,7 +1190,6 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.put-here"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.put-in"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.remove"),
-    ("hashtrie.ht-agrees-deep", "hashtrie.internal.remove-here"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.remove-in"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.trie-get"),
     ("hashtrie.ht-agrees-deep", "hashtrie.internal.trie-put"),
@@ -1224,15 +1224,15 @@ const LAW_TARGETS: &[(&str, &str)] = &[
     ),
     (
         "hashtrie.ht-removal-is-canonical",
+        "hashtrie.internal.chunks",
+    ),
+    (
+        "hashtrie.ht-removal-is-canonical",
         "hashtrie.internal.collapse",
     ),
     (
         "hashtrie.ht-removal-is-canonical",
         "hashtrie.internal.remove",
-    ),
-    (
-        "hashtrie.ht-removal-is-canonical",
-        "hashtrie.internal.remove-here",
     ),
     (
         "hashtrie.ht-removal-is-canonical",
@@ -2728,7 +2728,7 @@ fn std_opaque_types_are_opaque() {
         "lib.std.hashmap.HashSlot",
         "lib.std.hashmap.HashTable",
         "lib.std.hashmap.Keys",
-        "lib.std.hashtrie.Keys",
+        "lib.std.hashtrie.TrieKeys",
         "lib.std.hashtrie.TrieNode",
         "lib.std.heap.HeapTree",
         "lib.std.heap.HeapOrder",
@@ -2860,6 +2860,7 @@ fn the_hashtrie_s7_examples_are_equal() {
     };
     let shown = "(ht-from-list (Cons (Pair 1 10) (Cons (Pair 2 20) (Cons (Pair 3 30) (Nil)))))";
     let a = "(ht-from-list (Cons (Pair 3 30) (Cons (Pair 1 10) (Cons (Pair 2 20) (Nil)))))";
+    assert_eq!(run(&format!("(show {a})")), format!("{shown:?}"));
     for b in [
         "(ht-put 1 10 (ht-put 3 30 (ht-put 2 20 ht-empty)))",
         "(ht-remove 4 (ht-put 2 20 (ht-put 4 40 (ht-put 1 10 (ht-put 3 30 ht-empty)))))",
@@ -2870,7 +2871,6 @@ fn the_hashtrie_s7_examples_are_equal() {
         assert_eq!(run(&format!("(eq {a} {b})")), "true", "{b}");
         assert_eq!(run(&format!("(compare {a} {b})")), "0", "{b}");
         assert_eq!(run(&format!("(eq (hash {a}) (hash {b}))")), "true", "{b}");
-        assert_eq!(run(&format!("(show {a})")), format!("{shown:?}"), "{a}");
         assert_eq!(run(&format!("(show {b})")), format!("{shown:?}"), "{b}");
     }
     // Different bindings are not equal: a value differs, or a key is missing.

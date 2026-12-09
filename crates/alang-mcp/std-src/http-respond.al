@@ -133,3 +133,89 @@
 
 ; (write-text s): (write (string->bytes s)).
 (def write-text : (-> String (! [Respond] Unit)) (fn (s) (write (string->bytes s))))
+
+; ---------------------------------------------------------------- laws
+
+; Spec §5: an effect-style handler and its plain equivalent give the same bytes under http-test
+; (GET and HEAD): status c, up to 4 generated headers set in order, the pieces xs written (none:
+; an empty Full body), then, when fin, finish; and pipelined, under http-test-raw.
+(law internal.respond-matches-plain (fn (n hs xs fin head w v)
+  (let ((c (internal.sample-status n)) (h (resp-headers (internal.sample-server-response (Nil) #x"" hs 0 false))))
+    (if (eq (internal.respond-test head (http-handler (internal.respond-script c h xs fin)))
+            (internal.respond-test head (internal.respond-plain c h xs)))
+      (let ((two (internal.two-requests (string-append "a" (internal.word w)) (string-append "b" (internal.word v)))))
+        (eq (http-test-raw two (http-handler (internal.respond-script c h xs fin))) (http-test-raw two (internal.respond-plain c h xs))))
+      false))))
+
+; finish ends the body: nothing after it runs, and the response is what was written before it.
+(law internal.respond-finish-ends-the-body (fn (xs ys) (let ((ran (ref 0)))
+  (let ((out (internal.respond-test false (http-handler (fn (req) (let ((u (fold (fn (u b) (write b)) unit xs)) (u (finish)) (u (ref-set! 1 ran)))
+                                                                    (fold (fn (u b) (write b)) unit ys)))))))
+    (if (eq (ref-get ran) 0) (eq out (internal.respond-test false (internal.respond-plain 200 (Nil) xs))) false)))))
+
+; Byte for byte on one connection (plan B3, B5, B9): the head of a late set-header or set-status
+; has gone out, so the response is aborted after the first piece and logged once; a fault before
+; the first write (a bad set-header among them) is a 500; HEAD, or a 204 status, runs the body to
+; its first write only.
+(law internal.respond-examples (fn () (let ((h1 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                                            (run (fn (s app) (internal.run-conn (internal.gots (Cons s (Nil))) app)))
+                                            (after (ref 0))
+                                            (after204 (ref 0)))
+  (all (fn (x) x)
+    (Cons (eq (run (internal.get-text "/") (http-handler (fn (req) (let ((u (write #x"61"))) (set-header "X" "1")))))
+              (Pair (string->bytes (string-append h1 "1\r\na\r\n")) (Cons "abort GET /: eval.panic: set-header: after the first write (the head has gone out)" (Nil))))
+    (Cons (eq (run (internal.get-text "/") (http-handler (fn (req) (let ((u (write #x"61"))) (set-status 500)))))
+              (Pair (string->bytes (string-append h1 "1\r\na\r\n")) (Cons "abort GET /: eval.panic: set-status: after the first write (the head has gone out)" (Nil))))
+    (Cons (eq (run (internal.get-text "/") (http-handler (fn (req) (panic "early"))))
+              (Pair (internal.expect-text 500 "Internal Server Error" false) (Cons "500 GET /: eval.panic: early" (Nil))))
+    (Cons (eq (run (internal.get-text "/") (http-handler (fn (req) (set-header "a b" "1"))))
+              (Pair (internal.expect-text 500 "Internal Server Error" false) (Cons "500 GET /: eval.panic: set-header: the header name is not a token" (Nil))))
+    (Cons (eq (run (internal.get-text "/") (http-handler (fn (req) (set-header "X" "\r"))))
+              (Pair (internal.expect-text 500 "Internal Server Error" false) (Cons "500 GET /: eval.panic: set-header: a control byte in the value of X" (Nil))))
+    (Cons (eq (Pair (run "HEAD / HTTP/1.1\r\nHost: h\r\n\r\n" (http-handler (fn (req) (let ((u (write #x"61")) (u (ref-set! 1 after))) (write #x"62"))))) (ref-get after))
+              (Pair (Pair (string->bytes h1) (Nil)) 0))
+    (Cons (eq (Pair (run (internal.get-text "/") (http-handler (fn (req) (let ((u (set-status 204)) (u (write #x"61")) (u (ref-set! 1 after204))) (write #x"62"))))) (ref-get after204))
+              (Pair (Pair (string->bytes "HTTP/1.1 204 No Content\r\n\r\n") (Nil)) 0))
+    (Nil))))))))))))
+
+; The producer itself (plan B5, B6): it gives a write's bytes before the body runs on (a body
+; that panics after its first write still gives that piece); after finish, or the body's end, it
+; gives None, and None again, and the rest of the body does not run; after a call where the body
+; faulted, a call faults again rather than resume it.
+(law internal.respond-producer-examples (fn () (let ((pull (fn (body n) (match ((http-handler body) (internal.get "/"))
+                                                     ((SrvResponse _ _ b) (match b
+                                                       ((BodyChunks f) (map (fn (i) (catch-fault (fn () (f unit)))) (range 0 n)))
+                                                       (_ (Nil)))))))
+                                                     (ran (ref 0)))
+  (all (fn (x) x)
+    (Cons (eq (pull (fn (req) (let ((u (write #x"61"))) (panic "late"))) 3)
+              (Cons (Ok (Some #x"61")) (Cons (Err (Pair "eval.panic" "late"))
+                (Cons (Err (Pair "eval.panic" "http-handler: the body faulted on an earlier call")) (Nil)))))
+    (Cons (eq (Pair (pull (fn (req) (let ((u (write #x"61")) (u (write #x"62")) (u (finish)) (u (ref-set! 1 ran)))
+                                      (write #x"63"))) 4)
+                    (ref-get ran))
+              (Pair (Cons (Ok (Some #x"61")) (Cons (Ok (Some #x"62")) (Cons (Ok (None)) (Cons (Ok (None)) (Nil))))) 0))
+    (Cons (eq (pull (fn (req) (write #x"61")) 3) (Cons (Ok (Some #x"61")) (Cons (Ok (None)) (Cons (Ok (None)) (Nil)))))
+    (Nil))))))))
+
+; timeout-each (and so request-timeout) covers the body up to its first write: a body that sleeps
+; before it is cut (504); one that sleeps after it streams every piece.
+(law internal.respond-timeout-covers-the-head (fn () (let ((h (fn (before) (http-handler (fn (req) (let ((u (sleep before)) (u (write #x"61")) (u (sleep 50))) (write #x"62")))))))
+  (all (fn (x) x)
+    (Cons (eq (resp-status ((timeout-each 10 (h 50)) (internal.get "/"))) 504)
+    (Cons (internal.resp-is ((timeout-each 10 (h 0)) (internal.get "/")) 200 (Nil) #x"6162")
+    (Nil)))))))
+
+; Effect-style and plain routes mix in one router, params included.
+(law internal.respond-mixes-with-plain-routes (fn (w) (let ((s (string-append "w" (internal.word w))))
+  (let ((r (router-handler (routes (Cons (route-get "/e/:x" (http-handler (fn (req) (write-text (unwrap-or "" (req-param "x" req))))))
+                                   (Cons (route-get "/p/:x" (fn (req) (ok (unwrap-or "" (req-param "x" req))))) (Nil)))))))
+    (eq (Pair (internal.client-reads "GET" (http-test (internal.get (string-append "/e/" s)) r))
+              (internal.client-reads "GET" (http-test (internal.get (string-append "/p/" s)) r)))
+        (Pair (Some (Pair 200 (string->bytes s))) (Some (Pair 200 (string->bytes s)))))))))
+
+; A long stream: 490 writes resume the body 490 times without growing anything that fails (490
+; is about what a property's step budget allows; a socket test streams 20,000).
+(law internal.respond-long-streams (fn () (let ((xs (map (fn (i) #x"61") (range 0 490))))
+  (eq (internal.respond-test false (http-handler (fn (req) (fold (fn (u b) (write b)) unit xs))))
+      (internal.respond-test false (internal.respond-plain 200 (Nil) xs))))))

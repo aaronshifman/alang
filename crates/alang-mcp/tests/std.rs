@@ -1693,6 +1693,44 @@ const LAW_TARGETS: &[(&str, &str)] = &[
         "http.internal.keep-alive-answers-each-request",
         "http.internal.send-body",
     ),
+    ("http.internal.respond-matches-plain", "http.http-handler"),
+    (
+        "http.internal.respond-matches-plain",
+        "http.internal.respond-feed",
+    ),
+    (
+        "http.internal.respond-matches-plain",
+        "http.internal.respond-header",
+    ),
+    (
+        "http.internal.respond-matches-plain",
+        "http.internal.respond-status",
+    ),
+    (
+        "http.internal.respond-matches-plain",
+        "http.internal.respond-body",
+    ),
+    (
+        "http.internal.respond-finish-ends-the-body",
+        "http.http-handler",
+    ),
+    ("http.internal.respond-examples", "http.http-handler"),
+    (
+        "http.internal.respond-examples",
+        "http.internal.respond-feed",
+    ),
+    (
+        "http.internal.respond-examples",
+        "http.internal.respond-header",
+    ),
+    (
+        "http.internal.respond-producer-examples",
+        "http.http-handler",
+    ),
+    (
+        "http.internal.respond-producer-examples",
+        "http.internal.respond-feed",
+    ),
     ("http.internal.url-examples", "http.internal.authority"),
     ("http.internal.url-examples", "http.internal.default-port"),
     ("http.internal.url-examples", "http.internal.has-scheme"),
@@ -1986,6 +2024,16 @@ const NO_MUTANTS: &[(&str, &str)] = &[
         "http.internal.lower",
         "(from-chars (map to-lower (chars s))): no literal, condition or operator, and no other \
          argument to swap in; to-lower and chars have specs",
+    ),
+    (
+        "http.internal.respond-body",
+        "(SrvResponse c hs b) from a match that binds c and hs: no literal, condition or \
+         operator, and no other field to swap in",
+    ),
+    (
+        "http.internal.respond-status",
+        "(SrvResponse c hs b) from a match that binds hs and b: no literal, condition or \
+         operator, and no other Int to swap in",
     ),
     (
         "http.req-body",
@@ -4346,7 +4394,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // terms, 19 spec properties on the twelve exports, and 5 laws; no assumption); then 4 for
         // redirect's requires row (the row, internal.redirect-status? and its 2 spec properties);
         // then 15 for N7b's Respond effect (the effect, the internal.RespondStep type, 9 terms and
-        // 4 spec properties).
+        // 4 spec properties); then 7 for its laws.
         assert_eq!(
             (
                 u.changed.len(),
@@ -4355,7 +4403,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2608, 0, 1, 0),
+            (1, 2615, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.12.0");

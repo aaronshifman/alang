@@ -154,6 +154,36 @@ fn a_requires_only_spec_and_a_polymorphic_requires_are_accepted() {
 }
 
 #[test]
+fn a_requires_row_leaves_out_type_variables_only_the_result_uses() {
+    let mut c = cb();
+    // `e` and `a` appear only in the result, which the row replaces with Bool: the row is
+    // checked without them (it was refused as declaring an unused variable).
+    let d = c
+        .define(
+            "(spec run : (forall (e a) (-> Int (List a) (-> Unit (! e Int)))) \
+             (requires pos (fn (n xs) (> n 0))))",
+        )
+        .unwrap();
+    assert_eq!(d.items[0].type_text, "(forall (a) (-> Int (List a) Bool))");
+    assert_eq!(
+        names(c.requires("run").unwrap()),
+        vec!["run/pos".to_string()]
+    );
+    // A variable the inputs use stays, and a property is guarded by the row as before.
+    c.define(
+        "(def mk (fn (n) (fn (u) n))) \
+         (spec mk : (forall (e) (-> Int (-> Unit (! e Int)))) \
+         (requires pos (fn (n) (> n 0))) (prop same (fn (n) (eq ((mk n) unit) n))))",
+    )
+    .unwrap();
+    assert_eq!(names(c.requires("mk").unwrap()), vec!["mk/pos".to_string()]);
+    assert_eq!(
+        names(c.spec_props("mk").unwrap()),
+        vec!["mk/same".to_string()]
+    );
+}
+
+#[test]
 fn a_requires_row_named_like_a_prop_is_refused() {
     let mut c = cb();
     let ds = c

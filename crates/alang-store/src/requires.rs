@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use alang_syntax::{DefDecl, EffRow, Expr, Lit, Type as SType};
+use alang_syntax::{DefDecl, EffLabel, EffRow, Expr, Lit, Type as SType};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::{DbResult, Kind, MemberRef, internal};
@@ -38,12 +38,33 @@ pub(crate) fn requires_rows(conn: &Connection) -> DbResult<HashSet<String>> {
 /// of the type's outermost arrow) and the annotation `ANN` they are checked at.
 pub(crate) struct RequiresShape {
     pub arity: usize,
-    /// The spec type with its `forall` kept and its outermost arrow's result replaced by
-    /// `(! [] Bool)`.
+    /// The spec type with its outermost arrow's result replaced by `(! [] Bool)`, under the
+    /// spec's `forall` less the variables only that result used.
     pub ann: SType,
 }
 
-/// The shape of `ty`'s requires rows, or `None` when `ty` is not a function type.
+/// Whether type variable or row variable `v` occurs free in `ty`.
+fn mentions(ty: &SType, v: &str) -> bool {
+    let row = |r: &EffRow| {
+        r.tail.as_deref() == Some(v)
+            || r.labels.iter().any(|l| match l {
+                EffLabel::Builtin(_) => false,
+                EffLabel::User(_, ts) => ts.iter().any(|t| mentions(t, v)),
+            })
+    };
+    match ty {
+        SType::Var(n) => n == v,
+        SType::Con(_, ts) => ts.iter().any(|t| mentions(t, v)),
+        SType::Fun(args, r) => args.iter().any(|t| mentions(t, v)) || mentions(r, v),
+        SType::Forall(vs, b) => !vs.iter().any(|n| n == v) && mentions(b, v),
+        SType::Eff(r, t) => row(r) || mentions(t, v),
+        SType::Row(r) => row(r),
+    }
+}
+
+/// The shape of `ty`'s requires rows, or `None` when `ty` is not a function type. A variable
+/// only the result used (`e` in `(forall (e) (-> Int (Handler e)))`) is dropped: the row's
+/// annotation would declare it unused.
 pub(crate) fn requires_shape(ty: &SType) -> Option<RequiresShape> {
     fn arrow(ty: &SType, vars: &mut Vec<String>) -> Option<Vec<SType>> {
         match ty {
@@ -57,6 +78,7 @@ pub(crate) fn requires_shape(ty: &SType) -> Option<RequiresShape> {
     }
     let mut vars = Vec::new();
     let args = arrow(ty, &mut vars)?;
+    vars.retain(|v| args.iter().any(|t| mentions(t, v)));
     let arity = args.len();
     let fun = SType::Fun(
         args,

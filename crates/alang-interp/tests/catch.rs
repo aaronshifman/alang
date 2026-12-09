@@ -278,6 +278,61 @@ const ROWS: &[(&str, &str, &str, &str)] = &[
          (let ((v (await t))) (match v ((None) 0) ((Some x) 1)))))))",
         "0",
     ),
+    // The Respond shape (N7b B12): a handle inside within and catch-fault returns its
+    // continuation out of both; the within's deadline (100) passes before the resume (at 300),
+    // and the resumed body, under a new catch-fault, isn't cut by it.
+    (
+        "handle_escapes_catch_and_within",
+        KW,
+        "(let ((g (catch-fault (fn () (within 100 (fn () (handle (let ((a (ask)) (u (sleep 10))) (Some (+ a 1))) \
+         (ask (k) (Kw k)) (return (x) (Fin x)))))))) (u (sleep 300))) \
+         (match g ((Ok (Some (Kw f))) (catch-fault (fn () (match (f 7) ((Fin x) x) ((Kw h) (None)))))) (_ (Ok (Some -1)))))",
+        "(Ok (Some 8))",
+    ),
+    // A fault in the resumed body reaches the resumer's catch-fault, not the one it escaped.
+    (
+        "handle_escapes_then_faults",
+        KW,
+        "(let ((g (catch-fault (fn () (within 100 (fn () (handle (let ((a (ask)) (u (sleep 10))) (if (> a 0) (panic \"late\") (Some a))) \
+         (ask (k) (Kw k)) (return (x) (Fin x)))))))) (u (sleep 300))) \
+         (match g ((Ok (Some (Kw f))) (catch-fault (fn () (match (f 7) ((Fin x) x) ((Kw h) (None)))))) (_ (Ok (Some -1)))))",
+        "(Err (Pair \"eval.panic\" \"late\"))",
+    ),
+    // Never resumed: dropped after the within it escaped has expired (HEAD, abort).
+    (
+        "handle_escapes_then_dropped",
+        KW,
+        "(let ((g (catch-fault (fn () (within 100 (fn () (handle (let ((a (ask)) (u (sleep 10))) (Some a)) \
+         (ask (k) (Kw k)) (return (x) (Fin x)))))))) (u (sleep 300))) \
+         (match g ((Ok (Some (Kw f))) 1) (_ 0)))",
+        "1",
+    ),
+    // A catch-fault inside the body, around the operation, still catches after the resume.
+    (
+        "user_catch_spans_a_suspension",
+        KW,
+        "(let ((g (handle (match (catch-fault (fn () (let ((a (ask))) (if (> a 0) (panic \"in\") a)))) \
+         ((Ok v) (Some v)) ((Err _) (Some -9))) (ask (k) (Kw k)) (return (x) (Fin x)))) (u (sleep 10))) \
+         (match g ((Kw f) (match (f 7) ((Fin x) x) ((Kw h) (None)))) ((Fin x) x)))",
+        "(Some -9)",
+    ),
+    // N7a M10: a within whose deadline passed while its continuation was suspended unwinds at
+    // the recv it parks on after the resume, rather than waiting on it.
+    (
+        "within_expired_while_suspended_unwinds_at_recv",
+        KW,
+        "(let ((g (handle (within 50 (fn () (let ((a (ask))) (match (recv (chan 1)) ((Some v) v) ((None) a))))) (ask (k) (Kw k)) (return (x) (Fin x)))) \
+         (u (sleep 100))) (match g ((Kw f) (match (f 7) ((Fin x) x) ((Kw h) (Some -1)))) ((Fin x) x)))",
+        "(None)",
+    ),
+    // N7a M10: a within 0 in a continuation that is dropped.
+    (
+        "within_zero_dropped",
+        KW,
+        "(let ((g (handle (within 0 (fn () (+ (ask) 1))) (ask (k) (Kw k)) (return (x) (Fin x)))) \
+         (u (sleep 100))) (match g ((Kw f) 1) ((Fin x) 2)))",
+        "1",
+    ),
 ];
 
 fn row(name: &str) -> (&'static str, &'static str, &'static str) {
@@ -521,4 +576,40 @@ fn catch_and_within_are_deterministic_across_seeds() {
             assert_eq!(outcome(defs, expr, seed), *want, "{name}, seed {seed}");
         }
     }
+}
+
+/// A handle's continuation escapes the within and catch-fault around it and resumes later.
+#[test]
+fn handle_escapes_catch_and_within() {
+    check("handle_escapes_catch_and_within");
+}
+
+/// A fault in an escaped continuation reaches the resumer's catch-fault.
+#[test]
+fn handle_escapes_then_faults() {
+    check("handle_escapes_then_faults");
+}
+
+/// An escaped continuation dropped after its within expired, never resumed.
+#[test]
+fn handle_escapes_then_dropped() {
+    check("handle_escapes_then_dropped");
+}
+
+/// A catch-fault around an operation still catches after the continuation resumes.
+#[test]
+fn user_catch_spans_a_suspension() {
+    check("user_catch_spans_a_suspension");
+}
+
+/// A within that expired while suspended unwinds at the recv it parks on after the resume.
+#[test]
+fn within_expired_while_suspended_unwinds_at_recv() {
+    check("within_expired_while_suspended_unwinds_at_recv");
+}
+
+/// A within 0 in a dropped continuation.
+#[test]
+fn within_zero_dropped() {
+    check("within_zero_dropped");
 }

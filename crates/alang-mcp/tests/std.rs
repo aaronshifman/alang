@@ -3195,9 +3195,10 @@ fn assumptions_and_div_are_inventoried() {
 
 /// Every exported std function that can reach a `panic` (in its own definition or in a std
 /// definition it depends on), with its `requires` rows or why it has none (N5b B11, Q2). A row
-/// must exist when the entry names one. Std is otherwise total: a function that could fault on
-/// bad input returns an Option or a Result instead. Running out of a resource (steps, memory: a
-/// huge width given to std.string's pad-left) is not a `panic` and is not listed.
+/// must exist when the entry names one. Only a `(panic …)` call written in a def's source is
+/// detected. By design (not checked by this gate) std is otherwise total: a function that could
+/// fault on bad input returns an Option or a Result instead. Running out of a resource (steps,
+/// memory: a huge width given to std.string's pad-left) is not a `panic` and is not listed.
 const FAULTING: &[(&str, &str)] = &[
     (
         "fmt.fmt-template!",
@@ -3211,7 +3212,10 @@ const FAULTING: &[(&str, &str)] = &[
         "http.make-request",
         "the target's syntax is a condition on text",
     ),
-    ("http.mount", "the prefix's syntax is a condition on text"),
+    (
+        "http.mount",
+        "the prefix's syntax, alone and joined to each route's pattern, is a condition on text",
+    ),
     (
         "http.redirect",
         "requires redirect-status (the location's control bytes are text: not a row)",
@@ -4312,7 +4316,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // split and the reference model (the Piece type, 23 terms, 19 spec properties, 3 laws and 4
         // assumptions); then 68 for std.hashmap (the Keys, HashSlot, HashTable and HashMap types,
         // 36 terms, 23 spec properties: specs on find and reserve besides the twelve exports, and 5
-        // laws; no assumption); then 83 for std.hashtrie (the Keys, TrieNode and HashTrie types, 56
+        // laws; no assumption); then 83 for std.hashtrie (the TrieKeys, TrieNode and HashTrie types, 56
         // terms, 19 spec properties on the twelve exports, and 5 laws; no assumption); then 4 for
         // redirect's requires row (the row, internal.redirect-status? and its 2 spec properties).
         assert_eq!(
@@ -4602,8 +4606,8 @@ fn heap_operations_are_logarithmic() {
     }
 }
 
-/// A HashMap holds its key functions, so eq/compare/hash/show at it are refused when the code is checked
-/// (N5b Q1 (a)): two maps with the same bindings can sit in different slots, and a layout
+/// A HashMap holds its key functions, so eq/compare/hash/show at it are refused when the code is
+/// checked (N5b Q1 (a)): two maps with the same bindings can sit in different slots, and a layout
 /// comparison would call them different. `hm-to-sorted-list` is the comparable view.
 #[test]
 fn hashmaps_are_not_compared_or_shown() {

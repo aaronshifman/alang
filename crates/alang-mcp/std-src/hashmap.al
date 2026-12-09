@@ -3,9 +3,9 @@
 ; and update are O(1) on average, amortised over resizes. The map changes in place, so every
 ; operation has st; every one that reads the table out of the map's Ref has div (the table holds
 ; keys and values of type variables, and one read from mutable storage could be a function that
-; calls back into the map). A key
-; already bound keeps the stored key, as in std.map. The map holds its key functions, so
-; eq/compare/hash/show at a HashMap are refused; compare hm-to-sorted-list instead (N5b Q1).
+; calls back into the map). A key already bound keeps the stored key, as in std.map. The map
+; holds its key functions, so eq/compare/hash/show at a HashMap are refused; compare
+; hm-to-sorted-list instead (N5b Q1).
 ; Subject last (S1): keys, values and functions first, the map last.
 ; Steps are sequenced with (let ((done A)) B), not (do A B): a stored source prints a sequence
 ; as do, and alang migrate refuses an image older than format 8 whose library sources use do

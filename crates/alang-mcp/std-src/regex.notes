@@ -98,6 +98,7 @@ total: every call that recurses moves start forward: to the end of a match that 
 total: every call that recurses passes on a strict tail of the finite list cs (the $ and its reference, or the scalar at its head, are consumed).
 
 == regex.internal.bt-find
-total: i moves forward by the UTF-8 width of a scalar (at least one byte) on every call and the scan stops past the end of the finite string. bt, bt-rep and bt-loop, which it calls, run on fuel: every call to bt spends one unit of the finite fuel and stops at once when none is left, and bt-rep and bt-loop call only bt or their continuation (and the continuations they build call bt or the one they were given), so they come out total without an assumption.
+total: i moves forward by the UTF-8 width of a scalar (at least one byte) on every call and the scan stops past the end of the finite string. bt, bt-rep and bt-loop, which it calls, run on fuel: every call to bt spends one unit of the finite fuel and stops at once when none is left, and bt-rep and bt-loop call only bt or their continuation (and the continuations they build call bt or the one they were given), so bt-find's assumption covers them (they carry [exn div] on their own, and this assumption is what removes the div).
+
 == regex.internal.gen-ast
 total: every call that recurses passes fuel minus one, and a call with fuel at or below 0 picks a leaf (no recursion).

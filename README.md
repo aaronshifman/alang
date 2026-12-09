@@ -20,10 +20,11 @@ task net http), and structured concurrency (scopes, tasks, channels, mutexes), a
 declare yourself, with handlers.
 
 std.fmt formats numbers and pads text; `fmt-template` fills a template that is a runtime String,
-`#f"…"` a literal one. std.regex follows RE2 and Go: linear time, no backreferences or lookaround,
-offsets in bytes. std.hashmap is a mutable hash table (rows with `st` and `div`; `eq` and `show`
-refuse it, so compare `hm-to-sorted-list`s). std.hashtrie is persistent, pure and comparable;
-std.map stays the default map and is faster.
+and the reader sugar `#f"…"` a literal one. std.regex follows RE2 and Go: linear time, no
+backreferences or lookaround, offsets in bytes. std.hashmap is a mutable hash table (most
+operations have row `[st exn div]`; `eq`, `compare`, `hash` and `show` refuse it, so compare
+`hm-to-sorted-list`s). std.hashtrie is persistent, pure and comparable; std.map stays the default
+map and is faster.
 
 To learn the language itself, run `alang guide`: it prints the same instructions the MCP server
 gives an agent.

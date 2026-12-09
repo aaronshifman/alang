@@ -4,6 +4,7 @@
 //! exit 0. Skipped, with a warning, when clang is missing (as alang-llvm's differential tests
 //! are).
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -513,14 +514,19 @@ fn std_hash_maps_match_natively() {
     // Each run clears the map at least once: its last report, (Pair 1999 (Pair CLEARS …)).
     for r in lines.chunks(7 * 20) {
         let last = r[7 * 19];
-        let clears: u32 = last.split_whitespace().nth(3).unwrap().parse().unwrap();
+        let clears: u32 = last
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .parse()
+            .unwrap_or_else(|e| panic!("{last}: {e}"));
         assert!(last.starts_with("(Pair 1999 ") && clears >= 1, "{last}");
     }
 }
 
 /// Builds `src`'s `t.main` natively into a fresh temporary directory (kept alive by the
 /// returned guard).
-fn native_binary(name: &str, src: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+fn native_binary(name: &str, src: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::Builder::new()
         .prefix("alang-std-native-")
         .tempdir()
@@ -531,7 +537,7 @@ fn native_binary(name: &str, src: &str) -> (tempfile::TempDir, std::path::PathBu
 }
 
 /// Runs `bin` once; its wall time and stdout (it must exit 0 with no stderr).
-fn timed_run(name: &str, bin: &std::path::Path) -> (Duration, String) {
+fn timed_run(name: &str, bin: &Path) -> (Duration, String) {
     let started = Instant::now();
     let o = Command::new(bin).output().unwrap();
     let t = started.elapsed();

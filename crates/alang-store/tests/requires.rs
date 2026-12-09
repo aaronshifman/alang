@@ -156,8 +156,9 @@ fn a_requires_only_spec_and_a_polymorphic_requires_are_accepted() {
 #[test]
 fn a_requires_row_leaves_out_type_variables_only_the_result_uses() {
     let mut c = cb();
-    // `e` and `a` appear only in the result, which the row replaces with Bool: the row is
-    // checked without them (it was refused as declaring an unused variable).
+    // `e` appears only in the result, which the row replaces with Bool: the row is checked
+    // without it (it was refused as declaring an unused variable). `a` is in the argument
+    // `(List a)` and stays.
     let d = c
         .define(
             "(spec run : (forall (e a) (-> Int (List a) (-> Unit (! e Int)))) \
@@ -169,7 +170,8 @@ fn a_requires_row_leaves_out_type_variables_only_the_result_uses() {
         names(c.requires("run").unwrap()),
         vec!["run/pos".to_string()]
     );
-    // A variable the inputs use stays, and a property is guarded by the row as before.
+    // In `mk`, `e` is again only in the result and is dropped, and a property is guarded by
+    // the row as before.
     c.define(
         "(def mk (fn (n) (fn (u) n))) \
          (spec mk : (forall (e) (-> Int (-> Unit (! e Int)))) \
@@ -181,6 +183,21 @@ fn a_requires_row_leaves_out_type_variables_only_the_result_uses() {
         names(c.spec_props("mk").unwrap()),
         vec!["mk/same".to_string()]
     );
+}
+
+#[test]
+fn a_requires_row_keeps_a_type_variable_an_input_uses_only_in_its_effect_row() {
+    let mut c = cb();
+    // `e` is in the argument `(-> Int (! e Int))`'s effect row and stays (the row is checked
+    // with it bound); `r` is only in the result and is dropped. The printed type elides `e`,
+    // as the display form elides every row variable that occurs once.
+    let d = c
+        .define(
+            "(spec app : (forall (e r) (-> (-> Int (! e Int)) Int (! e r))) \
+             (requires pos (fn (f n) (> n 0))))",
+        )
+        .unwrap();
+    assert_eq!(d.items[0].type_text, "(-> (-> Int Int) Int Bool)");
 }
 
 #[test]

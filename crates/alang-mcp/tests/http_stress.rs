@@ -5,11 +5,12 @@
 //! Task 12's rule). scripts/sanitize-linux.sh runs these tests and the program in Linux.
 //!
 //! One scope serves a router (`/` a Full body, `/s` a 4-piece stream, `/slow` after a 5 ms sleep,
-//! `/boom` a panic that `recover` turns into a 500) on 127.0.0.1:0 with max-connections 256; 200
-//! client tasks each send 10 requests over one keep-alive connection with raw `tcp-write` and
-//! read them with `response-parser`/`parse-response`, cycling through the routes; every 7th
-//! client drops its connection mid-response. Then `server-stop 2000`. It prints the counts of
-//! 200s, chunked bodies, 500s and errors, the stop's result and the run's.
+//! `/boom` a panic that `recover` turns into a 500, `/r` an effect-style `http-handler` body that
+//! writes 4 pieces, N7b) on 127.0.0.1:0 with max-connections 256; 200 client tasks each send 10
+//! requests over one keep-alive connection with raw `tcp-write` and read them with
+//! `response-parser`/`parse-response`, cycling through the routes; every 7th client drops its
+//! connection mid-response. Then `server-stop 2000`. It prints the counts of 200s, chunked bodies
+//! (`/s` and `/r`), 500s and errors, the stop's result and the run's.
 
 use std::io::Read;
 use std::path::Path;

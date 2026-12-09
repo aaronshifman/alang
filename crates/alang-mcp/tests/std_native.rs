@@ -7,9 +7,11 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use alang_check::generate::{EDGE_MAGNITUDES, SPECIAL_FLOATS};
 use alang_interp::{Config, EvalOutcome, eval};
 use alang_mcp::stdlib::{BUILTIN, std_bundle};
 use alang_store::Codebase;
+use alang_syntax::format_float;
 
 /// A fresh image with the embedded std installed, plus `defs`.
 fn image(defs: &str) -> Codebase {
@@ -73,6 +75,11 @@ fn assert_same(name: &str, native: &[u8], interp: &[u8]) {
 /// Runs `(t.main unit)` in both backends and asserts the same stdout, exit 0 and no stderr.
 /// Returns the output, or `None` (with a warning) when clang is missing.
 fn same_output(name: &str, src: &str) -> Option<String> {
+    same_output_within(name, src, Duration::from_secs(120))
+}
+
+/// `same_output`, with `timeout` for the interpreter run.
+fn same_output_within(name: &str, src: &str, timeout: Duration) -> Option<String> {
     if alang_llvm::find_clang().is_none() {
         eprintln!("warning: clang not found; skipping {name}");
         return None;
@@ -83,7 +90,7 @@ fn same_output(name: &str, src: &str) -> Option<String> {
         let c = image(&defs);
         let cfg = Config {
             max_steps: 1_000_000_000,
-            timeout: Duration::from_secs(120),
+            timeout,
             max_stdout: 64 << 20,
             check_leaks: true,
             ..Config::default()
@@ -209,6 +216,364 @@ fn std_random_matches_natively() {
     assert!(
         out.contains("\n(heap-from-list (Cons 1 (Cons 1 (Cons 3 (Cons 5 (Nil))))))\n"),
         "{out}"
+    );
+}
+
+/// `text` as an alang string literal: `\` and `"` escaped, every other char as it is.
+fn alang_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// std.fmt natively (N5b Task 9): every integer combinator on the Int edges at widths 0, 5 and
+/// 25; the float combinators at 0, 2, 7 and 17 digits on the edge floats (N5a A1's special
+/// values and magnitudes) and on 200 floats drawn from std.random (seed 7) and scaled by 1e-10 to
+/// 1e20; five templates, two of them refused.
+#[test]
+fn std_fmt_matches_natively() {
+    let ints = [
+        "0",
+        "1",
+        "-1",
+        "255",
+        "-255",
+        "1000",
+        "-1000",
+        "4611686018427387903",
+        "-4611686018427387904",
+    ];
+    let edges: Vec<String> = SPECIAL_FLOATS
+        .iter()
+        .chain(&EDGE_MAGNITUDES)
+        .map(|&f| format_float(f))
+        .collect();
+    let scales: Vec<String> = (-10..=20)
+        .map(|k| format_float(format!("1e{k}").parse().unwrap()))
+        .collect();
+    let templates = [
+        (
+            r#""{} + {} = {}""#,
+            r#"(Cons "1" (Cons "2" (Cons "3" (Nil))))"#,
+        ),
+        (r#""{{literal}} {}""#, r#"(Cons "x" (Nil))"#),
+        (r#""é{}ü{}""#, r#"(Cons "ß" (Cons "" (Nil)))"#),
+        (r#""{} and {}""#, r#"(Cons "one" (Nil))"#),
+        (r#""ab{c}""#, "(Nil)"),
+    ]
+    .map(|(t, args)| format!("(Pair {t} {args})"));
+    let src = format!(
+        "(namespace t)
+(use std.list)
+(use std.fmt)
+(use std.random)
+{SAY}
+(def int-lines (fn (n) (append
+  (Cons (show n) (Cons (fmt-hex n) (Cons (fmt-bin n) (Cons (fmt-thousands n) (Nil)))))
+  (map (fn (w) (fmt-int-pad w n)) (Cons 0 (Cons 5 (Cons 25 (Nil))))))))
+(def float-lines (fn (x) (Cons (show x) (concat-map (fn (d)
+  (Cons (fmt-float-fixed d x) (Cons (fmt-float-sci d x) (Cons (fmt-percent d x) (Nil)))))
+  (Cons 0 (Cons 2 (Cons 7 (Cons 17 (Nil)))))))))
+(def scales {scales})
+; n floats from g, scaled by the scales in turn, every other one negated.
+(def randoms (fn (n ss g) (if (<= n 0) (Nil) (match ss
+  ((Nil) (randoms n scales g))
+  ((Cons s rest) (match (random-float g) ((Pair v h)
+    (Cons (if (eq (% n 2) 0) (*. v s) (-. 0.0 (*. v s))) (randoms (- n 1) rest h)))))))))
+(def main (fn () (let (
+  (u1 (say (concat-map int-lines {ints})))
+  (u2 (say (concat-map float-lines {edges})))
+  (u3 (say (concat-map float-lines (randoms 200 scales (random-from-seed 7)))))
+  (u4 (say (map (fn (p) (match p ((Pair tm args) (show (fmt-template tm args))))) {templates})))
+  (u5 (say (Cons (fmt-pad-left 6 \"é\") (Cons (fmt-pad-right 6 \"ab\")
+    (Cons (fmt-template! \"<{{}}>\" (Cons \"ok\" (Nil))) (Nil))))))
+  ) unit)))",
+        scales = list(&scales),
+        ints = list(&ints.map(String::from)),
+        edges = list(&edges),
+        templates = list(&templates),
+    );
+    let Some(out) = same_output("std_fmt_matches_natively", &src) else {
+        return;
+    };
+    for line in [
+        "\n-4,611,686,018,427,387,904\n",
+        "\n-000000000000000000000001\n",
+        "\n(Err (FmtError 7 \"more holes than arguments\"))\n",
+        "\n(Ok \"{literal} x\")\n",
+        "\n1.00e300\n",
+    ] {
+        assert!(out.contains(line), "{line:?} in {out}");
+    }
+}
+
+/// The patterns of `std_regex_matches_natively`: every construct of N5b B15 (classes and their
+/// complements, (?i), \x escapes, named groups, lazy and counted repetitions, \b, anchors, a
+/// literal {) and the corpus's pathological loops.
+const PATTERNS: [&str; 40] = [
+    r"a",
+    r"abc",
+    r"a|b|c",
+    r"(a|b)+",
+    r"a*",
+    r"a+?",
+    r"a??b",
+    r"[a-z]+",
+    r"[^a-z ]+",
+    r"\d+",
+    r"\D+",
+    r"\w+",
+    r"\W+",
+    r"\s+",
+    r"\S+",
+    r"\b\w+\b",
+    r"^\w+",
+    r"\w+$",
+    r"^$",
+    r"(?i)quick|fox",
+    r"(?i)[A-C]+",
+    r"(?i)[^a]+",
+    r"caf\x{e9}",
+    r"\xe9|ü|\x{8a9e}",
+    r"(?<word>[a-z]+)(?<num>\d+)",
+    r"(?<k>\w)=(?<v>\d+)",
+    r"a{2}",
+    r"a{2,3}",
+    r"a{2,}?",
+    r"(?:ab|a){1,3}?",
+    r".",
+    r".+",
+    r"(?:a|b)*c",
+    r"x*",
+    r"(a*)*b",
+    r"(a|a)*b",
+    r"(?:a+)+b",
+    r"[\d\s]+",
+    r"\.|\$|\(|\)|\n|\t",
+    r"[\x{65e5}-\x{8a9e}]+|a{,2}",
+];
+
+/// Patterns regex-compile refuses, one reason each.
+const BAD_PATTERNS: [&str; 10] = [
+    r"(",
+    r"a)",
+    r"[a",
+    r"a**",
+    r"\q",
+    r"(?<1x>a)",
+    r"a{1001}",
+    r"x{2,1}",
+    r"\x{110000}",
+    r"(?<n>a)(?<n>b)",
+];
+
+/// std.regex natively (N5b Task 9): for each of `PATTERNS` on ten subjects (ASCII, accented and
+/// CJK text, the empty string, 2,000 a's), the span and groups of regex-find, the texts of
+/// regex-find-all, a regex-replace using $1, ${word} and $$, and regex-split; then the
+/// RegexErrors of `BAD_PATTERNS`. About 350M interpreter steps, most of them on the 2,000 a's,
+/// hence the long timeout.
+#[test]
+fn std_regex_matches_natively() {
+    let subjects = [
+        r#""""#,
+        r#""hello world""#,
+        r#""abc123 def_45 !?""#,
+        r#""The Quick brown FOX""#,
+        r#""aaa bbb aaab""#,
+        r#""naïve café über ü""#,
+        r#""日本語テキスト 123""#,
+        r#""x=1, y=22; z=333 (a.b$)""#,
+        r#""line1\nline2\tend""#,
+        r#"(repeat 2000 "a")"#,
+    ]
+    .map(String::from);
+    let patterns: Vec<String> = PATTERNS.iter().map(|p| alang_string(p)).collect();
+    let bad: Vec<String> = BAD_PATTERNS.iter().map(|p| alang_string(p)).collect();
+    let src = format!(
+        "(namespace t)
+(use std.list)
+(use std.string)
+(use std.regex)
+{SAY}
+(def groups (fn (m) (Pair (map (fn (i) (match-group i m)) (range 0 4))
+  (map (fn (n) (match-named n m)) (Cons \"word\" (Cons \"num\" (Cons \"k\" (Cons \"v\" (Nil)))))))))
+(def runs (fn (re s) (Cons (match (regex-find re s)
+    ((Some m) (show (Pair (Pair (match-start m) (match-end m)) (groups m))))
+    ((None) \"no match\"))
+  (Cons (show (map match-text (regex-find-all re s)))
+  (Cons (show (regex-replace re \"<$1|${{word}}|$$>\" s))
+  (Cons (show (regex-split re s)) (Nil)))))))
+(def subjects {subjects})
+(def report (fn (p) (let ((c (regex-compile p))) (Cons (show c) (match c
+  ((Ok re) (concat-map (fn (s) (runs re s)) subjects))
+  ((Err _) (Nil)))))))
+(def main (fn () (let (
+  (u1 (say (concat-map report {patterns})))
+  (u2 (say (map (fn (p) (show (regex-compile p))) {bad})))
+  ) unit)))",
+        subjects = list(&subjects),
+        patterns = list(&patterns),
+        bad = list(&bad),
+    );
+    let Some(out) =
+        same_output_within("std_regex_matches_natively", &src, Duration::from_secs(600))
+    else {
+        return;
+    };
+    assert_eq!(out.lines().filter(|l| l.starts_with("(Ok ")).count(), 40);
+    assert_eq!(
+        out.lines()
+            .filter(|l| l.starts_with("(Err (RegexError "))
+            .count(),
+        10
+    );
+    for line in [
+        // (?<word>[a-z]+)(?<num>\d+) on "abc123 def_45 !?".
+        "\n(Pair (Pair 0 6) (Pair (Cons (Some \"abc123\") (Cons (Some \"abc\") (Cons (Some \"123\") \
+         (Cons (None) (Nil))))) (Cons (Some \"abc\") (Cons (Some \"123\") (Cons (None) (Cons (None) \
+         (Nil)))))))\n",
+        "\n(Err (RegexError 7 \"duplicate group name n\"))\n",
+    ] {
+        assert!(out.contains(line), "{line:?} in {out}");
+    }
+}
+
+/// std.hashmap and std.hashtrie natively (N5b Task 9): 2,000 operations drawn from std.random
+/// (seed 11; puts, removals, gets, updates and the odd clear) on a HashMap and a HashTrie side by
+/// side, once with Int keys (half of them multiples of 4096, which share their low bytes) and
+/// once with String keys. Every 100 operations: the sizes and the sum of what the gets found,
+/// both sorted views, both unsorted views, the trie shown and its hash. hm-to-list's order
+/// depends only on `hash`, which both backends compute alike, so it must agree too.
+#[test]
+fn std_hash_maps_match_natively() {
+    let src = format!(
+        "(namespace t)
+(use std.list)
+(use std.random)
+(use std.hashmap)
+(use std.hashtrie)
+{SAY}
+(data (Op k) (Put k Int) (Del k) (Get k) (Upd k) (Clr))
+; Int keys 0..99, and 100..199 times 4096 (the same low bytes: FNV's weak case, N5b B12).
+(def int-key (fn (k) (if (< k 100) k (* k 4096))))
+(def op-of (fn (c k v) (cond
+  ((< c 500) (Put k v))
+  ((< c 700) (Del k))
+  ((< c 850) (Get k))
+  ((< c 999) (Upd k))
+  (else (Clr)))))
+(def gen-ops (fn (kf n g) (if (<= n 0) (Nil)
+  (match (random-int 0 999 g) ((Pair c g1) (match (random-int 0 199 g1) ((Pair k g2) (match (random-int -1000 1000 g2) ((Pair v g3)
+    (Cons (op-of c (kf k) v) (gen-ops kf (- n 1) g3)))))))))))
+(def bump (fn (o) (match o ((Some v) (if (eq (% v 3) 0) (None) (Some (+ v 1)))) ((None) (Some 1)))))
+(def trie-step (fn (op t) (match op
+  ((Put k v) (ht-put k v t))
+  ((Del k) (ht-remove k t))
+  ((Get _) t)
+  ((Upd k) (match (bump (ht-get k t)) ((Some v) (ht-put k v t)) ((None) (ht-remove k t))))
+  ((Clr) ht-empty))))
+; Applies op to m; the value a Get finds (0 when it finds none, and for every other op).
+(def map-step (fn (op m) (match op
+  ((Put k v) (let ((u (hm-put k v m))) 0))
+  ((Del k) (let ((u (hm-remove k m))) 0))
+  ((Get k) (match (hm-get k m) ((Some v) v) ((None) 0)))
+  ((Upd k) (let ((u (hm-update bump k m))) 0))
+  ((Clr) (let ((u (hm-clear m))) 0)))))
+(def report (fn (i hits m t) (say
+  (Cons (show (Pair i (Pair hits (Pair (hm-size m) (ht-size t)))))
+  (Cons (show (hm-to-sorted-list m))
+  (Cons (show (ht-to-sorted-list t))
+  (Cons (show (hm-to-list m))
+  (Cons (show (ht-to-list t))
+  (Cons (show t)
+  (Cons (show (hash t)) (Nil)))))))))))
+(def run (fn (i ops m t hits) (match ops
+  ((Nil) unit)
+  ((Cons op rest) (let ((h (+ hits (map-step op m))) (t2 (trie-step op t)))
+    (let ((u (if (eq (% i 100) 99) (report i h m t2) unit)))
+      (run (+ i 1) rest m t2 h)))))))
+(def main (fn () (let (
+  (u1 (run 0 (gen-ops int-key 2000 (random-from-seed 11)) (hm-new) ht-empty 0))
+  (u2 (run 0 (gen-ops show 2000 (random-from-seed 11)) (hm-new) ht-empty 0))
+  ) unit)))"
+    );
+    let Some(out) = same_output("std_hash_maps_match_natively", &src) else {
+        return;
+    };
+    // Seven lines a report, 20 reports a run, two runs; the map and the trie hold the same
+    // bindings at every report.
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 7 * 20 * 2);
+    for r in lines.chunks(7) {
+        assert_eq!(r[1], r[2], "{}", r[0]);
+    }
+}
+
+/// Builds `src`'s `t.main` natively, runs it three times, and returns the fastest run and its
+/// stdout (each run must exit 0 with no stderr and print the same).
+fn best_of_three(name: &str, src: &str) -> (Duration, String) {
+    let dir = tempfile::Builder::new()
+        .prefix("alang-std-native-")
+        .tempdir()
+        .unwrap();
+    let out = dir.path().join(name);
+    alang_llvm::build(&image(src), "t.main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let mut best: Option<(Duration, String)> = None;
+    for _ in 0..3 {
+        let started = Instant::now();
+        let o = Command::new(&out).output().unwrap();
+        let t = started.elapsed();
+        assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{name}");
+        assert_eq!(o.status.code(), Some(0), "{name}");
+        let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+        if let Some((_, s)) = &best {
+            assert_eq!(*s, stdout, "{name}: runs differ");
+        }
+        if best.as_ref().is_none_or(|(b, _)| t < *b) {
+            best = Some((t, stdout));
+        }
+    }
+    best.unwrap()
+}
+
+/// The HashMap beats std.map natively (N5b spec §4): 100,000 puts then 100,000 gets of
+/// pseudo-random keys, timed as the best of three runs of each native binary. Prints both
+/// times; the plan's Execution notes record them.
+#[test]
+fn hashmap_beats_map_natively() {
+    if alang_llvm::find_clang().is_none() {
+        eprintln!("warning: clang not found; skipping hashmap_beats_map_natively");
+        return;
+    }
+    let body = |put: &str, get: &str, new: &str| {
+        format!(
+            "(namespace t) (use std.list) (use std.map) (use std.hashmap)
+(def key (fn (i) (bit-and (* i 2862933555777941757) 1073741823)))
+(def main (fn () (let ((m {new}))
+  (let ((m2 (fold (fn (acc i) {put}) m (range 0 100000))))
+    (println (show (fold (fn (s i) (match {get} ((Some v) (+ s v)) ((None) s))) 0 (range 0 100000))))))))"
+        )
+    };
+    let hm = body(
+        "(let ((u (hm-put (key i) i acc))) acc)",
+        "(hm-get (key i) m2)",
+        "(hm-new)",
+    );
+    let tree = body(
+        "(map-put (key i) i acc)",
+        "(map-get (key i) m2)",
+        "map-empty",
+    );
+    let (t_hm, out_hm) = best_of_three("hashmap", &hm);
+    let (t_map, out_map) = best_of_three("map", &tree);
+    // The keys are distinct (multiplying by an odd number permutes the low 30 bits), so every
+    // get finds its value: 0 + 1 + … + 99,999.
+    assert_eq!(
+        (out_hm.as_str(), out_map.as_str()),
+        ("4999950000\n", "4999950000\n")
+    );
+    eprintln!("100k puts + gets natively: HashMap {t_hm:?}, std.map {t_map:?}");
+    assert!(
+        t_hm < t_map,
+        "HashMap {t_hm:?} is not faster than std.map {t_map:?}"
     );
 }
 

@@ -4672,6 +4672,155 @@ fn fmt_template_handles_100_kb() {
     );
 }
 
+/// The strings of a shown `(Cons "a" (Cons "b" … (Nil)))`, unescaped (`\"`, `\\`, `\n`, `\t`,
+/// `\r`).
+fn parse_string_list(shown: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = shown.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut s = String::new();
+        loop {
+            match chars.next().expect("unterminated string") {
+                '"' => break,
+                '\\' => match chars.next().expect("dangling escape") {
+                    'n' => s.push('\n'),
+                    't' => s.push('\t'),
+                    'r' => s.push('\r'),
+                    e => s.push(e),
+                },
+                c => s.push(c),
+            }
+        }
+        out.push(s);
+    }
+    out
+}
+
+/// show's shortest digits of |f| and the exponent of the first: 1234.5 is ("12345", 3). show
+/// and Rust's `{:e}` print the same shortest digits (show is `{:?}`, alang_syntax::format_float).
+fn shortest(f: f64) -> (String, i32) {
+    let s = format!("{:e}", f.abs());
+    let (m, e) = s.split_once('e').unwrap();
+    (
+        m.chars().filter(|c| c.is_ascii_digit()).collect(),
+        e.parse().unwrap(),
+    )
+}
+
+/// How many of show's digits of `f` precede the cut after `d` places (fixed) or `d` digits after
+/// the first significant one (sci).
+fn kept(f: f64, d: i32, sci: bool) -> i32 {
+    let (_, e) = shortest(f);
+    if sci { d + 1 } else { e + 1 + d }
+}
+
+/// Whether show's shortest digits of `f`, cut as `kept` says, leave exactly "5": an exact
+/// decimal tie.
+fn tie_at(f: f64, d: i32, sci: bool) -> bool {
+    let (digits, _) = shortest(f);
+    let keep = kept(f, d, sci);
+    keep >= 0 && (keep as usize) < digits.len() && &digits[keep as usize..] == "5"
+}
+
+/// fmt-float-fixed and fmt-float-sci agree with Rust's `{:.N}` and `{:.Ne}` (which round the
+/// exact binary value, half to even) wherever the cut falls inside show's shortest digits,
+/// except where those digits have an exact tie at the cut (N5b Q3 (a)): there std.fmt rounds
+/// the shown digits away from zero. Past show's digits std.fmt pads them with zeros where Rust
+/// prints the binary value's further digits (-8.451138195280555e18 at 0 places: std.fmt's
+/// -8451138195280555000, Rust's -8451138195280555008); both read back as the same double.
+#[test]
+fn fmt_floats_match_rust_except_at_shortest_ties() {
+    // Deterministic doubles: a 64-bit LCG's bit patterns that are finite, plus decimal-looking ones.
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut xs: Vec<f64> = Vec::new();
+    while xs.len() < 400 {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let f = f64::from_bits(x);
+        if f.is_finite() && f.abs() < 1e25 && f.abs() > 1e-25 {
+            xs.push(f);
+        }
+    }
+    // 1e15 + 0.25 (exact) lies halfway between two 17-digit decimals: show (and Rust's `{:?}`)
+    // print …0.3, so std.fmt's one place is …0.3 where Rust's is …0.2 (past show's digits).
+    xs.extend([
+        2.675,
+        2.5,
+        -2.5,
+        0.125,
+        1.005,
+        99.995,
+        0.1,
+        1e21,
+        123456.789,
+        1e15 + 0.25,
+    ]);
+    let digits = [0usize, 1, 2, 3, 6];
+    // One list of the values: a Cons per call would nest past the reader's depth limit (1,024).
+    let lit = |acc: String, f: &f64| format!("(Cons {} {acc})", alang_syntax::format_float(*f));
+    let expr = format!(
+        "(use std.list) (use std.fmt) (concat-map (fn (x) (concat-map (fn (d) \
+         (Cons (fmt-float-fixed d x) (Cons (fmt-float-sci d x) (Nil)))) {})) {})",
+        digits
+            .iter()
+            .rev()
+            .fold("(Nil)".to_string(), |acc, d| format!("(Cons {d} {acc})")),
+        xs.iter().rev().fold("(Nil)".to_string(), lit)
+    );
+    let got = big_stack(move || {
+        let cfg = Config {
+            max_steps: 200_000_000,
+            timeout: Duration::from_secs(120),
+            ..Config::default()
+        };
+        eval_in(&image(), &expr, &cfg)
+    });
+    let ours: Vec<String> = parse_string_list(&got);
+    assert_eq!(ours.len(), xs.len() * digits.len() * 2);
+    let (mut ties, mut padded) = (Vec::new(), 0);
+    let mut i = 0;
+    for &f in &xs {
+        for &d in &digits {
+            for (sci, ours) in [(false, &ours[i]), (true, &ours[i + 1])] {
+                let rust = if sci {
+                    format!("{f:.d$e}")
+                } else {
+                    format!("{f:.d$}")
+                };
+                if *ours == rust {
+                    continue;
+                }
+                let what = format!(
+                    "{} {d} of {f:?}: ours {ours}, Rust {rust}",
+                    if sci { "sci" } else { "fixed" }
+                );
+                if kept(f, d as i32, sci) as usize >= shortest(f).0.len() {
+                    assert!(
+                        ours.parse::<f64>() == Ok(f) && ours.len() == rust.len(),
+                        "{what}"
+                    );
+                    padded += 1;
+                } else {
+                    assert!(tie_at(f, d as i32, sci), "{what}");
+                    ties.push(what);
+                }
+            }
+            i += 2;
+        }
+    }
+    eprintln!(
+        "fmt floats: {} ties at show's digits, {padded} differences past them:\n  {}",
+        ties.len(),
+        ties.join("\n  ")
+    );
+    // The decimal-looking values that tie: 2.675, 2.5 and -2.5, 0.125, 1.005 (fixed and sci).
+    assert!(ties.len() >= 10, "{ties:#?}");
+}
+
 /// Eval steps a byte that regex matching may take in `regex_matching_is_linear`: 1.5 times the
 /// worst of the three patterns measured on 1,000 a's ((a|a)*b about 2,070 steps a byte, (a*)*b
 /// about 1,850, (?:a+)+b about 1,140; compiling and building the input included).

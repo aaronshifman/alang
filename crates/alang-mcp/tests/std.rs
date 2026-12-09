@@ -6,7 +6,8 @@
 //!
 //! Regenerate `std/` after editing `std-src/` (then re-run without the variable):
 //!   ALANG_STD_REGEN=1 cargo test -p alang-mcp --test std bundle_matches_sources
-//! Mutation adequacy (slow; `ALANG_STD_ONLY=lib.std.list.` limits it to one prefix):
+//! Mutation adequacy (slow; `ALANG_STD_ONLY=lib.std.list.` limits it to one prefix, or a
+//! comma-separated list of prefixes):
 //!   cargo test --release -p alang-mcp --test std -- --ignored
 
 use std::collections::BTreeSet;
@@ -208,6 +209,10 @@ const DIVERGENT: &[(&str, &str)] = &[
     (
         "http.http-serve",
         "div only in the handler/producer field rows (plan A5/A28)",
+    ),
+    (
+        "http.http-handler",
+        "div only in the handler/producer field rows (plan A5)",
     ),
     (
         "http.server-run",
@@ -2090,6 +2095,11 @@ const NO_MUTANTS: &[(&str, &str)] = &[
          the core is internal.serve-conn, mutated under the laws (LAW_TARGETS)",
     ),
     (
+        "http.write-text",
+        "(write (string->bytes s)): no literal, condition or operator, and no other argument to \
+         swap in; string->bytes is a builtin and write is http-handler's, whose spec covers it",
+    ),
+    (
         "net.reader",
         "(NetReader s (ref #x\"\")): an empty Bytes literal has no mutants and no variable or \
          argument swap type-checks",
@@ -3209,6 +3219,12 @@ const FAULTING: &[(&str, &str)] = &[
         "an origin with a control byte panics in with-header: a condition on text",
     ),
     (
+        "http.http-handler",
+        "the body's set-status or set-header after its first write panics: an order of the body's \
+         effects, not a condition on its input; set-header's token and control-byte checks are \
+         conditions on text",
+    ),
+    (
         "http.make-request",
         "the target's syntax is a condition on text",
     ),
@@ -3458,17 +3474,23 @@ fn adequacy_has_no_unlisted_survivors() {
     big_stack(|| {
         let mut c = image();
         c.unmount("lib.std").unwrap(); // adequacy mutates through update (N2 D10)
-        let only = std::env::var("ALANG_STD_ONLY").unwrap_or_else(|_| "lib.std.".into());
+        let only: Vec<String> = std::env::var("ALANG_STD_ONLY")
+            .unwrap_or_else(|_| "lib.std.".into())
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let picked = |n: &str| only.iter().any(|p| n.starts_with(p.as_str()));
         let specced = spec_targets(&c);
         let mut runs: Vec<(String, Option<String>)> = specced
             .iter()
-            .filter(|n| n.starts_with(&only))
+            .filter(|n| picked(n))
             .map(|n| (n.clone(), None))
             .collect();
         for (law, target) in LAW_TARGETS {
             let law = format!("lib.std.{law}");
             let target = format!("lib.std.{target}");
-            if law.starts_with(&only) || target.starts_with(&only) {
+            if picked(&law) || picked(&target) {
                 // A specced target is scored by its spec too: without that run, mutants only
                 // the spec kills would show up as survivors of the law.
                 if specced.contains(&target)
@@ -3479,7 +3501,11 @@ fn adequacy_has_no_unlisted_survivors() {
                 runs.push((law, Some(target)));
             }
         }
-        assert!(!runs.is_empty(), "no spec or law target under `{only}`");
+        assert!(
+            !runs.is_empty(),
+            "no spec or law target under `{}`",
+            only.join(",")
+        );
         let cfg = AdequacyConfig {
             max_mutants: 100_000,
             time: Duration::from_secs(1200),
@@ -3571,7 +3597,7 @@ fn adequacy_has_no_unlisted_survivors() {
                 }
             }
         }
-        if only == "lib.std." {
+        if only == ["lib.std."] {
             for (i, (subj, path, _, _)) in SURVIVORS.iter().enumerate() {
                 if !used.contains(&i) {
                     failures.push(format!("stale SURVIVORS entry: {subj} at {path}"));
@@ -4318,7 +4344,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // 36 terms, 23 spec properties: specs on find and reserve besides the twelve exports, and 5
         // laws; no assumption); then 83 for std.hashtrie (the TrieKeys, TrieNode and HashTrie types, 56
         // terms, 19 spec properties on the twelve exports, and 5 laws; no assumption); then 4 for
-        // redirect's requires row (the row, internal.redirect-status? and its 2 spec properties).
+        // redirect's requires row (the row, internal.redirect-status? and its 2 spec properties);
+        // then 15 for N7b's Respond effect (the effect, the internal.RespondStep type, 9 terms and
+        // 4 spec properties).
         assert_eq!(
             (
                 u.changed.len(),
@@ -4327,7 +4355,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2593, 0, 1, 0),
+            (1, 2608, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.12.0");

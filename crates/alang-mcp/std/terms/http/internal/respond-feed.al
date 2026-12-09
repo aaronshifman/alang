@@ -1,0 +1,2 @@
+(namespace http.internal)
+(def respond-feed : (forall (e) (-> Bytes (-> Unit (! [div exn st | e] (RespondStep [st | e]))) (! [st] (-> Unit (! [div exn st | e] (Option Bytes)))))) (fn (b next) (let ((st (ref (the (-> Unit (! [div exn st | e] (RespondStep [st | e]))) (fn () (RespondPiece b next)))))) (fn () (match ((ref-get st) unit) ((RespondEnd) (let ((u (ref-set! (fn () (RespondEnd)) st))) (None))) ((RespondPiece x more) (let ((u (ref-set! more st))) (Some x))))))))

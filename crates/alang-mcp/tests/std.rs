@@ -212,7 +212,7 @@ const DIVERGENT: &[(&str, &str)] = &[
     ),
     (
         "http.http-handler",
-        "div only in the handler/producer field rows (plan A5)",
+        "div only in the body's and the result handler's rows",
     ),
     (
         "http.server-run",

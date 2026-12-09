@@ -69,7 +69,13 @@
                 (Err (Pair "eval.panic" "set-status: after the first write (the head has gone out)")))
       (Cons (eq (late (fn (req) (let ((u (write #x""))) (set-header "X" "1"))))
                 (Err (Pair "eval.panic" "set-header: after the first write (the head has gone out)")))
-      (Nil))))))))))))))))
+      ; A producer call after one where the body faulted faults again; it does not resume the body.
+      (Cons (eq (catch-fault (fn () (match ((http-handler (fn (req) (let ((u (write #x"61"))) (panic "late")))) (internal.get "/"))
+                                      ((SrvResponse _ _ b) (match b
+                                        ((BodyChunks f) (let ((u (f unit)) (u (catch-fault (fn () (f unit))))) (f unit)))
+                                        (_ (None)))))))
+                (Err (Pair "eval.panic" "http-handler: the body faulted on an earlier call")))
+      (Nil)))))))))))))))))
 
 (spec write-text : (-> String (! [Respond] Unit))
   (prop utf-8 (fn (s) (eq (internal.respond-test false (http-handler (fn (req) (write-text s))))
@@ -86,7 +92,8 @@
   (match r ((SrvResponse c hs _) (SrvResponse c hs b)))))
 
 ; r with header k set to v as with-header sets it; a k that is not a token, or a v with a control
-; byte other than tab, panics with set-header's message.
+; byte other than tab, panics with set-header's message (the checks repeat with-header's only to
+; give set-header's own messages).
 (def internal.respond-header : (forall (e) (-> String String (ServerResponse e) (! [exn] (ServerResponse e)))) (fn (k v r)
   (if (internal.token? k)
     (if (internal.clean-value? v) (with-header k v r)
@@ -96,12 +103,16 @@
 ; The producer of a body stopped at its first write, of b, with next to run the rest: b on the
 ; first call; then each call runs the body to its next write (that write's bytes) or its end
 ; (None, and None again after that). A write's bytes go out before the body runs on (plan B5).
+; While a call runs the body, st holds a thunk that panics, so a call after one that faulted (or
+; a call from inside the body) does not resume a spent continuation.
 (def internal.respond-feed : (forall (e) (-> Bytes (-> Unit (! [div exn st | e] (internal.RespondStep [st | e]))) (! [st] (-> Unit (! [div exn st | e] (Option Bytes))))))
   (fn (b next)
     (let ((st (ref (the (-> Unit (! [div exn st | e] (internal.RespondStep [st | e]))) (fn () (internal.RespondPiece b next))))))
-      (fn () (match ((ref-get st) unit)
-        ((internal.RespondEnd) (let ((u (ref-set! (fn () (internal.RespondEnd)) st))) (None)))
-        ((internal.RespondPiece x more) (let ((u (ref-set! more st))) (Some x))))))))
+      (fn () (let ((f (ref-get st))
+                   (u (ref-set! (fn () (panic "http-handler: the body faulted on an earlier call")) st)))
+        (match (f unit)
+          ((internal.RespondEnd) (let ((u (ref-set! (fn () (internal.RespondEnd)) st))) (None)))
+          ((internal.RespondPiece x more) (let ((u (ref-set! more st))) (Some x)))))))))
 
 ; (http-handler body): a handler that runs (body req) under a handler for Respond (plan B3–B9).
 ; Handlers are deep: set-status and set-header resume at once; write does not resume, so handle

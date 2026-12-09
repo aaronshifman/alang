@@ -107,12 +107,16 @@ fn std_proves_with_no_mismatches() {
         let mut timeout: Vec<String> = Vec::new();
         let mut other: Vec<String> = Vec::new();
         let mut mismatches: Vec<String> = Vec::new();
+        let mut preconditions: Vec<String> = Vec::new();
         let mut refuted: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for r in &rs {
             for w in &r.warnings {
                 if w.code == "check.smt_mismatch" {
                     mismatches.push(format!("{}: {}", r.property, w.message));
+                }
+                if w.code == "spec.precondition" {
+                    preconditions.push(format!("{}: {}", r.property, w.message));
                 }
             }
             if r.status != Status::Passed {
@@ -227,13 +231,19 @@ fn std_proves_with_no_mismatches() {
             println!("  {p}");
         }
         println!(
-            "refuted: {}  mismatches: {}  failed: {}",
+            "refuted: {}  mismatches: {}  failed: {}  preconditions: {}",
             refuted.len(),
             mismatches.len(),
-            failed.len()
+            failed.len(),
+            preconditions.len()
         );
 
         assert!(mismatches.is_empty(), "smt mismatches: {mismatches:#?}");
+        // N5b B22: std's own calls satisfy every requires row.
+        assert!(
+            preconditions.is_empty(),
+            "std violates its own requires rows: {preconditions:#?}"
+        );
         assert!(refuted.is_empty(), "std properties refuted: {refuted:#?}");
         assert!(failed.is_empty(), "std properties failed: {failed:#?}");
         // S1 (spec §8): reordering arguments must not lose proofs.

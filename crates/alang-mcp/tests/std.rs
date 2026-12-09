@@ -3193,6 +3193,143 @@ fn assumptions_and_div_are_inventoried() {
     );
 }
 
+/// Every exported std function that can reach a `panic` (in its own definition or in a std
+/// definition it depends on), with its `requires` rows or why it has none (N5b B11, Q2). A row
+/// must exist when the entry names one. Std is otherwise total: a function that could fault on
+/// bad input returns an Option or a Result instead. Running out of a resource (steps, memory: a
+/// huge width given to std.string's pad-left) is not a `panic` and is not listed.
+const FAULTING: &[(&str, &str)] = &[
+    (
+        "fmt.fmt-template!",
+        "the hole count is a condition on the template's text, which a requires row cannot read (rows are pure, and every builtin that reads a string has exn); fmt-template is the checked form",
+    ),
+    (
+        "http.cors",
+        "an origin with a control byte panics in with-header: a condition on text",
+    ),
+    (
+        "http.make-request",
+        "the target's syntax is a condition on text",
+    ),
+    ("http.mount", "the prefix's syntax is a condition on text"),
+    (
+        "http.redirect",
+        "requires redirect-status (the location's control bytes are text: not a row)",
+    ),
+    ("http.route", "the pattern's syntax is a condition on text"),
+    (
+        "http.route-any",
+        "the pattern's syntax is a condition on text",
+    ),
+    (
+        "http.route-delete",
+        "the pattern's syntax is a condition on text",
+    ),
+    (
+        "http.route-get",
+        "the pattern's syntax is a condition on text",
+    ),
+    (
+        "http.route-head",
+        "the pattern's syntax is a condition on text",
+    ),
+    (
+        "http.route-options",
+        "the pattern's syntax is a condition on text",
+    ),
+    (
+        "http.route-patch",
+        "the pattern's syntax is a condition on text",
+    ),
+    (
+        "http.route-post",
+        "the pattern's syntax is a condition on text",
+    ),
+    (
+        "http.route-put",
+        "the pattern's syntax is a condition on text",
+    ),
+    (
+        "http.router-handler",
+        "a 405's Allow header joins the routes' methods, and a method with a control byte panics in with-header: a condition on text",
+    ),
+    (
+        "http.server-run",
+        "raises again a fault from its accept task (not a condition on its input); an io shell",
+    ),
+    (
+        "http.with-header",
+        "token and control-byte checks are conditions on text",
+    ),
+];
+
+#[test]
+fn faulting_std_functions_are_inventoried() {
+    let c = image();
+    let terms: std::collections::BTreeMap<(String, u32), String> = c
+        .ls("lib.std.")
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.kind == Kind::Term)
+        .map(|i| ((i.hash.to_string(), i.idx), i.name))
+        .collect();
+    // The definition's own source (not its spec's): a `(def …)` form.
+    let source = |n: &str| c.stored_source(Kind::Term, n).unwrap().unwrap();
+    let redirect = source("lib.std.http.redirect");
+    assert!(
+        redirect.starts_with("(def ") && !redirect.contains("(spec "),
+        "{redirect}"
+    );
+    let panics: BTreeSet<&String> = terms
+        .values()
+        .filter(|n| source(n).contains("(panic "))
+        .collect();
+    // Whether `name` reaches a std definition that panics, through the std terms it refers to.
+    let reaches = |name: &str| -> bool {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![name.to_string()];
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if panics.contains(&n) {
+                return true;
+            }
+            let m = c.current_member(Kind::Term, &n).unwrap().unwrap();
+            for d in c.member_refs(m).unwrap() {
+                if let Some(t) = terms.get(&(d.hash.to_string(), d.idx)) {
+                    todo.push(t.clone());
+                }
+            }
+        }
+        false
+    };
+    let got: BTreeSet<String> = exported_terms(&c)
+        .into_iter()
+        .map(|t| t.name)
+        .filter(|n| reaches(n))
+        .map(|n| rel(&n).to_string())
+        .collect();
+    let want: BTreeSet<String> = FAULTING.iter().map(|(n, _)| n.to_string()).collect();
+    assert_eq!(
+        got, want,
+        "update FAULTING (N5b B11): each entry names its requires row or why it has none"
+    );
+    for (n, why) in FAULTING {
+        let rows = c.requires(&format!("lib.std.{n}")).unwrap();
+        match why.strip_prefix("requires ") {
+            Some(row) => {
+                let row = row.split_whitespace().next().unwrap();
+                assert!(
+                    rows.iter().any(|r| r.name.ends_with(&format!("/{row}"))),
+                    "{n}: no requires row {row}: {rows:?}"
+                );
+            }
+            None => assert!(rows.is_empty(), "{n} has requires rows; name one: {rows:?}"),
+        }
+    }
+}
+
 /// Whether a property's type, `(-> A B … Bool)` or `(-> A B … (! [ROW] Bool))`, takes Floats
 /// only (at least one).
 fn floats_only(t: &str) -> bool {
@@ -4176,7 +4313,8 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // assumptions); then 68 for std.hashmap (the Keys, HashSlot, HashTable and HashMap types,
         // 36 terms, 23 spec properties: specs on find and reserve besides the twelve exports, and 5
         // laws; no assumption); then 83 for std.hashtrie (the Keys, TrieNode and HashTrie types, 56
-        // terms, 19 spec properties on the twelve exports, and 5 laws; no assumption).
+        // terms, 19 spec properties on the twelve exports, and 5 laws; no assumption); then 4 for
+        // redirect's requires row (the row, internal.redirect-status? and its 2 spec properties).
         assert_eq!(
             (
                 u.changed.len(),
@@ -4185,7 +4323,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2589, 0, 1, 0),
+            (1, 2593, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.12.0");

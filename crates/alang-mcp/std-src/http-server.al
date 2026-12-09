@@ -500,7 +500,18 @@
 ; The redirect statuses.
 (def internal.redirects (Cons 301 (Cons 302 (Cons 303 (Cons 307 (Cons 308 (Nil)))))))
 
+(spec internal.redirect-status? : (-> Int (! [] Bool))
+  (prop examples (fn () (all (fn (x) (match x ((Pair c want) (eq (internal.redirect-status? c) want))))
+    (Cons (Pair 301 true) (Cons (Pair 302 true) (Cons (Pair 303 true) (Cons (Pair 307 true) (Cons (Pair 308 true)
+    (Cons (Pair 300 false) (Cons (Pair 304 false) (Cons (Pair 305 false) (Cons (Pair 306 false) (Cons (Pair 309 false)
+    (Cons (Pair 200 false) (Cons (Pair 0 false) (Cons (Pair -301 false) (Nil)))))))))))))))))
+  (prop model (fn (n) (let ((c (internal.below n 400)))
+    (eq (internal.redirect-status? c) (if (< c 301) false (if (> c 308) false (not (any (fn (x) (eq x c)) (Cons 304 (Cons 305 (Cons 306 (Nil)))))))))))))
+; Whether code is one of the redirect statuses (pure, so it can be redirect's requires row).
+(def internal.redirect-status? : (-> Int (! [] Bool)) (fn (code) (any (fn (x) (eq x code)) internal.redirects)))
+
 (spec redirect : (forall (e) (-> Int String (! [exn] (ServerResponse e))))
+  (requires redirect-status (fn (code location) (internal.redirect-status? code)))
   (prop located (fn (l) (let ((loc (internal.as-value l)))
     (all (fn (c) (internal.resp-is (redirect c loc) c (Cons (Pair "Location" loc) (Nil)) #x"")) internal.redirects))))
   (prop other-codes (fn (n) (let ((c (internal.below n 1000)))

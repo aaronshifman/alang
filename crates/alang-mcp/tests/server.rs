@@ -443,7 +443,8 @@ fn the_instructions_mention_the_http_server() {
         "http-handler",
         "set-status",
         "(http-handler (fn (req) …)) handles Respond",
-        "the first write sends the head",
+        "the first write sends the head, then each write streams",
+        "lib.std.http.http-handler",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }

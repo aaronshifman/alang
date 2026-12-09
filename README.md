@@ -532,8 +532,9 @@ server, piece by piece, until it gives `(None)`.
 builds its response with the `Respond` effect's operations: `(set-status code)`,
 `(set-header k v)`, `(write bytes)`, `(write-text s)` and `(finish)`. The status (200 unless set)
 and headers are buffered until the first `write`, which sends them, even a write of empty bytes;
-after it, `set-status` and `set-header` fault. Each write's bytes then go out as a chunk, and the
-body runs on only when the server asks for the next piece, so a slow body streams. `finish` ends
+after it, `set-status` and `set-header` fault. Each write's bytes then go out as a chunk (an
+empty write sends none; an HTTP/1.0 client gets the body unchunked, and the connection closes after
+it), and the body runs on only when the server asks for the next piece, so a slow body streams. `finish` ends
 the response (the rest of the body does not run), and a body that never writes answers with its
 head and an empty body (`Content-Length: 0`). Server-sent events, defined with `define`:
 

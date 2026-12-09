@@ -439,6 +439,11 @@ fn the_instructions_mention_the_http_server() {
         "(router-handler (routes",
         "(json-body req)",
         "lib.std.http.http-serve",
+        // N7b: effect-style handlers, on the same line.
+        "http-handler",
+        "set-status",
+        "(http-handler (fn (req) …)) handles Respond",
+        "the first write sends the head",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
     }

@@ -528,6 +528,78 @@ GET /boom 500 0ms
 The server applies its own `recover` outermost anyway. A stream's producer is called by the
 server, piece by piece, until it gives `(None)`.
 
+**Effect-style handlers** (std 0.13.0). `(http-handler (fn (req) body))` is a handler whose body
+builds its response with the `Respond` effect's operations: `(set-status code)`,
+`(set-header k v)`, `(write bytes)`, `(write-text s)` and `(finish)`. The status (200 unless set)
+and headers are buffered until the first `write`, which sends them, even a write of empty bytes;
+after it, `set-status` and `set-header` fault. Each write's bytes then go out as a chunk, and the
+body runs on only when the server asks for the next piece, so a slow body streams. `finish` ends
+the response (the rest of the body does not run), and a body that never writes answers with its
+head and an empty body (`Content-Length: 0`). Server-sent events, defined with `define`:
+
+```lisp
+(namespace demo)
+(use std.http)
+; Server-sent events: the head goes out at the first write.
+(def ticks (http-handler (fn (req) (do
+  (set-header "Content-Type" "text/event-stream")
+  (write-text "data: 1\n\n")
+  (sleep 1000)
+  (write-text "data: 2\n\n")))))
+; demo.ticks : (-> lib.std.http.ServerRequest (! [st exn div async] (lib.std.http.ServerResponse [st async])))
+```
+
+```lisp
+(namespace demo)
+(use std.http)
+(bytes->string (http-test (make-request "GET" "/" (Nil) #x"") ticks))
+; (Some "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: 1\n\n\r\n9\r\ndata: 2\n\n\r\n0\r\n\r\n") : (Option String)
+```
+
+Effect-style and plain handlers mix in one router. The result's row gains `st` (the rest of the
+body is kept in a Ref between pieces), so a router holding one is `(Router [st])` at least, and the
+value-restriction paragraph above applies: `(def events (routes (Cons (route-get "/ticks" ticks)
+(Cons (route-get "/" (fn (req) (ok "home"))) (Nil)))))` is `(Router [st async])`, and mounts only
+with routers of that row.
+
+Since the handler returns at the first write, `request-timeout`, `timeout-each` and `recover` cover
+the body up to there. After it, the body runs as the server's producer calls: it is not timed, and
+a fault (a late `set-status` among them) aborts the response mid-stream, logged as
+`abort GET /ticks: eval.panic: …`, rather than turning into a 500. A HEAD request (the router
+answers one with the GET route), or a 204 or 304 status, runs the body to its first write only, so
+code after a write may never run; don't put cleanup there. Each write costs about 1,050
+interpreter steps on the server side (see Eval's budget below). The same `events` router, HEAD and
+GET:
+
+```lisp
+(namespace demo)
+(use std.http)
+(let ((h (router-handler events)))
+  (Pair (bytes->string (http-test (make-request "HEAD" "/ticks" (Nil) #x"") h))
+        (bytes->string (http-test (make-request "GET" "/" (Nil) #x"") h))))
+; (Pair (Some "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n") (Some "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n\r\nhome")) : (Pair (Option String) (Option String))
+```
+
+An effect-style handler gives the same bytes as the plain handler it stands for, which a law can
+state with `http-test` (see Testing below):
+
+```lisp
+(namespace demo)
+(use std.http)
+; An effect-style handler gives the same bytes as the plain stream it stands for.
+(law effect-style-is-a-stream (fn (s)
+  (let ((req (make-request "GET" "/" (Nil) #x"")))
+    (eq (http-test req (http-handler (fn (req) (do
+          (set-status 201)
+          (set-header "Content-Type" "text/plain")
+          (write-text s)))))
+        (http-test req (fn (req) (let ((sent (ref false)))
+          (stream 201 "text/plain" (fn () (if (ref-get sent) (None)
+            (let ((u (ref-set! true sent))) (Some (string->bytes s)))))))))))))
+; demo.effect-style-is-a-stream : (-> String (! [st exn div async] Bool))
+; demo.effect-style-is-a-stream: passed (sampled, 100 trials, seed 2400888182173351072)
+```
+
 **Testing.** `(http-test req app)` gives the exact bytes the server would write for `req`, with no
 socket, so it runs anywhere eval does and adds no io of its own:
 

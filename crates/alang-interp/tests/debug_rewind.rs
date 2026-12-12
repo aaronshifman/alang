@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use alang_interp::debug::*;
 use alang_interp::sandbox::Sandbox;
-use alang_interp::{Config, FsPolicy, Inputs, NetPolicy, Obj};
+use alang_interp::{Config, FsPolicy, Halt, Inputs, NetPolicy, Obj};
 use common::*;
 
 const F: &str = "(def g (fn (n) (* n 2)))\n(def f (fn (x) (if (< x 2) (g x) (+ (g x) 1))))";
@@ -687,7 +687,7 @@ fn a_fork_with_an_override_differs_and_the_parent_does_not() {
         let (cb, mut s, _, e) = session_cb("(def f (fn (x) (* x 2)))", "(f 5)");
         let r = step_until(&mut s, "in f");
         let snap = s.snapshot().unwrap();
-        let (mut fork, fr) = Session::fork(&snap, resume_opts());
+        let (mut fork, fr) = Session::fork(&snap, resume_opts(), false);
         assert_eq!(fr.stop, r.stop);
         assert!(!fork.is_ended() && fork.io_log().lock().unwrap().is_empty());
         assert_eq!(set_local(&cb, &e, &mut fork, "x", "(* 8 5)").unwrap(), "40");
@@ -696,7 +696,7 @@ fn a_fork_with_an_override_differs_and_the_parent_does_not() {
         assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 80"]);
         assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 10"]);
         // A fork of the parent's snapshot again starts from the snapshot, not the override.
-        let (mut again, _) = Session::fork(&snap, resume_opts());
+        let (mut again, _) = Session::fork(&snap, resume_opts(), false);
         assert_eq!(steps(&mut again, &[Mode::Continue]), ["value 10"]);
     });
 }
@@ -720,7 +720,7 @@ fn an_override_of_a_heap_value_leaks_nothing() {
             },
             ..resume_opts()
         };
-        let (mut fork, _) = Session::fork(&snap, checked);
+        let (mut fork, _) = Session::fork(&snap, checked, false);
         let v = set_local(&cb, &e, &mut fork, "s", "(string-append s \"defg\")").unwrap();
         assert_eq!(v, "\"abcdefg\"");
         assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 8"]);
@@ -737,7 +737,7 @@ fn a_wrong_typed_override_is_refused() {
         let (cb, mut s, _, e) = session_cb("(def f (fn (x) (let ((y (* x 2))) (+ y 1))))", "(f 5)");
         step_until(&mut s, "in f");
         let snap = s.snapshot().unwrap();
-        let (mut fork, _) = Session::fork(&snap, resume_opts());
+        let (mut fork, _) = Session::fork(&snap, resume_opts(), false);
         let ds = refused(set_local(&cb, &e, &mut fork, "x", "\"a\""));
         assert_eq!(ds[0].code, "debug.set_type");
         assert!(
@@ -773,7 +773,7 @@ fn a_socket_in_a_fork_faults() {
         );
         step_to(&mut s, "(tcp-listen \"127.0.0.1\" (- 1 1))");
         let snap = s.snapshot().unwrap();
-        let (mut fork, _) = Session::fork(&snap, resume_opts());
+        let (mut fork, _) = Session::fork(&snap, resume_opts(), false);
         let r = fork.step(Mode::Continue).unwrap();
         match &r.stop {
             Stop::Fault { code, message, .. } => {
@@ -816,6 +816,7 @@ fn a_fork_has_its_breakpoints_and_the_parent_s_watches() {
                 breaks,
                 ..resume_opts()
             },
+            false,
         );
         assert_eq!(fork.watches().unwrap(), vec![w.clone()]);
         let r = fork.step(Mode::Continue).unwrap();
@@ -834,6 +835,7 @@ fn a_fork_has_its_breakpoints_and_the_parent_s_watches() {
                 breaks: vec![brk(&cb, 9, "bump")],
                 ..resume_opts()
             },
+            false,
         );
         fork.unwatch(1).unwrap();
         let r = fork.step(Mode::Continue).unwrap();
@@ -891,5 +893,133 @@ fn the_snapshot_caps_refuse() {
         assert!(two.add(None, snap.clone()).is_err());
         assert!(two.drop("s1"));
         assert_eq!(two.add(None, snap).unwrap().0, "s3");
+    });
+}
+
+/// An override that loops is stopped by its halt (`eval.cancelled`): the local keeps its
+/// value and the fork steps on as before.
+#[test]
+fn a_looping_override_is_cancelled() {
+    within(|| {
+        let (cb, mut s, _, e) = session_cb(
+            "(def spin (fn (n) (spin n)))\n(def f (fn (x) (* x 2)))",
+            "(f 5)",
+        );
+        step_until(&mut s, "in f");
+        let snap = s.snapshot().unwrap();
+        let unbounded = Resume {
+            config: Config {
+                max_steps: u64::MAX,
+                ..long()
+            },
+            ..resume_opts()
+        };
+        let (mut fork, _) = Session::fork(&snap, unbounded, false);
+        let halt = Halt::new();
+        let stopper = {
+            let halt = halt.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                halt.request();
+            })
+        };
+        let ds = refused(set_local_with(&cb, &e, &mut fork, "x", "(spin 0)", halt));
+        stopper.join().unwrap();
+        assert_eq!(ds[0].code, "eval.cancelled", "{ds:?}");
+        assert_eq!(eval_at(&cb, &e, &mut fork, 0, "x").unwrap(), "5");
+        assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 10"]);
+    });
+}
+
+/// A fork starts diverged when the front end says so (B9, B11: the parent did io since the
+/// snapshot), and stays so after a rewind with no io in the fork.
+#[test]
+fn a_fork_can_start_diverged() {
+    within(|| {
+        let (mut s, _) = session(F, "(f 5)");
+        let snap = s.snapshot().unwrap();
+        let (mut fork, _) = Session::fork(&snap, resume_opts(), true);
+        assert!(fork.diverged());
+        let here = fork.snapshot().unwrap();
+        assert!(fork.rewind(&here).unwrap().io.is_empty());
+        assert!(fork.diverged());
+        let (plain, _) = Session::fork(&snap, resume_opts(), false);
+        assert!(!plain.diverged());
+    });
+}
+
+/// A trailing `;` comment in an override comments out only itself: the probe still sees the
+/// local (B10).
+#[test]
+fn an_override_may_end_in_a_comment() {
+    within(|| {
+        let (cb, mut s, _, e) = session_cb("(def f (fn (x) (* x 2)))", "(f 5)");
+        step_until(&mut s, "in f");
+        let snap = s.snapshot().unwrap();
+        let (mut fork, _) = Session::fork(&snap, resume_opts(), false);
+        assert_eq!(
+            set_local(&cb, &e, &mut fork, "x", "7 ; seven").unwrap(),
+            "7"
+        );
+        assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 14"]);
+    });
+}
+
+/// More refusals (B10): a `letrec` member has no variable to set; an override with an effect
+/// is `debug.eval_effect`; one that faults leaves the local as it was; at a final fault the
+/// session can't be set (`Ended`).
+#[test]
+fn more_overrides_are_refused() {
+    within(|| {
+        let defs = "(def ev? (fn (n) (letrec ((ev (fn (k) (if (eq k 0) (> n 0) (od (- k 1))))) \
+                    (od (fn (k) (if (eq k 0) false (ev (- k 1)))))) (ev n))))";
+        let (cb, mut s, _, e) = session_cb(defs, "(ev? 1)");
+        s.set_breaks(vec![brk(&cb, 1, "ev?/body/fn-body/bind[1]/fn-body")])
+            .unwrap();
+        s.step(Mode::Continue).unwrap();
+        let ds = refused(set_local(&cb, &e, &mut s, "ev", "od"));
+        assert_eq!(ds[0].code, "debug.set_local");
+        assert!(ds[0].message.contains("letrec"), "{ds:?}");
+
+        let (cb, mut s, _, e) = session_cb("(def f (fn (x) (* x 2)))", "(f 5)");
+        step_until(&mut s, "in f");
+        let ds = refused(set_local(
+            &cb,
+            &e,
+            &mut s,
+            "x",
+            "(let ((u (print \"x\"))) 1)",
+        ));
+        assert_eq!(ds[0].code, "debug.eval_effect", "{ds:?}");
+        let r = set_local(&cb, &e, &mut s, "x", "(/ 1 0)");
+        assert!(matches!(r, Err(DebugError::Diagnostics(_))), "{r:?}");
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "5");
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 10"]);
+
+        let (cb, mut s, _, e) = session_cb("(def f (fn (x) (/ x 0)))", "(f 5)");
+        step_until(&mut s, "in f");
+        let fault = s.step(Mode::Continue).unwrap();
+        assert!(
+            matches!(fault.stop, Stop::Fault { last: true, .. }),
+            "{fault:?}"
+        );
+        assert!(!s.is_ended());
+        let site = s.frame_site(None, 0).unwrap();
+        let value = {
+            let cx = cb.eval_context().unwrap();
+            let req = SetRequest {
+                site,
+                local: "x".into(),
+                expr: "1".into(),
+                shapes: s.frame_shapes(site).unwrap(),
+                prog: s.program().clone(),
+                entry: Some(e.clone()),
+            };
+            compile_set(&cb, &cx, &req, &Config::default(), &mut Default::default()).unwrap()
+        };
+        assert_eq!(
+            s.set_local(site, "x".into(), value, Halt::new()),
+            Err(DebugError::Ended)
+        );
     });
 }

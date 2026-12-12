@@ -7,6 +7,7 @@ use alang_lower::Program;
 use alang_store::{Codebase, EvalContext, Held, NodeId, ProbeAt};
 use alang_syntax::Diagnostic;
 
+use super::evaluate::no_local;
 use super::{Condition, SetRequest, SetValue, TypeRequest, WatchTarget};
 use crate::budget::{Budget, Config};
 use crate::expand::{Expansions, prepare_extension};
@@ -131,10 +132,7 @@ pub fn compile_set(
         let names: Vec<&str> = req.shapes.iter().map(|(n, _)| n.as_str()).collect();
         return Err(vec![Diagnostic::new(
             "debug.set_local",
-            format!(
-                "no local `{local}` in this frame; locals: {}",
-                names.join(", ")
-            ),
+            no_local(local, &names),
         )]);
     }
     let at = match (req.site.member, &req.entry) {
@@ -150,25 +148,29 @@ pub fn compile_set(
     let held = cx.name_shapes(req.shapes.clone());
     let node = req.site.node;
     let alone = cb.debug_probe_held(cx, at, node, &req.expr, &held)?;
-    let both = format!("(if true {} {local})", req.expr);
+    // On its own line: a `;` comment ending EXPR ends there.
+    let both = format!("(if true {}\n {local})", req.expr);
     let probe = match cb.debug_probe_held(cx, at, node, &both, &held) {
         Ok(p) => p,
-        Err(_) => {
-            let t = cb
-                .debug_probe_held(cx, at, node, local, &held)
-                .map(|p| p.type_text)
-                .unwrap_or_else(|_| "another type".into());
+        // Only a type error is EXPR's type not being the local's; anything else is reported
+        // as it is.
+        Err(ds) if ds.iter().any(|d| d.code.starts_with("type.")) => {
+            let local_is = match cb.debug_probe_held(cx, at, node, local, &held) {
+                Ok(p) => format!("has type {}", p.type_text),
+                Err(_) => "has another type".into(),
+            };
             return Err(vec![
                 Diagnostic::new(
                     "debug.set_type",
                     format!(
-                        "`{local}` has type {t} here; the expression has type {}",
+                        "`{local}` {local_is} here; the expression has type {}",
                         alone.type_text
                     ),
                 )
                 .hint("a fork's `set` needs exactly the local's type"),
             ]);
         }
+        Err(ds) => return Err(ds),
     };
     let ext = prepare_extension(
         cb,

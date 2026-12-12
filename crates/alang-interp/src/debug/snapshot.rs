@@ -133,7 +133,9 @@ pub struct Snapshots {
     list: Vec<(String, Arc<Snapshot>)>,
     /// The number the next default name (`s1`, `s2`, …) tries.
     next: u32,
+    /// The most snapshots it holds.
     max: usize,
+    /// The most bytes its snapshots hold in all (`Snapshot::bytes`).
     max_bytes: usize,
 }
 
@@ -174,8 +176,8 @@ impl Snapshots {
         }
     }
 
-    /// Keeps `snap` as `name`, or by default as the first of `s1`, `s2`, … from the last
-    /// default name on that is not in use. Refused with `debug.snapshot_exists` for a name in
+    /// Keeps `snap` as `name`, or by default as the next of `s1`, `s2`, … not in use (the
+    /// counter never goes back). `name` is not checked here (`valid_name`). Refused with `debug.snapshot_exists` for a name in
     /// use (checked first), and `debug.snapshot_cap` over a cap.
     pub fn add(
         &mut self,
@@ -248,6 +250,15 @@ impl Snapshots {
                 ])
             }
         }
+    }
+
+    /// Whether `name` can name a snapshot (B12): 1–64 characters of ASCII letters, digits,
+    /// `_`, `.` and `-`.
+    pub fn valid_name(name: &str) -> bool {
+        (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
     }
 
     /// Drops the snapshot named `name`; whether there was one.
@@ -402,6 +413,17 @@ pub struct IoOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Snapshot names are 1–64 characters of letters, digits, `_`, `.` and `-` (B12).
+    #[test]
+    fn snapshot_names_are_checked() {
+        for ok in ["s1", "before-loop", "a.b_c", &"x".repeat(64)] {
+            assert!(Snapshots::valid_name(ok), "{ok}");
+        }
+        for bad in ["", "a b", "naïve", "x/y", &"x".repeat(65)] {
+            assert!(!Snapshots::valid_name(bad), "{bad}");
+        }
+    }
 
     /// A console operation, or a file operation on `path`.
     fn op(name: &'static str, path: Option<&str>) -> IoOp {

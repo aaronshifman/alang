@@ -320,6 +320,18 @@ pub fn set_local(
     name: &str,
     expr: &str,
 ) -> Result<String, DebugError> {
+    set_local_with(cb, entry, s, name, expr, Halt::new())
+}
+
+/// `set_local`, its probe stopped by `halt` (`eval.cancelled`).
+pub fn set_local_with(
+    cb: &Codebase,
+    entry: &Entry,
+    s: &mut Session,
+    name: &str,
+    expr: &str,
+    halt: Halt,
+) -> Result<String, DebugError> {
     let site = s.frame_site(None, 0)?;
     let cx = cb.eval_context().unwrap();
     let req = SetRequest {
@@ -338,5 +350,5 @@ pub fn set_local(
         &mut Expansions::default(),
     )
     .map_err(DebugError::Diagnostics)?;
-    s.set_local(site, name.to_string(), value)
+    s.set_local(site, name.to_string(), value, halt)
 }

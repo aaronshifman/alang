@@ -70,9 +70,9 @@ pub(crate) enum Cmd {
     /// Ends the run for a rewind (D2b B5): the reply is its live socket table, which the run
     /// continuing from the snapshot keeps what it can of.
     Rewind(Reply<LiveSocks>),
-    /// Sets a local of the paused frame (D2b B10): the frame, the local's name and the probe
-    /// giving its new value; the reply is the value, printed.
-    Set(Box<(FrameSite, String, SetValue)>, Reply<String>),
+    /// Sets a local of the paused frame (D2b B10): the frame, the local's name, the probe
+    /// giving its new value and what stops the probe; the reply is the value, printed.
+    Set(Box<(FrameSite, String, SetValue, Halt)>, Reply<String>),
     End,
 }
 
@@ -852,12 +852,19 @@ impl DebugHook {
                     let _ = reply.send(Err(DebugError::Ended));
                 }
                 Ok(Cmd::Set(req, reply)) => {
-                    // As `Eval`: the probe's sub-run holds a slot while it runs.
-                    if let Some(s) = &mut self.slot {
-                        s.resume();
+                    let (site, name, v, halt) = *req;
+                    // As `Eval`: the probe's sub-run holds a slot while it runs; a halted one
+                    // waits for none.
+                    if let Some(s) = &mut self.slot
+                        && !s.resume_or(&halt)
+                    {
+                        let _ = reply.send(Err(DebugError::Diagnostics(vec![Diagnostic::new(
+                            "eval.cancelled",
+                            "evaluation was cancelled before it started",
+                        )])));
+                        continue;
                     }
-                    let (site, name, v) = *req;
-                    let r = self.set(m, site, &name, &v);
+                    let r = self.set(m, site, &name, &v, halt);
                     if let Some(s) = &mut self.slot {
                         s.suspend();
                     }

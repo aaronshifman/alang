@@ -33,6 +33,18 @@ pub(crate) struct EvalRequest {
     pub(crate) halt: Halt,
 }
 
+/// `debug.set_local`'s message for `name`, which is not one of the frame's locals `names`.
+pub(super) fn no_local(name: &str, names: &[&str]) -> String {
+    if names.is_empty() {
+        format!("no local `{name}`: this frame has no locals")
+    } else {
+        format!(
+            "no local `{name}` in this frame; locals: {}",
+            names.join(", ")
+        )
+    }
+}
+
 /// Task `task` (default: the paused one) and the depth of its frame `frame` from the innermost,
 /// when it has one.
 fn frame_of(m: &Machine, task: Option<u32>, frame: usize) -> Result<(TaskId, usize), DebugError> {
@@ -189,15 +201,16 @@ impl DebugHook {
         self.run_probe(m, r.site, &r.ext, &r.scope, r.halt)
     }
 
-    /// `Session::set_local` (D2b B10): runs `v`'s probe in the paused frame at `site` and
-    /// stores its value in local `name`'s variable, releasing the value it held. Returns the
-    /// new value, printed.
+    /// `Session::set_local` (D2b B10): runs `v`'s probe in the paused frame at `site` (`halt`
+    /// stops it) and stores its value in local `name`'s variable, releasing the value it held.
+    /// Returns the new value, printed.
     pub(super) fn set(
         &self,
         m: &mut Machine,
         site: FrameSite,
         name: &str,
         v: &SetValue,
+        halt: Halt,
     ) -> Result<String, DebugError> {
         let refuse = |message: String| {
             DebugError::Diagnostics(vec![Diagnostic::new("debug.set_local", message)])
@@ -223,10 +236,7 @@ impl DebugHook {
             let held = visible(&scope, locals(fun, &scope, fr, &owned));
             let Some(l) = held.iter().find(|l| l.name == name) else {
                 let names: Vec<&str> = held.iter().map(|l| l.name.as_str()).collect();
-                return Err(refuse(format!(
-                    "no local `{name}` in this frame; locals: {}",
-                    names.join(", ")
-                )));
+                return Err(refuse(no_local(name, &names)));
             };
             if l.code.is_some() {
                 return Err(refuse(format!(
@@ -245,12 +255,21 @@ impl DebugHook {
             }
             var
         };
-        let w = self.run_probe_word(m, site, &v.ext, &v.scope, Halt::new())?;
+        let w = self.run_probe_word(m, site, &v.ext, &v.scope, halt)?;
         // The paused task's frames are the machine's (`task_frames`).
         let fr = m.frames.last_mut().expect("a paused frame");
         let old = std::mem::replace(&mut fr.locals[var as usize], w);
-        // The frame owned the old value (checked above).
-        m.heap.dec(old).map_err(|f| self.eval_fault(f))?;
+        // The frame owned the old value (checked above). The local is set already: a failure
+        // here is the heap's, not the override's.
+        m.heap.dec(old).map_err(|f| {
+            DebugError::Diagnostics(vec![Diagnostic::new(
+                "internal",
+                format!(
+                    "the local was set, but releasing its old value failed: {}",
+                    f.message
+                ),
+            )])
+        })?;
         Ok(
             show_raw(&m.heap, m.prog, w, VALUE_BYTES, &mut show_budget())
                 .unwrap_or_else(|_| "…".into()),

@@ -447,9 +447,10 @@ impl Session {
     /// A new session continuing from `snap` (D2b A10, B11), independent of the session that
     /// took it: with its own io log (empty), no snapshots, `r`'s limits, interrupt, pool
     /// gate and breakpoints, and no sockets (a socket the snapshot had faults
-    /// `debug.socket_in_fork` on use, B8). It inherits the snapshot's watches. Its first
-    /// report is the snapshot's stop.
-    pub fn fork(snap: &Snapshot, r: Resume) -> (Session, Report) {
+    /// `debug.socket_in_fork` on use, B8). It inherits the snapshot's watches. It starts
+    /// `diverged` as the front end says (B9: the parent did io since the snapshot), sticky as
+    /// any session's. Its first report is the snapshot's stop.
+    pub fn fork(snap: &Snapshot, r: Resume, diverged: bool) -> (Session, Report) {
         let mut session = Session {
             // Replaced by `launch`.
             cmds: mpsc::channel().0,
@@ -458,7 +459,7 @@ impl Session {
             ended: true,
             template: r.clone(),
             log: Arc::default(),
-            diverged: false,
+            diverged,
         };
         let (snap, log) = (snap.clone(), session.log.clone());
         let report = session
@@ -662,17 +663,21 @@ impl Session {
 
     /// Sets local `name` of the paused frame at `site` (frame 0 of the paused task) to the
     /// value `v` (from `compile_set`) gives, run in that frame as `eval` runs a probe; returns
-    /// the value, printed (D2b A10, B10). The frame releases the value it held. Refused with
-    /// `debug.set_local` for a name the frame has no local of, a `letrec` member (it has no
-    /// variable of its own) and a local the frame does not use after this point. A closure
-    /// that captured the local before keeps its own copy. `Ended` at a final fault.
+    /// the value, printed (D2b A10, B10). `halt` stops the probe (`eval.cancelled`); a probe
+    /// that fails or is stopped sets nothing. The frame releases the value it held. Refused
+    /// with `debug.set_local` for a name the frame has no local of, a `letrec` member (it has
+    /// no variable of its own) and a local the frame does not use after this point. A closure
+    /// that captured the local before keeps its own copy, and a watch on the Ref or Array it
+    /// held keeps watching that object. Any session can be set; the MCP server offers it only
+    /// for a fork's overrides (A10). `Ended` at a final fault.
     pub fn set_local(
         &mut self,
         site: FrameSite,
         name: String,
         v: SetValue,
+        halt: Halt,
     ) -> Result<String, DebugError> {
-        self.ask(|reply| Cmd::Set(Box::new((site, name, v)), reply))
+        self.ask(|reply| Cmd::Set(Box::new((site, name, v, halt)), reply))
     }
 
     /// Removes watch `id`; whether there was one.

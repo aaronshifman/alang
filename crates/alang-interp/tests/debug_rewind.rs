@@ -575,3 +575,88 @@ fn socket_operations_are_logged_once_each() {
         assert!(!ops.iter().any(|o| o.1.contains("8.8.8.8")), "{ops:?}");
     });
 }
+
+/// `ok` and `port-of` for the socket tests: a listener's port, panicking on an error.
+const NET: &str = "(def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))\n\
+                   (def port-of (fn (l) (match (listener-addr l) ((Pair h p) p))))";
+
+/// Loopback networking, limits no test reaches.
+fn loopback() -> Opts {
+    with_config(Config {
+        net: NetPolicy::Loopback,
+        ..long()
+    })
+}
+
+/// Steps until the session is paused at `text` in the expression.
+fn step_to(s: &mut Session, text: &str) {
+    let want = format!("in expr: {text}");
+    let mut r = s.step(Mode::Step).unwrap();
+    while at(&r) != want {
+        assert!(matches!(r.stop, Stop::Paused(_)), "{r:?}");
+        r = s.step(Mode::Step).unwrap();
+    }
+}
+
+/// A listener closed after the snapshot is gone after a rewind: its next use faults with
+/// `debug.socket_gone` (A9, B8), and the fault says rewinding can't reopen it.
+#[test]
+fn a_socket_closed_after_the_snapshot_is_gone() {
+    within(|| {
+        let (_, mut s, _, _) = session_opts(
+            NET,
+            "(let ((l (ok (tcp-listen \"127.0.0.1\" 0)))) (let ((m (ok (tcp-listen \"127.0.0.1\" 0)))) \
+             (let ((u (listener-close l))) (let ((p (port-of m))) (port-of l)))))",
+            loopback(),
+        );
+        step_to(&mut s, "(listener-close l)");
+        let snap = s.snapshot().unwrap();
+        // Past the close, the thread still paused: its socket table goes to the rewound run.
+        step_to(&mut s, "(port-of m)");
+        s.rewind(&snap).unwrap();
+        let r = s.step(Mode::Continue).unwrap();
+        match &r.stop {
+            Stop::Fault { code, message, .. } => {
+                assert_eq!(code, "debug.socket_gone");
+                assert!(message.contains("open a new one"), "{message}");
+            }
+            _ => panic!("{r:?}"),
+        }
+        assert_eq!(
+            at(&r),
+            "fault debug.socket_gone in expr: (listener-close l)"
+        );
+    });
+}
+
+/// A listener open both at the snapshot and at the rewind is the same socket after it (A9):
+/// it keeps working, with the port it had. Rewound once the run has ended, it is gone. (`m`
+/// is used again at the end: a listener the program no longer refers to is freed, and
+/// closed, at its last use.)
+#[test]
+fn a_socket_open_at_the_rewind_keeps_working() {
+    within(|| {
+        let (_, mut s, _, _) = session_opts(
+            NET,
+            "(let ((l (ok (tcp-listen \"127.0.0.1\" 0)))) (let ((m (ok (tcp-listen \"127.0.0.1\" 0)))) \
+             (let ((p (port-of m))) (let ((q (port-of l))) (let ((r (port-of m))) p)))))",
+            loopback(),
+        );
+        step_to(&mut s, "(port-of m)");
+        let snap = s.snapshot().unwrap();
+        step_to(&mut s, "(port-of l)");
+        let frames = s.frames().unwrap();
+        let locals = &frames[0].frames[0].locals;
+        let port = locals.iter().find(|(n, _)| n == "p").unwrap().1.clone();
+        assert_ne!(port, "0");
+        s.rewind(&snap).unwrap();
+        assert_eq!(steps(&mut s, &[Mode::Continue]), [format!("value {port}")]);
+        // Rewound once the run has ended: its sockets closed with it, so both are gone.
+        assert!(s.is_ended());
+        s.rewind(&snap).unwrap();
+        assert_eq!(
+            steps(&mut s, &[Mode::Continue]),
+            ["fault debug.socket_gone in port-of: (listener-addr l)"]
+        );
+    });
+}

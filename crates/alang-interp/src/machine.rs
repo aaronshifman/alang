@@ -332,7 +332,7 @@ pub(crate) fn run_shown_noted(
     (r, m.heap, notes)
 }
 
-/// Whether `run_unlocated` shows the entry's value, and cut at how many bytes.
+/// Whether `finish_run` shows the entry's value, and cut at how many bytes.
 #[derive(Clone, Copy)]
 enum Show {
     No,
@@ -345,12 +345,12 @@ enum Show {
 pub(crate) enum RunPhase {
     /// The entry's own frames run; the arguments are not built yet.
     Entry,
-    /// Applying the arguments: `next` is the index of the next one to apply, of `n`. The one
-    /// applied last (`next - 1`) is running.
+    /// Applying the arguments: `next` is the index of the next one to apply, of `n`. Argument
+    /// `next - 1` is the one being applied, from just before its call.
     Applying { next: usize, n: usize },
 }
 
-/// How `run_unlocated` ended: an outcome, or (asked to show it) the value shown.
+/// How `finish_run` ended: an outcome, or (asked to show it) the value shown.
 enum Ended {
     Outcome(Outcome),
     Shown(String),
@@ -823,7 +823,7 @@ impl<'p> Machine<'p, '_, '_> {
             .map_err(|f| self.located(f))
     }
 
-    /// With `Show::Cut`, the entry's value is shown before the globals are released.
+    /// Starts a run: the entry task and frame, then `finish_run`.
     fn run_unlocated<H: Hook>(
         &mut self,
         h: &mut H,
@@ -846,7 +846,8 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// The rest of a run, from the top of `drive` in the run's phase (D2b B2, B3): the entry's
     /// frames, then each argument applied in turn, then the end. A run restored mid-`drive`
-    /// continues here.
+    /// continues here. With `Show::Cut`, the entry's value is shown before the globals are
+    /// released.
     fn finish_run<H: Hook>(
         &mut self,
         h: &mut H,
@@ -901,9 +902,11 @@ impl<'p> Machine<'p, '_, '_> {
                     return r.map(Ended::Outcome);
                 }
             };
+            // Unreachable: the `Entry` block above sets `Applying`.
             let RunPhase::Applying { next, n } = self.phase else {
                 return Err(self.report(h, Fault::internal("a run applied in its entry phase")));
             };
+            debug_assert_eq!(n, next + self.pending_args.len());
             if self.pending_args.is_empty() {
                 break v;
             }
@@ -3700,8 +3703,9 @@ mod hook_tests {
         assert!(b.remaining() > Duration::from_secs(59));
     }
 
-    /// Records the run's phase and how many arguments the machine holds at each step.
-    struct Peek(Vec<(RunPhase, usize)>);
+    /// Records the run's phase and how many arguments the machine holds at each step, and
+    /// counts the `applying` calls.
+    struct Peek(Vec<(RunPhase, usize)>, usize);
     impl Hook for Peek {
         const ACTIVE: bool = true;
         fn before(&mut self, m: &mut Machine) -> Result<(), Fault> {
@@ -3715,6 +3719,7 @@ mod hook_tests {
             Ok(())
         }
         fn applying(&mut self, m: &mut Machine, i: usize, n: usize) {
+            self.1 += 1;
             // The argument being applied is no longer held; the phase already counts it.
             assert_eq!(m.phase, RunPhase::Applying { next: i + 1, n });
             assert_eq!(m.pending_args.len(), n - i - 1);
@@ -3729,11 +3734,12 @@ mod hook_tests {
         let cfg = Config::default();
         let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
         let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
-        let mut h = Peek(Vec::new());
+        let mut h = Peek(Vec::new(), 0);
         let r = m.run_with(&mut h, &|_| {
             Ok(vec![Word::int(1), Word::int(2), Word::int(3)])
         });
         assert!(matches!(r, Ok(Outcome::Value(w)) if w == Word::int(6)));
+        assert_eq!(h.1, 3, "each argument is applied once");
         assert!(h.0.contains(&(RunPhase::Entry, 0)));
         assert!(h.0.contains(&(RunPhase::Applying { next: 1, n: 3 }, 2)));
         assert!(h.0.contains(&(RunPhase::Applying { next: 2, n: 3 }, 1)));
@@ -3748,12 +3754,12 @@ mod hook_tests {
 
     /// Stops the run at the top of `drive` once `at` says so, taking the arguments the
     /// machine holds (what a snapshot would copy, B2/B3), so nothing is released.
-    struct Stop {
+    struct StopAt {
         at: fn(&Machine, usize) -> bool,
         seen: usize,
         held: Option<Vec<Word>>,
     }
-    impl Hook for Stop {
+    impl Hook for StopAt {
         const ACTIVE: bool = true;
         fn before(&mut self, m: &mut Machine) -> Result<(), Fault> {
             self.seen += 1;
@@ -3791,14 +3797,15 @@ mod hook_tests {
                 .to_vec())
         };
         let stops: [fn(&Machine, usize) -> bool; 3] = [
-            |m, seen| m.phase == RunPhase::Entry && seen == 2,
+            // The entry's first step: it stops whatever the entry's length.
+            |m, seen| m.phase == RunPhase::Entry && seen == 1,
             |m, _| m.phase == RunPhase::Applying { next: 1, n: 3 },
             |m, _| m.phase == RunPhase::Applying { next: 2, n: 3 },
         ];
         for at in stops {
             let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
             let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
-            let mut h = Stop {
+            let mut h = StopAt {
                 at,
                 seen: 0,
                 held: None,
@@ -3807,7 +3814,7 @@ mod hook_tests {
             assert_eq!(r.unwrap_err().code, "test.stop");
             let phase = m.phase;
             m.pending_args = h.held.take().unwrap();
-            let r = m.continue_shown_with(&mut Peek(Vec::new()), &args, None);
+            let r = m.continue_shown_with(&mut Peek(Vec::new(), 0), &args, None);
             assert_eq!(r.unwrap(), Shown::Value("6".into()), "stopped in {phase:?}");
             assert_eq!(m.heap.live(), 0, "stopped in {phase:?}");
         }

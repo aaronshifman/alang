@@ -47,8 +47,14 @@ pub trait Io {
     /// message for input that isn't UTF-8.
     fn read_line(&mut self) -> Result<Option<String>, String>;
     fn args(&self) -> Vec<String>;
+    /// Whether `note` keeps what it is told (D2b B15): only then does the run build the
+    /// `IoOp`s. False by default.
+    fn logs(&self) -> bool {
+        false
+    }
     /// A file or network builtin completed (D2b B7): a debug session logs it, so a rewind
-    /// past it can say the session diverged from the world. Nothing by default.
+    /// past it can say the session diverged from the world. Called only when `logs` says so;
+    /// nothing by default.
     fn note(&mut self, _op: IoOp) {}
 }
 
@@ -618,6 +624,9 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     /// The file or network builtin running was refused by the run's policy: it did nothing,
     /// so `noted` does not log it (D2b B7). Cleared by `noted`.
     pub(crate) refused: bool,
+    /// The run's io keeps notes (`Io::logs`): file and network builtins tell it when they
+    /// complete (D2b B7). Read once, when the machine is made.
+    pub(crate) logs: bool,
     /// Set when env-var returns `(Some _)` (F1 spec §6).
     pub(crate) env_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The socket keys some task has parked on and that no wake has cleared yet, in order
@@ -703,6 +712,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
         config: &Config,
         budget: &'b mut Budget,
     ) -> Machine<'p, 'io, 'b> {
+        let logs = io.logs();
         Machine {
             prog,
             heap: if config.no_reuse {
@@ -735,6 +745,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             fs: config.fs.clone(),
             fs_refused: None,
             refused: false,
+            logs,
             env_read: config.env_read.clone(),
             sock_keys: BTreeSet::new(),
             resolve_waits: BTreeSet::new(),
@@ -1945,6 +1956,8 @@ impl<'p> Machine<'p, '_, '_> {
 
     fn prim(&mut self, p: Prim, a: &[Word]) -> Result<PrimResult, Fault> {
         use Prim::*;
+        // Set only inside a builtin `noted` wraps, which clears it.
+        debug_assert!(!self.refused);
         let v = match p {
             Add | Sub | Mul | Div | Rem | Lt | Le | Gt | Ge => {
                 let (x, y) = (self.int(a[0])?, self.int(a[1])?);
@@ -2512,9 +2525,10 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Tells the run's io that file or network builtin `p` on arguments `a` completed with `r`
-    /// (D2b B7), and returns `r`. Not when it parked (it runs again when woken), faulted,
-    /// or was refused by the run's policy (it did nothing); nor for the builtins that only
-    /// read a socket's addresses or TLS details.
+    /// (D2b B7), and returns `r`. Only when the io logs (`Machine.logs`: an ordinary run
+    /// builds nothing, B15). Not when it parked (it runs again when woken), faulted, or was
+    /// refused by the run's policy (it did nothing); nor for the builtins that only read a
+    /// socket's addresses or TLS details. Clears `refused` in every case.
     fn noted(
         &mut self,
         p: Prim,
@@ -2524,6 +2538,7 @@ impl<'p> Machine<'p, '_, '_> {
         use crate::debug::IoKind::{File, Network};
         use Prim::*;
         if std::mem::take(&mut self.refused)
+            || !self.logs
             || !matches!(r, Ok(PrimResult::Value(_) | PrimResult::Yield(_)))
         {
             return r;
@@ -2667,6 +2682,7 @@ pub(crate) fn fs_not_allowed(prim: &str, path: &str, s: &Sandbox, v: Verdict) ->
 impl Machine<'_, '_, '_> {
     /// The path to open for `path`, by the run's file policy: as given under `Open`; else the
     /// sandbox's canonical path, or the IoErr to return (a refusal is recorded for the note).
+    /// Its callers are wrapped in `noted`, which clears the `refused` it sets.
     fn fs_path(
         &mut self,
         prim: &'static str,
@@ -2694,7 +2710,8 @@ impl Machine<'_, '_, '_> {
     /// `canonical`, the path the OS resolved `path` to (`real-path`), back when the sandbox lets
     /// it be seen, else refused as `fs_path` refuses an outside path (with the same note), so a
     /// result can't tell what lies outside the root. `fs_path` already refuses a path that
-    /// resolves outside; this also covers a symlink changed between the two.
+    /// resolves outside; this also covers a symlink changed between the two. Its caller is
+    /// wrapped in `noted`, which clears the `refused` it sets.
     fn fs_resolved(
         &mut self,
         prim: &'static str,
@@ -3067,7 +3084,8 @@ impl Machine<'_, '_, '_> {
     /// `net-resolve` keeps the allowed addresses, `tcp-connect` tries only those, and
     /// `tcp-listen` binds the first address only if it is allowed. Nothing allowed is
     /// `NotAllowed` (a resolution failure stays `HostNotFound`), and the run's first refusal is
-    /// recorded for its note. IP literals are filtered the same way.
+    /// recorded for its note. IP literals are filtered the same way. Its callers are wrapped in
+    /// `noted`, which clears the `refused` it sets.
     fn resolve_allowed(
         &mut self,
         what: Use,
@@ -3641,6 +3659,52 @@ pub(crate) mod hook_tests {
         let e = cx.resolve_expr(&Default::default(), &e).unwrap();
         let checked = check_expr(cx.env(), &e).unwrap();
         alang_lower::lower(&cb, &cx.convert(&checked).unwrap()).unwrap()
+    }
+
+    /// Captured io that counts the notes it gets, and says it logs as `logs` says.
+    struct Noting {
+        out: CapturedIo,
+        logs: bool,
+        notes: usize,
+    }
+    impl Io for Noting {
+        fn print(&mut self, s: &str) {
+            self.out.print(s);
+        }
+        fn eprint(&mut self, s: &str) {
+            self.out.eprint(s);
+        }
+        fn read_line(&mut self) -> Result<Option<String>, String> {
+            self.out.read_line()
+        }
+        fn args(&self) -> Vec<String> {
+            self.out.args()
+        }
+        fn logs(&self) -> bool {
+            self.logs
+        }
+        fn note(&mut self, _op: IoOp) {
+            self.notes += 1;
+        }
+    }
+
+    /// A file builtin is noted only to an io that logs (D2b B7, B15): an ordinary run builds
+    /// no `IoOp`.
+    #[test]
+    fn only_an_io_that_logs_gets_notes() {
+        let prog = lowered("", "(file-info \"/\")");
+        for logs in [false, true] {
+            let cfg = Config::default();
+            let mut budget = Budget::new(&cfg);
+            let mut io = Noting {
+                out: CapturedIo::default(),
+                logs,
+                notes: 0,
+            };
+            let (r, _) = run(&prog, &mut io, &cfg, &mut budget);
+            assert!(r.is_ok());
+            assert_eq!(io.notes, usize::from(logs));
+        }
     }
 
     #[test]

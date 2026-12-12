@@ -511,3 +511,67 @@ fn network_io_is_logged_with_its_target() {
         assert_eq!(ops.len(), 2);
     });
 }
+
+/// A loopback exchange logs each completed socket operation once, parked or not: accept with
+/// the listener's address, read and write with the peer's, and the closes with theirs. A
+/// connect the network policy refused did nothing and is not logged (D2b B7).
+#[test]
+fn socket_operations_are_logged_once_each() {
+    within(|| {
+        let config = Config {
+            net: NetPolicy::Loopback,
+            ..long()
+        };
+        let defs = "(def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))\n\
+                    (def port-of (fn (l) (match (listener-addr l) ((Pair h p) p))))";
+        // The spawned client connects and writes while the entry task accepts and reads.
+        let expr = "(scope (fn (s) (let ((l (ok (tcp-listen \"127.0.0.1\" 0))) \
+                    (t (spawn (fn () (let ((c (ok (tcp-connect \"127.0.0.1\" (port-of l)))) \
+                    (w (ok (tcp-write #x\"6869\" c)))) c)) s)) \
+                    (k (ok (tcp-accept l))) (b (ok (tcp-read 16 k))) (c (await t)) \
+                    (refused (tcp-connect \"8.8.8.8\" 80)) \
+                    (x (tcp-close c)) (y (tcp-close k)) (z (listener-close l))) (bytes-length b))))";
+        let (_, mut s, _, _) = session_opts(defs, expr, with_config(config));
+        let snap = s.snapshot().unwrap();
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 2"]);
+        let r = s.rewind(&snap).unwrap();
+        let ops: Vec<_> =
+            r.io.iter()
+                .map(|o| (o.op, o.target.clone().unwrap(), o.write, o.count))
+                .collect();
+        let one = |name: &str| {
+            let found: Vec<_> = ops.iter().filter(|o| o.0 == name).collect();
+            assert_eq!(found.len(), 1, "{name} in {ops:?}");
+            assert_eq!(found[0].3, 1, "{name} in {ops:?}");
+            found[0].clone()
+        };
+        let listen = one("tcp-listen");
+        assert_eq!(listen.1, "127.0.0.1:0");
+        let close_l = one("listener-close");
+        let local = close_l.1.clone();
+        assert!(
+            local.starts_with("127.0.0.1:") && local != "127.0.0.1:0",
+            "{local}"
+        );
+        assert_eq!(one("tcp-accept").1, local);
+        assert_eq!(one("tcp-connect").1, format!("127.0.0.1:{}", &local[10..]));
+        // The client writes to the listener's address; the server reads from the client's.
+        let write = one("tcp-write");
+        assert_eq!((write.1.as_str(), write.2), (local.as_str(), true));
+        let read = one("tcp-read");
+        assert!(
+            read.1.starts_with("127.0.0.1:") && read.1 != local,
+            "{read:?}"
+        );
+        assert!(!read.2);
+        // The two closes: the client's (peer: the listener's address), the server's (the
+        // client's address), in that order.
+        let closes: Vec<_> = ops.iter().filter(|o| o.0 == "tcp-close").collect();
+        assert_eq!(closes.len(), 2, "{ops:?}");
+        assert_eq!(
+            (closes[0].1.as_str(), closes[1].1.as_str()),
+            (local.as_str(), read.1.as_str())
+        );
+        assert!(!ops.iter().any(|o| o.1.contains("8.8.8.8")), "{ops:?}");
+    });
+}

@@ -123,6 +123,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             fs: _,
             fs_refused,
             refused: _,
+            logs: _,
             env_read: _,
             sock_keys,
             resolve_waits,

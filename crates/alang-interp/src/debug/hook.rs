@@ -146,6 +146,9 @@ impl Io for SharedIo {
     fn args(&self) -> Vec<String> {
         self.out.borrow().args()
     }
+    fn logs(&self) -> bool {
+        true
+    }
     fn note(&mut self, op: IoOp) {
         self.log(op);
     }

@@ -216,7 +216,7 @@ pub enum IoKind {
 pub struct IoOp {
     /// What it acted on.
     pub kind: IoKind,
-    /// The builtin's name.
+    /// The builtin's name; `println` is logged as `print` and `eprintln` as `eprint`.
     pub op: &'static str,
     /// The path, host or address it acted on; `None` for the console.
     pub target: Option<String>,

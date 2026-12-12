@@ -91,6 +91,7 @@ pub(crate) enum Unwind {
 
 /// A drop in progress (H29): the dropped segment's frames are those above `base`. When the
 /// unwind is back at `base`, the mark pops, `saved` is restored and `then` says what follows.
+#[derive(Clone)]
 pub(crate) struct DropMark {
     pub base: usize,
     /// How the task was unwinding when the drop began (`None`: it was not).
@@ -99,6 +100,7 @@ pub(crate) struct DropMark {
 }
 
 /// What follows a drop.
+#[derive(Clone)]
 pub(crate) enum Then {
     /// A drop point inside the top frame's statement at its (rewound) pc, or inside its
     /// terminator (pc at the end of the block): the statement runs again.
@@ -137,6 +139,7 @@ pub(crate) enum GroupKind {
 
 /// The tasks a `scope`, `timeout` or `race` started (spec §3.3), and what its owner needs
 /// while it waits for them.
+#[derive(Clone)]
 pub(crate) struct Group {
     pub kind: GroupKind,
     /// The task that opened the scope.

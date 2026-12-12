@@ -37,7 +37,7 @@ impl Replay {
     pub fn args_builder(&self) -> Args {
         let args = self.args.clone();
         let builders = self.builders.clone();
-        Box::new(move |inputs| build_all(inputs, &builders, &args))
+        Arc::new(move |inputs| build_all(inputs, &builders, &args))
     }
 }
 

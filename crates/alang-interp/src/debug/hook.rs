@@ -163,12 +163,11 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
         watch_labels: HashMap::new(),
     };
     let mut m = Machine::new(&prog, &mut io, &config, &mut budget);
-    let args = RefCell::new(args);
     // The run's value is shown as eval shows it, through canonical functions, before the
     // globals are released (L1 A7); paused frames' values stay raw (Q2).
     let r = m.run_shown_with(
         &mut hook,
-        &|h| match args.borrow_mut().take() {
+        &|h| match args.as_ref() {
             Some(a) => a(h),
             None => Ok(Vec::new()),
         },

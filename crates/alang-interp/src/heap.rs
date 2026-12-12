@@ -1,7 +1,7 @@
 //! The explicit heap: reference-counted objects (the ownership contract is in `alang_lower::ir`).
 
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::budget::Fault;
 use crate::code::Code;
@@ -34,8 +34,8 @@ pub enum Obj {
         fun: u32,
         captured: Vec<Word>,
     },
-    /// Quoted code: a leaf for reference counting (`Rc` shares its subterms).
-    Code(Rc<Code>),
+    /// Quoted code: a leaf for reference counting (`Arc` shares its subterms).
+    Code(Arc<Code>),
     /// A task handle. `result` holds the task's value once it returned normally.
     Task {
         id: u32,

@@ -1,7 +1,7 @@
 //! Code values: quoted code built at runtime (Plan 6 spec, "6b design").
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use alang_lower::{CodeRef, Program};
 use alang_syntax::{Arm, Expr, Lit, MAX_DEPTH, Pattern};
@@ -24,16 +24,16 @@ pub enum CodeTerm {
     /// `Program::code_refs` index.
     Ref(u32),
     Builtin(String),
-    Ctor(u32, Vec<Rc<Code>>),
-    App(Rc<Code>, Rc<Code>),
-    Lam(i64, Rc<Code>),
-    Let(i64, Rc<Code>, Rc<Code>),
-    If(Rc<Code>, Rc<Code>, Rc<Code>),
-    Match(Rc<Code>, Vec<(Rc<Code>, Rc<Code>)>),
+    Ctor(u32, Vec<Arc<Code>>),
+    App(Arc<Code>, Arc<Code>),
+    Lam(i64, Arc<Code>),
+    Let(i64, Arc<Code>, Arc<Code>),
+    If(Arc<Code>, Arc<Code>, Arc<Code>),
+    Match(Arc<Code>, Vec<(Arc<Code>, Arc<Code>)>),
     PWild,
     PBind(i64),
     PLit(Lit),
-    PCtor(u32, Vec<Rc<Code>>),
+    PCtor(u32, Vec<Arc<Code>>),
 }
 
 impl Code {

@@ -6,6 +6,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use alang_lower::{
     BlockId, CodeOp, CodeRef, Const, EffectId, FunId, GlobalId, Op, PreludeCtor, Prim, Program,
@@ -50,7 +51,7 @@ pub trait Io {
 /// IO for `eval`: output is captured (up to a limit), there are no arguments, and `read-line`
 /// reads from `stdin`. Files are read and written on disk, environment variables and the working
 /// directory are the process's, and `sleep` waits on the run's clock (virtual by default).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CapturedIo {
     /// The output kept so far: at most `limit` bytes.
     pub stdout: String,
@@ -171,6 +172,26 @@ mod capture_tests {
         let mut io = CapturedIo::with_limit(4);
         io.eprint("ab");
         assert_eq!(io.take_stderr(), "ab");
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    /// What a snapshot copies is `Send` and `Clone` (D2b B4): the front end keeps it, and a fork
+    /// runs it on another thread.
+    #[test]
+    fn machine_state_types_are_send_and_clone() {
+        fn send_clone<T: Send + Clone>() {}
+        send_clone::<crate::heap::Obj>();
+        send_clone::<Frame>();
+        send_clone::<crate::tasks::Group>();
+        send_clone::<HandleRec>();
+        send_clone::<ContSlot>();
+        send_clone::<crate::machine::CapturedIo>();
+        // A snapshot taken before a replay's inputs are applied keeps their builder (B3).
+        send_clone::<crate::debug::Args>();
     }
 }
 
@@ -406,6 +427,7 @@ pub(crate) enum Ret {
 }
 
 /// A `handle`'s handler, from `Op::Handle` until its body returns or unwinds (V7 H28, H29).
+#[derive(Clone)]
 pub(crate) struct HandleRec {
     pub(crate) effect: EffectId,
     /// Owned: the clause closures (operation order), and the return clause.
@@ -417,6 +439,7 @@ pub(crate) struct HandleRec {
 }
 
 /// A continuation's slot: `Machine.conts`, indexed by `Obj::Cont(id)` (V7 H28).
+#[derive(Clone)]
 pub(crate) enum ContSlot {
     /// The detached segment, bottom (the `Ret::Handle` frame) first; the top frame waits for
     /// the operation's result in `dst`. `owner` is the task that captured it (H29).
@@ -441,6 +464,7 @@ pub(crate) enum DropAt {
     Not,
 }
 
+#[derive(Clone)]
 pub(crate) struct Frame {
     pub(crate) fun: FunId,
     pub(crate) block: BlockId,
@@ -1664,17 +1688,17 @@ impl<'p> Machine<'p, '_, '_> {
                 CodeTerm::PCtor(*k, self.codes(a)?)
             }
         };
-        Ok(self.heap.alloc(Obj::Code(Rc::new(Code::new(t)?))))
+        Ok(self.heap.alloc(Obj::Code(Arc::new(Code::new(t)?))))
     }
 
-    fn code_of(&self, w: Word) -> Result<Rc<Code>, Fault> {
+    fn code_of(&self, w: Word) -> Result<Arc<Code>, Fault> {
         match self.heap.get(w) {
             Some(Obj::Code(t)) => Ok(t.clone()),
             _ => Err(Fault::internal("expected a Code value")),
         }
     }
 
-    fn codes(&self, ws: &[Word]) -> Result<Vec<Rc<Code>>, Fault> {
+    fn codes(&self, ws: &[Word]) -> Result<Vec<Arc<Code>>, Fault> {
         ws.iter().map(|w| self.code_of(*w)).collect()
     }
 

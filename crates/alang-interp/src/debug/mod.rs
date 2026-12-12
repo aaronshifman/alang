@@ -289,8 +289,9 @@ pub enum DebugError {
 /// their types, data types named by `(group, member)` (D1.5).
 pub type LocalShapes = Vec<(String, Shape<(Hash, u32)>)>;
 
-/// Builds the arguments to apply to the entry's value.
-pub type Args = Box<dyn FnOnce(&mut Inputs) -> Result<Vec<Word>, Fault> + Send>;
+/// Builds the arguments to apply to the entry's value. Callable again, so a snapshot taken
+/// before a replay's inputs are applied can build them again (D2b B3).
+pub type Args = Arc<dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault> + Send + Sync>;
 
 pub struct Start {
     pub prog: Arc<Program>,

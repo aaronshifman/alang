@@ -175,26 +175,6 @@ mod capture_tests {
     }
 }
 
-#[cfg(test)]
-mod state_tests {
-    use super::*;
-
-    /// What a snapshot copies is `Send` and `Clone` (D2b B4): the front end keeps it, and a fork
-    /// runs it on another thread.
-    #[test]
-    fn machine_state_types_are_send_and_clone() {
-        fn send_clone<T: Send + Clone>() {}
-        send_clone::<crate::heap::Obj>();
-        send_clone::<Frame>();
-        send_clone::<crate::tasks::Group>();
-        send_clone::<HandleRec>();
-        send_clone::<ContSlot>();
-        send_clone::<crate::machine::CapturedIo>();
-        // A snapshot taken before a replay's inputs are applied keeps their builder (B3).
-        send_clone::<crate::debug::Args>();
-    }
-}
-
 /// IO for running a program for real.
 #[derive(Debug, Default)]
 pub struct ProcessIo {
@@ -438,6 +418,8 @@ pub(crate) enum Ret {
 }
 
 /// A `handle`'s handler, from `Op::Handle` until its body returns or unwinds (V7 H28, H29).
+/// `Clone` copies owned `Word`s without `inc`: clone only as part of a whole-machine save
+/// (D2b B4).
 #[derive(Clone)]
 pub(crate) struct HandleRec {
     pub(crate) effect: EffectId,
@@ -449,7 +431,8 @@ pub(crate) struct HandleRec {
     pub(crate) ret: Option<Ret>,
 }
 
-/// A continuation's slot: `Machine.conts`, indexed by `Obj::Cont(id)` (V7 H28).
+/// A continuation's slot: `Machine.conts`, indexed by `Obj::Cont(id)` (V7 H28). `Clone` copies
+/// owned `Word`s without `inc`: clone only as part of a whole-machine save (D2b B4).
 #[derive(Clone)]
 pub(crate) enum ContSlot {
     /// The detached segment, bottom (the `Ret::Handle` frame) first; the top frame waits for
@@ -475,6 +458,8 @@ pub(crate) enum DropAt {
     Not,
 }
 
+/// A call's activation: where it is, its locals, and where its value goes. `Clone` copies
+/// owned `Word`s without `inc`: clone only as part of a whole-machine save (D2b B4).
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub(crate) fun: FunId,
@@ -484,6 +469,28 @@ pub(crate) struct Frame {
     pub(crate) ret: Ret,
     /// Unique among the run's frames: a debugger tells a tail call's new frame from the old.
     pub(crate) serial: u64,
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    /// What a snapshot copies is `Send` and `Clone` (D2b B4): the front end keeps it, and a fork
+    /// runs it on another thread.
+    #[test]
+    fn machine_state_types_are_send_and_clone() {
+        fn send_clone<T: Send + Clone>() {}
+        send_clone::<crate::heap::Obj>();
+        send_clone::<Frame>();
+        send_clone::<crate::tasks::Group>();
+        send_clone::<crate::tasks::DropMark>();
+        send_clone::<HandleRec>();
+        send_clone::<ContSlot>();
+        send_clone::<crate::machine::CapturedIo>();
+        // A snapshot taken before a replay's inputs are applied keeps their builder (B3).
+        send_clone::<crate::debug::Args>();
+        send_clone::<crate::state::MachineState>();
+    }
 }
 
 /// What one step asks of the run loop.
@@ -599,13 +606,13 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     /// Which hosts the network builtins may reach (N4 plan A20).
     pub(crate) net: NetPolicy,
     /// The run's first network refusal (A20): the builtin and the host it was given.
-    net_refused: Option<(&'static str, String)>,
+    pub(crate) net_refused: Option<(&'static str, String)>,
     /// Which paths the file builtins may use (F1 spec §4).
     pub(crate) fs: FsPolicy,
     /// The run's first file refusal (F1 spec §7): the builtin, the path it was given, and why.
-    fs_refused: Option<(&'static str, String, Verdict)>,
+    pub(crate) fs_refused: Option<(&'static str, String, Verdict)>,
     /// Set when env-var returns `(Some _)` (F1 spec §6).
-    env_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) env_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The socket keys some task has parked on and that no wake has cleared yet, in order
     /// (N4 plan A18). Entries may be stale; `schedule` drops them as it meets them.
     pub(crate) sock_keys: BTreeSet<Key>,
@@ -2800,6 +2807,11 @@ impl Machine<'_, '_, '_> {
     fn tcp_connect(&mut self, host: Word, port: Word) -> Result<PrimResult, Fault> {
         let host = self.str(host)?.to_string();
         let port = self.port(port)?;
+        // A connect saved in progress whose socket a restore could not keep (D2b B8). The
+        // task keeps the entry, so unwinding frees it.
+        if let Some(c) = &self.task().connecting {
+            self.live_sock(c.id)?;
+        }
         let (mut rest, mut last) = match self.task_mut().connecting.take() {
             // Woken: the connect finished, failed, or (a spurious wake) is still in progress.
             Some(c) => {
@@ -3056,10 +3068,11 @@ impl Machine<'_, '_, '_> {
         )
     }
 
-    /// The `Heap.socks` id of a Conn (or, with `listener`, a Listener).
+    /// The `Heap.socks` id of a Conn (or, with `listener`, a Listener); a fault if the entry
+    /// is a placeholder (D2b B8).
     fn sock_of(&self, w: Word, listener: bool) -> Result<u32, Fault> {
         match (self.heap.get(w), listener) {
-            (Some(Obj::Conn(id)), false) | (Some(Obj::Listener(id)), true) => Ok(*id),
+            (Some(Obj::Conn(id)), false) | (Some(Obj::Listener(id)), true) => self.live_sock(*id),
             _ => Err(Fault::internal(if listener {
                 "expected a Listener"
             } else {
@@ -3068,11 +3081,33 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// `id`, or the fault of a placeholder a restored heap left for a socket it could not keep
+    /// (D2b B8).
+    pub(crate) fn live_sock(&self, id: u32) -> Result<u32, Fault> {
+        match self.heap.sock(id).and_then(|s| s.lost) {
+            Some(code) => Err(lost_sock(code)),
+            None => Ok(id),
+        }
+    }
+
     /// `(Pair host port)`, the host as address text (plan A9).
     fn addr_pair(&mut self, a: std::net::SocketAddr) -> Word {
         let h = self.string(net::ip_text(a.ip()));
         self.pctor(PreludeCtor::Pair, vec![h, Word::int(a.port() as i64)])
     }
+}
+
+/// The fault of a use of a lost socket entry (D2b B8). `Fault` has no hint: it ends the
+/// message.
+fn lost_sock(code: &'static str) -> Fault {
+    let message = if code == "debug.socket_in_fork" {
+        "a fork has no sockets: the parent session's connections stay with it; open a new \
+         connection in the fork"
+    } else {
+        "the socket was closed after the snapshot this session was rewound to; rewinding \
+         can't reopen connections: open a new one"
+    };
+    Fault::new(code, message)
 }
 
 fn freed_socket() -> Fault {
@@ -3468,7 +3503,7 @@ fn always_impure(prim: Prim) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod hook_tests {
+pub(crate) mod hook_tests {
     use std::time::Duration;
 
     use alang_store::Codebase;
@@ -3500,7 +3535,7 @@ mod hook_tests {
     }
 
     /// `expr` lowered against a codebase holding `defs`.
-    fn lowered(defs: &str, expr: &str) -> Program {
+    pub(crate) fn lowered(defs: &str, expr: &str) -> Program {
         let mut cb = Codebase::open_in_memory().unwrap();
         cb.define(defs).unwrap();
         let cx = cb.eval_context().unwrap();

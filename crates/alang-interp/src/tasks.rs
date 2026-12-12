@@ -138,7 +138,8 @@ pub(crate) enum GroupKind {
 }
 
 /// The tasks a `scope`, `timeout` or `race` started (spec §3.3), and what its owner needs
-/// while it waits for them.
+/// while it waits for them. `Clone` copies owned `Word`s without `inc`: clone only as part of
+/// a whole-machine save (D2b B4).
 #[derive(Clone)]
 pub(crate) struct Group {
     pub kind: GroupKind,
@@ -276,6 +277,7 @@ impl Resolving {
 }
 
 /// A `tcp-connect` parked while its socket connects.
+#[derive(Clone)]
 pub(crate) struct Connecting {
     /// The connecting socket's `Heap.socks` entry, which no object refers to (plan A17).
     pub id: u32,
@@ -314,7 +316,111 @@ impl Task {
     }
 }
 
+/// A task as a snapshot keeps it (D2b B4). A name resolution in progress is not kept (its
+/// thread's channel can't be copied): restored, the task queues for a resolver slot again
+/// (`Resolving::Queued`), so its parked statement runs again and starts a new lookup. (Left
+/// `None`, the scheduler would drop the task's wait as stale, and nothing would wake it.)
+pub(crate) struct SavedTask {
+    /// The task, its `resolving` `None`.
+    task: Task,
+    /// A name resolution was in progress, queued or running.
+    resolving: bool,
+}
+
+/// `Clone` copies owned `Word`s without `inc`: clone only as part of a whole-machine save
+/// (D2b B4).
+impl Clone for SavedTask {
+    fn clone(&self) -> SavedTask {
+        SavedTask {
+            task: self.task.unresolved(),
+            resolving: self.resolving,
+        }
+    }
+}
+
+impl SavedTask {
+    /// The task's frames (empty while it was running).
+    pub fn frames(&self) -> &[Frame] {
+        &self.task.frames
+    }
+
+    /// The task again, a lookup it had in progress queued for a slot of `live` (at most
+    /// `cap` at once): the restored machine's resolvers.
+    pub fn restore(self, live: std::sync::Arc<std::sync::atomic::AtomicUsize>, cap: usize) -> Task {
+        let mut t = self.task;
+        if self.resolving {
+            t.resolving = Some(Resolving::Queued { live, cap });
+        }
+        t
+    }
+}
+
+impl Task {
+    /// The task as a snapshot keeps it (D2b B4).
+    pub fn save(&self) -> SavedTask {
+        SavedTask {
+            task: self.unresolved(),
+            resolving: self.resolving.is_some(),
+        }
+    }
+
+    /// A copy of the task without its name resolution. Its `Word`s are copied without `inc`.
+    fn unresolved(&self) -> Task {
+        let Task {
+            frames,
+            state,
+            site,
+            sleep_until,
+            timer,
+            resume,
+            handle,
+            group,
+            parent,
+            lock_depth,
+            cancel,
+            scope_fault,
+            expired,
+            unwinding,
+            outcome,
+            receiving,
+            drops,
+            pending_drops,
+            connecting,
+            tls_handshake,
+            write_off,
+            writing,
+            resolving: _,
+        } = self;
+        Task {
+            frames: frames.clone(),
+            state: *state,
+            site: site.clone(),
+            sleep_until: *sleep_until,
+            timer: *timer,
+            resume: *resume,
+            handle: *handle,
+            group: *group,
+            parent: *parent,
+            lock_depth: *lock_depth,
+            cancel: *cancel,
+            scope_fault: *scope_fault,
+            expired: expired.clone(),
+            unwinding: unwinding.clone(),
+            outcome: outcome.clone(),
+            receiving: *receiving,
+            drops: drops.clone(),
+            pending_drops: pending_drops.clone(),
+            connecting: connecting.clone(),
+            tls_handshake: *tls_handshake,
+            write_off: *write_off,
+            writing: *writing,
+            resolving: None,
+        }
+    }
+}
+
 /// SplitMix64: the scheduler's only source of choice, so a seed fixes the interleaving.
+#[derive(Clone)]
 pub(crate) struct Rng(u64);
 
 impl Rng {
@@ -334,6 +440,7 @@ impl Rng {
 }
 
 /// The clock that `sleep`, `now-ms`, `wall-ms` and `timeout` read (spec §7.1).
+#[derive(Clone)]
 pub(crate) struct Clock {
     real: bool,
     start: Instant,

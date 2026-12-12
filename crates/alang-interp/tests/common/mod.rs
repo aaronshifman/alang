@@ -261,3 +261,27 @@ pub fn watch_at(
 ) -> Result<WatchInfo, DebugError> {
     watch_in(cb, entry, s, None, frame, expr, index)
 }
+
+/// The longest any wait in a test may take (D2b hygiene): a hung session fails the test
+/// instead of hanging the suite.
+pub const WAIT: Duration = Duration::from_secs(120);
+
+/// Runs a test body on its own thread, failing if it takes longer than `WAIT`; a panic in it
+/// fails the test with its message.
+pub fn within<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let _ = tx.send(body());
+    });
+    match rx.recv_timeout(WAIT) {
+        Ok(v) => {
+            t.join().expect("the body returned");
+            v
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match t.join() {
+            Err(p) => std::panic::resume_unwind(p),
+            Ok(()) => unreachable!("the body sent its value or panicked"),
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the test took over {WAIT:?}"),
+    }
+}

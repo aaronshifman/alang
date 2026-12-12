@@ -307,12 +307,15 @@ impl Machine<'_, '_, '_> {
             writer: None,
             tls: Some(Box::new(client)),
             sni: name,
+            serial: 0, // `add_sock` stamps it
+            lost: None,
         });
         self.task_mut().tls_handshake = Some(id);
         self.drive_handshake(id)
     }
 
     fn drive_handshake(&mut self, id: u32) -> Result<PrimResult, Fault> {
+        self.live_sock(id)?;
         let e = self.heap.sock_mut(id).ok_or_else(freed_socket)?;
         let r = match handshake(e) {
             Handshake::Park(dir) => return Ok(park(id, dir, "tls-connect")),
@@ -361,10 +364,10 @@ impl Machine<'_, '_, '_> {
         self.pctor(c, vec![s])
     }
 
-    /// The `Heap.socks` id of a TlsConn.
+    /// The `Heap.socks` id of a TlsConn (a fault if it is a placeholder, D2b B8).
     fn tls_of(&self, w: Word) -> Result<u32, Fault> {
         match self.heap.get(w) {
-            Some(Obj::TlsConn(id)) => Ok(*id),
+            Some(Obj::TlsConn(id)) => self.live_sock(*id),
             _ => Err(Fault::internal("expected a TlsConn")),
         }
     }

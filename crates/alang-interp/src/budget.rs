@@ -278,6 +278,17 @@ impl Budget {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
+    /// What a snapshot keeps of the budget (D2b B4): the steps taken and the time left.
+    pub(crate) fn saved(&self) -> (u64, Duration) {
+        (self.steps, self.remaining())
+    }
+
+    /// Restores a saved budget: `steps` taken, the deadline `left` from now.
+    pub(crate) fn restore(&mut self, steps: u64, left: Duration) {
+        self.steps = steps;
+        self.deadline = Instant::now() + left;
+    }
+
     pub fn timeout_fault(&self) -> Fault {
         Fault::new(
             "eval.timeout",

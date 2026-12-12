@@ -13,17 +13,20 @@ use alang_syntax::Diagnostic;
 
 use super::evaluate::EvalRequest;
 use super::inspect::resting_point;
+use super::snapshot::{HookState, Snapshot};
 use super::watch::{WatchRequest, release_pending};
 use super::{
-    BreakAt, BreakHit, BreakSpec, Condition, DebugError, FrameSite, LocalShapes, Location, Maps,
-    Mode, Report, Start, Stop, TaskFrames, TypeRequest, WatchInfo,
+    Args, BreakAt, BreakHit, BreakSpec, Condition, DebugError, FrameSite, LocalShapes, Location,
+    Maps, Mode, Report, Resume, Start, Stop, TaskFrames, TypeRequest, WatchInfo,
 };
 use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
+use crate::heap::{LiveSocks, Socks};
 use crate::locate::trace_lines;
 use crate::machine::{CapturedIo, Hook, Io, Machine, Moved, Ret, Shown, truncation_marker};
 use crate::structural::show_raw;
 use crate::tasks::{State, TaskId};
+use crate::value::Word;
 
 /// Where the answer to one command goes.
 pub(crate) type Reply<T> = Sender<Result<T, DebugError>>;
@@ -62,6 +65,11 @@ pub(crate) enum Cmd {
     Unwatch(u32, Reply<bool>),
     /// The watches.
     Watches(Reply<Vec<WatchInfo>>),
+    /// A snapshot of the paused session (D2b B1, B4).
+    Snapshot(Reply<Box<Snapshot>>),
+    /// Ends the run for a rewind (D2b B5): the reply is its live socket table, which the run
+    /// continuing from the snapshot keeps what it can of.
+    Rewind(Reply<LiveSocks>),
     End,
 }
 
@@ -124,59 +132,78 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
         interrupt,
         breaks,
     } = s;
-    // Held while the machine runs; `pause` gives it back while waiting for a command.
-    let slot = slots.map(|s| {
-        s.acquire(&Halt::new())
-            .expect("an unrequested halt never refuses")
-    });
     let out = Rc::new(RefCell::new(CapturedIo::with_limit(config.max_stdout)));
     let mut io = SharedIo(out.clone());
     let mut budget = Budget::new(&config);
-    let mut hook = DebugHook {
+    let resume = Resume {
         config: config.clone(),
-        prog: prog.clone(),
-        stoppable: stoppable(&prog, &maps),
-        maps,
-        cmds,
-        reply: Some(first),
-        idle,
-        mode: Mode::Step,
-        from: (0, 0, 0),
-        finish_into: None,
-        finish_parked: false,
-        pending_return: false,
-        breaks: Breaks::new(&prog, breaks, Breaks::default()),
-        hit: None,
-        top: Point {
-            node: NO_NODE,
-            finished: true,
-        },
-        passed: HashMap::new(),
-        // Without arguments there is nothing to hold for.
-        holding: hold && args.is_some(),
-        out,
-        reported: Reported::default(),
-        slot,
         interrupt,
-        interrupted: false,
-        next_watch: 0,
-        watch_labels: HashMap::new(),
+        slots,
+        idle,
+        breaks,
     };
+    let mut hook = DebugHook::new(prog.clone(), maps, resume, out, cmds, first);
+    // Without arguments there is nothing to hold for.
+    hook.holding = hold && args.is_some();
+    hook.inputs = args.clone();
     let mut m = Machine::new(&prog, &mut io, &config, &mut budget);
     // The run's value is shown as eval shows it, through canonical functions, before the
     // globals are released (L1 A7); paused frames' values stay raw (Q2).
-    let r = m.run_shown_with(
-        &mut hook,
-        &|h| match args.as_ref() {
-            Some(a) => a(h),
-            None => Ok(Vec::new()),
-        },
-        None,
-    );
+    let r = m.run_shown_with(&mut hook, &|h| applied(&args, h), None);
+    finish(&mut hook, &mut m, r);
+}
+
+/// A session thread continuing from `snap` with `socks` (D2b B5) and the session's `r`: its
+/// breakpoints are `r`'s, keeping what the snapshot consulted and typed. Reports the
+/// snapshot's stop (with no output: what it reported is restored), then runs as `run` does,
+/// from the top of `drive`.
+pub(crate) fn resume(
+    snap: Snapshot,
+    socks: Socks,
+    r: Resume,
+    cmds: Receiver<Cmd>,
+    first: Reply<Progress>,
+) {
+    let Snapshot {
+        prog,
+        maps,
+        machine,
+        hook: state,
+        out,
+        stop,
+        ..
+    } = snap;
+    let config = r.config.clone();
+    let out = Rc::new(RefCell::new(out));
+    let mut io = SharedIo(out.clone());
+    let mut budget = Budget::new(&config);
+    let mut hook = DebugHook::new(prog.clone(), maps, r, out, cmds, first);
+    hook.restore(state);
+    let mut m = Machine::restore(&prog, &mut io, &config, &mut budget, machine, socks);
+    if hook.pause(&mut m, stop, false).is_err() {
+        // Ended (or rewound) at the snapshot's stop.
+        return;
+    }
+    let args = hook.inputs.clone();
+    let r = m.continue_shown_with(&mut hook, &|h| applied(&args, h), None);
+    finish(&mut hook, &mut m, r);
+}
+
+/// The replay arguments `args` builds (none without a builder).
+fn applied(args: &Option<Args>, h: &mut crate::machine::Inputs) -> Result<Vec<Word>, Fault> {
+    match args {
+        Some(a) => a(h),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The end of a session thread's run `r`: releases the watches, checks the heap and sends
+/// the final report (nothing when the session was ended or rewound).
+fn finish(hook: &mut DebugHook, m: &mut Machine, r: Result<Shown, Fault>) {
     // The watched objects are the session's, not the program's: released before the heap is
     // checked. Like the globals, only once the run has ended.
     let r = match r {
-        Ok(shown) => hook.release_watches(&mut m).map(|()| shown),
+        Ok(shown) => hook.release_watches(m).map(|()| shown),
         Err(f) => Err(f),
     };
     let stop = match r {
@@ -190,11 +217,11 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
         },
         Ok(Shown::Value(s)) => Stop::Value(s),
         Ok(Shown::Exited(n)) => Stop::Exited(n),
-        // Ended by the worker (or idle).
+        // Ended by the worker (or idle), or rewound.
         Err(f) if f.code == "debug.ended" => return,
         // A fault the hook saw as resumable can still end the run: a child's fault installed
         // in an owner unwinding out of its scope reaches the root without being raised again.
-        Err(f) => hook.fault_stop(&m, &f, true),
+        Err(f) => hook.fault_stop(m, &f, true),
     };
     // The thread exits after this report.
     let report = Report {
@@ -269,11 +296,16 @@ pub(crate) struct DebugHook {
     pub(super) next_watch: u32,
     /// Each watch's label, by id.
     pub(super) watch_labels: HashMap<u32, String>,
+    /// The replay's argument builder (`Start::args`): a snapshot keeps it, so a run resumed
+    /// before the arguments are built builds them again (D2b B3).
+    inputs: Option<Args>,
+    /// The stop the session is paused at, or last paused at (a snapshot's stop).
+    last_stop: Option<Stop>,
 }
 
 /// How much of the captured output a report has covered.
 #[derive(Clone, Copy, Default)]
-struct Reported {
+pub(super) struct Reported {
     /// Lengths of the captured stdout and stderr.
     stdout: usize,
     stderr: usize,
@@ -288,7 +320,7 @@ type Pc = (u64, BlockId, usize);
 /// The breakpoints (B1–B3), indexed by the functions they can stop in. Plain data, so a
 /// snapshot can copy it (B10).
 #[derive(Default, Clone)]
-struct Breaks {
+pub(super) struct Breaks {
     specs: Vec<BreakSpec>,
     /// Per function (by `FunId`), the breakpoints (indices into `specs`) that can stop in it;
     /// empty for most.
@@ -455,6 +487,178 @@ fn stoppable(prog: &Program, maps: &Maps) -> Vec<Vec<Vec<bool>>> {
 }
 
 impl DebugHook {
+    /// A hook for a run of `prog` with the session's `r`, capturing into `out`, taking
+    /// commands from `cmds` and sending its first stop to `first`: about to run its first
+    /// step. It holds an eval slot (if `r` has a pool gate) until it pauses.
+    fn new(
+        prog: Arc<Program>,
+        maps: Arc<Maps>,
+        r: Resume,
+        out: Rc<RefCell<CapturedIo>>,
+        cmds: Receiver<Cmd>,
+        first: Reply<Progress>,
+    ) -> DebugHook {
+        let Resume {
+            config,
+            interrupt,
+            slots,
+            idle,
+            breaks,
+        } = r;
+        // Held while the machine runs; `pause` gives it back while waiting for a command.
+        let slot = slots.map(|s| {
+            s.acquire(&Halt::new())
+                .expect("an unrequested halt never refuses")
+        });
+        DebugHook {
+            config,
+            stoppable: stoppable(&prog, &maps),
+            breaks: Breaks::new(&prog, breaks, Breaks::default()),
+            prog,
+            maps,
+            cmds,
+            reply: Some(first),
+            idle,
+            mode: Mode::Step,
+            from: (0, 0, 0),
+            finish_into: None,
+            finish_parked: false,
+            pending_return: false,
+            hit: None,
+            top: Point {
+                node: NO_NODE,
+                finished: true,
+            },
+            passed: HashMap::new(),
+            holding: false,
+            out,
+            reported: Reported::default(),
+            slot,
+            interrupt,
+            interrupted: false,
+            next_watch: 0,
+            watch_labels: HashMap::new(),
+            inputs: None,
+            last_stop: None,
+        }
+    }
+
+    /// What the hook holds between stops (D2b B4), for a snapshot. Taken while paused, so
+    /// what a stop's report takes (`hit`, `interrupted`) is already gone. The destructuring is
+    /// exhaustive: a new field fails to build until it is saved or classified.
+    fn state(&self) -> HookState {
+        let DebugHook {
+            config: _,
+            prog: _,
+            maps: _,
+            stoppable: _,
+            cmds: _,
+            reply: _,
+            idle: _,
+            mode,
+            from,
+            finish_into,
+            finish_parked,
+            pending_return,
+            breaks,
+            hit: _,
+            top,
+            passed,
+            holding,
+            out: _,
+            reported,
+            slot: _,
+            interrupt: _,
+            interrupted: _,
+            next_watch,
+            watch_labels,
+            inputs,
+            last_stop: _,
+        } = self;
+        HookState {
+            mode: *mode,
+            from: *from,
+            finish_into: *finish_into,
+            finish_parked: *finish_parked,
+            pending_return: *pending_return,
+            breaks: Breaks {
+                by_fun: Vec::new(),
+                ..breaks.clone()
+            },
+            top: *top,
+            passed: passed.clone(),
+            holding: *holding,
+            inputs: inputs.clone(),
+            reported: *reported,
+            next_watch: *next_watch,
+            watch_labels: watch_labels.clone(),
+        }
+    }
+
+    /// Takes up a snapshot's hook state `s` (D2b B4): the breakpoints stay the session's
+    /// current ones, with what `s` consulted and the conditions it typed for those unchanged.
+    fn restore(&mut self, s: HookState) {
+        let HookState {
+            mode,
+            from,
+            finish_into,
+            finish_parked,
+            pending_return,
+            breaks,
+            top,
+            passed,
+            holding,
+            inputs,
+            reported,
+            next_watch,
+            watch_labels,
+        } = s;
+        let specs = std::mem::take(&mut self.breaks).specs;
+        self.breaks = Breaks::new(&self.prog, specs, breaks);
+        self.mode = mode;
+        self.from = from;
+        self.finish_into = finish_into;
+        self.finish_parked = finish_parked;
+        self.pending_return = pending_return;
+        self.top = top;
+        self.passed = passed;
+        self.holding = holding;
+        self.inputs = inputs;
+        self.reported = reported;
+        self.next_watch = next_watch;
+        self.watch_labels = watch_labels;
+    }
+
+    /// A snapshot of the session paused in `m` (D2b B1): refused at a fault stop (`last`, or
+    /// a task's fault about to unwind), which only a replayed unwind could resume.
+    fn snapshot(&self, m: &Machine, last: bool) -> Result<Box<Snapshot>, DebugError> {
+        let stop = match &self.last_stop {
+            Some(s @ (Stop::Paused(_) | Stop::Returned { .. } | Stop::Watched { .. })) if !last => {
+                s.clone()
+            }
+            _ => {
+                return Err(DebugError::Diagnostics(vec![
+                    Diagnostic::new(
+                        "debug.snapshot_here",
+                        "a fault stop can't be snapshotted: the run is about to unwind",
+                    )
+                    .hint(
+                        "take snapshots at a pause before the fault (a breakpoint or a step), \
+                         or rewind to an earlier one",
+                    ),
+                ]));
+            }
+        };
+        Ok(Box::new(Snapshot::new(
+            self.prog.clone(),
+            self.maps.clone(),
+            m,
+            self.state(),
+            self.out.borrow().clone(),
+            stop,
+        )))
+    }
+
     /// `stop` with the output written since the last report. Output past `max_stdout` (for the
     /// whole session) is dropped; a report that dropped some ends with `eval`'s marker,
     /// counting the bytes dropped since the last report.
@@ -497,6 +701,7 @@ impl DebugHook {
     /// Reports `stop` and serves commands until one resumes the run. `last`: the run cannot
     /// resume; only inspection and `End` are served.
     pub(super) fn pause(&mut self, m: &mut Machine, stop: Stop, last: bool) -> Result<(), Fault> {
+        self.last_stop = Some(stop.clone());
         let mut report = self.report(stop);
         if last {
             // The run's end: its notes come with it, as with a final report (`run`).
@@ -592,6 +797,15 @@ impl DebugHook {
                 }
                 Ok(Cmd::Watches(reply)) => {
                     let _ = reply.send(Ok(self.watches(m)));
+                }
+                Ok(Cmd::Snapshot(reply)) => {
+                    let _ = reply.send(self.snapshot(m, last));
+                }
+                // A final pause too (B5): the run ends here either way. The heap keeps empty
+                // entries, so the objects released as the run ends close no socket.
+                Ok(Cmd::Rewind(reply)) => {
+                    let _ = reply.send(Ok(m.heap.take_socks()));
+                    return Err(ended());
                 }
                 Ok(Cmd::End) | Err(_) => return Err(ended()),
             }
@@ -802,6 +1016,8 @@ fn refuse(cmd: Cmd, why: &str) {
         Cmd::Watch(_, r) => no(r, why),
         Cmd::Unwatch(_, r) => no(r, why),
         Cmd::Watches(r) => no(r, why),
+        Cmd::Snapshot(r) => no(r, why),
+        Cmd::Rewind(r) => no(r, why),
         Cmd::Typed(_) | Cmd::End => {}
     }
 }

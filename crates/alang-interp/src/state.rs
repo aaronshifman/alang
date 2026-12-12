@@ -72,10 +72,6 @@ impl MachineState {
     /// An estimate of the state's size in bytes, for the snapshot caps (D2b B6): the heap's
     /// words and objects, and the locals of every frame (running, parked, or in a
     /// continuation). The captured output is the snapshot's to add.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the snapshot registry's caps use it (D2b Task 7)")
-    )]
     pub(crate) fn estimate(&self) -> usize {
         let locals = |fs: &[Frame]| fs.iter().map(|f| f.locals.len()).sum::<usize>();
         let tasks: usize = self.tasks.iter().map(|t| locals(t.frames())).sum();
@@ -98,10 +94,6 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
     /// end of a step (`after`), never inside a nested call (so `canon_depth` is 0, and a
     /// restore keeps it 0), while frames are moving, or with a watched write pending. The destructuring is exhaustive: a new
     /// field fails to build until it is saved or classified as config or cache.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a debug session's snapshot takes it (D2b Task 4)")
-    )]
     pub(crate) fn save(&self) -> MachineState {
         let Machine {
             prog: _,
@@ -198,13 +190,6 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
     /// saved. What the state saved overrides the config: the heap's `no_reuse`, the
     /// scheduler's `rng`, the `guard` and the `clock` (a real clock skipping the time since
     /// the save). It continues with `continue_shown_with`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a rewound or forked debug session starts from it (D2b Task 4)"
-        )
-    )]
     pub(crate) fn restore(
         prog: &'p Program,
         io: &'io mut dyn Io,

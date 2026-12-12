@@ -73,6 +73,18 @@ pub fn codebase(defs: &str) -> Codebase {
 
 /// A session over `expr` in `cb`.
 pub fn session_in(cb: Codebase, expr: &str, opts: Opts) -> (Codebase, Session, Report, Entry) {
+    session_applied(cb, expr, opts, None, false)
+}
+
+/// `session_in`, applying the entry's value to the arguments `args` builds (a replay), not
+/// pausing until the last is applied if `hold`.
+pub fn session_applied(
+    cb: Codebase,
+    expr: &str,
+    opts: Opts,
+    args: Option<Args>,
+    hold: bool,
+) -> (Codebase, Session, Report, Entry) {
     let Opts {
         config,
         idle,
@@ -102,8 +114,8 @@ pub fn session_in(cb: Codebase, expr: &str, opts: Opts) -> (Codebase, Session, R
         prog: Arc::new(prog),
         maps: Arc::new(maps),
         config,
-        args: None,
-        hold: false,
+        args,
+        hold,
         idle,
         slots,
         interrupt,

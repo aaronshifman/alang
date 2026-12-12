@@ -787,13 +787,6 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
 
     /// Continues a run restored from a snapshot (D2b B2): from the top of `drive`, in the phase
     /// it was saved in, then as `run_shown_with`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a rewound debug session continues with it (D2b Task 4)"
-        )
-    )]
     pub(crate) fn continue_shown_with<H: Hook>(
         &mut self,
         h: &mut H,

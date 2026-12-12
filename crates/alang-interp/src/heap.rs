@@ -310,7 +310,7 @@ pub(crate) struct LiveSocks {
     not(test),
     expect(
         dead_code,
-        reason = "a rewound or forked debug session restores with it (D2b Task 4)"
+        reason = "a forked debug session restores with `Fork` (D2b Task 7)"
     )
 )]
 pub(crate) enum Socks {
@@ -736,13 +736,6 @@ impl Heap {
 
     /// Moves the socket table out (D2b B5), leaving every entry empty: releasing the objects
     /// that refer to them afterwards (the old run's teardown) closes nothing.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a rewinding debug session takes them (D2b Task 4)"
-        )
-    )]
     pub(crate) fn take_socks(&mut self) -> LiveSocks {
         self.open = 0;
         LiveSocks {

@@ -7,10 +7,11 @@ mod hook;
 mod inspect;
 mod maps;
 mod shape;
+mod snapshot;
 mod watch;
 
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -21,15 +22,18 @@ use alang_types::Shape;
 
 use crate::budget::{Config, Fault};
 use crate::control::{Halt, RUN_STACK, Slots};
+use crate::heap::{LiveSocks, Socks};
 use crate::machine::Inputs;
 use crate::value::Word;
 use evaluate::EvalRequest;
 use hook::{Cmd, Progress, Reply};
+use snapshot::IoLog;
 use watch::WatchRequest;
 
 pub use alang_store::BreakAt;
 pub use compile::{compile_condition, compile_watch};
 pub use maps::Maps;
+pub use snapshot::{IoKind, IoOp, Snapshot};
 
 /// How long a session waits for its next command before it ends.
 pub const IDLE: Duration = Duration::from_secs(600);
@@ -318,12 +322,40 @@ pub struct Start {
     pub breaks: Vec<BreakSpec>,
 }
 
+/// What a session thread runs with besides its program and state (D2b B5, B11): a session
+/// keeps its own, and starts a rewound run's thread with it.
+#[derive(Clone)]
+pub struct Resume {
+    pub config: Config,
+    /// As `Start::interrupt`.
+    pub interrupt: Halt,
+    pub slots: Option<Slots>,
+    pub idle: Duration,
+    /// The breakpoints (the session's current ones).
+    pub breaks: Vec<BreakSpec>,
+}
+
+/// A rewind's outcome (D2b B5, B9): the snapshot's stop again, and the io the program did
+/// since the snapshot was taken (Task 5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rewound {
+    pub report: Report,
+    /// The io since the snapshot, oldest first.
+    pub io: Vec<IoOp>,
+    /// Entries of it the log no longer holds.
+    pub io_dropped: u64,
+}
+
 /// A program running paused on its own thread.
 pub struct Session {
     cmds: Sender<Cmd>,
     thread: Option<JoinHandle<()>>,
     prog: Arc<Program>,
     ended: bool,
+    /// What a rewound run's thread starts with; `set_breaks` keeps its breakpoints current.
+    template: Resume,
+    /// The program's io, across rewinds (D2b B7).
+    log: Arc<Mutex<IoLog>>,
 }
 
 // Sessions live in the MCP worker's registry, which other threads hand requests to.
@@ -354,32 +386,92 @@ fn internal(message: &str) -> Report {
 impl Session {
     /// Runs until the first stop (or the end).
     pub fn start(s: Start) -> (Session, Report) {
+        let mut session = Session {
+            // Replaced by `launch`.
+            cmds: mpsc::channel().0,
+            thread: None,
+            prog: s.prog.clone(),
+            ended: true,
+            template: Resume {
+                config: s.config.clone(),
+                interrupt: s.interrupt.clone(),
+                slots: s.slots.clone(),
+                idle: s.idle,
+                breaks: s.breaks.clone(),
+            },
+            log: Arc::default(),
+        };
+        let report = session.launch(move |cmds, first| hook::run(s, cmds, first));
+        (session, report)
+    }
+
+    /// Starts the session's thread running `f` (`hook::run` or `hook::resume`), and waits for
+    /// its first stop.
+    fn launch(
+        &mut self,
+        f: impl FnOnce(Receiver<Cmd>, Reply<Progress>) + Send + 'static,
+    ) -> Report {
         let (cmds, cmd_rx) = mpsc::channel();
         let (first, first_rx) = mpsc::channel();
-        let prog = s.prog.clone();
+        self.cmds = cmds;
         let thread = std::thread::Builder::new()
             .name("alang-debug".into())
             .stack_size(RUN_STACK)
-            .spawn(move || hook::run(s, cmd_rx, first));
-        let mut session = Session {
-            cmds,
-            thread: None,
-            prog,
-            ended: true,
-        };
+            .spawn(move || f(cmd_rx, first));
         let Ok(thread) = thread else {
-            return (
-                session,
-                internal("the debug session's thread did not start"),
-            );
+            self.ended = true;
+            return internal("the debug session's thread did not start");
         };
-        session.thread = Some(thread);
-        session.ended = false;
+        self.thread = Some(thread);
+        self.ended = false;
         // The first stop is a step's: it types no conditions (B3, B5).
-        let report = session
-            .progress(&first_rx, &mut no_typer)
-            .unwrap_or_else(|_| internal("the debug session's thread stopped"));
-        (session, report)
+        self.progress(&first_rx, &mut no_typer)
+            .unwrap_or_else(|_| internal("the debug session's thread stopped"))
+    }
+
+    /// A snapshot of the paused session (D2b A7, B1): its whole state, which `rewind` returns
+    /// to. Refused at a fault stop (`debug.snapshot_here`); `Ended` once the run has ended.
+    pub fn snapshot(&mut self) -> Result<Snapshot, DebugError> {
+        let mut snap = self.ask(Cmd::Snapshot)?;
+        // The log grows only while the run runs, and it is paused.
+        snap.io_mark = self.log().len();
+        Ok(*snap)
+    }
+
+    /// Returns the session to `snap` (one of its own snapshots), paused at its stop, whatever
+    /// the session is doing: paused, at a final fault, or ended (D2b A8, B5). The run it was
+    /// in ends; of its sockets, those open both then and now are kept (B8). The snapshot is
+    /// kept, so it can be rewound to again.
+    pub fn rewind(&mut self, snap: &Snapshot) -> Result<Rewound, DebugError> {
+        let live = match self.thread.take() {
+            Some(t) => {
+                let (reply, answer) = mpsc::channel();
+                let live = match self.cmds.send(Cmd::Rewind(reply)) {
+                    Ok(()) => answer.recv().ok().and_then(Result::ok),
+                    // The thread has exited.
+                    Err(_) => None,
+                };
+                // A thread that refused the rewind ends anyway.
+                let _ = self.cmds.send(Cmd::End);
+                let _ = t.join();
+                live
+            }
+            None => None,
+        };
+        // Without the thread's table, every socket the snapshot had is gone.
+        let socks = Socks::Rewind(live.unwrap_or_else(LiveSocks::default));
+        let (snap, r) = (snap.clone(), self.template.clone());
+        let report = self.launch(move |cmds, first| hook::resume(snap, socks, r, cmds, first));
+        Ok(Rewound {
+            report,
+            io: Vec::new(),
+            io_dropped: 0,
+        })
+    }
+
+    /// The session's io log.
+    fn log(&self) -> std::sync::MutexGuard<'_, IoLog> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Runs to the next stop `mode` asks for. A conditional breakpoint whose condition is not
@@ -409,6 +501,8 @@ impl Session {
     /// is kept and never hits. Conditions already typed for a breakpoint whose id, member,
     /// node and `when` are unchanged are kept.
     pub fn set_breaks(&mut self, specs: Vec<BreakSpec>) -> Result<(), DebugError> {
+        // A rewound run starts with these too.
+        self.template.breaks = specs.clone();
         self.ask(|reply| Cmd::Breaks(specs, reply))
     }
 

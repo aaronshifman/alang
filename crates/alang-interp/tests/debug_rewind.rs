@@ -1,0 +1,334 @@
+//! Snapshots and rewinding a paused debug session (debugger D2b, A7, A8, A12).
+mod common;
+
+use std::sync::Arc;
+
+use alang_interp::debug::*;
+use alang_interp::{Config, Inputs, Obj};
+use common::*;
+
+const F: &str = "(def g (fn (n) (* n 2)))\n(def f (fn (x) (if (< x 2) (g x) (+ (g x) 1))))";
+
+const BUMP: &str = "(def bump (fn (r n) (if (< n 1) (ref-get r) (let ((u (ref-set! (+ (ref-get r) 1) r))) (bump r (- n 1))))))\n\
+                    (def run (fn (k) (let ((r (ref 0))) (bump r k))))";
+
+/// Limits no test reaches, and the session's end checks that every object was released.
+fn leak_checked() -> Opts {
+    with_config(Config {
+        check_leaks: true,
+        ..long()
+    })
+}
+
+/// The breakpoint a stop reports, by id.
+fn hit(r: &Report) -> Option<u32> {
+    r.breakpoint.as_ref().map(|h| h.id)
+}
+
+/// snapshot → step → rewind → identical state: location, frames and locals, a Ref's
+/// contents, and the output from there on (A12).
+#[test]
+fn rewinding_restores_the_whole_state() {
+    within(|| {
+        let (cb, mut s, _, e) = session_opts(
+            "(def bump (fn (r) (let ((u (ref-set! (+ (ref-get r) 1) r))) (print \"x\"))))\n\
+             (def run (fn (n) (let ((r (ref n))) (let ((a (bump r))) (let ((b (bump r))) (ref-get r))))))",
+            "(run 10)",
+            leak_checked(),
+        );
+        let mut r = s.step(Mode::Step).unwrap();
+        while !at(&r).starts_with("in bump") {
+            r = s.step(Mode::Step).unwrap();
+        }
+        let frames = s.frames().unwrap();
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "(ref-get r)").unwrap(), "10");
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap.stop(), &r.stop);
+        assert!(snap.steps() > 0 && snap.tasks() == 1 && snap.bytes() > 0);
+        let ended = s.step(Mode::Continue).unwrap();
+        assert_eq!(at(&ended), "value 12");
+        assert!(s.is_ended());
+        let first = ended.stdout.clone();
+        assert_eq!(first, "xx");
+        let r = s.rewind(&snap).unwrap();
+        assert!(!s.is_ended());
+        assert_eq!(r.report.stop, snap.stop().clone());
+        assert_eq!((r.report.stdout.as_str(), r.report.last), ("", false));
+        assert!(r.io.is_empty());
+        assert_eq!(s.frames().unwrap(), frames);
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "(ref-get r)").unwrap(), "10");
+        let again = s.step(Mode::Continue).unwrap();
+        assert_eq!(at(&again), "value 12");
+        assert_eq!(again.stdout, first);
+    });
+}
+
+/// A snapshot is kept: rewinding to it twice works, after the program ended too (A8).
+#[test]
+fn rewinding_twice_to_one_snapshot() {
+    within(|| {
+        let (_cb, mut s, _, _) = session_opts(F, "(+ (f 3) (f 4))", leak_checked());
+        steps(&mut s, &[Mode::Step, Mode::Step, Mode::Step]);
+        let snap = s.snapshot().unwrap();
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 16"]);
+        s.rewind(&snap).unwrap();
+        let frames = s.frames().unwrap();
+        let first = steps(&mut s, &[Mode::Step, Mode::Next, Mode::Finish]);
+        let r = s.rewind(&snap).unwrap();
+        assert_eq!(r.report.stop, snap.stop().clone());
+        assert_eq!(s.frames().unwrap(), frames);
+        assert_eq!(
+            steps(&mut s, &[Mode::Step, Mode::Next, Mode::Finish]),
+            first
+        );
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 16"]);
+    });
+}
+
+/// A step after a rewind goes on from the snapshot's stop as the step after the snapshot did
+/// (D2b B2 (a)): the marks already passed at its pc do not stop again.
+#[test]
+fn a_rewound_step_goes_on_past_the_snapshot_s_stop() {
+    within(|| {
+        let (_cb, mut s, _, _) = session_cb(F, "(f 5)");
+        let mut r = s.step(Mode::Step).unwrap();
+        while at(&r) != "in f: (< x 2)" {
+            r = s.step(Mode::Step).unwrap();
+        }
+        let snap = s.snapshot().unwrap();
+        let modes = [Mode::Step, Mode::Step, Mode::Step, Mode::Step];
+        let first = steps(&mut s, &modes);
+        assert_eq!(first[0], "in f: (+ (g x) 1)");
+        assert_eq!(first[3], "value 11");
+        s.rewind(&snap).unwrap();
+        assert_eq!(steps(&mut s, &modes), first);
+    });
+}
+
+/// A snapshot at a breakpoint's stop keeps what the breakpoint consulted there (D2b B2 (a),
+/// `Breaks.last`): after a rewind, the breakpoint's other mark at that pc passes.
+#[test]
+fn a_rewind_to_a_breakpoint_s_stop_does_not_stop_there_again() {
+    within(|| {
+        let (cb, mut s, _, _) = session_cb(F, "(f 5)");
+        let g = member(&cb, "g");
+        let map = cb.source_map(&g.0, g.1).unwrap();
+        let both = BreakSpec {
+            at: BreakAt::Nodes(vec![
+                map.nodes_at("g/body/fn-body")[0],
+                map.nodes_at("g/body/fn-body/arg[0]")[0],
+            ]),
+            ..brk(&cb, 1, "g/body/fn-body")
+        };
+        s.set_breaks(vec![both]).unwrap();
+        let r = s.step(Mode::Continue).unwrap();
+        assert_eq!((at(&r).as_str(), hit(&r)), ("in g: (* n 2)", Some(1)));
+        let snap = s.snapshot().unwrap();
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 11"]);
+        s.rewind(&snap).unwrap();
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 11"]);
+    });
+}
+
+/// Breakpoints and watches are session state the snapshot holds (D2a B10): after a rewind
+/// a watch set after the snapshot is gone, one set before is back with its id, and the
+/// breakpoint the snapshot was paused at does not stop again at once.
+#[test]
+fn rewinding_restores_watches_and_breakpoint_state() {
+    within(|| {
+        let (cb, mut s, _, e) = session_opts(BUMP, "(run 3)", leak_checked());
+        s.set_breaks(vec![brk(&cb, 1, "bump")]).unwrap();
+        let r = s.step(Mode::Continue).unwrap();
+        assert_eq!(hit(&r), Some(1));
+        let w = watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
+        assert_eq!(w.id, 1);
+        let snap = s.snapshot().unwrap();
+        assert_eq!(
+            at(&s.step(Mode::Continue).unwrap()),
+            "watch 1 0 -> 1 in bump: (ref-set! (+ (ref-get r) 1) r)"
+        );
+        let w2 = watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
+        assert_eq!(w2.id, 2);
+        s.rewind(&snap).unwrap();
+        let ws = s.watches().unwrap();
+        assert_eq!(ws.len(), 1);
+        assert_eq!((ws[0].id, ws[0].value.as_str()), (1, "(ref 0)"));
+        // Not the breakpoint again where the snapshot was paused: the write comes first.
+        let r = s.step(Mode::Continue).unwrap();
+        assert_eq!(
+            at(&r),
+            "watch 1 0 -> 1 in bump: (ref-set! (+ (ref-get r) 1) r)"
+        );
+        // The watch ids go on from the snapshot's.
+        assert_eq!(watch_at(&cb, &e, &mut s, 0, "r", None).unwrap().id, 2);
+        s.set_breaks(vec![]).unwrap();
+        s.unwatch(1).unwrap();
+        s.unwatch(2).unwrap();
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 3"]);
+    });
+}
+
+/// A snapshot at a watch stop (made in `after`) resumes from the top of the next step (D2b
+/// B2 (b)): the same stops follow.
+#[test]
+fn a_snapshot_at_a_watch_stop_resumes() {
+    within(|| {
+        let (cb, mut s, _, e) = session_opts(BUMP, "(run 3)", leak_checked());
+        s.set_breaks(vec![brk(&cb, 1, "bump")]).unwrap();
+        s.step(Mode::Continue).unwrap();
+        s.set_breaks(vec![]).unwrap();
+        watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
+        let r = s.step(Mode::Continue).unwrap();
+        assert!(matches!(r.stop, Stop::Watched { .. }), "{r:?}");
+        let snap = s.snapshot().unwrap();
+        let modes = [Mode::Step, Mode::Continue, Mode::Next, Mode::Continue];
+        let first = steps(&mut s, &modes);
+        assert_eq!(
+            first[1],
+            "watch 1 1 -> 2 in bump: (ref-set! (+ (ref-get r) 1) r)"
+        );
+        let r = s.rewind(&snap).unwrap();
+        assert_eq!(r.report.stop, snap.stop().clone());
+        assert_eq!(steps(&mut s, &modes), first);
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 3"]);
+    });
+}
+
+/// A snapshot at `finish`'s `Returned` stop (made in `after`) resumes (D2b B2 (b)): the
+/// finish check it skips had nothing left to do.
+#[test]
+fn a_snapshot_at_a_returned_stop_resumes() {
+    within(|| {
+        let (_cb, mut s, _, _) = session_cb(F, "(+ (f 3) (f 4))");
+        let mut r = s.step(Mode::Step).unwrap();
+        while !at(&r).starts_with("in g") {
+            r = s.step(Mode::Step).unwrap();
+        }
+        let r = s.step(Mode::Finish).unwrap();
+        assert!(at(&r).starts_with("returned 6 in f"), "{}", at(&r));
+        let frames = s.frames().unwrap();
+        let snap = s.snapshot().unwrap();
+        let modes = [Mode::Step, Mode::Step, Mode::Step];
+        let first = steps(&mut s, &modes);
+        assert_eq!(first[0], "in expr: (f 4)");
+        s.rewind(&snap).unwrap();
+        assert_eq!(s.frames().unwrap(), frames);
+        assert_eq!(steps(&mut s, &modes), first);
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 16"]);
+    });
+}
+
+/// A fault stop can't be snapshotted (B1).
+#[test]
+fn a_fault_stop_refuses_a_snapshot() {
+    within(|| {
+        let (mut s, _) = session("", "(+ 1 (/ 1 0))");
+        let r = s.step(Mode::Continue).unwrap();
+        assert!(matches!(r.stop, Stop::Fault { .. }));
+        match s.snapshot() {
+            Err(DebugError::Diagnostics(ds)) => {
+                assert_eq!(ds[0].code, "debug.snapshot_here");
+                assert!(ds[0].hint.is_some(), "{ds:?}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a fault stop was snapshotted"),
+        }
+    });
+}
+
+/// An ended session has nothing to snapshot (B1).
+#[test]
+fn an_ended_session_refuses_a_snapshot() {
+    within(|| {
+        let (mut s, _) = session("", "(+ 1 2)");
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 3"]);
+        assert!(matches!(s.snapshot(), Err(DebugError::Ended)));
+    });
+}
+
+/// A session paused at its final fault rewinds (D2b B5: the final pause serves `Rewind`), and
+/// runs to the same fault again.
+#[test]
+fn a_final_fault_rewinds() {
+    within(|| {
+        let (mut s, _) = session("", "(+ 1 (/ 1 0))");
+        let snap = s.snapshot().unwrap();
+        let fault = s.step(Mode::Continue).unwrap();
+        assert!(
+            matches!(fault.stop, Stop::Fault { last: true, .. }),
+            "{fault:?}"
+        );
+        let r = s.rewind(&snap).unwrap();
+        assert_eq!(r.report.stop, snap.stop().clone());
+        let again = s.step(Mode::Continue).unwrap();
+        assert_eq!(again.stop, fault.stop);
+    });
+}
+
+/// Multi-task: the interleaving after a rewind is the one after the snapshot (A12).
+#[test]
+fn a_multi_task_snapshot_schedules_the_same_after_a_rewind() {
+    within(|| {
+        let defs = "(def say (fn (c n) (if (< n 1) unit (let ((u (print c))) (say c (- n 1))))))\n\
+                    (def go (fn (u) (scope (fn (s) (let ((a (spawn (fn () (say \"a\" 6)) s)) \
+                    (b (spawn (fn () (say \"b\" 6)) s))) (let ((x (await a)) (y (await b))) unit))))))";
+        let (_cb, mut s, _, _) = session_cb(defs, "(go unit)");
+        let mut out = String::new();
+        let snap = loop {
+            let r = s.step(Mode::Step).unwrap();
+            assert!(matches!(r.stop, Stop::Paused(_)), "{r:?}");
+            out.push_str(&r.stdout);
+            if out.contains('a') && out.contains('b') {
+                let snap = s.snapshot().unwrap();
+                assert!(snap.tasks() >= 3, "{}", snap.tasks());
+                break snap;
+            }
+        };
+        let first = s.step(Mode::Continue).unwrap();
+        assert_eq!(at(&first), "value unit");
+        assert!(first.stdout.contains('a') && first.stdout.contains('b'));
+        s.rewind(&snap).unwrap();
+        let again = s.step(Mode::Continue).unwrap();
+        assert_eq!((at(&again), again.stdout), (at(&first), first.stdout));
+    });
+}
+
+/// The arguments of a replay: three strings, built again by each call.
+#[allow(
+    clippy::result_large_err,
+    reason = "`Args` returns a `Fault`, as replays do"
+)]
+fn three_strings() -> Args {
+    Arc::new(|i: &mut Inputs| {
+        let h = i.heap();
+        Ok(["a", "bb", "ccc"]
+            .map(|s| h.alloc(Obj::Str(s.into())))
+            .to_vec())
+    })
+}
+
+/// A replay's inputs: a snapshot in a replay session continues with the same inputs, taken
+/// while they are applied or before they are built (D2b B3).
+#[test]
+fn a_replay_session_rewinds() {
+    within(|| {
+        let defs =
+            "(def len3 (fn (a b c) (+ (string-length a) (+ (string-length b) (string-length c)))))";
+        for hold in [true, false] {
+            let (_cb, mut s, first, _) = session_applied(
+                codebase(defs),
+                "len3",
+                leak_checked(),
+                Some(three_strings()),
+                hold,
+            );
+            assert!(matches!(first.stop, Stop::Paused(_)), "{first:?}");
+            let snap = s.snapshot().unwrap();
+            let frames = s.frames().unwrap();
+            assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 6"], "hold {hold}");
+            s.rewind(&snap).unwrap();
+            assert_eq!(s.frames().unwrap(), frames);
+            assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 6"], "hold {hold}");
+        }
+    });
+}

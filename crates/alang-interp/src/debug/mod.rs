@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use alang_lower::Program;
-use alang_store::{Binder, Hash, NodeId};
+use alang_store::{Binder, HDef, Hash, NodeId};
 use alang_syntax::Diagnostic;
 use alang_types::Shape;
 
@@ -30,9 +30,9 @@ use hook::{Cmd, Progress, Reply};
 use watch::WatchRequest;
 
 pub use alang_store::BreakAt;
-pub use compile::{compile_condition, compile_watch};
+pub use compile::{compile_condition, compile_set, compile_watch};
 pub use maps::Maps;
-pub use snapshot::{IoKind, IoLog, IoOp, Snapshot};
+pub use snapshot::{IoKind, IoLog, IoOp, Snapshot, Snapshots};
 
 /// How long a session waits for its next command before it ends.
 pub const IDLE: Duration = Duration::from_secs(600);
@@ -192,6 +192,35 @@ pub struct WatchTarget {
     pub scope: Vec<(Binder, String, bool)>,
     /// The element an element watch watches; `None` watches the whole Ref or Array.
     pub index: Option<usize>,
+}
+
+/// An override of a fork's local for `compile_set` to type (D2b A10, B10): `local` of the
+/// paused frame at `site` is to hold what `expr` gives.
+#[derive(Debug, Clone)]
+pub struct SetRequest {
+    /// The paused frame (`Session::frame_site(None, 0)`).
+    pub site: FrameSite,
+    /// The local's source name.
+    pub local: String,
+    /// The new value's source.
+    pub expr: String,
+    /// The frame's visible locals (`Session::frame_shapes`): `expr` is typed at them.
+    pub shapes: LocalShapes,
+    /// The session's program: the probe is lowered as an extension of it.
+    pub prog: Arc<Program>,
+    /// The evaluated expression the session runs (source and HIR): where a frame of it is
+    /// typed (`site.member` is `None`).
+    pub entry: Option<(String, HDef)>,
+}
+
+/// An override, typed and lowered (`compile_set`): a probe giving the new value, for
+/// `Session::set_local`.
+#[derive(Debug, Clone)]
+pub struct SetValue {
+    /// A `lower_extension` of the session's program whose entry is the probe.
+    pub ext: Arc<Program>,
+    /// The probe's binders (`Probe::scope`).
+    pub scope: Vec<(Binder, String, bool)>,
 }
 
 /// A watch a session holds (B6).
@@ -415,6 +444,29 @@ impl Session {
         (session, report)
     }
 
+    /// A new session continuing from `snap` (D2b A10, B11), independent of the session that
+    /// took it: with its own io log (empty), no snapshots, `r`'s limits, interrupt, pool
+    /// gate and breakpoints, and no sockets (a socket the snapshot had faults
+    /// `debug.socket_in_fork` on use, B8). It inherits the snapshot's watches. Its first
+    /// report is the snapshot's stop.
+    pub fn fork(snap: &Snapshot, r: Resume) -> (Session, Report) {
+        let mut session = Session {
+            // Replaced by `launch`.
+            cmds: mpsc::channel().0,
+            thread: None,
+            prog: snap.prog.clone(),
+            ended: true,
+            template: r.clone(),
+            log: Arc::default(),
+            diverged: false,
+        };
+        let (snap, log) = (snap.clone(), session.log.clone());
+        let report = session
+            .launch(move |cmds, first| hook::resume(snap, Socks::Fork, r, log, cmds, first))
+            .unwrap_or_else(internal);
+        (session, report)
+    }
+
     /// Starts the session's thread running `f` (`hook::run` or `hook::resume`), and waits for
     /// its first stop; `Err` says why there is none (the session has ended).
     fn launch(
@@ -606,6 +658,21 @@ impl Session {
             halt,
         });
         self.ask(|reply| Cmd::Watch(req, reply))
+    }
+
+    /// Sets local `name` of the paused frame at `site` (frame 0 of the paused task) to the
+    /// value `v` (from `compile_set`) gives, run in that frame as `eval` runs a probe; returns
+    /// the value, printed (D2b A10, B10). The frame releases the value it held. Refused with
+    /// `debug.set_local` for a name the frame has no local of, a `letrec` member (it has no
+    /// variable of its own) and a local the frame does not use after this point. A closure
+    /// that captured the local before keeps its own copy. `Ended` at a final fault.
+    pub fn set_local(
+        &mut self,
+        site: FrameSite,
+        name: String,
+        v: SetValue,
+    ) -> Result<String, DebugError> {
+        self.ask(|reply| Cmd::Set(Box::new((site, name, v)), reply))
     }
 
     /// Removes watch `id`; whether there was one.

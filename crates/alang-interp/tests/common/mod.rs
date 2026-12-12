@@ -297,3 +297,46 @@ pub fn within<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the test took over {WAIT:?}"),
     }
 }
+
+/// What a fork runs with in the tests: limits no test reaches, the real idle timeout, no pool
+/// gate, no breakpoints.
+pub fn resume_opts() -> Resume {
+    let o = Opts::default();
+    Resume {
+        config: o.config,
+        interrupt: o.interrupt,
+        slots: o.slots,
+        idle: o.idle,
+        breaks: Vec::new(),
+    }
+}
+
+/// Sets local `name` of the paused frame to `expr`, the way the front ends do: `compile_set`
+/// at the frame's site and shapes, then `Session::set_local`. Returns the new value, shown.
+pub fn set_local(
+    cb: &Codebase,
+    entry: &Entry,
+    s: &mut Session,
+    name: &str,
+    expr: &str,
+) -> Result<String, DebugError> {
+    let site = s.frame_site(None, 0)?;
+    let cx = cb.eval_context().unwrap();
+    let req = SetRequest {
+        site,
+        local: name.to_string(),
+        expr: expr.to_string(),
+        shapes: s.frame_shapes(site)?,
+        prog: s.program().clone(),
+        entry: Some(entry.clone()),
+    };
+    let value = compile_set(
+        cb,
+        &cx,
+        &req,
+        &Config::default(),
+        &mut Expansions::default(),
+    )
+    .map_err(DebugError::Diagnostics)?;
+    s.set_local(site, name.to_string(), value)
+}

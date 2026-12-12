@@ -1,5 +1,5 @@
-//! What a front end types and lowers for a session: breakpoint conditions (D2a B4) and watch
-//! targets (B6). Shared by the MCP server and the tests.
+//! What a front end types and lowers for a session: breakpoint conditions (D2a B4), watch
+//! targets (B6) and a fork's overrides (D2b B10). Shared by the MCP server and the tests.
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use alang_lower::Program;
 use alang_store::{Codebase, EvalContext, Held, NodeId, ProbeAt};
 use alang_syntax::Diagnostic;
 
-use super::{Condition, TypeRequest, WatchTarget};
+use super::{Condition, SetRequest, SetValue, TypeRequest, WatchTarget};
 use crate::budget::{Budget, Config};
 use crate::expand::{Expansions, prepare_extension};
 use crate::machine::CapturedIo;
@@ -110,5 +110,78 @@ pub fn compile_watch(
         ext: Arc::new(ext),
         scope: probe.scope,
         index,
+    })
+}
+
+/// Types `req.expr` as a new value of local `req.local` in the paused frame `req.site` (D2b
+/// A10, B10) and lowers it as an extension of `req.prog`, for `Session::set_local`. The
+/// expression is typed as `debug_eval` types it (at the frame's shapes); its own errors come
+/// back as they are. It must have exactly the local's type: `(if true EXPR LOCAL)` must type,
+/// unifying the two at the instance the locals show (D1.5), else `debug.set_type`. A name
+/// the frame has no visible local of is `debug.set_local`.
+pub fn compile_set(
+    cb: &Codebase,
+    cx: &EvalContext,
+    req: &SetRequest,
+    config: &Config,
+    cache: &mut Expansions,
+) -> Result<SetValue, Vec<Diagnostic>> {
+    let local = &req.local;
+    if !req.shapes.iter().any(|(n, _)| n == local) {
+        let names: Vec<&str> = req.shapes.iter().map(|(n, _)| n.as_str()).collect();
+        return Err(vec![Diagnostic::new(
+            "debug.set_local",
+            format!(
+                "no local `{local}` in this frame; locals: {}",
+                names.join(", ")
+            ),
+        )]);
+    }
+    let at = match (req.site.member, &req.entry) {
+        (Some((h, i)), _) => ProbeAt::Member(h, i),
+        (None, Some((src, def))) => ProbeAt::Entry(src, def),
+        (None, None) => {
+            return Err(vec![Diagnostic::new(
+                "internal",
+                "a frame of the evaluated expression, without the expression",
+            )]);
+        }
+    };
+    let held = cx.name_shapes(req.shapes.clone());
+    let node = req.site.node;
+    let alone = cb.debug_probe_held(cx, at, node, &req.expr, &held)?;
+    let both = format!("(if true {} {local})", req.expr);
+    let probe = match cb.debug_probe_held(cx, at, node, &both, &held) {
+        Ok(p) => p,
+        Err(_) => {
+            let t = cb
+                .debug_probe_held(cx, at, node, local, &held)
+                .map(|p| p.type_text)
+                .unwrap_or_else(|_| "another type".into());
+            return Err(vec![
+                Diagnostic::new(
+                    "debug.set_type",
+                    format!(
+                        "`{local}` has type {t} here; the expression has type {}",
+                        alone.type_text
+                    ),
+                )
+                .hint("a fork's `set` needs exactly the local's type"),
+            ]);
+        }
+    };
+    let ext = prepare_extension(
+        cb,
+        cx,
+        &req.prog,
+        &probe.def,
+        config,
+        &mut Budget::new(config),
+        &mut CapturedIo::with_limit(0),
+        cache,
+    )?;
+    Ok(SetValue {
+        ext: Arc::new(ext),
+        scope: probe.scope,
     })
 }

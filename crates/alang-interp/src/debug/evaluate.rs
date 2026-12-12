@@ -6,16 +6,17 @@ use alang_store::{Binder, NO_NODE, SourceMap};
 use alang_syntax::Diagnostic;
 use alang_types::{Opacity, SHAPE_NODES, Shape};
 
-use super::hook::{DebugHook, Point};
+use super::hook::{DebugHook, Point, show_budget};
 use super::inspect::{cache_liveness, locals, owned, remake, task_frames, visible};
 use super::shape::shape;
-use super::{DebugError, FrameSite, LocalShapes};
+use super::{DebugError, FrameSite, LocalShapes, SetValue};
 use crate::budget::{Budget, Config, Fault, Site};
 use crate::control::Halt;
 use crate::heap::Heap;
 use crate::locate::trace_lines;
 use crate::machine::Inputs;
 use crate::machine::{CapturedIo, Frame, GState, Guard, Machine, NoHook, Outcome, Shown};
+use crate::structural::show_raw;
 use crate::tasks::TaskId;
 use crate::value::Word;
 
@@ -186,6 +187,74 @@ impl DebugHook {
     /// `debug_eval`'s request: `run_probe`.
     pub(super) fn eval(&self, m: &mut Machine, r: EvalRequest) -> Result<String, DebugError> {
         self.run_probe(m, r.site, &r.ext, &r.scope, r.halt)
+    }
+
+    /// `Session::set_local` (D2b B10): runs `v`'s probe in the paused frame at `site` and
+    /// stores its value in local `name`'s variable, releasing the value it held. Returns the
+    /// new value, printed.
+    pub(super) fn set(
+        &self,
+        m: &mut Machine,
+        site: FrameSite,
+        name: &str,
+        v: &SetValue,
+    ) -> Result<String, DebugError> {
+        let refuse = |message: String| {
+            DebugError::Diagnostics(vec![Diagnostic::new("debug.set_local", message)])
+        };
+        if site.task != m.cur || site.frame != 0 {
+            return Err(refuse(
+                "only the paused frame's locals can be set (frame 0 of the paused task)".into(),
+            ));
+        }
+        if self.site(m, Some(site.task), 0).ok() != Some(site) {
+            return Err(DebugError::BadFrame(format!(
+                "frame 0 of task {} changed since its site was read",
+                site.task
+            )));
+        }
+        cache_liveness(m, &[(site.task, 0)]);
+        let var = {
+            let m: &Machine = m;
+            let (fun, p, map) = self.located(m, site.task, 0)?;
+            let fr = frame_ref(m, site.task, 0);
+            let scope = map.scope(map.outermost(p.node));
+            let owned = owned(m, fr, p);
+            let held = visible(&scope, locals(fun, &scope, fr, &owned));
+            let Some(l) = held.iter().find(|l| l.name == name) else {
+                let names: Vec<&str> = held.iter().map(|l| l.name.as_str()).collect();
+                return Err(refuse(format!(
+                    "no local `{name}` in this frame; locals: {}",
+                    names.join(", ")
+                )));
+            };
+            if l.code.is_some() {
+                return Err(refuse(format!(
+                    "`{name}` is a `letrec` member: it has no variable of its own to set"
+                )));
+            }
+            let &(var, _) = fun
+                .binders
+                .iter()
+                .find(|(_, b)| *b == l.binder)
+                .expect("a local that is not a member has a binder");
+            if !owned.contains(&var) {
+                return Err(refuse(format!(
+                    "`{name}` is not used after this point, so setting it changes nothing"
+                )));
+            }
+            var
+        };
+        let w = self.run_probe_word(m, site, &v.ext, &v.scope, Halt::new())?;
+        // The paused task's frames are the machine's (`task_frames`).
+        let fr = m.frames.last_mut().expect("a paused frame");
+        let old = std::mem::replace(&mut fr.locals[var as usize], w);
+        // The frame owned the old value (checked above).
+        m.heap.dec(old).map_err(|f| self.eval_fault(f))?;
+        Ok(
+            show_raw(&m.heap, m.prog, w, VALUE_BYTES, &mut show_budget())
+                .unwrap_or_else(|_| "…".into()),
+        )
     }
 
     /// Runs `ext`'s entry (a probe's function) applied to the binders `scope` of the frame at

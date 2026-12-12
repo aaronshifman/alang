@@ -17,7 +17,7 @@ use super::snapshot::{HookState, IoKind, IoLog, IoOp, Snapshot};
 use super::watch::{WatchRequest, release_pending};
 use super::{
     Args, BreakAt, BreakHit, BreakSpec, Condition, DebugError, FrameSite, LocalShapes, Location,
-    Maps, Mode, Report, Resume, Start, Stop, TaskFrames, TypeRequest, WatchInfo,
+    Maps, Mode, Report, Resume, SetValue, Start, Stop, TaskFrames, TypeRequest, WatchInfo,
 };
 use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
@@ -70,6 +70,9 @@ pub(crate) enum Cmd {
     /// Ends the run for a rewind (D2b B5): the reply is its live socket table, which the run
     /// continuing from the snapshot keeps what it can of.
     Rewind(Reply<LiveSocks>),
+    /// Sets a local of the paused frame (D2b B10): the frame, the local's name and the probe
+    /// giving its new value; the reply is the value, printed.
+    Set(Box<(FrameSite, String, SetValue)>, Reply<String>),
     End,
 }
 
@@ -844,6 +847,22 @@ impl DebugHook {
                     }
                     let _ = reply.send(r);
                 }
+                // A run that cannot resume has no use for a new value.
+                Ok(Cmd::Set(_, reply)) if last => {
+                    let _ = reply.send(Err(DebugError::Ended));
+                }
+                Ok(Cmd::Set(req, reply)) => {
+                    // As `Eval`: the probe's sub-run holds a slot while it runs.
+                    if let Some(s) = &mut self.slot {
+                        s.resume();
+                    }
+                    let (site, name, v) = *req;
+                    let r = self.set(m, site, &name, &v);
+                    if let Some(s) = &mut self.slot {
+                        s.suspend();
+                    }
+                    let _ = reply.send(r);
+                }
                 Ok(Cmd::Unwatch(id, reply)) => {
                     let _ = reply.send(self.unwatch(m, id));
                 }
@@ -1071,6 +1090,7 @@ fn refuse(cmd: Cmd, why: &str) {
         Cmd::Watches(r) => no(r, why),
         Cmd::Snapshot(r) => no(r, why),
         Cmd::Rewind(r) => no(r, why),
+        Cmd::Set(_, r) => no(r, why),
         Cmd::Typed(_) | Cmd::End => {}
     }
 }

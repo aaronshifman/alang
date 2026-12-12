@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use alang_lower::{BlockId, Program, Var};
+use alang_syntax::Diagnostic;
 
 use super::hook::{Breaks, Point, Reported};
 use super::{Args, BreakHit, Maps, Mode, Stop};
@@ -12,8 +13,9 @@ use crate::machine::{CapturedIo, Machine};
 use crate::state::MachineState;
 use crate::tasks::{State, TaskId};
 
-/// A paused session's whole state (D2b A7, B4): what `Session::rewind` continues from. `Send`:
-/// the front end keeps it, and rewinds to it any number of times (each rewind clones it).
+/// A paused session's whole state (D2b A7, B4): what `Session::rewind` continues from. `Send`
+/// and `Sync`: the front end keeps it, shares it with forks, and rewinds to it any number of
+/// times (each rewind and fork clones it).
 #[derive(Clone)]
 pub struct Snapshot {
     /// The program and its source maps: what the resumed thread runs and reports with.
@@ -41,11 +43,25 @@ pub struct Snapshot {
     bytes: usize,
 }
 
-// The front end keeps snapshots and hands them to the threads that rewind to them.
+// The front end keeps snapshots and hands them to the threads that rewind to them; a fork
+// reads one (an `Arc<Snapshot>`, `Snapshots`) while its session runs (B14).
 const _: () = {
-    const fn send<T: Send>() {}
-    send::<Snapshot>();
+    const fn shared<T: Send + Sync>() {}
+    shared::<Snapshot>();
 };
+
+impl std::fmt::Debug for Snapshot {
+    /// Its stop and listing figures; the state it holds is not printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("stop", &self.stop)
+            .field("steps", &self.steps)
+            .field("tasks", &self.tasks)
+            .field("bytes", &self.bytes)
+            .field("io_mark", &self.io_mark)
+            .finish_non_exhaustive()
+    }
+}
 
 impl Snapshot {
     /// A snapshot of `m`, paused at `stop` (made by breakpoint `hit`) with `hook` and the
@@ -106,6 +122,163 @@ impl Snapshot {
     /// after it.
     pub fn io_mark(&self) -> u64 {
         self.io_mark
+    }
+}
+
+/// A session's snapshots by name (D2b A7, B6, B12), as the front end keeps them: at most
+/// `max` of them and about `max_bytes` in all (`Snapshot::bytes`). Over a cap, `add` refuses;
+/// nothing is evicted.
+pub struct Snapshots {
+    /// Oldest first.
+    list: Vec<(String, Arc<Snapshot>)>,
+    /// The number the next default name (`s1`, `s2`, …) tries.
+    next: u32,
+    max: usize,
+    max_bytes: usize,
+}
+
+impl Default for Snapshots {
+    fn default() -> Snapshots {
+        Snapshots::new()
+    }
+}
+
+/// `n` bytes, in MiB (rounded up) when there is at least one.
+fn mib(n: usize) -> String {
+    const MIB: usize = 1 << 20;
+    if n >= MIB {
+        format!("{} MiB", n.div_ceil(MIB))
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+impl Snapshots {
+    /// The most snapshots a session holds (A7).
+    pub const MAX: usize = 32;
+    /// The most bytes a session's snapshots hold in all, estimated (A7).
+    pub const MAX_BYTES: usize = 256 << 20;
+
+    /// An empty registry with the caps `MAX` and `MAX_BYTES`.
+    pub fn new() -> Snapshots {
+        Snapshots::with_caps(Self::MAX, Self::MAX_BYTES)
+    }
+
+    /// An empty registry holding at most `max` snapshots and `max_bytes` (tests).
+    pub fn with_caps(max: usize, max_bytes: usize) -> Snapshots {
+        Snapshots {
+            list: Vec::new(),
+            next: 1,
+            max,
+            max_bytes,
+        }
+    }
+
+    /// Keeps `snap` as `name`, or by default as the first of `s1`, `s2`, … from the last
+    /// default name on that is not in use. Refused with `debug.snapshot_exists` for a name in
+    /// use (checked first), and `debug.snapshot_cap` over a cap.
+    pub fn add(
+        &mut self,
+        name: Option<String>,
+        snap: Snapshot,
+    ) -> Result<(String, Arc<Snapshot>), Vec<Diagnostic>> {
+        if let Some(n) = &name
+            && self.position(n).is_some()
+        {
+            return Err(vec![
+                Diagnostic::new(
+                    "debug.snapshot_exists",
+                    format!("this session already has a snapshot named `{n}`"),
+                )
+                .hint("drop it first with `debug_drop`, or pick another name"),
+            ]);
+        }
+        let drop_one = "drop one with `debug_drop {session, snapshot}`";
+        if self.list.len() >= self.max {
+            return Err(vec![
+                Diagnostic::new(
+                    "debug.snapshot_cap",
+                    format!("this session holds {} snapshots, the most", self.max),
+                )
+                .hint(drop_one),
+            ]);
+        }
+        let total = self.list.iter().map(|(_, s)| s.bytes).sum::<usize>() + snap.bytes;
+        if total > self.max_bytes {
+            return Err(vec![
+                Diagnostic::new(
+                    "debug.snapshot_cap",
+                    format!(
+                        "this session would hold about {} of snapshots, more than {}",
+                        mib(total),
+                        mib(self.max_bytes)
+                    ),
+                )
+                .hint(drop_one),
+            ]);
+        }
+        let name = match name {
+            Some(n) => n,
+            None => loop {
+                let n = format!("s{}", self.next);
+                self.next += 1;
+                if self.position(&n).is_none() {
+                    break n;
+                }
+            },
+        };
+        let snap = Arc::new(snap);
+        self.list.push((name.clone(), snap.clone()));
+        Ok((name, snap))
+    }
+
+    /// The snapshot named `name`; `debug.no_snapshot` if there is none.
+    pub fn get(&self, name: &str) -> Result<Arc<Snapshot>, Vec<Diagnostic>> {
+        match self.position(name) {
+            Some(i) => Ok(self.list[i].1.clone()),
+            None => {
+                let hint = if self.list.is_empty() {
+                    "this session has no snapshots: take one with `debug_snapshot`".to_string()
+                } else {
+                    format!("this session's snapshots: {}", self.names().join(", "))
+                };
+                Err(vec![
+                    Diagnostic::new("debug.no_snapshot", format!("no snapshot named `{name}`"))
+                        .hint(hint),
+                ])
+            }
+        }
+    }
+
+    /// Drops the snapshot named `name`; whether there was one.
+    pub fn drop(&mut self, name: &str) -> bool {
+        match self.position(name) {
+            Some(i) => {
+                self.list.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The snapshots' names, oldest first.
+    pub fn names(&self) -> Vec<String> {
+        self.list.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// The snapshots with their names, oldest first.
+    pub fn list(&self) -> impl Iterator<Item = (&str, &Snapshot)> {
+        self.list.iter().map(|(n, s)| (n.as_str(), &**s))
+    }
+
+    /// There are none.
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Where the snapshot named `name` is in `list`.
+    fn position(&self, name: &str) -> Option<usize> {
+        self.list.iter().position(|(n, _)| n == name)
     }
 }
 

@@ -244,8 +244,11 @@ pub(crate) enum Resolving {
         cap: usize,
     },
     /// A resolution's thread, and its result once the scheduler has taken it off the channel.
+    /// The channel is behind a `Mutex` only so a `Task` is `Sync` (a snapshot's tasks are
+    /// shared between threads, D2b B14; it never saves this variant): `ready` reaches it with
+    /// `get_mut`, never locking.
     Running {
-        rx: std::sync::mpsc::Receiver<Resolved>,
+        rx: std::sync::Mutex<std::sync::mpsc::Receiver<Resolved>>,
         got: Option<Resolved>,
     },
 }
@@ -262,6 +265,9 @@ impl Resolving {
             }
             Resolving::Running { rx, got } => {
                 if got.is_none() {
+                    let rx = rx
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     match rx.try_recv() {
                         Ok(r) => *got = Some(r),
                         Err(TryRecvError::Disconnected) => {

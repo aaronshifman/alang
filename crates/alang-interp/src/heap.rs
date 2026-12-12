@@ -306,13 +306,6 @@ pub(crate) struct LiveSocks {
 
 /// Which sockets a restored heap gets (D2b B8).
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "a forked debug session restores with `Fork` (D2b Task 7)"
-    )
-)]
 pub(crate) enum Socks {
     /// A rewind: an entry keeps the live socket if it is the one saved (same serial) and still
     /// open; the others fault `debug.socket_gone` on use, and live entries the snapshot did not

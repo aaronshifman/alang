@@ -3076,7 +3076,10 @@ impl Machine<'_, '_, '_> {
             // lookup blocks the run instead.
             return Some(net::resolve(host));
         }
-        self.task_mut().resolving = Some(Resolving::Running { rx, got: None });
+        self.task_mut().resolving = Some(Resolving::Running {
+            rx: std::sync::Mutex::new(rx),
+            got: None,
+        });
         None
     }
 

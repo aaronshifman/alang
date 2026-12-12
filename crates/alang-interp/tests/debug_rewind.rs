@@ -660,3 +660,236 @@ fn a_socket_open_at_the_rewind_keeps_working() {
         );
     });
 }
+
+/// Steps until the session is paused at a location starting with `prefix`.
+fn step_until(s: &mut Session, prefix: &str) -> Report {
+    let mut r = s.step(Mode::Step).unwrap();
+    while !at(&r).starts_with(prefix) {
+        assert!(matches!(r.stop, Stop::Paused(_)), "{r:?}");
+        r = s.step(Mode::Step).unwrap();
+    }
+    r
+}
+
+/// The diagnostics a refused call gave.
+fn refused<T: std::fmt::Debug>(r: Result<T, DebugError>) -> Vec<alang_syntax::Diagnostic> {
+    match r {
+        Err(DebugError::Diagnostics(ds)) => ds,
+        r => panic!("{r:?}"),
+    }
+}
+
+/// A fork with an override runs to a different outcome; the parent is unaffected (A10, A12).
+/// The fork starts at the snapshot's stop, with an io log of its own.
+#[test]
+fn a_fork_with_an_override_differs_and_the_parent_does_not() {
+    within(|| {
+        let (cb, mut s, _, e) = session_cb("(def f (fn (x) (* x 2)))", "(f 5)");
+        let r = step_until(&mut s, "in f");
+        let snap = s.snapshot().unwrap();
+        let (mut fork, fr) = Session::fork(&snap, resume_opts());
+        assert_eq!(fr.stop, r.stop);
+        assert!(!fork.is_ended() && fork.io_log().lock().unwrap().is_empty());
+        assert_eq!(set_local(&cb, &e, &mut fork, "x", "(* 8 5)").unwrap(), "40");
+        assert_eq!(eval_at(&cb, &e, &mut fork, 0, "x").unwrap(), "40");
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "5");
+        assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 80"]);
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 10"]);
+        // A fork of the parent's snapshot again starts from the snapshot, not the override.
+        let (mut again, _) = Session::fork(&snap, resume_opts());
+        assert_eq!(steps(&mut again, &[Mode::Continue]), ["value 10"]);
+    });
+}
+
+/// An override of a heap value releases the value the frame held, and the new one is released
+/// as the run goes on: the fork's run ends with nothing alive (leaks checked).
+#[test]
+fn an_override_of_a_heap_value_leaks_nothing() {
+    within(|| {
+        let (cb, mut s, _, e) = session_opts(
+            "(def g (fn (s) (string-length (string-append s \"!\"))))",
+            "(g (string-append \"ab\" \"c\"))",
+            leak_checked(),
+        );
+        step_until(&mut s, "in g");
+        let snap = s.snapshot().unwrap();
+        let checked = Resume {
+            config: Config {
+                check_leaks: true,
+                ..long()
+            },
+            ..resume_opts()
+        };
+        let (mut fork, _) = Session::fork(&snap, checked);
+        let v = set_local(&cb, &e, &mut fork, "s", "(string-append s \"defg\")").unwrap();
+        assert_eq!(v, "\"abcdefg\"");
+        assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 8"]);
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 4"]);
+    });
+}
+
+/// An override must have exactly the local's type (A10, B10): another type is
+/// `debug.set_type`, naming both; the expression's own errors come back as they are; an
+/// unknown local, or one the frame no longer uses, is `debug.set_local`.
+#[test]
+fn a_wrong_typed_override_is_refused() {
+    within(|| {
+        let (cb, mut s, _, e) = session_cb("(def f (fn (x) (let ((y (* x 2))) (+ y 1))))", "(f 5)");
+        step_until(&mut s, "in f");
+        let snap = s.snapshot().unwrap();
+        let (mut fork, _) = Session::fork(&snap, resume_opts());
+        let ds = refused(set_local(&cb, &e, &mut fork, "x", "\"a\""));
+        assert_eq!(ds[0].code, "debug.set_type");
+        assert!(
+            ds[0].message.contains("Int") && ds[0].message.contains("String"),
+            "{ds:?}"
+        );
+        assert!(ds[0].hint.is_some());
+        let ds = refused(set_local(&cb, &e, &mut fork, "x", "(+ nope 1)"));
+        assert!(!ds[0].code.starts_with("debug.set"), "{ds:?}");
+        let ds = refused(set_local(&cb, &e, &mut fork, "w", "1"));
+        assert_eq!(ds[0].code, "debug.set_local");
+        assert!(ds[0].message.contains("x"), "lists the locals: {ds:?}");
+        // Past the last use of `x`: setting it would change nothing.
+        step_until(&mut fork, "in f: (+ y 1)");
+        let ds = refused(set_local(&cb, &e, &mut fork, "x", "1"));
+        assert_eq!(ds[0].code, "debug.set_local");
+        assert!(ds[0].message.contains("not used after"), "{ds:?}");
+        // Nothing was set.
+        assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 11"]);
+    });
+}
+
+/// A fork has no sockets (A9, B8): using one the parent opened faults with
+/// `debug.socket_in_fork`; one the fork opens itself works. The parent's socket is untouched.
+#[test]
+fn a_socket_in_a_fork_faults() {
+    within(|| {
+        let (_, mut s, _, _) = session_opts(
+            NET,
+            "(let ((l (ok (tcp-listen \"127.0.0.1\" 0)))) \
+             (let ((m (ok (tcp-listen \"127.0.0.1\" (- 1 1))))) (let ((q (port-of m))) (port-of l))))",
+            loopback(),
+        );
+        step_to(&mut s, "(tcp-listen \"127.0.0.1\" (- 1 1))");
+        let snap = s.snapshot().unwrap();
+        let (mut fork, _) = Session::fork(&snap, resume_opts());
+        let r = fork.step(Mode::Continue).unwrap();
+        match &r.stop {
+            Stop::Fault { code, message, .. } => {
+                assert_eq!(code, "debug.socket_in_fork");
+                assert!(message.contains("open a new connection"), "{message}");
+            }
+            _ => panic!("{r:?}"),
+        }
+        assert_eq!(
+            at(&r),
+            "fault debug.socket_in_fork in port-of: (listener-addr l)"
+        );
+        // The fork's own listener worked: its log has the listen, and nothing of the parent's.
+        let (ops, _) = fork.io_log().lock().unwrap().since(0);
+        let ops: Vec<_> = ops.iter().map(|o| (o.op, o.target.as_deref())).collect();
+        assert_eq!(ops, [("tcp-listen", Some("127.0.0.1:0"))]);
+        let end = s.step(Mode::Continue).unwrap();
+        assert!(
+            matches!(&end.stop, Stop::Value(p) if p != "0"),
+            "the parent's listener works: {end:?}"
+        );
+    });
+}
+
+/// A fork runs with the breakpoints its `Resume` gives (A10: the server's), not the parent's,
+/// and inherits the parent's watches, which are machine state (A13 (e)).
+#[test]
+fn a_fork_has_its_breakpoints_and_the_parent_s_watches() {
+    within(|| {
+        let (cb, mut s, _, e) = session_cb(BUMP, "(run 2)");
+        s.set_breaks(vec![brk(&cb, 1, "bump")]).unwrap();
+        s.step(Mode::Continue).unwrap();
+        s.set_breaks(vec![]).unwrap();
+        let w = watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
+        let snap = s.snapshot().unwrap();
+        let breaks = vec![brk(&cb, 7, "run")];
+        let (mut fork, _) = Session::fork(
+            &snap,
+            Resume {
+                breaks,
+                ..resume_opts()
+            },
+        );
+        assert_eq!(fork.watches().unwrap(), vec![w.clone()]);
+        let r = fork.step(Mode::Continue).unwrap();
+        assert_eq!(
+            at(&r),
+            "watch 1 0 -> 1 in bump: (ref-set! (+ (ref-get r) 1) r)"
+        );
+        fork.unwatch(1).unwrap();
+        // The parent's breakpoint on `bump` is not the fork's: only the fork's own on `run`
+        // could stop it, and `run` is not entered again.
+        assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 2"]);
+        // A fork's breakpoints hit.
+        let (mut fork, _) = Session::fork(
+            &snap,
+            Resume {
+                breaks: vec![brk(&cb, 9, "bump")],
+                ..resume_opts()
+            },
+        );
+        fork.unwatch(1).unwrap();
+        let r = fork.step(Mode::Continue).unwrap();
+        assert_eq!(
+            (at(&r).as_str(), hit(&r)),
+            ("in bump: (if (< n 1) (ref-get r) …)", Some(9))
+        );
+        // The parent still has its watch.
+        assert_eq!(s.watches().unwrap(), vec![w]);
+    });
+}
+
+/// The registry's caps refuse (A7, B6): the 33rd snapshot, and one over the byte budget;
+/// dropping one makes room. Default names are s1, s2, … skipping names in use; a taken name
+/// is refused, and so is an unknown one (B12).
+#[test]
+fn the_snapshot_caps_refuse() {
+    within(|| {
+        let (mut s, _) = session(F, "(f 5)");
+        let snap = s.snapshot().unwrap();
+        let mut reg = Snapshots::new();
+        assert!(reg.is_empty());
+        assert_eq!(reg.add(Some("s2".into()), snap.clone()).unwrap().0, "s2");
+        for i in 0..31 {
+            reg.add(None, snap.clone())
+                .unwrap_or_else(|d| panic!("{i}: {d:?}"));
+        }
+        let names = reg.names();
+        assert_eq!(names.len(), 32);
+        assert_eq!((names[1].as_str(), names[2].as_str()), ("s1", "s3"));
+        assert_eq!(names[31], "s32");
+        let ds = reg.add(None, snap.clone()).unwrap_err();
+        assert_eq!(ds[0].code, "debug.snapshot_cap");
+        assert!(ds[0].message.contains("32"), "{ds:?}");
+        assert!(ds[0].hint.as_deref().unwrap().contains("debug_drop"));
+        assert!(reg.drop("s5"));
+        assert!(!reg.drop("s5"));
+        assert_eq!(reg.add(None, snap.clone()).unwrap().0, "s33");
+        let ds = reg.add(Some("s7".into()), snap.clone()).unwrap_err();
+        assert_eq!(ds[0].code, "debug.snapshot_exists");
+        let ds = reg.get("nope").unwrap_err();
+        assert_eq!(ds[0].code, "debug.no_snapshot");
+        assert!(ds[0].hint.as_deref().unwrap().contains("s7"), "{ds:?}");
+        assert_eq!(reg.get("s7").unwrap().stop(), snap.stop());
+        assert_eq!(reg.list().count(), 32);
+        // The byte cap: one snapshot of more than a byte is too much.
+        let mut small = Snapshots::with_caps(32, 1);
+        let ds = small.add(None, snap.clone()).unwrap_err();
+        assert_eq!(ds[0].code, "debug.snapshot_cap");
+        assert!(ds[0].message.contains("more than"), "{ds:?}");
+        assert!(small.is_empty());
+        let mut two = Snapshots::with_caps(32, snap.bytes() * 2);
+        two.add(None, snap.clone()).unwrap();
+        two.add(None, snap.clone()).unwrap();
+        assert!(two.add(None, snap.clone()).is_err());
+        assert!(two.drop("s1"));
+        assert_eq!(two.add(None, snap).unwrap().0, "s3");
+    });
+}

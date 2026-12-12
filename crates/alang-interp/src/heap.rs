@@ -78,9 +78,41 @@ pub struct Sock {
     /// snapshot saved (D2b B8).
     pub serial: u64,
     /// Set on the placeholder a restored heap leaves for a socket it could not keep (D2b B8):
-    /// the fault code any use of the entry gives (`debug.socket_gone`,
-    /// `debug.socket_in_fork`). Freeing it is not a use.
-    pub lost: Option<&'static str>,
+    /// any use of the entry faults. Freeing it is not a use.
+    pub lost: Option<Lost>,
+}
+
+/// Why a restored heap could not keep a socket (D2b B8): what a use of its placeholder says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// Rewound: the socket was closed (or freed) after the snapshot.
+    Gone,
+    /// A fork has no sockets.
+    InFork,
+}
+
+impl Lost {
+    /// The fault code of a use.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lost::Gone => "debug.socket_gone",
+            Lost::InFork => "debug.socket_in_fork",
+        }
+    }
+
+    /// The fault message of a use. `Fault` has no hint: it ends the message.
+    pub fn message(self) -> &'static str {
+        match self {
+            Lost::Gone => {
+                "the socket was closed after the snapshot this session was rewound to; \
+                 rewinding can't reopen connections: open a new one"
+            }
+            Lost::InFork => {
+                "a fork has no sockets: the parent session's connections stay with it; open a \
+                 new connection in the fork"
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for Sock {
@@ -126,6 +158,20 @@ impl Sock {
             serial: 0,
             lost: None,
         }
+    }
+
+    /// A TlsConn's entry (N6 plan A12): its descriptor, addresses, TLS state and server name.
+    pub(crate) fn tls(
+        socket: Option<socket2::Socket>,
+        local: std::net::SocketAddr,
+        peer: Option<std::net::SocketAddr>,
+        client: alang_tls::Client,
+        sni: String,
+    ) -> Sock {
+        let mut s = Sock::plain(socket, local, peer);
+        s.tls = Some(Box::new(client));
+        s.sni = sni;
+        s
     }
 }
 
@@ -183,7 +229,7 @@ pub struct Heap {
 
 /// What a snapshot keeps of a socket entry (D2b B8): never the socket, only what a restore
 /// needs to tell whether the live entry is the same one, and to make a placeholder that
-/// prints as it did.
+/// prints as it did. The fields mirror `Sock`'s, but for these:
 #[derive(Debug, Clone)]
 pub(crate) struct SockMeta {
     serial: u64,
@@ -195,26 +241,33 @@ pub(crate) struct SockMeta {
     /// Its socket was open when saved.
     open: bool,
     writer: Option<u32>,
+    /// It was already a placeholder when saved: restored, it stays one.
+    lost: Option<Lost>,
 }
 
 impl SockMeta {
     /// The entry a restore makes when it can't keep the live one: closed, with the saved
     /// addresses. A socket the snapshot had already closed (and not a TLS one, whose state is
-    /// gone) works as it did: a closed entry; any other faults with `lost` on use.
-    fn placeholder(self, lost: &'static str) -> Sock {
+    /// gone) works as it did: a closed entry. Any other faults on use with `lost`, the
+    /// restore's reason; a placeholder saved again keeps its own reason, except in a fork,
+    /// which has no sockets at all.
+    fn placeholder(self, lost: Lost) -> Sock {
         let mut s = Sock::plain(None, self.local, self.peer);
         s.sni = self.sni;
         s.serial = self.serial;
         s.writer = self.writer;
-        if self.open || self.tls {
-            s.lost = Some(lost);
-        }
+        s.lost = match self.lost {
+            Some(_) if lost == Lost::InFork => Some(Lost::InFork),
+            Some(was) => Some(was),
+            None if self.open || self.tls => Some(lost),
+            None => None,
+        };
         s
     }
 }
 
-/// A heap's state without its sockets (D2b B4, B8): every field of `Heap`, the socket entries
-/// as `SockMeta`. `Clone` copies the objects' `Word`s without `inc`: the copy is a whole heap.
+/// A heap's state without its sockets (D2b B4, B8): the fields mirror `Heap`'s, the socket
+/// entries as `SockMeta` and the open count left out (a restore counts again). `Clone` copies the objects' `Word`s without `inc`: the copy is a whole heap.
 #[derive(Debug, Clone)]
 pub(crate) struct SavedHeap {
     objs: Vec<Option<Slot>>,
@@ -598,6 +651,7 @@ impl Heap {
                     tls: s.tls.is_some(),
                     open: s.socket.is_some(),
                     writer: s.writer,
+                    lost: s.lost,
                 })
             })
             .collect();
@@ -637,8 +691,8 @@ impl Heap {
             next_sock_serial,
         } = saved;
         let (mut table, lost, next) = match socks {
-            Socks::Rewind(l) => (l.socks, "debug.socket_gone", l.next_serial),
-            Socks::Fork => (Vec::new(), "debug.socket_in_fork", 0),
+            Socks::Rewind(l) => (l.socks, Lost::Gone, l.next_serial),
+            Socks::Fork => (Vec::new(), Lost::InFork, 0),
         };
         let socks: Vec<Option<Sock>> = metas
             .into_iter()
@@ -889,7 +943,7 @@ mod tests {
             "the live socket is shared"
         );
         assert!(eb.socket.is_none());
-        assert_eq!(eb.lost, Some("debug.socket_gone"));
+        assert_eq!(eb.lost, Some(Lost::Gone));
         assert_eq!(eb.local, lb, "a placeholder prints as the entry did");
 
         let f = Heap::restore(saved, Socks::Fork);
@@ -897,9 +951,40 @@ mod tests {
         for (id, local) in [(a, la), (b, lb)] {
             let e = f.sock(id).unwrap();
             assert!(e.socket.is_none());
-            assert_eq!(e.lost, Some("debug.socket_in_fork"));
+            assert_eq!(e.lost, Some(Lost::InFork));
             assert_eq!(e.local, local);
         }
+    }
+
+    /// A placeholder saved again stays a placeholder (D2b B8): restored for a fork it says the
+    /// fork has no sockets; for a rewind it keeps its reason, whether the live table still has
+    /// it or not.
+    #[test]
+    fn a_lost_entry_saved_again_stays_lost() {
+        let mut h = Heap::new();
+        let a = h.add_sock(listener());
+        let fork = Heap::restore(h.save(), Socks::Fork);
+        let again = Heap::restore(fork.save(), Socks::Fork);
+        assert_eq!(again.sock(a).unwrap().lost, Some(Lost::InFork));
+        // A rewound session's placeholder, saved and rewound to.
+        let gone = Heap::restore(h.save(), Socks::Rewind(LiveSocks::default()));
+        assert_eq!(gone.sock(a).unwrap().lost, Some(Lost::Gone));
+        let saved = gone.save();
+        let mut live = gone;
+        let r = Heap::restore(saved.clone(), Socks::Rewind(live.take_socks()));
+        assert_eq!(
+            r.sock(a).unwrap().lost,
+            Some(Lost::Gone),
+            "the live placeholder"
+        );
+        let r = Heap::restore(saved.clone(), Socks::Rewind(LiveSocks::default()));
+        assert_eq!(r.sock(a).unwrap().lost, Some(Lost::Gone), "no live entry");
+        let f = Heap::restore(saved, Socks::Fork);
+        assert_eq!(f.sock(a).unwrap().lost, Some(Lost::InFork));
+        // A fork's placeholder, rewound to within the fork, keeps its reason.
+        let r = Heap::restore(again.save(), Socks::Rewind(LiveSocks::default()));
+        assert_eq!(r.sock(a).unwrap().lost, Some(Lost::InFork));
+        assert_eq!(r.open_socks(), 0);
     }
 
     /// A rewind keeps no live entry the snapshot did not have, nor one whose serial differs
@@ -924,7 +1009,7 @@ mod tests {
             0,
             "the reused entry and the new one are closed"
         );
-        assert_eq!(r.sock(a).unwrap().lost, Some("debug.socket_gone"));
+        assert_eq!(r.sock(a).unwrap().lost, Some(Lost::Gone));
         assert!(r.sock(extra).is_none());
         let c = r.sock(closed).unwrap();
         assert!(c.socket.is_none() && c.lost.is_none());

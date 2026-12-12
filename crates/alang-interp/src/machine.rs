@@ -3085,7 +3085,7 @@ impl Machine<'_, '_, '_> {
     /// (D2b B8).
     pub(crate) fn live_sock(&self, id: u32) -> Result<u32, Fault> {
         match self.heap.sock(id).and_then(|s| s.lost) {
-            Some(code) => Err(lost_sock(code)),
+            Some(l) => Err(Fault::new(l.code(), l.message())),
             None => Ok(id),
         }
     }
@@ -3095,19 +3095,6 @@ impl Machine<'_, '_, '_> {
         let h = self.string(net::ip_text(a.ip()));
         self.pctor(PreludeCtor::Pair, vec![h, Word::int(a.port() as i64)])
     }
-}
-
-/// The fault of a use of a lost socket entry (D2b B8). `Fault` has no hint: it ends the
-/// message.
-fn lost_sock(code: &'static str) -> Fault {
-    let message = if code == "debug.socket_in_fork" {
-        "a fork has no sockets: the parent session's connections stay with it; open a new \
-         connection in the fork"
-    } else {
-        "the socket was closed after the snapshot this session was rewound to; rewinding \
-         can't reopen connections: open a new one"
-    };
-    Fault::new(code, message)
 }
 
 fn freed_socket() -> Fault {

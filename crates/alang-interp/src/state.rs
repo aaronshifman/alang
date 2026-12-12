@@ -16,8 +16,9 @@ use crate::value::Word;
 
 /// Every owned field of a `Machine` but its program, io and budget, with the caches left out
 /// (D2b B4): the heap without sockets, the tasks, the scheduler's tables and seed, the run's
-/// phase, and the budget's steps and time left. `Clone` copies owned `Word`s without `inc`:
-/// clone only as part of a whole-machine save (D2b B4).
+/// phase, and the budget's steps and time left. The fields mirror `Machine`'s, but for the
+/// last two. `Clone` copies owned `Word`s without `inc`: clone only as part of a whole-machine
+/// save (D2b B4).
 #[derive(Clone)]
 pub(crate) struct MachineState {
     heap: SavedHeap,
@@ -46,7 +47,6 @@ pub(crate) struct MachineState {
     conts: Vec<ContSlot>,
     free_conts: Vec<u32>,
     result: Option<Result<Word, Fault>>,
-    canon_depth: u32,
     withins: HashMap<WithinId, (TaskId, Option<u64>)>,
     within_deadlines: BTreeSet<(u64, WithinId)>,
     next_within: WithinId,
@@ -59,10 +59,13 @@ pub(crate) struct MachineState {
     saved_at: Instant,
 }
 
-/// A snapshot is kept by the front end and run on another thread.
+/// A snapshot is kept by the front end and run on another thread; a rewind hands the live
+/// socket table from the old run's thread to the new one's.
 const _: () = {
     const fn send_clone<T: Send + Clone>() {}
+    const fn send<T: Send>() {}
     send_clone::<MachineState>();
+    send::<crate::heap::LiveSocks>();
 };
 
 impl MachineState {
@@ -84,13 +87,16 @@ impl MachineState {
                 ContSlot::Resumed => 0,
             })
             .sum();
+        // A heap word, and a local, is 8 bytes; each object also costs its slot (count, bit,
+        // the `Obj` enum and its vector's header), about 48 bytes.
         8 * self.heap.words() + 48 * self.heap.live() + 8 * (locals(&self.frames) + tasks + conts)
     }
 }
 
 impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
-    /// The machine's state (D2b B4). Taken only at the top of `drive` or at its end, never
-    /// inside a nested call or while frames are moving. The destructuring is exhaustive: a new
+    /// The machine's state (D2b B4). Taken only at the top of `drive` (`before`) or at the
+    /// end of a step (`after`), never inside a nested call (so `canon_depth` is 0, and a
+    /// restore keeps it 0), while frames are moving, or with a watched write pending. The destructuring is exhaustive: a new
     /// field fails to build until it is saved or classified as config or cache.
     #[cfg_attr(
         not(test),
@@ -149,7 +155,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             phase,
             pending_args,
         } = self;
-        debug_assert!(*canon_depth == 0 && moves.is_empty());
+        debug_assert!(*canon_depth == 0 && moves.is_empty() && watches.pending.is_none());
         MachineState {
             heap: heap.save(),
             globals: globals.clone(),
@@ -177,7 +183,6 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             conts: conts.clone(),
             free_conts: free_conts.clone(),
             result: result.clone(),
-            canon_depth: *canon_depth,
             withins: withins.clone(),
             within_deadlines: within_deadlines.clone(),
             next_within: *next_within,
@@ -190,7 +195,9 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
 
     /// A machine over `prog` in state `s`, its limits, policies and caches from `config`, its
     /// sockets as `socks` gives them (D2b B4, B8); `budget` is set to the steps and time left
-    /// saved. It continues with `continue_shown_with`.
+    /// saved. What the state saved overrides the config: the heap's `no_reuse`, the
+    /// scheduler's `rng`, the `guard` and the `clock` (a real clock skipping the time since
+    /// the save). It continues with `continue_shown_with`.
     #[cfg_attr(
         not(test),
         expect(
@@ -233,7 +240,6 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             conts,
             free_conts,
             result,
-            canon_depth,
             withins,
             within_deadlines,
             next_within,
@@ -275,7 +281,6 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
         m.conts = conts;
         m.free_conts = free_conts;
         m.result = result;
-        m.canon_depth = canon_depth;
         m.withins = withins;
         m.within_deadlines = within_deadlines;
         m.next_within = next_within;
@@ -484,7 +489,7 @@ mod tests {
                 .map(|s| h.alloc(crate::heap::Obj::Str(s.into())))
                 .to_vec())
         };
-        /// Saves at the first `before` applying argument 1 or later.
+        /// Saves at the first `before` while argument 1 (the second, `next: 2`) is applied.
         struct Applying(Option<MachineState>);
         impl Hook for Applying {
             const ACTIVE: bool = true;
@@ -594,11 +599,86 @@ mod tests {
         assert_eq!(m.heap.live(), 0);
     }
 
+    /// The primitive each fault happened in: the top frame's statement, as the hook sees it.
+    struct FaultedIn(Vec<alang_lower::Prim>);
+
+    impl Hook for FaultedIn {
+        const ACTIVE: bool = true;
+        fn before(&mut self, _: &mut Machine) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn after(&mut self, _: &mut Machine) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn fault(&mut self, m: &mut Machine, _: &Fault) -> Result<(), Fault> {
+            let fr = m.frames.last().expect("a fault in a frame");
+            let b = &m.prog.funs[fr.fun as usize].blocks[fr.block as usize];
+            // The pc is past the statement that faulted.
+            if let Some(alang_lower::Stmt::Let(_, alang_lower::Op::Prim { prim, .. })) =
+                b.stmts.get(fr.pc.wrapping_sub(1))
+            {
+                self.0.push(*prim);
+            }
+            Ok(())
+        }
+    }
+
+    /// Saves once the run holds `n` open sockets and no connect is in progress; with
+    /// `take`, also takes the live socket table (as a rewinding session does, D2b B5) and
+    /// stops the run.
+    struct Sockets {
+        n: usize,
+        take: bool,
+        saved: Option<MachineState>,
+        live: Option<crate::heap::LiveSocks>,
+    }
+
+    impl Sockets {
+        fn new(n: usize, take: bool) -> Sockets {
+            Sockets {
+                n,
+                take,
+                saved: None,
+                live: None,
+            }
+        }
+    }
+
+    impl Hook for Sockets {
+        const ACTIVE: bool = true;
+        fn before(&mut self, m: &mut Machine) -> Result<(), Fault> {
+            let connecting = m.tasks.iter().any(|t| t.connecting.is_some());
+            if self.saved.is_none() && m.heap.open_socks() == self.n && !connecting {
+                self.saved = Some(m.save());
+                if self.take {
+                    self.live = Some(m.heap.take_socks());
+                    return Err(Fault::new("test.saved", "saved"));
+                }
+            }
+            Ok(())
+        }
+        fn after(&mut self, _: &mut Machine) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn fault(&mut self, _: &mut Machine, _: &Fault) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+
+    /// Loopback only, leaks checked.
+    fn net_config() -> Config {
+        Config {
+            net: crate::budget::NetPolicy::Loopback,
+            ..config()
+        }
+    }
+
     /// A socket entry restored as a placeholder faults on every use (D2b B8), with the code
-    /// its restore gave: here through `listener-addr` and `tcp-close` (the listener is used
+    /// its restore gave: here in `listener-addr` and in `tcp-close` (the listener is used
     /// last, so it stays open until then). Freeing it closes nothing and leaks nothing.
     #[test]
     fn a_lost_socket_faults_on_use() {
+        use alang_lower::Prim;
         let connected = |body: &str| {
             format!(
                 "(match (tcp-listen \"127.0.0.1\" 0) ((Ok l) (match (listener-addr l) ((Pair h p) \
@@ -607,36 +687,19 @@ mod tests {
                  ((Err e) (show e)))))) ((Err e) (show e)))"
             )
         };
-        let cfg = Config {
-            net: crate::budget::NetPolicy::Loopback,
-            ..config()
-        };
-        /// Saves once both sockets exist.
-        struct Connected(Option<MachineState>);
-        impl Hook for Connected {
-            const ACTIVE: bool = true;
-            fn before(&mut self, m: &mut Machine) -> Result<(), Fault> {
-                if self.0.is_none() && m.heap.open_socks() == 2 {
-                    self.0 = Some(m.save());
-                }
-                Ok(())
-            }
-            fn after(&mut self, _: &mut Machine) -> Result<(), Fault> {
-                Ok(())
-            }
-            fn fault(&mut self, _: &mut Machine, _: &Fault) -> Result<(), Fault> {
-                Ok(())
-            }
-        }
-        for body in ["(listener-addr l)", "(tcp-close c)"] {
+        let cfg = net_config();
+        for (body, prim) in [
+            ("(listener-addr l)", Prim::ListenerAddr),
+            ("(tcp-close c)", Prim::TcpClose),
+        ] {
             let prog = lowered("", &connected(body));
             let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
             let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
-            let mut h = Connected(None);
+            let mut h = Sockets::new(2, false);
             let whole = m.run_shown_with(&mut h, &|_| Ok(Vec::new()), None);
             assert_eq!(whole.unwrap(), Shown::Value("\"ok\"".into()), "{body}");
             drop(m);
-            let saved = h.0.unwrap();
+            let saved = h.saved.unwrap();
             for (socks, code) in [
                 (Socks::Fork, "debug.socket_in_fork"),
                 (Socks::Rewind(Default::default()), "debug.socket_gone"),
@@ -645,10 +708,12 @@ mod tests {
                 let mut m =
                     Machine::restore(&prog, &mut io, &cfg, &mut budget, saved.clone(), socks);
                 assert_eq!(m.heap.open_socks(), 0, "no socket is copied");
+                let mut h = FaultedIn(Vec::new());
                 let f = m
-                    .continue_shown_with(&mut NoHook, &|_| Ok(Vec::new()), None)
+                    .continue_shown_with(&mut h, &|_| Ok(Vec::new()), None)
                     .unwrap_err();
                 assert_eq!(f.code, code, "{body}: {f:?}");
+                assert_eq!(h.0, [prim], "{body}");
                 assert!(f.message.contains("open a new"), "{}", f.message);
                 assert!(f.unwound);
                 assert_eq!(
@@ -660,20 +725,74 @@ mod tests {
         }
     }
 
-    /// The estimate counts the heap and the frames' locals (D2b B6).
+    /// A rewind shares a socket still open (D2b B8): the restored run uses the live listener
+    /// the old run made, and ends as it would have.
     #[test]
-    fn the_estimate_counts_heap_and_locals() {
+    fn a_rewind_keeps_a_live_socket() {
         let prog = lowered(
             "",
-            "(let ((r (ref \"some text\"))) (let ((u (println \"x\"))) (ref-get r)))",
+            "(match (tcp-listen \"127.0.0.1\" 0) ((Ok l) (let ((u (yield))) \
+             (match (listener-addr l) ((Pair h p) (> p 0))))) ((Err e) false))",
         );
-        let (_, saved) = run_saving(&prog, 4);
-        let saved = saved.unwrap();
-        let locals: usize = saved.frames.iter().map(|f| f.locals.len()).sum();
-        assert_eq!(
-            saved.estimate(),
-            8 * saved.heap.words() + 48 * saved.heap.live() + 8 * locals
+        let cfg = net_config();
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+        let mut h = Sockets::new(1, true);
+        let stopped = m.run_shown_with(&mut h, &|_| Ok(Vec::new()), None);
+        assert_eq!(stopped.unwrap_err().code, "test.saved");
+        drop(m);
+        let (saved, live) = (h.saved.unwrap(), h.live.unwrap());
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::restore(
+            &prog,
+            &mut io,
+            &cfg,
+            &mut budget,
+            saved,
+            Socks::Rewind(live),
         );
-        assert!(saved.heap.live() > 0);
+        assert_eq!(m.heap.open_socks(), 1, "the live listener is kept");
+        let r = m.continue_shown_with(&mut NoHook, &|_| Ok(Vec::new()), None);
+        assert_eq!(r.unwrap(), Shown::Value("true".into()));
+        assert_eq!((m.heap.live(), m.heap.open_socks()), (0, 0));
+    }
+
+    /// A TlsConn's placeholder faults too (D2b B8): `tls_of` checks the entry like `sock_of`.
+    #[test]
+    fn a_lost_tls_entry_faults_on_use() {
+        let prog = lowered("", "1");
+        let cfg = config();
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+        let local = "127.0.0.1:1".parse().unwrap();
+        let mut s = crate::heap::Sock::plain(None, local, Some(local));
+        s.lost = Some(crate::heap::Lost::InFork);
+        let id = m.heap.add_sock(s);
+        let t = m.heap.alloc(crate::heap::Obj::TlsConn(id));
+        assert_eq!(m.tls_of(t).unwrap_err().code, "debug.socket_in_fork");
+        m.heap.dec(t).unwrap();
+        assert!(
+            m.heap.sock(id).is_none(),
+            "freeing the placeholder is not a use"
+        );
+    }
+
+    /// More live objects make a larger estimate (D2b B6).
+    #[test]
+    fn the_estimate_grows_with_the_heap() {
+        let prog = lowered(
+            "",
+            "(let ((a (ref \"a\")) (b (ref \"bb\")) (c (ref \"ccc\")) (u (println \"x\"))) \
+             (+ (string-length (ref-get a)) (+ (string-length (ref-get b)) \
+             (string-length (ref-get c)))))",
+        );
+        let saves: Vec<MachineState> = (1..40).filter_map(|n| run_saving(&prog, n).1).collect();
+        let fewest = saves.iter().min_by_key(|s| s.heap.live()).unwrap();
+        let most = saves.iter().max_by_key(|s| s.heap.live()).unwrap();
+        assert!(
+            most.heap.live() >= fewest.heap.live() + 6,
+            "three refs and their strings"
+        );
+        assert!(most.estimate() > fewest.estimate());
     }
 }

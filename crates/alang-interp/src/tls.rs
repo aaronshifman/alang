@@ -300,16 +300,9 @@ impl Machine<'_, '_, '_> {
         let e = self.heap.sock(cid).ok_or_else(freed_socket)?;
         let (local, peer) = (e.local, e.peer);
         let socket = self.heap.take_socket(cid);
-        let id = self.heap.add_sock(Sock {
-            socket,
-            local,
-            peer,
-            writer: None,
-            tls: Some(Box::new(client)),
-            sni: name,
-            serial: 0, // `add_sock` stamps it
-            lost: None,
-        });
+        let id = self
+            .heap
+            .add_sock(Sock::tls(socket, local, peer, client, name));
         self.task_mut().tls_handshake = Some(id);
         self.drive_handshake(id)
     }
@@ -365,7 +358,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// The `Heap.socks` id of a TlsConn (a fault if it is a placeholder, D2b B8).
-    fn tls_of(&self, w: Word) -> Result<u32, Fault> {
+    pub(crate) fn tls_of(&self, w: Word) -> Result<u32, Fault> {
         match self.heap.get(w) {
             Some(Obj::TlsConn(id)) => self.live_sock(*id),
             _ => Err(Fault::internal("expected a TlsConn")),

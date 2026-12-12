@@ -23,7 +23,7 @@ use crate::budget::{Budget, Config, Fault};
 use crate::control::{Halt, Slot};
 use crate::heap::{LiveSocks, Socks};
 use crate::locate::trace_lines;
-use crate::machine::{CapturedIo, Hook, Io, Machine, Moved, Ret, Shown, truncation_marker};
+use crate::machine::{CapturedIo, Hook, Inputs, Io, Machine, Moved, Ret, Shown, truncation_marker};
 use crate::structural::show_raw;
 use crate::tasks::{State, TaskId};
 use crate::value::Word;
@@ -171,6 +171,7 @@ pub(crate) fn resume(
         hook: state,
         out,
         stop,
+        hit,
         ..
     } = snap;
     let config = r.config.clone();
@@ -179,6 +180,8 @@ pub(crate) fn resume(
     let mut budget = Budget::new(&config);
     let mut hook = DebugHook::new(prog.clone(), maps, r, out, cmds, first);
     hook.restore(state);
+    // Labelled as the step that made it was, while the session still has that breakpoint.
+    hook.hit = hit.filter(|h| hook.breaks.specs.iter().any(|s| s.id == h.id));
     let mut m = Machine::restore(&prog, &mut io, &config, &mut budget, machine, socks);
     if hook.pause(&mut m, stop, false).is_err() {
         // Ended (or rewound) at the snapshot's stop.
@@ -190,7 +193,7 @@ pub(crate) fn resume(
 }
 
 /// The replay arguments `args` builds (none without a builder).
-fn applied(args: &Option<Args>, h: &mut crate::machine::Inputs) -> Result<Vec<Word>, Fault> {
+fn applied(args: &Option<Args>, h: &mut Inputs) -> Result<Vec<Word>, Fault> {
     match args {
         Some(a) => a(h),
         None => Ok(Vec::new()),
@@ -301,6 +304,8 @@ pub(crate) struct DebugHook {
     inputs: Option<Args>,
     /// The stop the session is paused at, or last paused at (a snapshot's stop).
     last_stop: Option<Stop>,
+    /// The breakpoint that made `last_stop` (its report's `breakpoint`).
+    last_hit: Option<BreakHit>,
 }
 
 /// How much of the captured output a report has covered.
@@ -540,6 +545,7 @@ impl DebugHook {
             watch_labels: HashMap::new(),
             inputs: None,
             last_stop: None,
+            last_hit: None,
         }
     }
 
@@ -574,6 +580,7 @@ impl DebugHook {
             watch_labels,
             inputs,
             last_stop: _,
+            last_hit: _,
         } = self;
         HookState {
             mode: *mode,
@@ -656,6 +663,7 @@ impl DebugHook {
             self.state(),
             self.out.borrow().clone(),
             stop,
+            self.last_hit.clone(),
         )))
     }
 
@@ -703,6 +711,7 @@ impl DebugHook {
     pub(super) fn pause(&mut self, m: &mut Machine, stop: Stop, last: bool) -> Result<(), Fault> {
         self.last_stop = Some(stop.clone());
         let mut report = self.report(stop);
+        self.last_hit = report.breakpoint.clone();
         if last {
             // The run's end: its notes come with it, as with a final report (`run`).
             report.notes = m.notes();
@@ -801,8 +810,9 @@ impl DebugHook {
                 Ok(Cmd::Snapshot(reply)) => {
                     let _ = reply.send(self.snapshot(m, last));
                 }
-                // A final pause too (B5): the run ends here either way. The heap keeps empty
-                // entries, so the objects released as the run ends close no socket.
+                // A final fault's pause too (B5: the session is inspect-only there, its thread
+                // still paused). The heap keeps empty entries, so the objects released as the
+                // run ends close no socket.
                 Ok(Cmd::Rewind(reply)) => {
                     let _ = reply.send(Ok(m.heap.take_socks()));
                     return Err(ended());

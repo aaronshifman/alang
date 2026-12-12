@@ -326,10 +326,13 @@ pub struct Start {
 /// keeps its own, and starts a rewound run's thread with it.
 #[derive(Clone)]
 pub struct Resume {
+    /// The run's limits and policies, as `Start::config`.
     pub config: Config,
     /// As `Start::interrupt`.
     pub interrupt: Halt,
+    /// The eval pool's gate, as `Start::slots`.
     pub slots: Option<Slots>,
+    /// How long the session waits for its next command, as `Start::idle`.
     pub idle: Duration,
     /// The breakpoints (the session's current ones).
     pub breaks: Vec<BreakSpec>,
@@ -339,6 +342,7 @@ pub struct Resume {
 /// since the snapshot was taken (Task 5).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rewound {
+    /// The snapshot's stop, as the step that made it reported it (with no output).
     pub report: Report,
     /// The io since the snapshot, oldest first.
     pub io: Vec<IoOp>,
@@ -401,16 +405,18 @@ impl Session {
             },
             log: Arc::default(),
         };
-        let report = session.launch(move |cmds, first| hook::run(s, cmds, first));
+        let report = session
+            .launch(move |cmds, first| hook::run(s, cmds, first))
+            .unwrap_or_else(internal);
         (session, report)
     }
 
     /// Starts the session's thread running `f` (`hook::run` or `hook::resume`), and waits for
-    /// its first stop.
+    /// its first stop; `Err` says why there is none (the session has ended).
     fn launch(
         &mut self,
         f: impl FnOnce(Receiver<Cmd>, Reply<Progress>) + Send + 'static,
-    ) -> Report {
+    ) -> Result<Report, &'static str> {
         let (cmds, cmd_rx) = mpsc::channel();
         let (first, first_rx) = mpsc::channel();
         self.cmds = cmds;
@@ -420,13 +426,13 @@ impl Session {
             .spawn(move || f(cmd_rx, first));
         let Ok(thread) = thread else {
             self.ended = true;
-            return internal("the debug session's thread did not start");
+            return Err("the debug session's thread did not start");
         };
         self.thread = Some(thread);
         self.ended = false;
         // The first stop is a step's: it types no conditions (B3, B5).
         self.progress(&first_rx, &mut no_typer)
-            .unwrap_or_else(|_| internal("the debug session's thread stopped"))
+            .map_err(|_| "the debug session's thread stopped")
     }
 
     /// A snapshot of the paused session (D2b A7, B1): its whole state, which `rewind` returns
@@ -441,17 +447,25 @@ impl Session {
     /// Returns the session to `snap` (one of its own snapshots), paused at its stop, whatever
     /// the session is doing: paused, at a final fault, or ended (D2b A8, B5). The run it was
     /// in ends; of its sockets, those open both then and now are kept (B8). The snapshot is
-    /// kept, so it can be rewound to again.
+    /// kept, so it can be rewound to again. `debug.no_snapshot` for a snapshot of another
+    /// program; `Ended` if the new thread does not start.
     pub fn rewind(&mut self, snap: &Snapshot) -> Result<Rewound, DebugError> {
+        if !Arc::ptr_eq(&snap.prog, &self.prog) {
+            return Err(DebugError::Diagnostics(vec![Diagnostic::new(
+                "debug.no_snapshot",
+                "the snapshot is of another session's program",
+            )]));
+        }
         let live = match self.thread.take() {
             Some(t) => {
                 let (reply, answer) = mpsc::channel();
+                // No table when the thread refused the rewind (it was typing a condition,
+                // which `&mut self` rules out) or had exited: `End` ends a thread still
+                // there, and the run restarts with no sockets.
                 let live = match self.cmds.send(Cmd::Rewind(reply)) {
                     Ok(()) => answer.recv().ok().and_then(Result::ok),
-                    // The thread has exited.
                     Err(_) => None,
                 };
-                // A thread that refused the rewind ends anyway.
                 let _ = self.cmds.send(Cmd::End);
                 let _ = t.join();
                 live
@@ -461,7 +475,9 @@ impl Session {
         // Without the thread's table, every socket the snapshot had is gone.
         let socks = Socks::Rewind(live.unwrap_or_else(LiveSocks::default));
         let (snap, r) = (snap.clone(), self.template.clone());
-        let report = self.launch(move |cmds, first| hook::resume(snap, socks, r, cmds, first));
+        let report = self
+            .launch(move |cmds, first| hook::resume(snap, socks, r, cmds, first))
+            .map_err(|_| DebugError::Ended)?;
         Ok(Rewound {
             report,
             io: Vec::new(),
@@ -499,7 +515,8 @@ impl Session {
     /// Replaces the session's breakpoints with `specs` (B1–B3). A breakpoint stops in every
     /// mode, where the mode would not stop anyway; one whose member the program does not run
     /// is kept and never hits. Conditions already typed for a breakpoint whose id, member,
-    /// node and `when` are unchanged are kept.
+    /// node and `when` are unchanged are kept. The session keeps `specs` for a rewound run
+    /// (D2b B5) even when it has ended: then it says `Ended`, but a rewind applies them.
     pub fn set_breaks(&mut self, specs: Vec<BreakSpec>) -> Result<(), DebugError> {
         // A rewound run starts with these too.
         self.template.breaks = specs.clone();

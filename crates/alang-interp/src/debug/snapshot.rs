@@ -7,7 +7,7 @@ use std::sync::Arc;
 use alang_lower::{BlockId, Program, Var};
 
 use super::hook::{Breaks, Point, Reported};
-use super::{Args, Maps, Mode, Stop};
+use super::{Args, BreakHit, Maps, Mode, Stop};
 use crate::machine::{CapturedIo, Machine};
 use crate::state::MachineState;
 use crate::tasks::{State, TaskId};
@@ -19,17 +19,25 @@ pub struct Snapshot {
     /// The program and its source maps: what the resumed thread runs and reports with.
     pub(crate) prog: Arc<Program>,
     pub(crate) maps: Arc<Maps>,
+    /// The machine, which the resumed run continues from the top of `drive` (B2).
     pub(crate) machine: MachineState,
+    /// What the hook holds between stops.
     pub(crate) hook: HookState,
     /// The output captured up to the snapshot (`HookState::reported` says how much of it the
     /// stops reported).
     pub(crate) out: CapturedIo,
     /// The stop the session was paused at: a rewind reports it again.
     pub(crate) stop: Stop,
+    /// The breakpoint that made that stop: a rewind labels the stop with it again while the
+    /// session still has the breakpoint.
+    pub(crate) hit: Option<BreakHit>,
     /// The session's io log's length when it was taken (`IoLog::len`).
     pub(crate) io_mark: u64,
+    /// The steps the run had taken.
     steps: u64,
+    /// The tasks not finished yet.
     tasks: usize,
+    /// About how many bytes it holds (B6).
     bytes: usize,
 }
 
@@ -40,8 +48,8 @@ const _: () = {
 };
 
 impl Snapshot {
-    /// A snapshot of `m`, paused at `stop` with `hook` and the output `out`; its listing
-    /// figures (B4, B6) are read from them. Taken only at a pause at the `drive` loop's
+    /// A snapshot of `m`, paused at `stop` (made by breakpoint `hit`) with `hook` and the
+    /// output `out`; its listing figures (B4, B6) are read from them. Taken only at a pause at the `drive` loop's
     /// boundary (B1): never inside a nested call or while frames move (`Machine::save`).
     pub(crate) fn new(
         prog: Arc<Program>,
@@ -50,6 +58,7 @@ impl Snapshot {
         hook: HookState,
         out: CapturedIo,
         stop: Stop,
+        hit: Option<BreakHit>,
     ) -> Snapshot {
         let machine = m.save();
         let tasks = m
@@ -65,6 +74,7 @@ impl Snapshot {
             hook,
             out,
             stop,
+            hit,
             io_mark: 0,
             steps: m.budget.saved().0,
             tasks,
@@ -140,14 +150,18 @@ impl IoLog {
 /// What kind of io an `IoOp` is (D2b B7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoKind {
+    /// Printing, or reading a line from stdin.
     Console,
+    /// Reading or writing the file system.
     File,
+    /// Resolving names, and sockets: connecting, listening, reading, writing, closing.
     Network,
 }
 
 /// One io operation a debug session's program did (D2b B7), or several in a row merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IoOp {
+    /// What it acted on.
     pub kind: IoKind,
     /// The builtin's name.
     pub op: &'static str,

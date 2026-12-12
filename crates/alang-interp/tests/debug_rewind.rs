@@ -125,7 +125,51 @@ fn a_rewind_to_a_breakpoint_s_stop_does_not_stop_there_again() {
         assert_eq!((at(&r).as_str(), hit(&r)), ("in g: (* n 2)", Some(1)));
         let snap = s.snapshot().unwrap();
         assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 11"]);
+        // Reported as the step reported it: labelled with the breakpoint.
+        let r = s.rewind(&snap).unwrap();
+        assert_eq!(
+            (at(&r.report).as_str(), hit(&r.report)),
+            ("in g: (* n 2)", Some(1))
+        );
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 11"]);
+        // A breakpoint removed since labels nothing.
         s.rewind(&snap).unwrap();
+        s.set_breaks(vec![]).unwrap();
+        let r = s.rewind(&snap).unwrap();
+        assert_eq!(
+            (at(&r.report).as_str(), hit(&r.report)),
+            ("in g: (* n 2)", None)
+        );
+    });
+}
+
+/// Breakpoints set after the snapshot apply in the rewound run, also those set while the
+/// session had ended (D2b B5, B13): `set_breaks` then says `Ended` but keeps them.
+#[test]
+fn breakpoints_set_after_the_snapshot_apply_after_a_rewind() {
+    within(|| {
+        let (cb, mut s, _, _) = session_cb(F, "(+ (f 3) (f 4))");
+        let snap = s.snapshot().unwrap();
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 16"]);
+        assert_eq!(s.set_breaks(vec![brk(&cb, 1, "g")]), Err(DebugError::Ended));
+        s.rewind(&snap).unwrap();
+        let r = s.step(Mode::Continue).unwrap();
+        assert_eq!((at(&r).as_str(), hit(&r)), ("in g: (* n 2)", Some(1)));
+    });
+}
+
+/// A snapshot of another session's program is refused (`debug.no_snapshot`).
+#[test]
+fn a_snapshot_of_another_program_is_refused() {
+    within(|| {
+        let (mut s, _) = session(F, "(f 5)");
+        let (mut other, _) = session(F, "(f 5)");
+        let snap = other.snapshot().unwrap();
+        match s.rewind(&snap) {
+            Err(DebugError::Diagnostics(ds)) => assert_eq!(ds[0].code, "debug.no_snapshot"),
+            r => panic!("{r:?}"),
+        }
+        // The session is as it was.
         assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 11"]);
     });
 }
@@ -143,13 +187,15 @@ fn rewinding_restores_watches_and_breakpoint_state() {
         let w = watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
         assert_eq!(w.id, 1);
         let snap = s.snapshot().unwrap();
+        let stop = at(&r);
         assert_eq!(
             at(&s.step(Mode::Continue).unwrap()),
             "watch 1 0 -> 1 in bump: (ref-set! (+ (ref-get r) 1) r)"
         );
         let w2 = watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
         assert_eq!(w2.id, 2);
-        s.rewind(&snap).unwrap();
+        let r = s.rewind(&snap).unwrap();
+        assert_eq!((at(&r.report), hit(&r.report)), (stop, Some(1)));
         let ws = s.watches().unwrap();
         assert_eq!(ws.len(), 1);
         assert_eq!((ws[0].id, ws[0].value.as_str()), (1, "(ref 0)"));
@@ -246,8 +292,8 @@ fn an_ended_session_refuses_a_snapshot() {
     });
 }
 
-/// A session paused at its final fault rewinds (D2b B5: the final pause serves `Rewind`), and
-/// runs to the same fault again.
+/// A session paused at its final fault (inspect-only, its thread still paused) rewinds (D2b
+/// B5: the final pause serves `Rewind`), and runs to the same fault again.
 #[test]
 fn a_final_fault_rewinds() {
     within(|| {
@@ -258,6 +304,9 @@ fn a_final_fault_rewinds() {
             matches!(fault.stop, Stop::Fault { last: true, .. }),
             "{fault:?}"
         );
+        // Inspect-only, its thread still paused: the rewind ends that pause.
+        assert!(!fault.last && !s.is_ended());
+        assert!(s.frames().is_ok());
         let r = s.rewind(&snap).unwrap();
         assert_eq!(r.report.stop, snap.stop().clone());
         let again = s.step(Mode::Continue).unwrap();

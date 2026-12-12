@@ -339,6 +339,17 @@ enum Show {
     Cut(Option<usize>),
 }
 
+/// Where a run is between its entry and its end (D2b B3): machine state, so a run saved
+/// mid-`drive` can continue from it (`continue_shown_with`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunPhase {
+    /// The entry's own frames run; the arguments are not built yet.
+    Entry,
+    /// Applying the arguments: `next` is the index of the next one to apply, of `n`. The one
+    /// applied last (`next - 1`) is running.
+    Applying { next: usize, n: usize },
+}
+
 /// How `run_unlocated` ended: an outcome, or (asked to show it) the value shown.
 enum Ended {
     Outcome(Outcome),
@@ -641,6 +652,11 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) within_deadlines: BTreeSet<(u64, WithinId)>,
     /// The id the next `within` gets.
     pub(crate) next_within: WithinId,
+    /// Where the run is: the entry, or applying its arguments (D2b B3).
+    pub(crate) phase: RunPhase,
+    /// The arguments not applied yet, in order (owned references; D2b B3). Released when the
+    /// run ends before applying them, as a call would have.
+    pub(crate) pending_args: Vec<Word>,
 }
 
 fn out_of_memory(what: &str, n: usize, max: usize) -> Fault {
@@ -732,6 +748,8 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             withins: HashMap::new(),
             within_deadlines: BTreeSet::new(),
             next_within: 0,
+            phase: RunPhase::Entry,
+            pending_args: Vec::new(),
         }
     }
 
@@ -757,13 +775,40 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
         max_bytes: Option<usize>,
     ) -> Result<Shown, Fault> {
         self.track_moves = H::ACTIVE;
-        match self.run(h, args, Show::Cut(max_bytes))? {
-            Ended::Shown(s) => Ok(Shown::Value(s)),
-            Ended::Outcome(Outcome::Exited(n)) => Ok(Shown::Exited(n)),
-            Ended::Outcome(Outcome::Value(_)) => Err(Fault::internal(
-                "a shown run ended without showing its value",
-            )),
-        }
+        shown(self.run(h, args, Show::Cut(max_bytes))?)
+    }
+
+    /// Continues a run restored from a snapshot (D2b B2): from the top of `drive`, in the phase
+    /// it was saved in, then as `run_shown_with`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a rewound debug session continues with it (D2b Task 4)"
+        )
+    )]
+    pub(crate) fn continue_shown_with<H: Hook>(
+        &mut self,
+        h: &mut H,
+        args: &dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault>,
+        max_bytes: Option<usize>,
+    ) -> Result<Shown, Fault> {
+        self.track_moves = H::ACTIVE;
+        let ended = self
+            .finish_run(h, args, Show::Cut(max_bytes))
+            .map_err(|f| self.located(f))?;
+        shown(ended)
+    }
+}
+
+/// A shown run's end (`run_shown_with`, `continue_shown_with`).
+fn shown(ended: Ended) -> Result<Shown, Fault> {
+    match ended {
+        Ended::Shown(s) => Ok(Shown::Value(s)),
+        Ended::Outcome(Outcome::Exited(n)) => Ok(Shown::Exited(n)),
+        Ended::Outcome(Outcome::Value(_)) => Err(Fault::internal(
+            "a shown run ended without showing its value",
+        )),
     }
 }
 
@@ -788,6 +833,7 @@ impl<'p> Machine<'p, '_, '_> {
         // The entry task; applied arguments run in it too.
         self.tasks.push(Task::new("expr".into()));
         self.live = 1;
+        self.phase = RunPhase::Entry;
         // A halt requested before the run cancels it before the first step.
         if let Err(f) = self.budget.halted() {
             return Err(self.report(h, f));
@@ -795,45 +841,59 @@ impl<'p> Machine<'p, '_, '_> {
         if let Err(f) = self.push(self.prog.entry, &[], Ret::Root) {
             return Err(self.report(h, f));
         }
-        let mut v = match self.drive(h)? {
-            Outcome::Value(w) => w,
-            o => return Ok(Ended::Outcome(o)),
-        };
-        let args = match args(&mut Inputs { m: self }) {
-            Ok(a) => a,
-            Err(f) => {
-                let mut f = self.report(h, f);
-                if f.ends_run() {
+        self.finish_run(h, args, show)
+    }
+
+    /// The rest of a run, from the top of `drive` in the run's phase (D2b B2, B3): the entry's
+    /// frames, then each argument applied in turn, then the end. A run restored mid-`drive`
+    /// continues here.
+    fn finish_run<H: Hook>(
+        &mut self,
+        h: &mut H,
+        args: &dyn Fn(&mut Inputs) -> Result<Vec<Word>, Fault>,
+        show: Show,
+    ) -> Result<Ended, Fault> {
+        let mut r = self.drive(h);
+        if self.phase == RunPhase::Entry {
+            let v = match r? {
+                Outcome::Value(w) => w,
+                o => return Ok(Ended::Outcome(o)),
+            };
+            let built = match args(&mut Inputs { m: self }) {
+                Ok(a) => a,
+                Err(f) => {
+                    let mut f = self.report(h, f);
+                    if f.ends_run() {
+                        return Err(f);
+                    }
+                    // The builder released what it built (an applied call unwound its own
+                    // frames): release the entry's value and the rest, as `drive` does for a
+                    // fault that unwound the entry.
+                    let rest = self
+                        .heap
+                        .dec(v)
+                        .and_then(|()| self.release_globals())
+                        .and_then(|()| self.abandon_conts());
+                    if let Err(g) = rest {
+                        return Err(self.report(h, g));
+                    }
+                    f.unwound = true;
                     return Err(f);
                 }
-                // The builder released what it built (an applied call unwound its own frames):
-                // release the entry's value and the rest, as `drive` does for a fault that
-                // unwound the entry.
-                let rest = self
-                    .heap
-                    .dec(v)
-                    .and_then(|()| self.release_globals())
-                    .and_then(|()| self.abandon_conts());
-                if let Err(g) = rest {
-                    return Err(self.report(h, g));
-                }
-                f.unwound = true;
-                return Err(f);
-            }
-        };
-        for (i, &a) in args.iter().enumerate() {
-            if H::ACTIVE {
-                h.applying(self, i, args.len());
-            }
-            let r = match self.call_value(v, a, Ret::Root, DropAt::Not) {
-                Ok(()) => self.drive(h),
-                Err(f) => Err(self.report(h, f)),
             };
-            v = match r {
+            self.phase = RunPhase::Applying {
+                next: 0,
+                n: built.len(),
+            };
+            self.pending_args = built;
+            r = Ok(Outcome::Value(v));
+        }
+        let v = loop {
+            let v = match r {
                 Ok(Outcome::Value(w)) => w,
                 // The arguments not applied yet are released, as a call would have.
                 r => {
-                    for &b in &args[i + 1..] {
+                    for b in std::mem::take(&mut self.pending_args) {
                         if let Err(f) = self.heap.dec(b) {
                             return Err(self.report(h, f));
                         }
@@ -841,7 +901,22 @@ impl<'p> Machine<'p, '_, '_> {
                     return r.map(Ended::Outcome);
                 }
             };
-        }
+            let RunPhase::Applying { next, n } = self.phase else {
+                return Err(self.report(h, Fault::internal("a run applied in its entry phase")));
+            };
+            if self.pending_args.is_empty() {
+                break v;
+            }
+            let a = self.pending_args.remove(0);
+            self.phase = RunPhase::Applying { next: next + 1, n };
+            if H::ACTIVE {
+                h.applying(self, next, n);
+            }
+            r = match self.call_value(v, a, Ret::Root, DropAt::Not) {
+                Ok(()) => self.drive(h),
+                Err(f) => Err(self.report(h, f)),
+            };
+        };
         // Shown while the globals are still there: a canonical function may read one (A7).
         let shown = match show {
             Show::No => None,
@@ -3623,5 +3698,118 @@ mod hook_tests {
         let mut b = Budget::new(&cfg);
         b.shift(Duration::from_secs(60));
         assert!(b.remaining() > Duration::from_secs(59));
+    }
+
+    /// Records the run's phase and how many arguments the machine holds at each step.
+    struct Peek(Vec<(RunPhase, usize)>);
+    impl Hook for Peek {
+        const ACTIVE: bool = true;
+        fn before(&mut self, m: &mut Machine) -> Result<(), Fault> {
+            self.0.push((m.phase, m.pending_args.len()));
+            Ok(())
+        }
+        fn after(&mut self, _: &mut Machine) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn fault(&mut self, _: &mut Machine, _: &Fault) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn applying(&mut self, m: &mut Machine, i: usize, n: usize) {
+            // The argument being applied is no longer held; the phase already counts it.
+            assert_eq!(m.phase, RunPhase::Applying { next: i + 1, n });
+            assert_eq!(m.pending_args.len(), n - i - 1);
+        }
+    }
+
+    /// The run's phase is machine state (D2b B3): while the first of three arguments is
+    /// applied, the other two are held by the machine.
+    #[test]
+    fn the_arguments_not_applied_yet_are_machine_state() {
+        let prog = lowered("(def add3 (fn (a b c) (+ a (+ b c))))", "add3");
+        let cfg = Config::default();
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+        let mut h = Peek(Vec::new());
+        let r = m.run_with(&mut h, &|_| {
+            Ok(vec![Word::int(1), Word::int(2), Word::int(3)])
+        });
+        assert!(matches!(r, Ok(Outcome::Value(w)) if w == Word::int(6)));
+        assert!(h.0.contains(&(RunPhase::Entry, 0)));
+        assert!(h.0.contains(&(RunPhase::Applying { next: 1, n: 3 }, 2)));
+        assert!(h.0.contains(&(RunPhase::Applying { next: 2, n: 3 }, 1)));
+        assert!(h.0.contains(&(RunPhase::Applying { next: 3, n: 3 }, 0)));
+        // In order: the entry, then each argument.
+        let phases: Vec<_> = h.0.iter().map(|(p, _)| *p).collect();
+        assert!(phases.is_sorted_by_key(|p| match p {
+            RunPhase::Entry => 0,
+            RunPhase::Applying { next, .. } => *next,
+        }));
+    }
+
+    /// Stops the run at the top of `drive` once `at` says so, taking the arguments the
+    /// machine holds (what a snapshot would copy, B2/B3), so nothing is released.
+    struct Stop {
+        at: fn(&Machine, usize) -> bool,
+        seen: usize,
+        held: Option<Vec<Word>>,
+    }
+    impl Hook for Stop {
+        const ACTIVE: bool = true;
+        fn before(&mut self, m: &mut Machine) -> Result<(), Fault> {
+            self.seen += 1;
+            if self.held.is_none() && (self.at)(m, self.seen) {
+                self.held = Some(std::mem::take(&mut m.pending_args));
+                return Err(Fault::new("test.stop", "stopped"));
+            }
+            Ok(())
+        }
+        fn after(&mut self, _: &mut Machine) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn fault(&mut self, _: &mut Machine, _: &Fault) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+
+    /// A run stopped at the top of `drive` (in the entry or while applying an argument) and
+    /// continued with `continue_shown_with` gives the uninterrupted run's value, with no leaks
+    /// (D2b B2, B3).
+    #[test]
+    fn a_run_continues_from_the_top_of_drive_in_its_phase() {
+        let prog = lowered(
+            "(def len3 (fn (a b c) (+ (string-length a) (+ (string-length b) (string-length c)))))",
+            "len3",
+        );
+        let cfg = Config {
+            check_leaks: true,
+            ..Config::default()
+        };
+        let args = |i: &mut Inputs| {
+            let h = i.heap();
+            Ok(["a", "bb", "ccc"]
+                .map(|s| h.alloc(Obj::Str(s.into())))
+                .to_vec())
+        };
+        let stops: [fn(&Machine, usize) -> bool; 3] = [
+            |m, seen| m.phase == RunPhase::Entry && seen == 2,
+            |m, _| m.phase == RunPhase::Applying { next: 1, n: 3 },
+            |m, _| m.phase == RunPhase::Applying { next: 2, n: 3 },
+        ];
+        for at in stops {
+            let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+            let mut m = Machine::new(&prog, &mut io, &cfg, &mut budget);
+            let mut h = Stop {
+                at,
+                seen: 0,
+                held: None,
+            };
+            let r = m.run_shown_with(&mut h, &args, None);
+            assert_eq!(r.unwrap_err().code, "test.stop");
+            let phase = m.phase;
+            m.pending_args = h.held.take().unwrap();
+            let r = m.continue_shown_with(&mut Peek(Vec::new()), &args, None);
+            assert_eq!(r.unwrap(), Shown::Value("6".into()), "stopped in {phase:?}");
+            assert_eq!(m.heap.live(), 0, "stopped in {phase:?}");
+        }
     }
 }

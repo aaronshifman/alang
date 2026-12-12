@@ -27,13 +27,12 @@ use crate::machine::Inputs;
 use crate::value::Word;
 use evaluate::EvalRequest;
 use hook::{Cmd, Progress, Reply};
-use snapshot::IoLog;
 use watch::WatchRequest;
 
 pub use alang_store::BreakAt;
 pub use compile::{compile_condition, compile_watch};
 pub use maps::Maps;
-pub use snapshot::{IoKind, IoOp, Snapshot};
+pub use snapshot::{IoKind, IoLog, IoOp, Snapshot};
 
 /// How long a session waits for its next command before it ends.
 pub const IDLE: Duration = Duration::from_secs(600);
@@ -339,14 +338,14 @@ pub struct Resume {
 }
 
 /// A rewind's outcome (D2b B5, B9): the snapshot's stop again, and the io the program did
-/// since the snapshot was taken (Task 5).
+/// since the snapshot was taken.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rewound {
     /// The snapshot's stop, as the step that made it reported it (with no output).
     pub report: Report,
     /// The io since the snapshot, oldest first.
     pub io: Vec<IoOp>,
-    /// Entries of it the log no longer holds.
+    /// Operations of it the log did not keep (`IoLog::CAP`).
     pub io_dropped: u64,
 }
 
@@ -360,6 +359,9 @@ pub struct Session {
     template: Resume,
     /// The program's io, across rewinds (D2b B7).
     log: Arc<Mutex<IoLog>>,
+    /// A rewind went back past io: the world no longer matches the session's state (D2b B9).
+    /// Sticky.
+    diverged: bool,
 }
 
 // Sessions live in the MCP worker's registry, which other threads hand requests to.
@@ -404,9 +406,11 @@ impl Session {
                 breaks: s.breaks.clone(),
             },
             log: Arc::default(),
+            diverged: false,
         };
+        let log = session.log.clone();
         let report = session
-            .launch(move |cmds, first| hook::run(s, cmds, first))
+            .launch(move |cmds, first| hook::run(s, log, cmds, first))
             .unwrap_or_else(internal);
         (session, report)
     }
@@ -474,15 +478,29 @@ impl Session {
         };
         // Without the thread's table, every socket the snapshot had is gone.
         let socks = Socks::Rewind(live.unwrap_or_else(LiveSocks::default));
-        let (snap, r) = (snap.clone(), self.template.clone());
+        // The old thread has exited: the log is complete up to the rewind.
+        let (io, io_dropped) = self.log().since(snap.io_mark);
+        self.diverged |= !io.is_empty() || io_dropped > 0;
+        let (snap, r, log) = (snap.clone(), self.template.clone(), self.log.clone());
         let report = self
-            .launch(move |cmds, first| hook::resume(snap, socks, r, cmds, first))
+            .launch(move |cmds, first| hook::resume(snap, socks, r, log, cmds, first))
             .map_err(|_| DebugError::Ended)?;
         Ok(Rewound {
             report,
-            io: Vec::new(),
-            io_dropped: 0,
+            io,
+            io_dropped,
         })
+    }
+
+    /// A rewind went back past io (D2b B9): the files, sockets and console the program used
+    /// may not match the session's state any more. Once set, it stays set.
+    pub fn diverged(&self) -> bool {
+        self.diverged
+    }
+
+    /// The session's io log, across its rewinds (D2b B7).
+    pub fn io_log(&self) -> Arc<Mutex<IoLog>> {
+        self.log.clone()
     }
 
     /// The session's io log.

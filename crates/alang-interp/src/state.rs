@@ -122,6 +122,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             net_refused,
             fs: _,
             fs_refused,
+            refused: _,
             env_read: _,
             sock_keys,
             resolve_waits,

@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use alang_lower::{BlockId, Fun, FunId, Lowered, Mark, Program, Var};
@@ -13,7 +13,7 @@ use alang_syntax::Diagnostic;
 
 use super::evaluate::EvalRequest;
 use super::inspect::resting_point;
-use super::snapshot::{HookState, Snapshot};
+use super::snapshot::{HookState, IoKind, IoLog, IoOp, Snapshot};
 use super::watch::{WatchRequest, release_pending};
 use super::{
     Args, BreakAt, BreakHit, BreakSpec, Condition, DebugError, FrameSite, LocalShapes, Location,
@@ -100,27 +100,60 @@ fn ended() -> Fault {
     Fault::new("debug.ended", "the session ended")
 }
 
-/// The session's IO: captured, and readable by the hook while the machine holds it.
-struct SharedIo(Rc<RefCell<CapturedIo>>);
+/// The session's IO: captured, and readable by the hook while the machine holds it; the
+/// console output and input, and the file and network builtins' notes, go into the session's
+/// io log (D2b B7).
+struct SharedIo {
+    out: Rc<RefCell<CapturedIo>>,
+    log: Arc<Mutex<IoLog>>,
+}
+
+impl SharedIo {
+    /// Logs `op`.
+    fn log(&self, op: IoOp) {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(op);
+    }
+
+    /// Logs the console operation `op`.
+    fn console(&self, op: &'static str, write: bool) {
+        self.log(IoOp {
+            kind: IoKind::Console,
+            op,
+            target: None,
+            write,
+            count: 1,
+        });
+    }
+}
 
 impl Io for SharedIo {
     fn print(&mut self, s: &str) {
-        self.0.borrow_mut().print(s);
+        self.out.borrow_mut().print(s);
+        self.console("print", true);
     }
     fn eprint(&mut self, s: &str) {
-        self.0.borrow_mut().eprint(s);
+        self.out.borrow_mut().eprint(s);
+        self.console("eprint", true);
     }
     fn read_line(&mut self) -> Result<Option<String>, String> {
-        self.0.borrow_mut().read_line()
+        let line = self.out.borrow_mut().read_line();
+        self.console("read-line", false);
+        line
     }
     fn args(&self) -> Vec<String> {
-        self.0.borrow().args()
+        self.out.borrow().args()
+    }
+    fn note(&mut self, op: IoOp) {
+        self.log(op);
     }
 }
 
 /// The session thread: runs the program under a `DebugHook`, answering `first` with the first
-/// stop, then reports how the run ended.
-pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
+/// stop, then reports how the run ended. Its io goes into `log`.
+pub(crate) fn run(s: Start, log: Arc<Mutex<IoLog>>, cmds: Receiver<Cmd>, first: Reply<Progress>) {
     let Start {
         prog,
         maps,
@@ -133,7 +166,10 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
         breaks,
     } = s;
     let out = Rc::new(RefCell::new(CapturedIo::with_limit(config.max_stdout)));
-    let mut io = SharedIo(out.clone());
+    let mut io = SharedIo {
+        out: out.clone(),
+        log,
+    };
     let mut budget = Budget::new(&config);
     let resume = Resume {
         config: config.clone(),
@@ -156,11 +192,12 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
 /// A session thread continuing from `snap` with `socks` (D2b B5) and the session's `r`: its
 /// breakpoints are `r`'s, keeping what the snapshot consulted and typed. Reports the
 /// snapshot's stop (with no output: what it reported is restored), then runs as `run` does,
-/// from the top of `drive`.
+/// from the top of `drive`. Its io goes into `log`, the session's.
 pub(crate) fn resume(
     snap: Snapshot,
     socks: Socks,
     r: Resume,
+    log: Arc<Mutex<IoLog>>,
     cmds: Receiver<Cmd>,
     first: Reply<Progress>,
 ) {
@@ -176,7 +213,10 @@ pub(crate) fn resume(
     } = snap;
     let config = r.config.clone();
     let out = Rc::new(RefCell::new(out));
-    let mut io = SharedIo(out.clone());
+    let mut io = SharedIo {
+        out: out.clone(),
+        log,
+    };
     let mut budget = Budget::new(&config);
     let mut hook = DebugHook::new(prog.clone(), maps, r, out, cmds, first);
     hook.restore(state);

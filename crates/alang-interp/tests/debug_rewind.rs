@@ -4,7 +4,8 @@ mod common;
 use std::sync::Arc;
 
 use alang_interp::debug::*;
-use alang_interp::{Config, Inputs, Obj};
+use alang_interp::sandbox::Sandbox;
+use alang_interp::{Config, FsPolicy, Inputs, NetPolicy, Obj};
 use common::*;
 
 const F: &str = "(def g (fn (n) (* n 2)))\n(def f (fn (x) (if (< x 2) (g x) (+ (g x) 1))))";
@@ -18,6 +19,17 @@ fn leak_checked() -> Opts {
         check_leaks: true,
         ..long()
     })
+}
+
+/// `n` consecutive prints, merged into one io log entry (D2b B7).
+fn print(n: u64) -> IoOp {
+    IoOp {
+        kind: IoKind::Console,
+        op: "print",
+        target: None,
+        write: true,
+        count: n,
+    }
 }
 
 /// The breakpoint a stop reports, by id.
@@ -54,7 +66,8 @@ fn rewinding_restores_the_whole_state() {
         assert!(!s.is_ended());
         assert_eq!(r.report.stop, snap.stop().clone());
         assert_eq!((r.report.stdout.as_str(), r.report.last), ("", false));
-        assert!(r.io.is_empty());
+        // The two prints since the snapshot, merged (D2b B7).
+        assert_eq!(r.io, vec![print(2)]);
         assert_eq!(s.frames().unwrap(), frames);
         assert_eq!(eval_at(&cb, &e, &mut s, 0, "(ref-get r)").unwrap(), "10");
         let again = s.step(Mode::Continue).unwrap();
@@ -379,5 +392,122 @@ fn a_replay_session_rewinds() {
             assert_eq!(s.frames().unwrap(), frames);
             assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 6"], "hold {hold}");
         }
+    });
+}
+
+/// Rewinding past a print and a file write marks the session diverged and lists both, the
+/// write named with its path as given (A8, A12). A write the sandbox refused was not done, so
+/// it is not listed. The session stays diverged after a later rewind with no io since.
+#[test]
+fn rewinding_past_io_diverges_and_lists_it() {
+    within(|| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("out.txt").to_str().unwrap().to_string();
+        let q = outside.path().join("no.txt").to_str().unwrap().to_string();
+        let sandbox = Sandbox::new(dir.path(), dir.path(), &[]).unwrap();
+        let config = Config {
+            fs: FsPolicy::Confined(Arc::new(sandbox)),
+            ..long()
+        };
+        let (_, mut s, _, _) = session_opts(
+            "",
+            &format!(
+                "(let ((u (print \"hi\"))) (let ((v (write-file \"x\" \"{q}\"))) (write-file \"x\" \"{p}\")))"
+            ),
+            with_config(config),
+        );
+        let snap = s.snapshot().unwrap();
+        assert!(!s.diverged());
+        assert!(s.step(Mode::Continue).unwrap().last);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "x");
+        let r = s.rewind(&snap).unwrap();
+        assert!(s.diverged());
+        let ops: Vec<_> =
+            r.io.iter()
+                .map(|o| (o.kind, o.op, o.target.clone(), o.write, o.count))
+                .collect();
+        assert_eq!(
+            ops,
+            vec![
+                (IoKind::Console, "print", None, true, 1),
+                (IoKind::File, "write-file", Some(p.clone()), true, 1),
+            ]
+        );
+        assert_eq!(r.io_dropped, 0);
+        assert_eq!(s.io_log().lock().unwrap().len(), 2);
+        // Sticky: a rewind with no io since does not undo it.
+        let here = s.snapshot().unwrap();
+        let r = s.rewind(&here).unwrap();
+        assert!(r.io.is_empty());
+        assert!(s.diverged());
+    });
+}
+
+/// No io since the snapshot: a rewind does not diverge the session.
+#[test]
+fn a_rewind_without_io_does_not_diverge() {
+    within(|| {
+        let (_, mut s, _, _) = session_cb(F, "(+ (f 3) (f 4))");
+        let snap = s.snapshot().unwrap();
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 16"]);
+        let r = s.rewind(&snap).unwrap();
+        assert_eq!((r.io.len(), r.io_dropped), (0, 0));
+        assert!(!s.diverged());
+    });
+}
+
+/// Consecutive prints merge into one entry with a count; a snapshot taken between two of them
+/// counts only those after it (D2b B7).
+#[test]
+fn consecutive_prints_merge_with_a_count() {
+    within(|| {
+        let (_, mut s, _, _) = session_cb(
+            "",
+            "(let ((a (print \"a\"))) (let ((b (println \"b\"))) (let ((c (print \"c\"))) 0)))",
+        );
+        let mut out = String::new();
+        while out.is_empty() {
+            out += &s.step(Mode::Step).unwrap().stdout;
+        }
+        assert_eq!(out, "a");
+        let snap = s.snapshot().unwrap();
+        assert_eq!(snap.io_mark(), 1);
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 0"]);
+        let log = s.io_log();
+        assert_eq!(log.lock().unwrap().since(0), (vec![print(3)], 0));
+        let r = s.rewind(&snap).unwrap();
+        assert_eq!(r.io, vec![print(2)]);
+        assert!(s.diverged());
+    });
+}
+
+/// Network io is logged with its target: a listen with the address it was given, reading the
+/// listener's address is not io (D2b B7).
+#[test]
+fn network_io_is_logged_with_its_target() {
+    within(|| {
+        let config = Config {
+            net: NetPolicy::Loopback,
+            ..long()
+        };
+        let (_, mut s, _, _) = session_opts(
+            "",
+            "(match (tcp-listen \"127.0.0.1\" 0) ((Ok l) (let ((a (listener-addr l))) (let ((u (listener-close l))) 1))) ((Err e) 0))",
+            with_config(config),
+        );
+        let snap = s.snapshot().unwrap();
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 1"]);
+        let r = s.rewind(&snap).unwrap();
+        let ops: Vec<_> =
+            r.io.iter()
+                .map(|o| (o.kind, o.op, o.target.as_deref(), o.write))
+                .collect();
+        assert_eq!(
+            ops[0],
+            (IoKind::Network, "tcp-listen", Some("127.0.0.1:0"), true)
+        );
+        assert_eq!(ops[1].1, "listener-close");
+        assert_eq!(ops.len(), 2);
     });
 }

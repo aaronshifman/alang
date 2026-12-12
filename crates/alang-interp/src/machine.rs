@@ -18,6 +18,7 @@ use alang_syntax::{Diagnostic, INT_MAX, INT_MIN, Lit};
 use crate::budget::{Budget, Config, Fault, FsPolicy, NetPolicy, Site};
 use crate::code::{Code, CodeTerm};
 use crate::conc::not_sendable;
+use crate::debug::IoOp;
 use crate::heap::{Heap, Obj, Sock};
 use crate::net::{self, NetErr};
 use crate::os::{self, IoErr};
@@ -46,6 +47,9 @@ pub trait Io {
     /// message for input that isn't UTF-8.
     fn read_line(&mut self) -> Result<Option<String>, String>;
     fn args(&self) -> Vec<String>;
+    /// A file or network builtin completed (D2b B7): a debug session logs it, so a rewind
+    /// past it can say the session diverged from the world. Nothing by default.
+    fn note(&mut self, _op: IoOp) {}
 }
 
 /// IO for `eval`: output is captured (up to a limit), there are no arguments, and `read-line`
@@ -611,6 +615,9 @@ pub(crate) struct Machine<'p, 'io, 'b> {
     pub(crate) fs: FsPolicy,
     /// The run's first file refusal (F1 spec §7): the builtin, the path it was given, and why.
     pub(crate) fs_refused: Option<(&'static str, String, Verdict)>,
+    /// The file or network builtin running was refused by the run's policy: it did nothing,
+    /// so `noted` does not log it (D2b B7). Cleared by `noted`.
+    pub(crate) refused: bool,
     /// Set when env-var returns `(Some _)` (F1 spec §6).
     pub(crate) env_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The socket keys some task has parked on and that no wake has cleared yet, in order
@@ -727,6 +734,7 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             net_refused: None,
             fs: config.fs.clone(),
             fs_refused: None,
+            refused: false,
             env_read: config.env_read.clone(),
             sock_keys: BTreeSet::new(),
             resolve_waits: BTreeSet::new(),
@@ -2303,79 +2311,10 @@ impl<'p> Machine<'p, '_, '_> {
                 let w = line.map(|s| self.string(s));
                 self.option(w)
             }
-            ReadFile => {
-                let path = self.str(a[0])?.to_string();
-                let r = self
-                    .fs_path("read-file", &path, Access::Read)
-                    .and_then(|p| os::read_file(&p));
-                let r = r.map(|s| self.string(s));
-                self.io_result(r)
-            }
-            WriteFile | AppendFile => {
-                let s = self.str(a[0])?.to_string();
-                let path = self.str(a[1])?.to_string();
-                let prim = if p == AppendFile {
-                    "append-file"
-                } else {
-                    "write-file"
-                };
-                let r = self
-                    .fs_path(prim, &path, Access::Write)
-                    .and_then(|q| os::write_file(&q, &s, p == AppendFile))
-                    .map(|()| Word::UNIT);
-                self.io_result(r)
-            }
-            ReadFileBytes => {
-                let path = self.str(a[0])?.to_string();
-                let r = self
-                    .fs_path("read-file-bytes", &path, Access::Read)
-                    .and_then(|p| os::read_file_bytes(&p));
-                let r = r.map(|b| self.heap.alloc(Obj::Bytes(b)));
-                self.io_result(r)
-            }
-            WriteFileBytes => {
-                let b = self.bytes(a[0])?.to_vec();
-                let path = self.str(a[1])?.to_string();
-                let r = self
-                    .fs_path("write-file-bytes", &path, Access::Write)
-                    .and_then(|p| os::write_file_bytes(&p, &b, false))
-                    .map(|()| Word::UNIT);
-                self.io_result(r)
-            }
-            ListDir => {
-                let path = self.str(a[0])?.to_string();
-                let r = self
-                    .fs_path("list-dir", &path, Access::Read)
-                    .and_then(|p| os::list_dir(&p));
-                let r = r.map(|names| {
-                    let ws: Vec<Word> = names.into_iter().map(|s| self.string(s)).collect();
-                    self.heap.alloc(Obj::Array(ws))
-                });
-                self.io_result(r)
-            }
-            FileInfo => {
-                let path = self.str(a[0])?.to_string();
-                let r = self
-                    .fs_path("file-info", &path, Access::Read)
-                    .and_then(|p| os::file_info(&p));
-                let r = r.map(|st| {
-                    let fields = vec![
-                        Word::int(st.size),
-                        Word::bool(st.is_dir),
-                        Word::int(st.mtime_ms),
-                    ];
-                    self.pctor(PreludeCtor::FileInfo, fields)
-                });
-                self.io_result(r)
-            }
-            RealPath => {
-                let path = self.str(a[0])?.to_string();
-                let r = self
-                    .fs_path("real-path", &path, Access::Read)
-                    .and_then(|p| os::real_path(&p))
-                    .and_then(|c| self.fs_resolved("real-path", &path, c));
-                let r = r.map(|s| self.string(s));
-                self.io_result(r)
+            ReadFile | WriteFile | AppendFile | ReadFileBytes | WriteFileBytes | ListDir
+            | FileInfo | RealPath => {
+                let r = self.fs_prim(p, a);
+                return self.noted(p, a, r);
             }
             Args => {
                 let ws: Vec<Word> = self
@@ -2469,14 +2408,190 @@ impl<'p> Machine<'p, '_, '_> {
                 ));
             }
             NetResolve | TcpConnect | TcpListen | TcpAccept | TcpRead | TcpWrite | TcpShutdown
-            | TcpClose | ListenerClose | ConnAddrs | ListenerAddr => return self.net_prim(p, a),
-            TlsConnect | TlsRead | TlsWrite | TlsClose | TlsInfo => return self.tls_prim(p, a),
+            | TcpClose | ListenerClose | ConnAddrs | ListenerAddr => {
+                let r = self.net_prim(p, a);
+                return self.noted(p, a, r);
+            }
+            TlsConnect | TlsRead | TlsWrite | TlsClose | TlsInfo => {
+                let r = self.tls_prim(p, a);
+                return self.noted(p, a, r);
+            }
         };
         Ok(if p.yields() {
             PrimResult::Yield(v)
         } else {
             PrimResult::Value(v)
         })
+    }
+
+    /// The file builtins (F1).
+    fn fs_prim(&mut self, p: Prim, a: &[Word]) -> Result<PrimResult, Fault> {
+        use Prim::*;
+        let v = match p {
+            ReadFile => {
+                let path = self.str(a[0])?.to_string();
+                let r = self
+                    .fs_path("read-file", &path, Access::Read)
+                    .and_then(|p| os::read_file(&p));
+                let r = r.map(|s| self.string(s));
+                self.io_result(r)
+            }
+            WriteFile | AppendFile => {
+                let s = self.str(a[0])?.to_string();
+                let path = self.str(a[1])?.to_string();
+                let prim = if p == AppendFile {
+                    "append-file"
+                } else {
+                    "write-file"
+                };
+                let r = self
+                    .fs_path(prim, &path, Access::Write)
+                    .and_then(|q| os::write_file(&q, &s, p == AppendFile))
+                    .map(|()| Word::UNIT);
+                self.io_result(r)
+            }
+            ReadFileBytes => {
+                let path = self.str(a[0])?.to_string();
+                let r = self
+                    .fs_path("read-file-bytes", &path, Access::Read)
+                    .and_then(|p| os::read_file_bytes(&p));
+                let r = r.map(|b| self.heap.alloc(Obj::Bytes(b)));
+                self.io_result(r)
+            }
+            WriteFileBytes => {
+                let b = self.bytes(a[0])?.to_vec();
+                let path = self.str(a[1])?.to_string();
+                let r = self
+                    .fs_path("write-file-bytes", &path, Access::Write)
+                    .and_then(|p| os::write_file_bytes(&p, &b, false))
+                    .map(|()| Word::UNIT);
+                self.io_result(r)
+            }
+            ListDir => {
+                let path = self.str(a[0])?.to_string();
+                let r = self
+                    .fs_path("list-dir", &path, Access::Read)
+                    .and_then(|p| os::list_dir(&p));
+                let r = r.map(|names| {
+                    let ws: Vec<Word> = names.into_iter().map(|s| self.string(s)).collect();
+                    self.heap.alloc(Obj::Array(ws))
+                });
+                self.io_result(r)
+            }
+            FileInfo => {
+                let path = self.str(a[0])?.to_string();
+                let r = self
+                    .fs_path("file-info", &path, Access::Read)
+                    .and_then(|p| os::file_info(&p));
+                let r = r.map(|st| {
+                    let fields = vec![
+                        Word::int(st.size),
+                        Word::bool(st.is_dir),
+                        Word::int(st.mtime_ms),
+                    ];
+                    self.pctor(PreludeCtor::FileInfo, fields)
+                });
+                self.io_result(r)
+            }
+            RealPath => {
+                let path = self.str(a[0])?.to_string();
+                let r = self
+                    .fs_path("real-path", &path, Access::Read)
+                    .and_then(|p| os::real_path(&p))
+                    .and_then(|c| self.fs_resolved("real-path", &path, c));
+                let r = r.map(|s| self.string(s));
+                self.io_result(r)
+            }
+            _ => return Err(Fault::internal("not a file primitive")),
+        };
+        Ok(if p.yields() {
+            PrimResult::Yield(v)
+        } else {
+            PrimResult::Value(v)
+        })
+    }
+
+    /// Tells the run's io that file or network builtin `p` on arguments `a` completed with `r`
+    /// (D2b B7), and returns `r`. Not when it parked (it runs again when woken), faulted,
+    /// or was refused by the run's policy (it did nothing); nor for the builtins that only
+    /// read a socket's addresses or TLS details.
+    fn noted(
+        &mut self,
+        p: Prim,
+        a: &[Word],
+        r: Result<PrimResult, Fault>,
+    ) -> Result<PrimResult, Fault> {
+        use crate::debug::IoKind::{File, Network};
+        use Prim::*;
+        if std::mem::take(&mut self.refused)
+            || !matches!(r, Ok(PrimResult::Value(_) | PrimResult::Yield(_)))
+        {
+            return r;
+        }
+        let (kind, write, target) = match p {
+            ReadFile | ReadFileBytes | ListDir | FileInfo | RealPath => {
+                (File, false, self.text(a[0]))
+            }
+            WriteFile | WriteFileBytes | AppendFile => (File, true, self.text(a[1])),
+            NetResolve => (Network, false, self.text(a[0])),
+            TcpConnect | TcpListen => (Network, true, self.host_port(a[0], a[1])),
+            TcpAccept | TcpClose | ListenerClose | TcpShutdown | TlsClose => {
+                (Network, true, self.sock_text(a[0]))
+            }
+            TcpWrite | TlsWrite => (Network, true, self.sock_text(a[1])),
+            TcpRead | TlsRead => (Network, false, self.sock_text(a[1])),
+            // The host it was given, and the port of the Conn it took.
+            TlsConnect => (Network, true, self.tls_target(a[0], a[2])),
+            _ => return r,
+        };
+        self.io.note(IoOp {
+            kind,
+            op: p.name(),
+            target,
+            write,
+            count: 1,
+        });
+        r
+    }
+
+    /// The string `w` holds, if it is one.
+    fn text(&self, w: Word) -> Option<String> {
+        match self.heap.get(w) {
+            Some(Obj::Str(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// `host:port` of a host string and a port Int (IPv6 literals bracketed).
+    fn host_port(&self, host: Word, port: Word) -> Option<String> {
+        let host = self.text(host)?;
+        let port = self.port(port).ok()?;
+        Some(if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        })
+    }
+
+    /// The address a socket object acts on: a connection's peer, a listener's local address.
+    fn sock_text(&self, w: Word) -> Option<String> {
+        let Some(Obj::Conn(id) | Obj::Listener(id) | Obj::TlsConn(id)) = self.heap.get(w) else {
+            return None;
+        };
+        let s = self.heap.sock(*id)?;
+        Some(net::addr_text(s.peer.unwrap_or(s.local)))
+    }
+
+    /// `tls-connect`'s target: the server name it was given and the port of its Conn.
+    fn tls_target(&self, host: Word, conn: Word) -> Option<String> {
+        let host = self.text(host)?;
+        let Some(Obj::Conn(id)) = self.heap.get(conn) else {
+            return Some(host);
+        };
+        match self.heap.sock(*id).and_then(|s| s.peer) {
+            Some(peer) => Some(format!("{host}:{}", peer.port())),
+            None => Some(host),
+        }
     }
 }
 
@@ -2568,6 +2683,7 @@ impl Machine<'_, '_, '_> {
             // one is fixed, so the two policies' messages differ slightly.
             Err(Verdict::Loop) => Err(IoErr::Other("too many levels of symbolic links".into())),
             Err(v) => {
+                self.refused = true;
                 self.fs_refused
                     .get_or_insert_with(|| (prim, path.to_string(), v));
                 Err(IoErr::Other("not allowed".into()))
@@ -2587,6 +2703,7 @@ impl Machine<'_, '_, '_> {
     ) -> Result<String, IoErr> {
         match &self.fs {
             FsPolicy::Confined(s) if !s.contains(std::path::Path::new(&canonical)) => {
+                self.refused = true;
                 self.fs_refused
                     .get_or_insert_with(|| (prim, path.to_string(), Verdict::Outside));
                 Err(IoErr::Other("not allowed".into()))
@@ -2966,6 +3083,7 @@ impl Machine<'_, '_, '_> {
             }
             ips.retain(|&ip| net::is_loopback(ip));
             if ips.is_empty() {
+                self.refused = true;
                 self.net_refused
                     .get_or_insert_with(|| (what.builtin(), host.to_string()));
                 return Err(NetErr::NotAllowed);

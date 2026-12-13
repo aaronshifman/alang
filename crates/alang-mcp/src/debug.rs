@@ -905,7 +905,9 @@ fn condition_typer(
                 ));
             }
             let cx = st.cb.eval_context().map_err(one)?;
-            compile_condition(&st.cb, &cx, &req, &config, &mut st.cache)
+            // D2c T6: the session's `Edits::member_at`.
+            let at = ProbeAt::Member(req.member.0, req.member.1);
+            compile_condition(&st.cb, &cx, at, &req, &config, &mut st.cache)
         })
         .unwrap_or_else(|| {
             Err(one(Diagnostic::new(
@@ -1079,7 +1081,8 @@ fn eval_reply(
 }
 
 /// Where an expression in the frame at `site` is typed: its definition's member, or the
-/// session's evaluated expression. The check harness has no source (`BadFrame`).
+/// session's evaluated expression. The check harness has no source (`BadFrame`). (D2c T6:
+/// the session's `Edits::probe_at`, so a frame of new code types there.)
 fn probe_at(site: FrameSite, entry: &Option<Entry>) -> Result<ProbeAt<'_>, DebugError> {
     match (site.member, entry) {
         (Some((h, i)), _) => Ok(ProbeAt::Member(h, i)),
@@ -1624,7 +1627,17 @@ fn set_typer(st: &State, config: Config) -> SetTyper {
             }
             let cx = st.cb.eval_context().map_err(one)?;
             reqs.iter()
-                .map(|req| compile_set(&st.cb, &cx, req, &config, &mut st.cache))
+                .map(|req| {
+                    // Only `BadFrame`: the check harness, as `session_error` reports it.
+                    let at = probe_at(req.site, &req.entry).map_err(|e| {
+                        let m = match e {
+                            DebugError::BadFrame(m) => m,
+                            e => format!("{e:?}"),
+                        };
+                        diag("mcp.bad_params", m, "`debug_frames` lists the frames")
+                    })?;
+                    compile_set(&st.cb, &cx, at, req, &config, &mut st.cache)
+                })
                 .collect()
         })
         .unwrap_or_else(|| {

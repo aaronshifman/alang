@@ -98,6 +98,13 @@ impl Maps {
         }
     }
 
+    /// `member` is mapped from a debug session's redefinition (`extended`), not the store.
+    /// New code alpha-equal to a stored member these maps had already is that member, mapped
+    /// as stored: not redefined.
+    pub(crate) fn is_redefined(&self, member: (Hash, u32)) -> bool {
+        self.redefined.contains(&member)
+    }
+
     /// Why `member`'s map (`None`: the entry's) could not be built, if it could not.
     pub(crate) fn failure(&self, member: Option<(Hash, u32)>) -> Option<&str> {
         self.failed.get(&member).map(String::as_str)

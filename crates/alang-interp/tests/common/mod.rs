@@ -186,17 +186,40 @@ pub fn brk_when(cb: &Codebase, id: u32, path: &str, when: &str) -> BreakSpec {
     }
 }
 
-/// The typer the front ends give `step_with`: `compile_condition` on `cb`.
+/// The typer the front ends give `step_with`: `compile_condition` on `cb`, for a session
+/// without redefinitions (each condition typed in its stored member).
 pub fn typer(cb: &Codebase) -> impl FnMut(&TypeRequest) -> Result<Condition, Vec<Diagnostic>> + '_ {
+    typer_in(cb, None)
+}
+
+/// `typer` for a session with `edits` (D2c B3): a condition on a redefined member is typed in
+/// its new code.
+pub fn typer_for(
+    cb: &Codebase,
+    edits: Arc<Edits>,
+) -> impl FnMut(&TypeRequest) -> Result<Condition, Vec<Diagnostic>> + '_ {
+    typer_in(cb, Some(edits))
+}
+
+/// `typer_for`, or with no edits `typer`.
+fn typer_in(
+    cb: &Codebase,
+    edits: Option<Arc<Edits>>,
+) -> impl FnMut(&TypeRequest) -> Result<Condition, Vec<Diagnostic>> + '_ {
     move |req| {
         let cx = cb.eval_context().map_err(|d| vec![d])?;
         let cfg = Config::default();
-        compile_condition(cb, &cx, req, &cfg, &mut Expansions::default())
+        let at = match &edits {
+            Some(e) => e.member_at(req.member),
+            None => ProbeAt::Member(req.member.0, req.member.1),
+        };
+        compile_condition(cb, &cx, at, req, &cfg, &mut Expansions::default())
     }
 }
 
 /// Evaluates `expr` in frame `frame` (from the innermost) of the paused task, the way the
-/// front ends do: probe, extend the session's program, run in the paused heap.
+/// front ends do: probe where the session's edits say the frame's code is, extend the
+/// session's program, run in the paused heap.
 pub fn eval_at(
     cb: &Codebase,
     entry: &Entry,
@@ -206,10 +229,8 @@ pub fn eval_at(
 ) -> Result<String, DebugError> {
     let site = s.frame_site(None, frame)?;
     let cx = cb.eval_context().unwrap();
-    let at = match site.member {
-        Some((h, i)) => ProbeAt::Member(h, i),
-        None => ProbeAt::Entry(&entry.0, &entry.1),
-    };
+    let edits = s.edits();
+    let at = edits.probe_at(site.member, (&entry.0, &entry.1));
     let held = cx.name_shapes(s.frame_shapes(site)?);
     let probe = cb
         .debug_probe_held(&cx, at, site.node, expr, &held)
@@ -230,7 +251,8 @@ pub fn eval_at(
 }
 
 /// Watches what `expr` gives in frame `frame` of `task` (default: the paused one), the way the
-/// front ends do: probe, `compile_watch`, `Session::watch`, labelled `expr`.
+/// front ends do: probe (where the session's edits say), `compile_watch`, `Session::watch`,
+/// labelled `expr`.
 pub fn watch_in(
     cb: &Codebase,
     entry: &Entry,
@@ -242,10 +264,8 @@ pub fn watch_in(
 ) -> Result<WatchInfo, DebugError> {
     let site = s.frame_site(task, frame)?;
     let cx = cb.eval_context().unwrap();
-    let at = match site.member {
-        Some((h, i)) => ProbeAt::Member(h, i),
-        None => ProbeAt::Entry(&entry.0, &entry.1),
-    };
+    let edits = s.edits();
+    let at = edits.probe_at(site.member, (&entry.0, &entry.1));
     let held = cx.name_shapes(s.frame_shapes(site)?);
     let w = compile_watch(
         cb,
@@ -338,7 +358,8 @@ pub fn set_local_with(
 }
 
 /// Sets locals of the paused frame at once, the way the front ends do: each `(name, expr)`
-/// typed by `compile_set` at the frame's site and shapes, then one `Session::set_locals`.
+/// typed by `compile_set` at the frame's site and shapes (in its code as the session's edits
+/// say), then one `Session::set_locals`.
 /// Returns the new values, shown, in order.
 pub fn set_locals(
     cb: &Codebase,
@@ -350,6 +371,8 @@ pub fn set_locals(
     let site = s.frame_site(None, 0)?;
     let shapes = s.frame_shapes(site)?;
     let cx = cb.eval_context().unwrap();
+    let edits = s.edits();
+    let at = edits.probe_at(site.member, (&entry.0, &entry.1));
     let mut values = Vec::new();
     for (name, expr) in sets {
         let req = SetRequest {
@@ -363,6 +386,7 @@ pub fn set_locals(
         let value = compile_set(
             cb,
             &cx,
+            at,
             &req,
             &Config::default(),
             &mut Expansions::default(),

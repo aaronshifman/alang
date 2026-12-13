@@ -13,7 +13,8 @@ use crate::budget::{Budget, Config};
 use crate::expand::{Expansions, prepare_extension};
 use crate::machine::CapturedIo;
 
-/// Types `req.when` at its breakpoint's node (B4) and lowers it as an extension of `req.prog`:
+/// Types `req.when` at its breakpoint's node (B4), in its member's code `at` (D2c B3: the
+/// session's `Edits::member_at`), and lowers it as an extension of `req.prog`:
 /// for every instance of the definition when it checks so, else at the request's shapes (the
 /// paused instance, D1.5; that typing's errors are the ones returned). A type other than the
 /// built-in `Bool` is `debug.condition_type`: no user type prints as `Bool` (a type named
@@ -22,11 +23,11 @@ use crate::machine::CapturedIo;
 pub fn compile_condition(
     cb: &Codebase,
     cx: &EvalContext,
+    at: ProbeAt,
     req: &TypeRequest,
     config: &Config,
     cache: &mut Expansions,
 ) -> Result<Condition, Vec<Diagnostic>> {
-    let at = ProbeAt::Member(req.member.0, req.member.1);
     let (probe, every_instance) = match cb.debug_probe(cx, at, req.node, &req.when) {
         Ok(p) => (p, true),
         Err(_) => {
@@ -115,7 +116,8 @@ pub fn compile_watch(
 }
 
 /// Types `req.expr` as a new value of local `req.local` in the paused frame `req.site` (D2b
-/// A10, B10) and lowers it as an extension of `req.prog`, for `Session::set_local`. The
+/// A10, B10), whose code is `at` (D2c B3: the session's `Edits::probe_at` for the frame), and
+/// lowers it as an extension of `req.prog`, for `Session::set_local`. The
 /// expression is typed as `debug_eval` types it (at the frame's shapes); its own errors come
 /// back as they are. It must have exactly the local's type: `(if true EXPR LOCAL)` must type,
 /// unifying the two at the instance the locals show (D1.5), else `debug.set_type`. A name
@@ -123,6 +125,7 @@ pub fn compile_watch(
 pub fn compile_set(
     cb: &Codebase,
     cx: &EvalContext,
+    at: ProbeAt,
     req: &SetRequest,
     config: &Config,
     cache: &mut Expansions,
@@ -135,16 +138,6 @@ pub fn compile_set(
             no_local(local, &names),
         )]);
     }
-    let at = match (req.site.member, &req.entry) {
-        (Some((h, i)), _) => ProbeAt::Member(h, i),
-        (None, Some((src, def))) => ProbeAt::Entry(src, def),
-        (None, None) => {
-            return Err(vec![Diagnostic::new(
-                "internal",
-                "a frame of the evaluated expression, without the expression",
-            )]);
-        }
-    };
     let held = cx.name_shapes(req.shapes.clone());
     let node = req.site.node;
     let alone = cb.debug_probe_held(cx, at, node, &req.expr, &held)?;

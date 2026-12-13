@@ -211,8 +211,8 @@ pub struct SetRequest {
     pub shapes: LocalShapes,
     /// The session's program: the probe is lowered as an extension of it.
     pub prog: Arc<Program>,
-    /// The evaluated expression the session runs (source and HIR): where a frame of it is
-    /// typed (`site.member` is `None`).
+    /// The evaluated expression the session runs (source and HIR): where the front end types
+    /// a frame of it (`site.member` is `None`; `compile_set`'s `ProbeAt`).
     pub entry: Option<(String, HDef)>,
 }
 

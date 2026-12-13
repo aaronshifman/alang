@@ -1086,7 +1086,17 @@ fn more_overrides_are_refused() {
                 prog: s.program().clone(),
                 entry: Some(e.clone()),
             };
-            compile_set(&cb, &cx, &req, &Config::default(), &mut Default::default()).unwrap()
+            let edits = s.edits();
+            let at = edits.probe_at(site.member, (&e.0, &e.1));
+            compile_set(
+                &cb,
+                &cx,
+                at,
+                &req,
+                &Config::default(),
+                &mut Default::default(),
+            )
+            .unwrap()
         };
         assert_eq!(
             s.set_local(site, "x".into(), value, Halt::new()),

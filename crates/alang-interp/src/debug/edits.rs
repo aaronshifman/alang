@@ -427,11 +427,18 @@ impl Edits {
         entry: (&'a str, &'a HDef),
     ) -> ProbeAt<'a> {
         match member {
-            Some(m) => match self.redefinition(m) {
-                Some(r) => ProbeAt::Redefined(r),
-                None => ProbeAt::Member(m.0, m.1),
-            },
+            Some(m) => self.member_at(m),
             None => ProbeAt::Entry(entry.0, entry.1),
+        }
+    }
+
+    /// Where a probe in a frame of `member` types (B3), as the maps locate its frames: in the
+    /// redefinition the maps took its map from, else in the stored member (new code
+    /// alpha-equal to a stored member the program had is that member, with its names).
+    pub fn member_at(&self, member: (Hash, u32)) -> ProbeAt<'_> {
+        match self.redefinition(member) {
+            Some(r) if self.maps.is_redefined(member) => ProbeAt::Redefined(r),
+            _ => ProbeAt::Member(member.0, member.1),
         }
     }
 
@@ -894,6 +901,35 @@ mod tests {
         assert!(matches!(e2.probe_at(None, ("x", &def)), ProbeAt::Entry(..)));
         assert_eq!(e2.redefinition(new).unwrap().name, "f");
         assert!(e2.redefinition(f).is_none());
+    }
+
+    /// New code alpha-equal to a stored member the program has is that member: the maps keep
+    /// its stored map, so its probes type there too, not in the redefinition (B3, B7).
+    #[test]
+    fn new_code_equal_to_a_stored_member_probes_as_it() {
+        let (cb, edits) = edits_for(
+            "(def dbl (fn (y) (* y 2)))\n(def f (fn (x) (+ x 1)))",
+            "(+ (dbl 1) (f 1))",
+        );
+        let e2 = redefine(&cb, &edits, "f", "(def f (fn (x) (* x 2)))");
+        let dbl = cb.eval_context().unwrap().resolver().term("dbl").unwrap();
+        assert_eq!(e2.redirects()[0].to, dbl);
+        assert!(!e2.maps().is_redefined(dbl));
+        assert_eq!(e2.maps().name(Some(dbl)), "dbl");
+        let def = e2.redefinition(dbl).unwrap().group[0].clone();
+        assert!(matches!(
+            e2.probe_at(Some(dbl), ("x", &def)),
+            ProbeAt::Member(..)
+        ));
+        assert!(matches!(e2.member_at(dbl), ProbeAt::Member(..)));
+        // Not in the program: the redefinition maps it, and probes type there.
+        let (cb, edits) = edits_for(
+            "(def dbl (fn (y) (* y 2)))\n(def f (fn (x) (+ x 1)))",
+            "(f 1)",
+        );
+        let e2 = redefine(&cb, &edits, "f", "(def f (fn (x) (* x 2)))");
+        assert!(e2.maps().is_redefined(dbl));
+        assert!(matches!(e2.member_at(dbl), ProbeAt::Redefined(_)));
     }
 
     /// `link` rewrites exactly the calls of the routed function (B5).

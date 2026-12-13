@@ -220,3 +220,96 @@ fn a_fork_and_its_parent_rewind_only_to_their_own_snapshots() {
         assert!(fk.rewind(&theirs).is_ok());
     });
 }
+
+/// `debug_eval` in a frame of the new code sees its locals (B3).
+#[test]
+fn eval_types_in_a_frame_of_new_code() {
+    within(|| {
+        let (cb, mut s, _, e) = session_cb(FG, "(g 10)");
+        redefine_in(&cb, &mut s, "f", "(def f (fn (x) (let ((k 7)) (* x k))))");
+        let mut r = s.step(Mode::Step).unwrap();
+        while !(at(&r).starts_with("in f") && eval_at(&cb, &e, &mut s, 0, "k").is_ok()) {
+            r = s.step(Mode::Step).unwrap();
+        }
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "(+ k x)").unwrap(), "17");
+    });
+}
+
+/// A conditional breakpoint on the new member is typed there (B3, B11's interp half): it
+/// hits at the call whose `x` passes, with no error.
+#[test]
+fn a_condition_types_in_new_code() {
+    within(|| {
+        let (cb, mut s, _, e) = session_cb(FG, "(g 10)");
+        redefine_in(&cb, &mut s, "f", "(def f (fn (x) (let ((k 7)) (* x k))))");
+        let r = s.edits().redefinition_by_name("f").unwrap().clone();
+        let t = alang_store::debug_break_in(&r.map, r.new, "f", "f/body/fn-body/let-body").unwrap();
+        s.set_breaks(vec![BreakSpec {
+            id: 1,
+            member: t.member,
+            at: t.at,
+            node: t.node,
+            when: Some("(> x 50)".into()),
+        }])
+        .unwrap();
+        let mut ty = typer_for(&cb, s.edits());
+        let hit = s.step_with(Mode::Continue, &mut ty).unwrap();
+        assert_eq!(
+            hit.breakpoint.as_ref().map(|h| (h.id, h.error.is_none())),
+            Some((1, true)),
+            "{hit:?}"
+        );
+        // The second call: 10 * 7.
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "70");
+    });
+}
+
+/// A watch set in new code, and a fork override in a frame of new code.
+#[test]
+fn watch_and_fork_overrides_work_in_new_code() {
+    within(|| {
+        let (cb, mut s, _, e) = session_cb(
+            "(def f (fn (r) (ref-set! 1 r)))\n\
+             (def g (fn (y) (let ((r (ref y))) (let ((u (f r))) (ref-get r)))))",
+            "(g 10)",
+        );
+        redefine_in(
+            &cb,
+            &mut s,
+            "f",
+            "(def f (fn (r) (let ((n 5)) (ref-set! n r))))",
+        );
+        let mut r = s.step(Mode::Step).unwrap();
+        while !(at(&r).starts_with("in f") && eval_at(&cb, &e, &mut s, 0, "n").is_ok()) {
+            r = s.step(Mode::Step).unwrap();
+        }
+        watch_at(&cb, &e, &mut s, 0, "r", None).unwrap();
+        let snap = s.snapshot().unwrap();
+        let w = s.step(Mode::Continue).unwrap();
+        assert!(matches!(w.stop, Stop::Watched { .. }), "{w:?}");
+        assert_eq!(at(&s.step(Mode::Continue).unwrap()), "value 5");
+        let (mut fk, _) = Session::fork(&snap, resume_opts(), false, Default::default(), s.edits());
+        set_local(&cb, &e, &mut fk, "n", "9").unwrap();
+        let w = fk.step(Mode::Continue).unwrap();
+        assert!(matches!(w.stop, Stop::Watched { .. }), "{w:?}");
+        assert_eq!(at(&fk.step(Mode::Continue).unwrap()), "value 9");
+    });
+}
+
+/// New code alpha-equal to a stored member is that member (its hash): its frames are
+/// located, and probes typed, in the stored code, with the stored names (B3, B7).
+#[test]
+fn new_code_equal_to_a_stored_member_types_as_that_member() {
+    within(|| {
+        let (cb, mut s, _, e) = session_cb(
+            "(def dbl (fn (y) (* y 2)))\n(def f (fn (x) (+ x 1)))\n(def g (fn (z) (+ (dbl z) (f z))))",
+            "(g 10)",
+        );
+        redefine_in(&cb, &mut s, "f", "(def f (fn (x) (* x 2)))");
+        let mut r = s.step(Mode::Step).unwrap();
+        while !at(&r).starts_with("in dbl") {
+            r = s.step(Mode::Step).unwrap();
+        }
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "(+ y 1)").unwrap(), "11");
+    });
+}

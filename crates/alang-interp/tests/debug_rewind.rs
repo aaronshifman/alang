@@ -693,7 +693,7 @@ fn a_fork_with_an_override_differs_and_the_parent_does_not() {
         let (cb, mut s, _, e) = session_cb("(def f (fn (x) (* x 2)))", "(f 5)");
         let r = step_until(&mut s, "in f");
         let snap = s.snapshot().unwrap();
-        let (mut fork, fr) = Session::fork(&snap, resume_opts(), false, Arc::default());
+        let (mut fork, fr) = Session::fork(&snap, resume_opts(), false, Arc::default(), s.edits());
         assert_eq!(fr.stop, r.stop);
         assert!(!fork.is_ended() && fork.io_log().lock().unwrap().is_empty());
         assert_eq!(set_local(&cb, &e, &mut fork, "x", "(* 8 5)").unwrap(), "40");
@@ -702,7 +702,7 @@ fn a_fork_with_an_override_differs_and_the_parent_does_not() {
         assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 80"]);
         assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 10"]);
         // A fork of the parent's snapshot again starts from the snapshot, not the override.
-        let (mut again, _) = Session::fork(&snap, resume_opts(), false, Arc::default());
+        let (mut again, _) = Session::fork(&snap, resume_opts(), false, Arc::default(), s.edits());
         assert_eq!(steps(&mut again, &[Mode::Continue]), ["value 10"]);
     });
 }
@@ -726,7 +726,7 @@ fn an_override_of_a_heap_value_leaks_nothing() {
             },
             ..resume_opts()
         };
-        let (mut fork, _) = Session::fork(&snap, checked, false, Arc::default());
+        let (mut fork, _) = Session::fork(&snap, checked, false, Arc::default(), s.edits());
         let v = set_local(&cb, &e, &mut fork, "s", "(string-append s \"defg\")").unwrap();
         assert_eq!(v, "\"abcdefg\"");
         assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 8"]);
@@ -754,7 +754,7 @@ fn overrides_are_simultaneous_and_all_or_nothing() {
             },
             ..resume_opts()
         };
-        let (mut fork, _) = Session::fork(&snap, checked(), false, Arc::default());
+        let (mut fork, _) = Session::fork(&snap, checked(), false, Arc::default(), s.edits());
         let shown = set_locals(
             &cb,
             &e,
@@ -765,7 +765,7 @@ fn overrides_are_simultaneous_and_all_or_nothing() {
         assert_eq!(shown.unwrap(), ["\"x\"", "\"ab\""]);
         assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value \"xab\""]);
 
-        let (mut fork, _) = Session::fork(&snap, checked(), false, Arc::default());
+        let (mut fork, _) = Session::fork(&snap, checked(), false, Arc::default(), s.edits());
         let ds = refused(set_locals(
             &cb,
             &e,
@@ -800,7 +800,7 @@ fn a_wrong_typed_override_is_refused() {
         let (cb, mut s, _, e) = session_cb("(def f (fn (x) (let ((y (* x 2))) (+ y 1))))", "(f 5)");
         step_until(&mut s, "in f");
         let snap = s.snapshot().unwrap();
-        let (mut fork, _) = Session::fork(&snap, resume_opts(), false, Arc::default());
+        let (mut fork, _) = Session::fork(&snap, resume_opts(), false, Arc::default(), s.edits());
         let ds = refused(set_local(&cb, &e, &mut fork, "x", "\"a\""));
         assert_eq!(ds[0].code, "debug.set_type");
         assert!(
@@ -840,7 +840,7 @@ fn a_socket_in_a_fork_faults() {
         );
         step_to(&mut s, "(tcp-listen \"127.0.0.1\" (- 1 1))");
         let snap = s.snapshot().unwrap();
-        let (mut fork, _) = Session::fork(&snap, resume_opts(), false, Arc::default());
+        let (mut fork, _) = Session::fork(&snap, resume_opts(), false, Arc::default(), s.edits());
         let r = fork.step(Mode::Continue).unwrap();
         match &r.stop {
             Stop::Fault { code, message, .. } => {
@@ -885,6 +885,7 @@ fn a_fork_has_its_breakpoints_and_the_parent_s_watches() {
             },
             false,
             Arc::default(),
+            s.edits(),
         );
         assert_eq!(fork.watches().unwrap(), vec![w.clone()]);
         let r = fork.step(Mode::Continue).unwrap();
@@ -905,6 +906,7 @@ fn a_fork_has_its_breakpoints_and_the_parent_s_watches() {
             },
             false,
             Arc::default(),
+            s.edits(),
         );
         fork.unwatch(1).unwrap();
         let r = fork.step(Mode::Continue).unwrap();
@@ -983,7 +985,7 @@ fn a_looping_override_is_cancelled() {
             },
             ..resume_opts()
         };
-        let (mut fork, _) = Session::fork(&snap, unbounded, false, Arc::default());
+        let (mut fork, _) = Session::fork(&snap, unbounded, false, Arc::default(), s.edits());
         let halt = Halt::new();
         let stopper = {
             let halt = halt.clone();
@@ -1007,12 +1009,12 @@ fn a_fork_can_start_diverged() {
     within(|| {
         let (mut s, _) = session(F, "(f 5)");
         let snap = s.snapshot().unwrap();
-        let (mut fork, _) = Session::fork(&snap, resume_opts(), true, Arc::default());
+        let (mut fork, _) = Session::fork(&snap, resume_opts(), true, Arc::default(), s.edits());
         assert!(fork.diverged());
         let here = fork.snapshot().unwrap();
         assert!(fork.rewind(&here).unwrap().io.is_empty());
         assert!(fork.diverged());
-        let (plain, _) = Session::fork(&snap, resume_opts(), false, Arc::default());
+        let (plain, _) = Session::fork(&snap, resume_opts(), false, Arc::default(), s.edits());
         assert!(!plain.diverged());
     });
 }
@@ -1025,7 +1027,7 @@ fn an_override_may_end_in_a_comment() {
         let (cb, mut s, _, e) = session_cb("(def f (fn (x) (* x 2)))", "(f 5)");
         step_until(&mut s, "in f");
         let snap = s.snapshot().unwrap();
-        let (mut fork, _) = Session::fork(&snap, resume_opts(), false, Arc::default());
+        let (mut fork, _) = Session::fork(&snap, resume_opts(), false, Arc::default(), s.edits());
         assert_eq!(
             set_local(&cb, &e, &mut fork, "x", "7 ; seven").unwrap(),
             "7"

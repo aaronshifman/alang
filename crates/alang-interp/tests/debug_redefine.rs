@@ -1,0 +1,183 @@
+//! Redefining a definition in a paused debug session (debugger D2c, A15, A18, A21): the
+//! session runs its edits, and its rewinds and forks keep them.
+mod common;
+
+use alang_interp::Config;
+use alang_interp::debug::*;
+use common::*;
+
+const FG: &str = "(def f (fn (x) (+ x 1)))\n(def g (fn (y) (let ((a (f y))) (let ((b (f a))) b))))";
+
+/// Same-type redefine: the running frame of `f` finishes the old code; the next call of `f`
+/// runs the new one (A21).
+#[test]
+fn the_running_frame_finishes_old_code_and_new_calls_run_new_code() {
+    within(|| {
+        let (cb, mut s, _, _) = session_cb(FG, "(g 10)");
+        let mut r = s.step(Mode::Step).unwrap();
+        while !at(&r).starts_with("in f") {
+            r = s.step(Mode::Step).unwrap();
+        }
+        let rl = redefine_in(&cb, &mut s, "f", "(def f (fn (x) (* x 100)))");
+        assert!(rl.live);
+        assert_eq!(rl.report.unwrap().stop, r.stop);
+        // First call: old code, 11; second call: new code, 1100.
+        assert_eq!(at(&s.step(Mode::Continue).unwrap()), "value 1100");
+    });
+}
+
+/// A rewind after a redefine runs the new code (A18): snapshot before the first call.
+#[test]
+fn a_rewind_keeps_the_redirects() {
+    within(|| {
+        let (cb, mut s, _, _) = session_cb(FG, "(g 10)");
+        let snap = s.snapshot().unwrap();
+        assert_eq!(at(&s.step(Mode::Continue).unwrap()), "value 12");
+        let rl = redefine_in(&cb, &mut s, "f", "(def f (fn (x) (* x 2)))");
+        assert!(!rl.live, "the run had ended");
+        assert!(rl.report.is_none());
+        s.rewind(&snap).unwrap();
+        assert_eq!(at(&s.step(Mode::Continue).unwrap()), "value 40");
+    });
+}
+
+/// A fork inherits the parent's redirects (A18).
+#[test]
+fn a_fork_inherits_the_redirects() {
+    within(|| {
+        let (cb, mut s, _, _) = session_cb(FG, "(g 10)");
+        let snap = s.snapshot().unwrap();
+        redefine_in(&cb, &mut s, "f", "(def f (fn (x) (* x 2)))");
+        let (mut fk, _) = Session::fork(&snap, resume_opts(), false, Default::default(), s.edits());
+        assert_eq!(at(&fk.step(Mode::Continue).unwrap()), "value 40");
+    });
+}
+
+/// At a fault stop the run can't change: not live; the session stays at its fault, and the
+/// next rewind runs the fix (B8).
+#[test]
+fn a_redefine_at_a_fault_applies_at_the_next_rewind() {
+    within(|| {
+        let (cb, mut s, _, _) =
+            session_cb("(def f (fn (x) (/ x 0)))\n(def g (fn (y) (f y)))", "(g 10)");
+        let snap = s.snapshot().unwrap();
+        let r = s.step(Mode::Continue).unwrap();
+        assert!(matches!(r.stop, Stop::Fault { .. }), "{r:?}");
+        let rl = redefine_in(&cb, &mut s, "f", "(def f (fn (x) (/ x 2)))");
+        assert!(!rl.live);
+        // Still paused at the fault: inspectable.
+        assert!(!s.frames().unwrap().is_empty());
+        s.rewind(&snap).unwrap();
+        assert_eq!(at(&s.step(Mode::Continue).unwrap()), "value 5");
+    });
+}
+
+/// A holed body faults `eval.hole` when called, located in the redefined `f` (A15).
+#[test]
+fn a_holed_body_faults_when_called() {
+    within(|| {
+        let (cb, mut s, _, _) = session_cb(FG, "(g 10)");
+        redefine_in(&cb, &mut s, "f", "(def f (fn (x) ?))");
+        let r = s.step(Mode::Continue).unwrap();
+        match &r.stop {
+            Stop::Fault { code, location, .. } => {
+                assert_eq!(code, "eval.hole");
+                assert_eq!(location.as_ref().unwrap().name, "f");
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
+/// A breakpoint in the new code (a spec on the new member) hits and reports a path there.
+#[test]
+fn a_breakpoint_on_the_new_member_hits() {
+    within(|| {
+        let (cb, mut s, _, _) = session_cb(FG, "(g 10)");
+        let rl = redefine_in(&cb, &mut s, "f", "(def f (fn (x) (let ((k 7)) (* x k))))");
+        assert!(rl.live);
+        let r = s.edits().redefinition_by_name("f").unwrap().clone();
+        let t = alang_store::debug_break_in(&r.map, r.new, "f", "f/body/fn-body/let-body").unwrap();
+        s.set_breaks(vec![BreakSpec {
+            id: 1,
+            member: t.member,
+            at: t.at,
+            node: t.node,
+            when: None,
+        }])
+        .unwrap();
+        let hit = s.step(Mode::Continue).unwrap();
+        assert_eq!(hit.breakpoint.as_ref().map(|h| h.id), Some(1));
+        assert!(at(&hit).starts_with("in f"), "{}", at(&hit));
+    });
+}
+
+/// A conditional breakpoint typed before a live redefine: its typed condition is dropped
+/// with the old program (B9), and typed again, here by a typer that refuses, so the hit
+/// carries the error instead of reusing the old condition.
+#[test]
+fn a_redefine_drops_the_typed_conditions() {
+    within(|| {
+        let (cb, mut s, _, _) = session_cb(FG, "(g 10)");
+        s.set_breaks(vec![brk_when(&cb, 1, "f", "(> x 0)")])
+            .unwrap();
+        let hit = s.step_with(Mode::Continue, &mut typer(&cb)).unwrap();
+        assert_eq!(
+            hit.breakpoint.as_ref().map(|h| (h.id, h.error.is_none())),
+            Some((1, true))
+        );
+        let rl = redefine_in(
+            &cb,
+            &mut s,
+            "g",
+            FG.lines()
+                .nth(1)
+                .unwrap()
+                .replace("(f a)", "(f (f a))")
+                .as_str(),
+        );
+        assert!(rl.live);
+        // The paused frame of `g` is the old code; its second call of `f` hits again.
+        let hit = s.step(Mode::Continue).unwrap();
+        let error = hit.breakpoint.and_then(|h| h.error).expect("typed again");
+        assert_eq!(error[0].code, "debug.no_typer");
+    });
+}
+
+/// Leak check: a redefined run releases everything (check_leaks), and a snapshot of another
+/// session is still refused.
+#[test]
+fn edits_keep_the_heap_clean_and_snapshots_their_own() {
+    within(|| {
+        let opts = with_config(Config {
+            check_leaks: true,
+            ..long()
+        });
+        let (cb, mut s, _, _) = session_opts(FG, "(g 10)", opts.clone());
+        redefine_in(&cb, &mut s, "f", "(def f (fn (x) (* x 2)))");
+        assert_eq!(at(&s.step(Mode::Continue).unwrap()), "value 40");
+        let (_, mut other, _, _) = session_opts(FG, "(g 10)", opts);
+        let snap = other.snapshot().unwrap();
+        let mut s2 = session_cb(FG, "(g 1)").1;
+        assert!(
+            matches!(s2.rewind(&snap), Err(DebugError::Diagnostics(ds)) if ds[0].code == "debug.no_snapshot")
+        );
+    });
+}
+
+/// A CAF redefined while paused, after it was computed, and before: a global the new
+/// program appended is there to be computed (B8: restore onto a larger program).
+#[test]
+fn a_caf_redefined_live_is_computed_on_the_larger_program() {
+    within(|| {
+        let opts = with_config(Config {
+            check_leaks: true,
+            ..long()
+        });
+        let (cb, mut s, _, _) =
+            session_opts("(def k (+ 1 2))\n(def m (fn (n) (* n k)))", "(m 2)", opts);
+        let rl = redefine_in(&cb, &mut s, "k", "(def k (+ 2 3))");
+        assert!(rl.live);
+        assert_eq!(at(&s.step(Mode::Continue).unwrap()), "value 10");
+    });
+}

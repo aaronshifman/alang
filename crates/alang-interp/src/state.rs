@@ -192,7 +192,8 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
     /// sockets as `socks` gives them (D2b B4, B8); `budget` is set to the steps and time left
     /// saved. What the state saved overrides the config: the heap's `no_reuse`, the
     /// scheduler's `rng`, the `guard` and the `clock` (a real clock skipping the time since
-    /// the save). It continues with `continue_shown_with`.
+    /// the save). `prog` may extend the program the state was saved from (D2c B8: a session's
+    /// relink only appends functions and globals). It continues with `continue_shown_with`.
     pub(crate) fn restore(
         prog: &'p Program,
         io: &'io mut dyn Io,
@@ -244,7 +245,12 @@ impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
             .map(|t| t.restore(m.resolvers.clone(), m.max_resolvers))
             .collect();
         m.heap = Heap::restore(heap, socks);
+        // A program a session relinked since the save extends the saved one (D2c B8): its
+        // appended globals start uninitialised.
+        debug_assert!(prog.globals.len() >= globals.len());
+        debug_assert!(frames.iter().all(|f| (f.fun as usize) < prog.funs.len()));
         m.globals = globals;
+        m.globals.resize(prog.globals.len(), GState::Uninit);
         m.frames = frames;
         m.next_id = next_id;
         m.tasks = tasks;

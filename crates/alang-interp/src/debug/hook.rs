@@ -70,6 +70,10 @@ pub(crate) enum Cmd {
     /// Ends the run for a rewind (D2b B5): the reply is its live socket table, which the run
     /// continuing from the snapshot keeps what it can of.
     Rewind(Reply<LiveSocks>),
+    /// Ends the run for a redefinition (D2c B8): the reply is a snapshot of the paused state
+    /// and the live socket table, which the run continuing on the relinked program keeps.
+    /// Refused where `Snapshot` is.
+    Handover(Reply<(Box<Snapshot>, LiveSocks)>),
     /// Sets locals of the paused frame at once (D2b B10): the frame, each local's name with the
     /// probe giving its new value, and what stops the probes; the reply is the values, printed.
     Set(Box<SetRequests>, Reply<Vec<String>>),
@@ -200,12 +204,18 @@ pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
     finish(&mut hook, &mut m, r);
 }
 
-/// A session thread continuing from `snap` with `socks` (D2b B5) and the session's `r`: its
-/// breakpoints are `r`'s, keeping what the snapshot consulted and typed. Reports the
-/// snapshot's stop (with no output: what it reported is restored), then runs as `run` does,
-/// from the top of `drive`. Its io goes into `log`, the session's.
+/// A session thread continuing from `snap` with `socks` (D2b B5) and the session's `r`,
+/// running `prog` located with `maps`: the session's edits' (D2c B10), which extend the
+/// program the snapshot was taken in. Its breakpoints are `r`'s, keeping what the snapshot
+/// consulted, and the conditions it typed when `prog` is the snapshot's own (B9: a condition
+/// is an extension of the program it was typed for). Reports the snapshot's stop (with no
+/// output: what it reported is restored), then runs as `run` does, from the top of `drive`.
+/// Its io goes into `log`, the session's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resume(
     snap: Snapshot,
+    prog: Arc<Program>,
+    maps: Arc<Maps>,
     socks: Socks,
     r: Resume,
     log: Arc<Mutex<IoLog>>,
@@ -213,15 +223,18 @@ pub(crate) fn resume(
     first: Reply<Progress>,
 ) {
     let Snapshot {
-        prog,
-        maps,
+        prog: taken_in,
         machine,
-        hook: state,
+        hook: mut state,
         out,
         stop,
         hit,
         ..
     } = snap;
+    // Its function ids may collide with functions a relink appended.
+    if !Arc::ptr_eq(&taken_in, &prog) {
+        state.breaks.conds.clear();
+    }
     let config = r.config.clone();
     let out = Rc::new(RefCell::new(out));
     let mut io = SharedIo {
@@ -891,6 +904,16 @@ impl DebugHook {
                     let _ = reply.send(Ok(m.heap.take_socks()));
                     return Err(ended());
                 }
+                // As `Snapshot`, then as `Rewind`: the run continues on another thread.
+                Ok(Cmd::Handover(reply)) => match self.snapshot(m, last) {
+                    Ok(snap) => {
+                        let _ = reply.send(Ok((snap, m.heap.take_socks())));
+                        return Err(ended());
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                },
                 Ok(Cmd::End) | Err(_) => return Err(ended()),
             }
         }
@@ -1102,6 +1125,7 @@ fn refuse(cmd: Cmd, why: &str) {
         Cmd::Watches(r) => no(r, why),
         Cmd::Snapshot(r) => no(r, why),
         Cmd::Rewind(r) => no(r, why),
+        Cmd::Handover(r) => no(r, why),
         Cmd::Set(_, r) => no(r, why),
         Cmd::Typed(_) | Cmd::End => {}
     }

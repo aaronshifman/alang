@@ -372,3 +372,17 @@ pub fn set_locals(
     }
     s.set_locals(site, values, halt)
 }
+
+/// Redefines `name` as `src` in session `s`, the way the front ends do (D2c B8): checked by
+/// `debug_redefinition`, added to the session's edits, and swapped into its run.
+pub fn redefine_in(cb: &Codebase, s: &mut Session, name: &str, src: &str) -> Relinked {
+    let cx = cb.eval_context().unwrap();
+    let r = cb
+        .debug_redefinition(&cx, name, src)
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+    let edits = s
+        .edits()
+        .redefine(cb, &cx, r, &Config::default(), &mut Expansions::default())
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+    s.redefine(Arc::new(edits)).unwrap()
+}

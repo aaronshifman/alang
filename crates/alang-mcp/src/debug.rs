@@ -1554,7 +1554,9 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
         let sub = Halt::new();
         let links = vec![halt.link(&sub), cell.interrupt.link(&sub)];
         let (r, done, ended) = running.run(links, |slot| {
-            let (s, report) = Session::fork(&snap, resume, diverged, log);
+            // D2c T6: the parent's edits.
+            let edits = Arc::new(snap.unedited());
+            let (s, report) = Session::fork(&snap, resume, diverged, log, edits);
             let s = slot.insert(s);
             // A failed override leaves the fork to the retire below, which ends it: so no sweep
             // meanwhile can retire it as finished.

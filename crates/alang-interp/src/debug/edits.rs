@@ -409,6 +409,16 @@ impl Edits {
             .find_map(|v| v.def.as_deref())
     }
 
+    /// The redefinition the latest version of the chain named `name` runs, if that version
+    /// is new code (not the stored code again).
+    pub fn redefinition_by_name(&self, name: &str) -> Option<&Redefinition> {
+        self.chains
+            .values()
+            .filter_map(|c| c.last())
+            .find(|v| v.name == name)
+            .and_then(|v| v.def.as_deref())
+    }
+
     /// Where a probe in a frame of `member` (`None`: the evaluated expression, `entry`) types
     /// (B3): in a redefinition's source, a stored member, or the expression.
     pub fn probe_at<'a>(

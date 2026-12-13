@@ -8,7 +8,7 @@ use alang_lower::{BlockId, Program, Var};
 use alang_syntax::Diagnostic;
 
 use super::hook::{Breaks, Point, Reported};
-use super::{Args, BreakHit, Maps, Mode, Stop};
+use super::{Args, BreakHit, Edits, Maps, Mode, Stop};
 use crate::machine::{CapturedIo, Machine};
 use crate::state::MachineState;
 use crate::tasks::{State, TaskId};
@@ -18,9 +18,13 @@ use crate::tasks::{State, TaskId};
 /// times (each rewind and fork clones it).
 #[derive(Clone)]
 pub struct Snapshot {
-    /// The program and its source maps: what the resumed thread runs and reports with.
+    /// The program and its source maps the run had when it was taken. A resumed thread runs
+    /// and reports with the program it is given (D2c B10), which extends this one.
     pub(crate) prog: Arc<Program>,
     pub(crate) maps: Arc<Maps>,
+    /// Its lineage (D2c B10): the program the session that took it started with
+    /// (`Edits::base`), which says whose snapshot it is.
+    pub(crate) base: Arc<Program>,
     /// The machine, which the resumed run continues from the top of `drive` (B2).
     pub(crate) machine: MachineState,
     /// What the hook holds between stops.
@@ -67,7 +71,7 @@ impl Snapshot {
     /// A snapshot of `m`, paused at `stop` (made by breakpoint `hit`) with `hook` and the
     /// output `out`; its listing figures (B4, B6) are read from them. Taken only at a pause
     /// at the `drive` loop's boundary (B1): never inside a nested call or while frames move
-    /// (`Machine::save`).
+    /// (`Machine::save`). Its lineage is `prog` until the session sets it (`Session::snapshot`).
     pub(crate) fn new(
         prog: Arc<Program>,
         maps: Arc<Maps>,
@@ -85,6 +89,7 @@ impl Snapshot {
             .count();
         let bytes = machine.estimate() + out.stdout.len() + out.stderr.len();
         Snapshot {
+            base: prog.clone(),
             prog,
             maps,
             machine,
@@ -123,6 +128,12 @@ impl Snapshot {
     /// after it.
     pub fn io_mark(&self) -> u64 {
         self.io_mark
+    }
+
+    /// No edits on the program the snapshot was taken in: what a fork of a session that
+    /// never redefined anything runs. (D2c T6: front ends pass the parent's edits instead.)
+    pub fn unedited(&self) -> Edits {
+        Edits::new(self.prog.clone(), self.maps.clone())
     }
 }
 

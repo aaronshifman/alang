@@ -383,11 +383,22 @@ pub struct Rewound {
     pub io_dropped: u64,
 }
 
+/// A redefinition's outcome for the session's run (D2c B8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Relinked {
+    /// The paused run continues on the relinked program. Otherwise (a fault stop, a final
+    /// fault, an ended run) the edits are only kept: the next rewind or fork runs them.
+    pub live: bool,
+    /// When live, the stop the run is paused at, reported again (with no output).
+    pub report: Option<Report>,
+}
+
 /// A program running paused on its own thread.
 pub struct Session {
     cmds: Sender<Cmd>,
     thread: Option<JoinHandle<()>>,
-    prog: Arc<Program>,
+    /// Its program as redefined (D2c B8): what it runs, and its rewinds and forks run.
+    edits: Arc<Edits>,
     ended: bool,
     /// What a rewound run's thread starts with; `set_breaks` keeps its breakpoints current.
     template: Resume,
@@ -423,6 +434,14 @@ fn internal(message: &str) -> Report {
     }
 }
 
+/// A redefinition the run did not take up (D2c B8).
+fn not_live() -> Relinked {
+    Relinked {
+        live: false,
+        report: None,
+    }
+}
+
 impl Session {
     /// Runs until the first stop (or the end).
     pub fn start(s: Start) -> (Session, Report) {
@@ -430,7 +449,7 @@ impl Session {
             // Replaced by `launch`.
             cmds: mpsc::channel().0,
             thread: None,
-            prog: s.prog.clone(),
+            edits: Arc::new(Edits::new(s.prog.clone(), s.maps.clone())),
             ended: true,
             template: Resume {
                 config: s.config.clone(),
@@ -453,18 +472,22 @@ impl Session {
     /// limits, interrupt, pool gate and breakpoints, and no sockets (a socket the snapshot had
     /// faults `debug.socket_in_fork` on use, B8). It inherits the snapshot's watches. It starts
     /// `diverged` as the front end says (B9: the parent did io since the snapshot), sticky as
-    /// any session's. Its first report is the snapshot's stop.
+    /// any session's. It runs `edits`, the parent's current ones (D2c A18, B10): the
+    /// snapshot's frames finish in the code they ran, and new calls go to the edits' code.
+    /// Its first report is the snapshot's stop.
     pub fn fork(
         snap: &Snapshot,
         r: Resume,
         diverged: bool,
         log: Arc<Mutex<IoLog>>,
+        edits: Arc<Edits>,
     ) -> (Session, Report) {
+        let (prog, maps) = (edits.program().clone(), edits.maps().clone());
         let mut session = Session {
             // Replaced by `launch`.
             cmds: mpsc::channel().0,
             thread: None,
-            prog: snap.prog.clone(),
+            edits,
             ended: true,
             template: r.clone(),
             log,
@@ -472,7 +495,9 @@ impl Session {
         };
         let (snap, log) = (snap.clone(), session.log.clone());
         let report = session
-            .launch(move |cmds, first| hook::resume(snap, Socks::Fork, r, log, cmds, first))
+            .launch(move |cmds, first| {
+                hook::resume(snap, prog, maps, Socks::Fork, r, log, cmds, first)
+            })
             .unwrap_or_else(internal);
         (session, report)
     }
@@ -507,16 +532,63 @@ impl Session {
         let mut snap = self.ask(Cmd::Snapshot)?;
         // The log grows only while the run runs, and it is paused.
         snap.io_mark = self.log().len();
+        snap.base = self.edits.base().clone();
         Ok(*snap)
+    }
+
+    /// Runs `edits` from now on (D2c B8): a redefinition of this session's, made from
+    /// `edits()`. A paused run hands its state over and continues on the relinked program,
+    /// paused at the same stop: frames already running finish in their code, new calls run
+    /// the new code. A run that can't continue (at a fault stop, a final fault, or ended)
+    /// stays as it is, and the edits apply at the next rewind or fork. A live run keeps all
+    /// its sockets. `Ended` if the new thread does not start.
+    pub fn redefine(&mut self, edits: Arc<Edits>) -> Result<Relinked, DebugError> {
+        let handed = match &self.thread {
+            Some(_) if !self.ended => {
+                let (reply, answer) = mpsc::channel();
+                match self.cmds.send(Cmd::Handover(reply)) {
+                    Ok(()) => answer.recv().unwrap_or(Err(DebugError::Ended)),
+                    Err(_) => Err(DebugError::Ended),
+                }
+            }
+            _ => Err(DebugError::Ended),
+        };
+        self.edits = edits;
+        let (snap, live) = match handed {
+            Ok(x) => x,
+            // Refused (`debug.snapshot_here`): the run stays at its stop.
+            Err(DebugError::Diagnostics(_)) => return Ok(not_live()),
+            Err(_) => {
+                self.end();
+                return Ok(not_live());
+            }
+        };
+        // The run ended without a report, as for a rewind.
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let (prog, maps) = (self.edits.program().clone(), self.edits.maps().clone());
+        let (r, log) = (self.template.clone(), self.log.clone());
+        // Every socket is the run's own: the snapshot was taken just now.
+        let socks = Socks::Rewind(live);
+        let report = self
+            .launch(move |cmds, first| hook::resume(*snap, prog, maps, socks, r, log, cmds, first))
+            .map_err(|_| DebugError::Ended)?;
+        Ok(Relinked {
+            live: true,
+            report: Some(report),
+        })
     }
 
     /// Returns the session to `snap` (one of its own snapshots), paused at its stop, whatever
     /// the session is doing: paused, at a final fault, or ended (D2b A8, B5). The run it was
     /// in ends; of its sockets, those open both then and now are kept (B8). The snapshot is
-    /// kept, so it can be rewound to again. `debug.no_snapshot` for a snapshot of another
-    /// program; `Ended` if the new thread does not start.
+    /// kept, so it can be rewound to again. The run continues with the session's current
+    /// edits (D2c A18, B10): the snapshot's frames finish in the code they ran, and new calls
+    /// go to the current code. `debug.no_snapshot` for a snapshot of another session's
+    /// lineage (`Snapshot::base`); `Ended` if the new thread does not start.
     pub fn rewind(&mut self, snap: &Snapshot) -> Result<Rewound, DebugError> {
-        if !Arc::ptr_eq(&snap.prog, &self.prog) {
+        if !Arc::ptr_eq(&snap.base, self.edits.base()) {
             let d = Diagnostic::new(
                 "debug.no_snapshot",
                 "the snapshot is of another session's program",
@@ -548,8 +620,9 @@ impl Session {
         let (io, io_dropped) = self.log().since(snap.io_mark);
         self.diverged |= !io.is_empty() || io_dropped > 0;
         let (snap, r, log) = (snap.clone(), self.template.clone(), self.log.clone());
+        let (prog, maps) = (self.edits.program().clone(), self.edits.maps().clone());
         let report = self
-            .launch(move |cmds, first| hook::resume(snap, socks, r, log, cmds, first))
+            .launch(move |cmds, first| hook::resume(snap, prog, maps, socks, r, log, cmds, first))
             .map_err(|_| DebugError::Ended)?;
         Ok(Rewound {
             report,
@@ -730,9 +803,15 @@ impl Session {
         self.ended
     }
 
-    /// The program the session runs.
+    /// The program the session runs: its edits' (D2c B8).
     pub fn program(&self) -> &Arc<Program> {
-        &self.prog
+        self.edits.program()
+    }
+
+    /// The session's edits (D2c B8): what it runs, what a redefinition extends, and what a
+    /// fork of it runs.
+    pub fn edits(&self) -> Arc<Edits> {
+        self.edits.clone()
     }
 
     /// Sends the command `cmd` builds around its reply channel, and waits for the answer.

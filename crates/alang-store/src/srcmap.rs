@@ -1197,100 +1197,112 @@ impl Codebase {
         let def = defs
             .get(idx as usize)
             .ok_or_else(|| no_map(&name, "its group has no such member"))?;
-        let forms = parse_forms(&row.source).map_err(|ds| {
-            no_map(
-                &name,
-                format!(
-                    "its source does not parse: {}",
-                    ds.first().map_or("", |d| d.message.as_str())
-                ),
-            )
-        })?;
-        let (root_path, expr, wrapped) = match (row.kind, forms.into_iter().next()) {
-            // A renamed definition's source keeps the name it was defined with: its paths
-            // take its current name, so locations and breakpoint paths follow the rename
-            // (debugger D2a B9). An old version (no current name) keeps its source's.
-            (Kind::Term, Some(Form::Top(TopLevel::Def(d)))) => (
-                AstPath::root(path_name(&name, &d.name)).body(),
-                d.body,
-                false,
-            ),
-            (Kind::Law, Some(Form::Law(l))) => (AstPath::root(l.name).body(), l.body, false),
-            (Kind::Law, Some(Form::Refines(r))) => {
-                let env = self.env()?;
-                let refined = elaborate_refines(&env, &r).map_err(|ds| {
-                    no_map(
-                        &name,
-                        format!(
-                            "it no longer elaborates: {}",
-                            ds.first().map_or("", |d| d.message.as_str())
-                        ),
-                    )
-                })?;
-                (AstPath::root(r.name).body(), refined.expr, false)
-            }
-            (Kind::Law, Some(Form::EffectLaw(l))) => (
-                alang_types::law_root(&l.effect, &l.law.name),
-                l.law.body,
-                false,
-            ),
-            // Re-elaborated from its effect's stored law, as it was prepared.
-            (Kind::Law, Some(form @ Form::Conforms(_))) => {
-                let env = self.env()?;
-                let (expr, _) =
-                    crate::props::property_expr(&self.conn, &env, &form).map_err(|ds| {
-                        no_map(
-                            &name,
-                            format!(
-                                "it no longer elaborates: {}",
-                                ds.first().map_or("", |d| d.message.as_str())
-                            ),
-                        )
-                    })?;
-                (AstPath::root(name.clone()).body(), expr, false)
-            }
-            (Kind::Spec, Some(Form::Spec(s))) if s.props.len() == 1 => {
-                let p = &s.props[0];
-                (
-                    AstPath::root(prop_name(&s.name, &p.name)).body(),
-                    with_self(&self.env()?, &s.name, &s.ty, &p.body),
-                    true,
-                )
-            }
-            // A requires row is checked as a definition of its body (`requires_def`).
-            (Kind::Spec, Some(Form::Spec(s))) if s.props.is_empty() && s.requires.len() == 1 => {
-                let r = &s.requires[0];
-                (
-                    AstPath::root(prop_name(&s.name, &r.name)).body(),
-                    r.body.clone(),
-                    false,
-                )
-            }
-            _ => {
-                return Err(no_map(
-                    &name,
-                    "its stored source is not the form it was stored from",
-                ));
-            }
-        };
-        let is_requires = |h: &Hash| crate::requires::is_requires_group(&self.conn, h);
-        let guard = if wrapped {
-            crate::requires::guard_of(def, &is_requires)?
-        } else {
-            None
-        };
-        let built = if let Some(g) = guard {
-            // The source is the user's: map the property without its guard, then add it.
-            let plain = g.unguarded(def);
-            SourceMap::build_property(&name, root_path, expr, &plain.body, self)
-                .map(|m| m.guarded(g.body_index(), g.cond))
-        } else if wrapped {
-            SourceMap::build_property(&name, root_path, expr, &def.body, self)
-        } else {
-            SourceMap::build(&name, root_path, expr, &def.body, self)
-        };
-        built.map_err(|why| no_map(&name, why))
+        map_of(self, row.kind, &name, &row.source, def)
     }
+}
+
+/// The source map of `def`, a member of kind `kind` whose defining form is `source`, named
+/// `name` (its `member_name`): `Codebase::source_map`'s work once it has the member, shared with
+/// a debug session's redefinition (D2c B1), which is never stored.
+pub(crate) fn map_of(
+    cb: &Codebase,
+    kind: Kind,
+    name: &str,
+    source: &str,
+    def: &HDef,
+) -> Result<SourceMap, Diagnostic> {
+    let forms = parse_forms(source).map_err(|ds| {
+        no_map(
+            name,
+            format!(
+                "its source does not parse: {}",
+                ds.first().map_or("", |d| d.message.as_str())
+            ),
+        )
+    })?;
+    let (root_path, expr, wrapped) = match (kind, forms.into_iter().next()) {
+        // A renamed definition's source keeps the name it was defined with: its paths
+        // take its current name, so locations and breakpoint paths follow the rename
+        // (debugger D2a B9). An old version (no current name) keeps its source's.
+        (Kind::Term, Some(Form::Top(TopLevel::Def(d)))) => (
+            AstPath::root(path_name(name, &d.name)).body(),
+            d.body,
+            false,
+        ),
+        (Kind::Law, Some(Form::Law(l))) => (AstPath::root(l.name).body(), l.body, false),
+        (Kind::Law, Some(Form::Refines(r))) => {
+            let env = cb.env()?;
+            let refined = elaborate_refines(&env, &r).map_err(|ds| {
+                no_map(
+                    name,
+                    format!(
+                        "it no longer elaborates: {}",
+                        ds.first().map_or("", |d| d.message.as_str())
+                    ),
+                )
+            })?;
+            (AstPath::root(r.name).body(), refined.expr, false)
+        }
+        (Kind::Law, Some(Form::EffectLaw(l))) => (
+            alang_types::law_root(&l.effect, &l.law.name),
+            l.law.body,
+            false,
+        ),
+        // Re-elaborated from its effect's stored law, as it was prepared.
+        (Kind::Law, Some(form @ Form::Conforms(_))) => {
+            let env = cb.env()?;
+            let (expr, _) = crate::props::property_expr(&cb.conn, &env, &form).map_err(|ds| {
+                no_map(
+                    name,
+                    format!(
+                        "it no longer elaborates: {}",
+                        ds.first().map_or("", |d| d.message.as_str())
+                    ),
+                )
+            })?;
+            (AstPath::root(name).body(), expr, false)
+        }
+        (Kind::Spec, Some(Form::Spec(s))) if s.props.len() == 1 => {
+            let p = &s.props[0];
+            (
+                AstPath::root(prop_name(&s.name, &p.name)).body(),
+                with_self(&cb.env()?, &s.name, &s.ty, &p.body),
+                true,
+            )
+        }
+        // A requires row is checked as a definition of its body (`requires_def`).
+        (Kind::Spec, Some(Form::Spec(s))) if s.props.is_empty() && s.requires.len() == 1 => {
+            let r = &s.requires[0];
+            (
+                AstPath::root(prop_name(&s.name, &r.name)).body(),
+                r.body.clone(),
+                false,
+            )
+        }
+        _ => {
+            return Err(no_map(
+                name,
+                "its stored source is not the form it was stored from",
+            ));
+        }
+    };
+    let is_requires = |h: &Hash| crate::requires::is_requires_group(&cb.conn, h);
+    let guard = if wrapped {
+        crate::requires::guard_of(def, &is_requires)?
+    } else {
+        None
+    };
+    let built = if let Some(g) = guard {
+        // The source is the user's: map the property without its guard, then add it.
+        let plain = g.unguarded(def);
+        SourceMap::build_property(name, root_path, expr, &plain.body, cb)
+            .map(|m| m.guarded(g.body_index(), g.cond))
+    } else if wrapped {
+        SourceMap::build_property(name, root_path, expr, &def.body, cb)
+    } else {
+        SourceMap::build(name, root_path, expr, &def.body, cb)
+    };
+    built.map_err(|why| no_map(name, why))
 }
 
 #[cfg(test)]

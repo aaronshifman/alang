@@ -904,7 +904,7 @@ fn resolve_sources(conn: &Connection, sources: &[&str]) -> Res<Vec<Form>> {
 
 /// Parses an `update`'s source and resolves it in `name`'s namespace. The form may name `name`
 /// in full (with no `namespace` directive) or relative to that namespace.
-fn resolve_update(conn: &Connection, name: &str, source: &str) -> Res<Form> {
+pub(crate) fn resolve_update(conn: &Connection, name: &str, source: &str) -> Res<Form> {
     let b = parse_batch(source)?;
     let ns = namespace_of(name);
     if let Some(d) = &b.directives.namespace

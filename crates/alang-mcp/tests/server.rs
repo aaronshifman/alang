@@ -381,12 +381,24 @@ async fn every_tool_description_states_the_call_order() {
         "debug_rewind",
         "debug_fork",
     ];
+    // Pooled, and a cancellation halts it (`run_cancellable`): `debug_rewind` is pooled but
+    // runs to its end.
+    let cancellable = pooled.iter().filter(|&&t| t != "debug_rewind");
     for t in &tools {
         let d = t.description.as_deref().unwrap_or("");
         if pooled.contains(&t.name.as_ref()) {
             assert!(d.contains("runs off the queue"), "{}: {d}", t.name);
+            let halts = d.contains("Cancelling the request stops its run");
+            let listed = cancellable.clone().any(|&c| c == t.name);
+            assert_eq!(halts, listed, "{}: {d}", t.name);
         } else {
             assert!(d.contains("one at a time"), "{}: {d}", t.name);
+        }
+        if t.name == "debug_snapshot" {
+            assert!(d.contains("A cancelled `debug_snapshot` keeps nothing"), "{d}");
+        }
+        if t.name == "debug_rewind" {
+            assert!(d.contains("A cancelled `debug_rewind` still rewinds"), "{d}");
         }
     }
 }

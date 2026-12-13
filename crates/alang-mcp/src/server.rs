@@ -428,11 +428,15 @@ impl AlangServer {
     }
 
     #[tool(
-        description = "Snapshot a paused session's whole state (heap, every task, breakpoint and watch state, output so far) under `name` (default s1, s2…). Not at a fault stop (`debug.snapshot_here`). Per session at most 32 snapshots and about 256 MB in all (`debug.snapshot_cap`: drop one with `debug_drop`). Snapshots live in server memory and keep a session open after its program ends, for `debug_rewind`. They are lost with the session: when it idles out (10 minutes), goes stale, is evicted (the least recently used of 4) or is ended. Result: {\"snapshot\", \"steps\", \"tasks\"}. `debug.busy` while the previous command on the session runs; it runs off the queue, so other calls proceed meanwhile; pipelined requests may run in any order, so wait for each reply before sending the next.",
+        description = concat!("Snapshot a paused session's whole state (heap, every task, breakpoint and watch state, output so far) under `name` (default s1, s2…). Not at a fault stop (`debug.snapshot_here`). Per session at most 32 snapshots and about 256 MB in all (`debug.snapshot_cap`: drop one with `debug_drop`). Snapshots live in server memory and keep a session open after its program ends, for `debug_rewind`. They are lost with the session: when it idles out (10 minutes), goes stale, is evicted (the least recently used of 4) or is ended. Result: {\"snapshot\", \"steps\", \"tasks\"}. `debug.busy` while the previous command on the session runs. A cancelled `debug_snapshot` keeps nothing.", off_the_queue!()),
         input_schema = schema::<tools::DebugSnapshotParams>()
     )]
-    async fn debug_snapshot(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
-        self.run("debug_snapshot", args).await
+    async fn debug_snapshot(
+        &self,
+        args: JsonObject,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run_cancellable("debug_snapshot", args, cx).await
     }
 
     #[tool(
@@ -444,7 +448,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = "Restore a snapshot of this session; it is kept, so you can rewind to it again. Works after the program ended. Io can't be undone: when any ran since the snapshot (console, files, network) the reply has \"diverged\": true and \"io\" lists it ([{\"kind\": \"console\"|\"file\"|\"network\", \"op\", \"target\"?, \"write\", \"count\"?}]: file and network operations with their path or address), and io runs again when the program re-executes it. A socket closed since the snapshot faults on use (`debug.socket_gone`); one still open is the same live connection: what was read from it since the snapshot is not read again. The io list keeps at most 1000 entries (the oldest; consecutive repeats merge with a count); later operations are only counted, in \"io_dropped\", so the list can be incomplete. Once any rewind has diverged, `debug_snapshots` says \"diverged\": true for the session from then on. Result: the snapshot's stop as `debug_step` reports it, plus \"rewound\", \"diverged\"?, \"io\"?, \"io_dropped\"?. `debug.no_snapshot` for a name the session doesn't have; `debug.busy` while the previous command on the session runs; it runs off the queue, so other calls proceed meanwhile; pipelined requests may run in any order, so wait for each reply before sending the next.",
+        description = "Restore a snapshot of this session; it is kept, so you can rewind to it again. Works after the program ended. Io can't be undone: when any ran since the snapshot (console, files, network) the reply has \"diverged\": true and \"io\" lists it ([{\"kind\": \"console\"|\"file\"|\"network\", \"op\", \"target\"?, \"write\", \"count\"?}]: file and network operations with their path or address), and io runs again when the program re-executes it. A socket closed since the snapshot faults on use (`debug.socket_gone`); one still open is the same live connection: what was read from it since the snapshot is not read again. The io list keeps at most 1000 entries (the oldest; consecutive repeats merge with a count); later operations are only counted, in \"io_dropped\", so the list can be incomplete. Once any rewind has diverged, `debug_snapshots` says \"diverged\": true for the session from then on. The io list is the session's whole history across rewinds, so io run on a branch a rewind abandoned is listed too. Result: the snapshot's stop as `debug_step` reports it, plus \"rewound\", \"diverged\"?, \"io\"?, \"io_dropped\"?. `debug.no_snapshot` for a name the session doesn't have; `debug.busy` while the previous command on the session runs; it runs off the queue, so other calls proceed meanwhile; pipelined requests may run in any order, so wait for each reply before sending the next. A cancelled `debug_rewind` still rewinds (it doesn't run the program).",
         input_schema = schema::<tools::DebugSnapshotRefParams>()
     )]
     async fn debug_rewind(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

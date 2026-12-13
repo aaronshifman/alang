@@ -67,6 +67,10 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
     };
     // C4: alang frames unwind through runtime C frames (spec 6.2, plan B1).
     flags.extend(["-fexceptions".into(), "-funwind-tables".into()]);
+    // Linux: one section per function and datum, so `--gc-sections` can drop the unused ones.
+    if cfg!(target_os = "linux") {
+        flags.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
+    }
     // N6 A10: TLS's half of the runtime is compiled only when the program uses it.
     let tls = uses_tls(ll);
     if tls {
@@ -97,13 +101,15 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
             .hint("check that clang is installed and runnable, or set ALANG_CLANG")
         })
     };
-    // The archive and its link flags (A10). Dead stripping keeps only the parts used. On macOS it
-    // also drops the libc imports of unused runtime code, which dyld would otherwise bind at
-    // startup, so every build strips.
-    let mut link: Vec<OsString> = Vec::new();
-    if cfg!(target_os = "macos") {
-        link.push("-Wl,-dead_strip".into());
-    }
+    // The archive and its link flags (A10). Dead stripping keeps only the parts used, of the
+    // runtime too, so every build dead-strips: on macOS that also drops the libc imports of unused
+    // runtime code, which dyld would otherwise bind at startup.
+    let strip = if cfg!(target_os = "macos") {
+        "-Wl,-dead_strip"
+    } else {
+        "-Wl,--gc-sections"
+    };
+    let mut link: Vec<OsString> = vec![strip.into()];
     if tls {
         let lib = dir.0.join("libalang_tls.a");
         std::fs::write(&lib, TLS_LIB).map_err(io)?;
@@ -113,7 +119,7 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
                 ["-framework", "Security", "-framework", "CoreFoundation"].map(OsString::from),
             );
         } else {
-            link.extend(["-Wl,--gc-sections", "-lpthread", "-lm", "-ldl"].map(OsString::from));
+            link.extend(["-lpthread", "-lm", "-ldl"].map(OsString::from));
         }
     }
     let runtime = match cached_runtime(&clang, &flags, &invoke)? {

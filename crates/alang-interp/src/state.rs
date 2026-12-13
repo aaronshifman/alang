@@ -92,8 +92,9 @@ impl MachineState {
 impl<'p, 'io, 'b> Machine<'p, 'io, 'b> {
     /// The machine's state (D2b B4). Taken only at the top of `drive` (`before`) or at the
     /// end of a step (`after`), never inside a nested call (so `canon_depth` is 0, and a
-    /// restore keeps it 0), while frames are moving, or with a watched write pending. The destructuring is exhaustive: a new
-    /// field fails to build until it is saved or classified as config or cache.
+    /// restore keeps it 0), while frames are moving, or with a watched write pending. The
+    /// destructuring is exhaustive: a new field fails to build until it is saved or
+    /// classified as config or cache.
     pub(crate) fn save(&self) -> MachineState {
         let Machine {
             prog: _,
@@ -366,6 +367,21 @@ mod tests {
             .strip_prefix(&before.stdout)
             .expect("the stopped run printed what the whole run did up to the save");
         (ended(whole, after), h.saved)
+    }
+
+    /// The machine saved at the `n`th `before` (`None` if the run took fewer).
+    fn saved_at(prog: &Program, n: usize) -> Option<MachineState> {
+        let cfg = config();
+        let (mut budget, mut io) = (Budget::new(&cfg), CapturedIo::default());
+        let mut m = Machine::new(prog, &mut io, &cfg, &mut budget);
+        let mut h = SaveAt {
+            n,
+            in_after: false,
+            seen: 0,
+            saved: None,
+        };
+        let _ = m.run_shown_with(&mut h, &|_| Ok(Vec::new()), None);
+        h.saved
     }
 
     /// The end of the run restored from `saved` with `socks`, in a fresh machine; the heap is
@@ -773,7 +789,12 @@ mod tests {
              (+ (string-length (ref-get a)) (+ (string-length (ref-get b)) \
              (string-length (ref-get c)))))",
         );
-        let saves: Vec<MachineState> = (1..40).filter_map(|n| run_saving(&prog, n).1).collect();
+        // Every other `before`, saved only (no uninterrupted run): the three refs and their
+        // strings are all live at two in a row.
+        let saves: Vec<MachineState> = (1..40)
+            .step_by(2)
+            .filter_map(|n| saved_at(&prog, n))
+            .collect();
         let fewest = saves.iter().min_by_key(|s| s.heap.live()).unwrap();
         let most = saves.iter().max_by_key(|s| s.heap.live()).unwrap();
         assert!(

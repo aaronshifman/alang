@@ -65,8 +65,9 @@ impl std::fmt::Debug for Snapshot {
 
 impl Snapshot {
     /// A snapshot of `m`, paused at `stop` (made by breakpoint `hit`) with `hook` and the
-    /// output `out`; its listing figures (B4, B6) are read from them. Taken only at a pause at the `drive` loop's
-    /// boundary (B1): never inside a nested call or while frames move (`Machine::save`).
+    /// output `out`; its listing figures (B4, B6) are read from them. Taken only at a pause
+    /// at the `drive` loop's boundary (B1): never inside a nested call or while frames move
+    /// (`Machine::save`).
     pub(crate) fn new(
         prog: Arc<Program>,
         maps: Arc<Maps>,

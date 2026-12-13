@@ -229,7 +229,7 @@ pub struct Heap {
 
 /// What a snapshot keeps of a socket entry (D2b B8): never the socket, only what a restore
 /// needs to tell whether the live entry is the same one, and to make a placeholder that
-/// prints as it did. The fields mirror `Sock`'s, but for these:
+/// prints as it did. The fields mirror `Sock`'s, but for `tls`, `open` and `lost`.
 #[derive(Debug, Clone)]
 pub(crate) struct SockMeta {
     serial: u64,
@@ -267,7 +267,8 @@ impl SockMeta {
 }
 
 /// A heap's state without its sockets (D2b B4, B8): the fields mirror `Heap`'s, the socket
-/// entries as `SockMeta` and the open count left out (a restore counts again). `Clone` copies the objects' `Word`s without `inc`: the copy is a whole heap.
+/// entries as `SockMeta` and the open count left out (a restore counts again). `Clone`
+/// copies the objects' `Word`s without `inc`: the copy is a whole heap.
 #[derive(Debug, Clone)]
 pub(crate) struct SavedHeap {
     objs: Vec<Option<Slot>>,

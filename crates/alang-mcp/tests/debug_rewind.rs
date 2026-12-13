@@ -308,6 +308,8 @@ fn a_fault_stop_can_not_be_snapshotted() {
     let r = f.step(id, "continue");
     assert_eq!(r["final"], true, "{r}");
     assert!(r.get("ended").is_none(), "{r}");
+    // No snapshots, so the final fault names none.
+    assert!(r.get("snapshots").is_none(), "{r}");
     assert_eq!(
         f.snapshot(id, None).unwrap_err()[0].code,
         "debug.snapshot_here"
@@ -410,6 +412,7 @@ fn a_final_fault_rewinds() {
     let r = f.step(id, "continue");
     assert_eq!(r["final"], true, "{r}");
     assert!(r.get("ended").is_none(), "{r}");
+    assert_eq!(r["snapshots"], json!(["s1"]), "{r}");
     let e = f.err("debug_step", json!({ "session": id, "mode": "step" }));
     assert_eq!(e.code, "debug.ended", "{e:?}");
     assert!(e.message.contains("final fault"), "{e:?}");

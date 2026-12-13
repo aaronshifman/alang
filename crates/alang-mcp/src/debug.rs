@@ -816,7 +816,8 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
 /// pauses at the next stop and reports `"interrupted": true`. The session gets the server's
 /// breakpoints first if they changed since it last did (D2a B9); a breakpoint condition it
 /// needs typed is typed back on the worker (B5). When the program has ended, or the run had
-/// (`debug.ended`), the reply is made on the worker, naming the session's snapshots (D2b B13).
+/// (`debug.ended`), or it stopped at a final fault, the reply is made on the worker, naming the
+/// session's snapshots (D2b B13).
 pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     if let Err(d) = st.pool.admit() {
         return Answer::Now(Err(one(d)));
@@ -859,9 +860,10 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
             Some(s) => s.step_with(mode, &mut typer),
             None => Err(DebugError::Ended),
         });
-        // Only an ended run's reply names snapshots, and a session ended meanwhile has left the
-        // registry with its snapshots.
-        let plain = ended || !(done || matches!(r, Err(DebugError::Ended)));
+        // Only the reply of a run that ended (a final fault too) names snapshots, and a session
+        // ended meanwhile has left the registry with its snapshots.
+        let last = matches!(&r, Ok(r) if matches!(r.stop, Stop::Fault { last: true, .. }));
+        let plain = ended || !(done || last || matches!(r, Err(DebugError::Ended)));
         let reply = move |snaps: &[String]| {
             r.map(|r| {
                 let mut v = report_json(r, done || ended);

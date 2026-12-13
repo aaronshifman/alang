@@ -452,13 +452,20 @@ static void dpush(Thr *t, W w) {
 }
 
 static int cont_zero(ContO *k);
+static void rt_dec_free(Hdr *h);
 /* Drops a reference; objects that reach zero are freed, then their children, iteratively. The
- * fast path (the count stays above zero) never touches the thread state. A suspended continuation
- * that reaches zero is not freed but queued for its unwind-drop (H29). */
+ * fast path (the count stays above zero) never touches the thread state, and it is kept apart
+ * from the freeing loop so that it compiles without a stack frame, like rt_inc. */
 void rt_dec(W w) {
     if (!IS_PTR(w)) return;
     Hdr *h = HDR(w);
     if (h->shared ? !dec_shared(h) : (h->rc == UINT32_MAX || --h->rc != 0)) return;
+    rt_dec_free(h);
+}
+
+/* Frees `h`, whose count reached zero, then the children that reach zero, iteratively. A
+ * suspended continuation that reaches zero is not freed but queued for its unwind-drop (H29). */
+static __attribute__((noinline)) void rt_dec_free(Hdr *h) {
     Thr *t = thr(); /* nothing below parks */
     size_t base = t->dsp;
     for (;;) {

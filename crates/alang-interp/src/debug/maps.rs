@@ -1,6 +1,6 @@
 //! The source maps a session locates its stops with.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use alang_lower::{Fun, Program};
 use alang_store::{Codebase, HDef, Hash, NodeId, Redefinition, SourceMap};
@@ -14,6 +14,8 @@ pub struct Maps {
     entry: Option<SourceMap>,
     /// Why a member's map (or, under `None`, the entry's) could not be built.
     failed: HashMap<Option<(Hash, u32)>, String>,
+    /// The members mapped from a debug session's redefinition, not the store (`extended`).
+    redefined: HashSet<(Hash, u32)>,
 }
 
 /// The members `prog` lowered, and any other member a function is reported against.
@@ -34,6 +36,7 @@ impl Maps {
             names: HashMap::new(),
             entry: None,
             failed: HashMap::new(),
+            redefined: HashSet::new(),
         };
         for k in member_keys(prog) {
             maps.add_stored(cb, k);
@@ -49,9 +52,11 @@ impl Maps {
         maps
     }
 
-    /// These maps, plus a map for every member `prog` has (lowered, or reported against) that
-    /// they lack (D2c B7): a redefinition's from `defs` (its `map`, named as it is), any other's
-    /// from the store, as `build` makes them.
+    /// These maps, with each redefinition in `defs` mapped by its `map` and named as it is,
+    /// unless its member is a stored one they map already (D2c B7). An earlier redefinition's
+    /// map is replaced, so a redefine back to an earlier version's code quotes the latest
+    /// source. Every other member `prog` has (lowered, or reported against) that they lack gets
+    /// a map from the store, as `build` makes them.
     pub fn extended(
         &self,
         cb: &Codebase,
@@ -59,16 +64,17 @@ impl Maps {
         defs: &[((Hash, u32), &Redefinition)],
     ) -> Maps {
         let mut maps = self.clone();
-        for k in member_keys(prog) {
-            if maps.names.contains_key(&k) {
+        for (k, r) in defs {
+            if maps.names.contains_key(k) && !maps.redefined.contains(k) {
                 continue;
             }
-            match defs.iter().find(|(m, _)| *m == k) {
-                Some((_, r)) => {
-                    maps.names.insert(k, r.name.clone());
-                    maps.members.insert(k, r.map.clone());
-                }
-                None => maps.add_stored(cb, k),
+            maps.redefined.insert(*k);
+            maps.names.insert(*k, r.name.clone());
+            maps.members.insert(*k, r.map.clone());
+        }
+        for k in member_keys(prog) {
+            if !maps.names.contains_key(&k) {
+                maps.add_stored(cb, k);
             }
         }
         maps

@@ -1,7 +1,8 @@
 //! A debug session's edits (D2c A15): its redefinitions lowered on top of the program it
 //! started with, and that program relinked so new calls of a redefined member run its latest
-//! code. Nothing is looked up at run time: a session without redirects runs its start program
-//! itself, and one with redirects runs a copy whose call sites name the new code (B5).
+//! code. Nothing is looked up at run time: until a session redefines a member as anything but
+//! its stored code, it runs its start program itself; after that, a copy whose call sites name
+//! the latest code (B5).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -31,7 +32,7 @@ impl Source for Overlay<'_> {
     fn term_group(&self, hash: &Hash) -> Result<Vec<HDef>, Diagnostic> {
         match self.groups.get(hash) {
             Some((_, g)) => Ok(g.clone()),
-            None => Codebase::term_group(self.cb, hash),
+            None => Source::term_group(self.cb, hash),
         }
     }
 
@@ -42,7 +43,7 @@ impl Source for Overlay<'_> {
     fn term_name(&self, hash: &Hash, idx: u32) -> Result<String, Diagnostic> {
         match self.groups.get(hash) {
             Some((name, _)) => Ok(name.clone()),
-            None => Codebase::term_name(self.cb, hash, idx),
+            None => Source::term_name(self.cb, hash, idx),
         }
     }
 
@@ -67,53 +68,46 @@ impl Source for Overlay<'_> {
     }
 }
 
-/// Sends the calls of the member `from` to `to` (B5). `value_fn` takes no parameters and
-/// returns `to`'s value.
+/// Sends the calls of the member `from` to `to` (B5).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Route {
     /// The member whose calls move: what it was lowered to is `members[from]` in the program
     /// being linked (none when that program never lowered it).
     pub from: Key,
+    /// Called as `from` is (`compatible`): the latest version itself, or a stand-in for it
+    /// that `routes` appended to the program being linked.
     pub to: Lowered,
-    pub value_fn: FunId,
 }
 
 /// `pristine` with the calls of each route's member sent to its target (B5):
 /// - a function to one of the same arity: every `Call`/`TailCall` of it, and `canon` and
 ///   `applied` entries naming it, name the target instead;
 /// - a CAF to a CAF: every `Global` of it reads the target's;
-/// - otherwise to a stand-in (`stand_in`) appended to the result;
 /// - a member `pristine` never lowered has no call sites; its `members` entry names the target,
 ///   so code lowered later on top of the result reaches the new code.
 ///
-/// `members[from]` names what its calls go to. Blocks and pcs don't move, so a frame of
-/// `pristine` is a frame of the result.
+/// Every target is compatible with its member: `routes` puts a stand-in in `pristine` where
+/// the latest version is called differently. Nothing is appended, so every id means the same
+/// in `pristine` and the result, and blocks and pcs don't move: a frame of `pristine` is a
+/// frame of the result. `members[from]` names what its calls go to.
 pub(crate) fn link(pristine: &Program, routes: &[Route]) -> Program {
     let mut p = pristine.clone();
     let mut funs: HashMap<FunId, FunId> = HashMap::new();
     let mut globals: HashMap<GlobalId, GlobalId> = HashMap::new();
     for r in routes {
-        let to = match pristine.members.get(&r.from).copied() {
-            None => r.to,
-            Some(from) => {
-                let to = if compatible(from, r.to) {
-                    r.to
-                } else {
-                    stand_in(&mut p, from, r.value_fn)
-                };
-                match (from, to) {
-                    (Lowered::Fun { id: a, .. }, Lowered::Fun { id: b, .. }) => {
-                        funs.insert(a, b);
-                    }
-                    (Lowered::Caf(a), Lowered::Caf(b)) => {
-                        globals.insert(a, b);
-                    }
-                    _ => unreachable!("a stand-in is compatible"),
+        if let Some(from) = pristine.members.get(&r.from).copied() {
+            debug_assert!(compatible(from, r.to), "a route to an incompatible target");
+            match (from, r.to) {
+                (Lowered::Fun { id: a, .. }, Lowered::Fun { id: b, .. }) => {
+                    funs.insert(a, b);
                 }
-                to
+                (Lowered::Caf(a), Lowered::Caf(b)) => {
+                    globals.insert(a, b);
+                }
+                _ => {}
             }
-        };
-        p.members.insert(r.from, to);
+        }
+        p.members.insert(r.from, r.to);
     }
     let fun = |f: &mut FunId| {
         if let Some(t) = funs.get(f) {
@@ -246,7 +240,9 @@ pub struct Edits {
     /// `base` plus every redefinition lowered, and every stand-in a relink needed,
     /// append-only, never relinked.
     pristine: Arc<Program>,
-    /// What the session runs: `pristine` relinked (B5); `base` itself with no redirects.
+    /// What the session runs: `base` itself while every chain holds only its original member,
+    /// otherwise `pristine` relinked (B5), even with no redirect active: a superseded version
+    /// still routes to the latest.
     prog: Arc<Program>,
     /// `prog`'s source maps, the redefined members' included.
     maps: Arc<Maps>,
@@ -354,8 +350,12 @@ impl Edits {
             vec![(r.new, &*r)]
         };
         let maps = Arc::new(self.maps.extended(cb, &ext, &defs));
-        let prog = if routes.is_empty() {
-            // Every chain is back at its original: nothing appended since is reachable.
+        // Every redefinition so far was the stored code: nothing appended is reachable.
+        let untouched = chains
+            .values()
+            .all(|c| c.iter().all(|v| v.member == c[0].member));
+        debug_assert_eq!(untouched, routes.is_empty());
+        let prog = if untouched {
             self.base.clone()
         } else {
             let p = link(&ext, &routes);
@@ -398,13 +398,15 @@ impl Edits {
             .collect()
     }
 
-    /// The redefinition whose new member is `member`, if any.
+    /// The latest redefinition whose new member is `member`, if any: after a redefine back to
+    /// an earlier version's code, its source as given last.
     pub fn redefinition(&self, member: (Hash, u32)) -> Option<&Redefinition> {
         self.chains
             .values()
             .flatten()
-            .find(|v| v.member == member && v.def.is_some())
-            .and_then(|v| v.def.as_deref())
+            .rev()
+            .filter(|v| v.member == member)
+            .find_map(|v| v.def.as_deref())
     }
 
     /// Where a probe in a frame of `member` (`None`: the evaluated expression, `entry`) types
@@ -450,6 +452,13 @@ impl Edits {
 /// The routes `chains` make in `p` (B5): every version of a chain except its latest routes to
 /// the latest. A version called differently from the latest routes to a stand-in, appended to
 /// `p` unless `stand_ins` has it.
+///
+/// One member can sit in two chains: a redefinition alpha-equal to another chain's member
+/// shares its hash, and so can two chains' superseded versions. Linking is a single pass,
+/// never followed transitively: a call of a routed member names its route's target, even when
+/// that target is itself routed elsewhere. When two chains route the same member, the chain
+/// whose original sorts last wins: routes come in chain order, and `link` lets a later route
+/// overwrite an earlier one.
 fn routes(
     chains: &BTreeMap<Key, Vec<Version>>,
     p: &mut Program,
@@ -488,11 +497,7 @@ fn routes(
                 }
                 _ => to,
             };
-            out.push(Route {
-                from: v.member,
-                to,
-                value_fn,
-            });
+            out.push(Route { from: v.member, to });
         }
     }
     Ok(out)
@@ -654,6 +659,100 @@ mod tests {
         let (cb, edits) = edits_for("(def h (let ((c 3)) (fn (n) (* n c))))", "(h 2)");
         let e2 = redefine(&cb, &edits, "h", "(def h (fn (n) (+ n 10)))");
         assert_eq!(value(e2.program()), "12");
+        // The stand-in global keeps its id and initialiser through later relinks (a run may
+        // hold its value already).
+        let h = cb.eval_context().unwrap().resolver().term("h").unwrap();
+        let Lowered::Caf(g) = e2.program().members[&h] else {
+            panic!("h reads a stand-in global")
+        };
+        assert_eq!(e2.program().globals[g as usize].name, "h%redirect");
+        let e3 = redefine(&cb, &e2, "h", "(def h (fn (n) (+ n 20)))");
+        assert_eq!(value(e3.program()), "22");
+        assert_ne!(e3.program().members[&h], Lowered::Caf(g));
+        assert_eq!(
+            e3.program().globals[g as usize],
+            e2.program().globals[g as usize]
+        );
+    }
+
+    /// A canonical-via function redefined: `canon` names the new code (B5).
+    #[test]
+    fn canon_names_the_new_code() {
+        let (cb, edits) = edits_for(
+            "(data K (canonical-via k-view) (K Int))\n\
+             (def k-view (fn (k) (match k ((K n) n))))",
+            "(eq (K 1) (K 11))",
+        );
+        assert_eq!(value(edits.program()), "false");
+        let e2 = redefine(
+            &cb,
+            &edits,
+            "k-view",
+            "(def k-view (fn (k) (match k ((K n) (if (< n 10) n (- n 10))))))",
+        );
+        assert_eq!(value(e2.program()), "true");
+        let Lowered::Fun { id, .. } = e2.program().members[&e2.redirects()[0].to] else {
+            panic!("k-view is a function")
+        };
+        assert_eq!(e2.program().canon[0].fun, id);
+    }
+
+    /// The stored code as a first redefinition changes nothing: the session runs its start
+    /// program itself (B5, B15).
+    #[test]
+    fn the_stored_code_first_keeps_the_start_program() {
+        let (cb, edits) = edits_for("(def f (fn (x) (+ x 1)))", "(f 10)");
+        let e = redefine(&cb, &edits, "f", "(def f (fn (x) (+ x 1)))");
+        assert!(Arc::ptr_eq(e.program(), e.base()));
+        assert!(e.redirects().is_empty());
+        assert_eq!(value(e.program()), "11");
+    }
+
+    /// A redefine back to an earlier version's code (alpha-equal: the same member) quotes the
+    /// latest source, in probes and in maps.
+    #[test]
+    fn back_to_an_earlier_version_quotes_the_latest_source() {
+        let (cb, edits) = edits_for("(def f (fn (x) (+ x 1)))", "(f 10)");
+        let e2 = redefine(&cb, &edits, "f", "(def f (fn (x) (* x 2)))");
+        let e3 = redefine(&cb, &e2, "f", "(def f (fn (x) (* x 3)))");
+        let e4 = redefine(&cb, &e3, "f", "(def f (fn (y) (* y 2)))");
+        let v1 = e2.redirects()[0].to;
+        assert_eq!(e4.redirects()[0].to, v1);
+        assert_eq!(value(e4.program()), "20");
+        assert!(e4.redefinition(v1).unwrap().source.contains("(* y 2)"));
+        let map = e4.maps().of_member(Some(v1)).unwrap();
+        assert!(
+            map.text(map.body()).contains('y'),
+            "{}",
+            map.text(map.body())
+        );
+    }
+
+    /// One member in two chains (`routes`): f and g both redefined to one body X (one member),
+    /// then each again. Their own calls reach their latest code; X's calls go where the chain
+    /// whose original sorts last sends them.
+    #[test]
+    fn a_member_in_two_chains_routes_as_the_last_chain_says() {
+        let (cb, edits) = edits_for(
+            "(def f (fn (x) (+ x 1)))\n(def g (fn (x) (* x 2)))",
+            "(+ (f 1) (g 1))",
+        );
+        let e2 = redefine(&cb, &edits, "f", "(def f (fn (x) (+ x 100)))");
+        let e3 = redefine(&cb, &e2, "g", "(def g (fn (x) (+ x 100)))");
+        let x = e2.redirects()[0].to;
+        assert!(e3.redirects().iter().all(|r| r.to == x));
+        let e4 = redefine(&cb, &e3, "f", "(def f (fn (x) (+ x 10)))");
+        let e5 = redefine(&cb, &e4, "g", "(def g (fn (x) (+ x 20)))");
+        assert_eq!(value(e5.program()), "32");
+        let cx = cb.eval_context().unwrap();
+        let (f, g) = (
+            cx.resolver().term("f").unwrap(),
+            cx.resolver().term("g").unwrap(),
+        );
+        let latest = |o| e5.redirects().iter().find(|r| r.from == o).unwrap().to;
+        let winner = if f > g { latest(f) } else { latest(g) };
+        let p = e5.program();
+        assert_eq!(p.members[&x], p.members[&winner]);
     }
 
     /// Chain and back (A15, B5): the original points at the latest; back to the stored code
@@ -668,6 +767,8 @@ mod tests {
         let e4 = redefine(&cb, &e3, "f", "(def f (fn (x) (+ x 1)))");
         assert_eq!(value(e4.program()), "11");
         assert!(e4.redirects().is_empty());
+        // The superseded versions still route to the stored code, so the copy is still run.
+        assert!(!Arc::ptr_eq(e4.program(), e4.base()));
     }
 
     /// A superseded version routes to the latest too: code still running it that recurses
@@ -801,14 +902,7 @@ mod tests {
         else {
             panic!("functions")
         };
-        let linked = link(
-            p,
-            &[Route {
-                from: f,
-                to,
-                value_fn: p.entry,
-            }],
-        );
+        let linked = link(p, &[Route { from: f, to }]);
         assert_eq!(linked.funs.len(), p.funs.len());
         assert_eq!(linked.members[&f], to);
         let mut rewritten = 0;

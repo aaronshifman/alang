@@ -11,6 +11,7 @@ mod shape;
 mod snapshot;
 mod watch;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -389,7 +390,8 @@ pub struct Relinked {
     /// The paused run continues on the relinked program. Otherwise (a fault stop, a final
     /// fault, an ended run) the edits are only kept: the next rewind or fork runs them.
     pub live: bool,
-    /// When live, the stop the run is paused at, reported again (with no output).
+    /// When live, the stop the run is paused at, reported again (with no output). Its
+    /// `interrupted` is always false: the re-reported stop was not reached by a step.
     pub report: Option<Report>,
 }
 
@@ -399,6 +401,9 @@ pub struct Session {
     thread: Option<JoinHandle<()>>,
     /// Its program as redefined (D2c B8): what it runs, and its rewinds and forks run.
     edits: Arc<Edits>,
+    /// Which snapshots are its own (D2c B10): new for each session, a fork's included, so a
+    /// fork and its parent, whose edits may diverge, never rewind to each other's.
+    lineage: u64,
     ended: bool,
     /// What a rewound run's thread starts with; `set_breaks` keeps its breakpoints current.
     template: Resume,
@@ -434,6 +439,12 @@ fn internal(message: &str) -> Report {
     }
 }
 
+/// A lineage no session had before (`Session::lineage`); never 0.
+fn new_lineage() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A redefinition the run did not take up (D2c B8).
 fn not_live() -> Relinked {
     Relinked {
@@ -450,6 +461,7 @@ impl Session {
             cmds: mpsc::channel().0,
             thread: None,
             edits: Arc::new(Edits::new(s.prog.clone(), s.maps.clone())),
+            lineage: new_lineage(),
             ended: true,
             template: Resume {
                 config: s.config.clone(),
@@ -474,7 +486,8 @@ impl Session {
     /// `diverged` as the front end says (B9: the parent did io since the snapshot), sticky as
     /// any session's. It runs `edits`, the parent's current ones (D2c A18, B10): the
     /// snapshot's frames finish in the code they ran, and new calls go to the edits' code.
-    /// Its first report is the snapshot's stop.
+    /// Its lineage is its own: it rewinds only to snapshots it takes itself. Its first report
+    /// is the snapshot's stop.
     pub fn fork(
         snap: &Snapshot,
         r: Resume,
@@ -482,12 +495,17 @@ impl Session {
         log: Arc<Mutex<IoLog>>,
         edits: Arc<Edits>,
     ) -> (Session, Report) {
+        // The edits are the snapshot's session's, as they are now: they extend its program.
+        debug_assert!(Arc::ptr_eq(edits.base(), &snap.base));
+        debug_assert!(edits.program().funs.len() >= snap.prog.funs.len());
+        debug_assert!(edits.program().globals.len() >= snap.prog.globals.len());
         let (prog, maps) = (edits.program().clone(), edits.maps().clone());
         let mut session = Session {
             // Replaced by `launch`.
             cmds: mpsc::channel().0,
             thread: None,
             edits,
+            lineage: new_lineage(),
             ended: true,
             template: r.clone(),
             log,
@@ -533,6 +551,7 @@ impl Session {
         // The log grows only while the run runs, and it is paused.
         snap.io_mark = self.log().len();
         snap.base = self.edits.base().clone();
+        snap.lineage = self.lineage;
         Ok(*snap)
     }
 
@@ -585,15 +604,11 @@ impl Session {
     /// in ends; of its sockets, those open both then and now are kept (B8). The snapshot is
     /// kept, so it can be rewound to again. The run continues with the session's current
     /// edits (D2c A18, B10): the snapshot's frames finish in the code they ran, and new calls
-    /// go to the current code. `debug.no_snapshot` for a snapshot of another session's
-    /// lineage (`Snapshot::base`); `Ended` if the new thread does not start.
+    /// go to the current code. `debug.no_snapshot` for a snapshot another session took (a
+    /// fork's or its parent's included: `lineage`); `Ended` if the new thread does not start.
     pub fn rewind(&mut self, snap: &Snapshot) -> Result<Rewound, DebugError> {
-        if !Arc::ptr_eq(&snap.base, self.edits.base()) {
-            let d = Diagnostic::new(
-                "debug.no_snapshot",
-                "the snapshot is of another session's program",
-            )
-            .hint(
+        if snap.lineage != self.lineage {
+            let d = Diagnostic::new("debug.no_snapshot", "the snapshot is another session's").hint(
                 "a session rewinds only to its own snapshots; fork one to run it in a new session",
             );
             return Err(DebugError::Diagnostics(vec![d]));
@@ -803,7 +818,9 @@ impl Session {
         self.ended
     }
 
-    /// The program the session runs: its edits' (D2c B8).
+    /// What the session runs from the next handover, rewind or fork: its edits' program (D2c
+    /// B8). A live redefinition hands over at once; after one the run did not take up
+    /// (`Relinked::live` false), the paused run still runs the program it had.
     pub fn program(&self) -> &Arc<Program> {
         self.edits.program()
     }

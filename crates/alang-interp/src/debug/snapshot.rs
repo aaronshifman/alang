@@ -22,9 +22,12 @@ pub struct Snapshot {
     /// and reports with the program it is given (D2c B10), which extends this one.
     pub(crate) prog: Arc<Program>,
     pub(crate) maps: Arc<Maps>,
-    /// Its lineage (D2c B10): the program the session that took it started with
-    /// (`Edits::base`), which says whose snapshot it is.
+    /// The program its session started with (`Edits::base`): a fork of it checks (debug
+    /// builds) that the edits it runs extend it (D2c B10).
     pub(crate) base: Arc<Program>,
+    /// Its session's lineage (`Session::lineage`, D2c B10): whose snapshot it is, which a
+    /// rewind checks. 0, no session's, until the session sets it.
+    pub(crate) lineage: u64,
     /// The machine, which the resumed run continues from the top of `drive` (B2).
     pub(crate) machine: MachineState,
     /// What the hook holds between stops.
@@ -71,7 +74,8 @@ impl Snapshot {
     /// A snapshot of `m`, paused at `stop` (made by breakpoint `hit`) with `hook` and the
     /// output `out`; its listing figures (B4, B6) are read from them. Taken only at a pause
     /// at the `drive` loop's boundary (B1): never inside a nested call or while frames move
-    /// (`Machine::save`). Its lineage is `prog` until the session sets it (`Session::snapshot`).
+    /// (`Machine::save`). Its base is `prog`, and it has no lineage, until the session sets
+    /// them (`Session::snapshot`).
     pub(crate) fn new(
         prog: Arc<Program>,
         maps: Arc<Maps>,
@@ -97,6 +101,7 @@ impl Snapshot {
             out,
             stop,
             hit,
+            lineage: 0,
             io_mark: 0,
             steps: m.budget.saved().0,
             tasks,

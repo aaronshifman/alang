@@ -118,7 +118,7 @@ fn a_breakpoint_on_the_new_member_hits() {
 #[test]
 fn a_redefine_drops_the_typed_conditions() {
     within(|| {
-        let (cb, mut s, _, _) = session_cb(FG, "(g 10)");
+        let (cb, mut s, _, e) = session_cb(FG, "(g 10)");
         s.set_breaks(vec![brk_when(&cb, 1, "f", "(> x 0)")])
             .unwrap();
         let hit = s.step_with(Mode::Continue, &mut typer(&cb)).unwrap();
@@ -141,6 +141,7 @@ fn a_redefine_drops_the_typed_conditions() {
         let hit = s.step(Mode::Continue).unwrap();
         let error = hit.breakpoint.and_then(|h| h.error).expect("typed again");
         assert_eq!(error[0].code, "debug.no_typer");
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "11");
     });
 }
 
@@ -174,10 +175,48 @@ fn a_caf_redefined_live_is_computed_on_the_larger_program() {
             check_leaks: true,
             ..long()
         });
-        let (cb, mut s, _, _) =
-            session_opts("(def k (+ 1 2))\n(def m (fn (n) (* n k)))", "(m 2)", opts);
+        let (cb, mut s, _, _) = session_opts(
+            "(def k (+ 1 2))\n(def m (fn (n) (* n k)))",
+            "(m 2)",
+            opts.clone(),
+        );
         let rl = redefine_in(&cb, &mut s, "k", "(def k (+ 2 3))");
         assert!(rl.live);
         assert_eq!(at(&s.step(Mode::Continue).unwrap()), "value 10");
+        // After it was computed (A22 g): the value a local holds is kept; a new read computes
+        // the new definition.
+        let (cb, mut s, _, e) = session_opts(
+            "(def k (+ 1 2))\n(def m (fn (n) (let ((a k)) (let ((b k)) (+ a (* n b))))))",
+            "(m 2)",
+            opts,
+        );
+        let mut r = s.step(Mode::Step).unwrap();
+        while !(at(&r).starts_with("in m") && eval_at(&cb, &e, &mut s, 0, "a").is_ok()) {
+            r = s.step(Mode::Step).unwrap();
+        }
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "a").unwrap(), "3");
+        let rl = redefine_in(&cb, &mut s, "k", "(def k (+ 2 3))");
+        assert!(rl.live);
+        assert_eq!(eval_at(&cb, &e, &mut s, 0, "a").unwrap(), "3");
+        // a = 3 kept, b = 5 computed anew: 3 + 2 * 5.
+        assert_eq!(at(&s.step(Mode::Continue).unwrap()), "value 13");
+    });
+}
+
+/// A fork and its parent share edits but not a lineage (D2c B10): once their edits diverge
+/// they may number new functions alike, so neither rewinds to the other's snapshots.
+#[test]
+fn a_fork_and_its_parent_rewind_only_to_their_own_snapshots() {
+    within(|| {
+        let (_, mut s, _, _) = session_cb(FG, "(g 10)");
+        let snap = s.snapshot().unwrap();
+        let (mut fk, _) = Session::fork(&snap, resume_opts(), false, Default::default(), s.edits());
+        let refused = |r: Result<Rewound, DebugError>| matches!(r, Err(DebugError::Diagnostics(ds)) if ds[0].code == "debug.no_snapshot");
+        assert!(refused(fk.rewind(&snap)));
+        let theirs = fk.snapshot().unwrap();
+        assert!(refused(s.rewind(&theirs)));
+        // Each still rewinds to its own.
+        assert!(s.rewind(&snap).is_ok());
+        assert!(fk.rewind(&theirs).is_ok());
     });
 }

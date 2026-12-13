@@ -17,15 +17,18 @@ use crate::db::{Kind, MemberRef, internal, member};
 use crate::hash::Hash;
 use crate::hir::{Binder, HCore, HDef, HScheme, HTy, NodeId, TyRef, pattern_binders};
 use crate::props::property_expr;
+use crate::redefine::Redefinition;
 use crate::requires::{requires_def, requires_shape};
 use crate::srcmap::{Seg, SourceMap, path_at, path_name, replace_at};
 use crate::view::member_name;
 
-/// Where a frame is: in a stored member, or in the evaluated expression (its source and HIR).
+/// Where a frame is: in a stored member, in the evaluated expression (its source and HIR), or
+/// in a debug session's redefinition (D2c), whose code is not stored.
 #[derive(Clone, Copy)]
 pub enum ProbeAt<'a> {
     Member(Hash, u32),
     Entry(&'a str, &'a HDef),
+    Redefined(&'a Redefinition),
 }
 
 /// A paused frame's visible locals with what their values show of their types (D1.5),
@@ -406,6 +409,7 @@ impl Codebase {
                 };
                 (map, code)
             }
+            ProbeAt::Redefined(r) => (r.map.clone(), redefined(cx, r)?),
         };
         if node as usize >= map.len() {
             return Err(one(internal(format!(
@@ -571,14 +575,16 @@ impl Codebase {
         d: &Diagnostic,
         held: &Held,
     ) -> Option<Polymorphic> {
-        let ProbeAt::Member(h, i) = at else {
-            return None;
-        };
         // Only EXPR's own errors: not those of a member that no longer checks.
         if d.code != "type.mismatch" || reprefix(d.path.as_deref()?, "expr", "").is_none() {
             return None;
         }
-        let Ok(Checkable::Def(def, _)) = self.checkable(cx, h, i) else {
+        let code = match at {
+            ProbeAt::Member(h, i) => self.checkable(cx, h, i),
+            ProbeAt::Redefined(r) => redefined(cx, r),
+            ProbeAt::Entry(..) => return None,
+        };
+        let Ok(Checkable::Def(def, _)) = code else {
             return None;
         };
         // The definition's quantified variables (`annotation` flattens leading `forall`s).
@@ -624,7 +630,11 @@ impl Codebase {
         let mentions = |t: &str, v: &str| type_words(t).any(|w| w == v);
         // Each local's type, as `debug_eval` of its name reports it. An inner binder shadows
         // an outer one of the same name, so each name is probed once.
-        let map = self.source_map(&h, i).ok()?;
+        let map = match at {
+            ProbeAt::Member(h, i) => self.source_map(&h, i).ok()?,
+            ProbeAt::Redefined(r) => r.map.clone(),
+            ProbeAt::Entry(..) => return None,
+        };
         if node as usize >= map.len() {
             return None;
         }
@@ -716,6 +726,26 @@ impl Codebase {
     }
 }
 
+/// What a redefinition's member is checked as: its parsed source, at the scheme its new group
+/// has (the old type, B1) when the source has no annotation, as `Codebase::checkable` checks
+/// an unannotated stored member. Its diagnostics take the redefined name, as its map's paths do.
+fn redefined(cx: &EvalContext, r: &Redefinition) -> Result<Checkable, Vec<Diagnostic>> {
+    let Some(Form::Top(TopLevel::Def(mut d))) = parse_forms(&r.source)
+        .ok()
+        .and_then(|fs| fs.into_iter().next())
+    else {
+        return Err(one(internal(
+            "the redefinition's source is not a definition",
+        )));
+    };
+    if d.ann.is_none()
+        && let Some(s) = r.group.first().and_then(|def| cx.scheme_of(def, r.new.0))
+    {
+        d.ann = Some(s.to_surface_exact());
+    }
+    Ok(Checkable::Def(d, r.name.clone()))
+}
+
 /// A check's failure where no instance was assumed.
 fn unassumed(diagnostics: Vec<Diagnostic>) -> Refused {
     Refused {
@@ -765,5 +795,64 @@ fn check_unhinted(
             Some(at) => check_expr_watching(env, expr, root, at, held),
             None => Ok((check_expr_at(env, expr, root).map_err(unassumed)?, None)),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::srcmap::tests::map_of;
+
+    /// A probe in a redefined member types against its source (B3), in scope of the new
+    /// code's own binders, and at the old type when the source has no annotation.
+    #[test]
+    fn a_probe_types_in_a_redefinition() {
+        let (cb, _) = map_of("(def g (fn (n) (* n 2)))", "g");
+        let cx = cb.eval_context().unwrap();
+        let r = cb
+            .debug_redefinition(&cx, "g", "(def g (fn (n) (let ((k 3)) (* n k))))")
+            .unwrap();
+        let node = r.map.nodes_at("g/body/fn-body/let-body")[0];
+        let p = cb
+            .debug_probe(&cx, ProbeAt::Redefined(&r), node, "(+ k n)")
+            .unwrap();
+        assert_eq!(p.type_text, "Int");
+        // Not a binder of the stored code's: `k` is the new code's.
+        let e = cb
+            .debug_probe(&cx, ProbeAt::Redefined(&r), node, "(+ k \"a\")")
+            .unwrap_err();
+        assert!(e[0].path.as_deref().unwrap().starts_with("expr"), "{e:#?}");
+        // A more general body is typed at the old type: `x` is an `Int` here.
+        let id = cb
+            .debug_redefinition(&cx, "g", "(def g (fn (x) x))")
+            .unwrap();
+        let node = id.map.nodes_at("g/body/fn-body")[0];
+        let p = cb
+            .debug_probe(&cx, ProbeAt::Redefined(&id), node, "x")
+            .unwrap();
+        assert_eq!(p.type_text, "Int");
+    }
+
+    /// `debug_polymorphic` explains a redefinition's rigid type variables by its own locals.
+    #[test]
+    fn a_redefinition_s_rigid_variables_are_explained() {
+        let (cb, _) = map_of("(def f (fn (x) x))", "f");
+        let cx = cb.eval_context().unwrap();
+        let r = cb
+            .debug_redefinition(&cx, "f", "(def f (fn (y) y))")
+            .unwrap();
+        let node = r.map.nodes_at("f/body/fn-body")[0];
+        let e = cb
+            .debug_probe(&cx, ProbeAt::Redefined(&r), node, "(+ y 1)")
+            .unwrap_err();
+        let p = cb
+            .debug_polymorphic(&cx, ProbeAt::Redefined(&r), node, &e[0], &[])
+            .unwrap_or_else(|| panic!("{e:#?}"));
+        assert_eq!(
+            (p.def.as_str(), p.vars.clone()),
+            ("f", vec!["a".to_string()]),
+            "{p:?}"
+        );
+        assert_eq!(p.locals, vec!["y".to_string()], "{p:?}");
     }
 }

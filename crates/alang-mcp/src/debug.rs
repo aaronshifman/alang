@@ -1472,9 +1472,10 @@ pub fn drop_snapshot(st: &mut State, p: DebugSnapshotRefParams) -> Reply {
 /// the io it did since the snapshot (the fork starts diverged when there was any, B9); the fork
 /// is registered busy, with the server's breakpoints and its own `env_read` flag, set if the
 /// parent's is (its heap may hold what the parent read). Off the worker: the fork's thread
-/// starts, and each override is typed back on the worker (as `condition_typer` types a
-/// condition) and set in the paused frame. A failed override ends the fork, which is retired:
-/// the reply is the error and no session is left. A cancellation is handled as `start`'s.
+/// starts, and the overrides are typed back on the worker (as `condition_typer` types a
+/// condition) and set in the paused frame at once (`set_locals`). A failed override leaves the
+/// fork to be retired on the worker, which ends it: the reply is the error and no session is
+/// left. A cancellation is handled as `start`'s.
 pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
     if let Err(d) = st.pool.admit() {
         return Answer::Now(Err(one(d)));
@@ -1553,16 +1554,15 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
         let (r, done, ended) = running.run(links, |slot| {
             let (s, report) = Session::fork(&snap, resume, diverged, log);
             let s = slot.insert(s);
-            let r = set_locals(s, set, &entry, &typer, &sub).map(|shown| (report, shown));
-            if r.is_err() {
-                s.end();
-            }
-            r
+            // A failed override leaves the fork to the retire below, which ends it: so no sweep
+            // meanwhile can retire it as finished.
+            set_locals(s, set, &entry, &typer, &sub).map(|shown| (report, shown))
         });
         let (report, shown) = match r {
             Ok(x) => x,
             Err(e) => {
-                let ds = session_error(id, done, &[], e);
+                // As an eval's: a fork ended while an override ran says so.
+                let ds = eval_reply(id, Err(e), done, ended).expect_err("an error");
                 let why = if halt.is_requested() {
                     CANCELLED
                 } else {
@@ -1600,14 +1600,15 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
     }))
 }
 
-/// A fork's typer of overrides (B10, B14): types a request back on the worker
-/// (`State::back`), at the image the parent started at, as `condition_typer` types a condition.
-type SetTyper = Box<dyn Fn(SetRequest) -> Result<SetValue, Vec<Diagnostic>> + Send>;
+/// A fork's typer of overrides (B10, B14): types the requests back on the worker
+/// (`State::back`), in one job, at the image the parent started at, as `condition_typer` types
+/// a condition. Stops at the first that fails.
+type SetTyper = Box<dyn Fn(Vec<SetRequest>) -> Result<Vec<SetValue>, Vec<Diagnostic>> + Send>;
 
 /// The `SetTyper` of a fork with limits `config`.
 fn set_typer(st: &State, config: Config) -> SetTyper {
     let (back, generation) = (st.back.clone(), st.generation);
-    Box::new(move |req| {
+    Box::new(move |reqs| {
         let config = config.clone();
         back.call(move |st| {
             if st.generation != generation {
@@ -1618,7 +1619,9 @@ fn set_typer(st: &State, config: Config) -> SetTyper {
                 ));
             }
             let cx = st.cb.eval_context().map_err(one)?;
-            compile_set(&st.cb, &cx, &req, &config, &mut st.cache)
+            reqs.iter()
+                .map(|req| compile_set(&st.cb, &cx, req, &config, &mut st.cache))
+                .collect()
         })
         .unwrap_or_else(|| {
             Err(one(Diagnostic::new(
@@ -1629,9 +1632,11 @@ fn set_typer(st: &State, config: Config) -> SetTyper {
     })
 }
 
-/// Sets each of `set`'s locals in the paused frame of the fork `s` (frame 0 of the paused
-/// task, A10), typed by `typer` (in `entry`, the session's evaluated expression, when the frame
-/// is its), halted by `halt`; gives the values as set, printed. Stops at the first that fails.
+/// Sets `set`'s locals in the paused frame of the fork `s` (frame 0 of the paused task, A10)
+/// at once (B10): all are typed by `typer` against the frame's locals as they are (in `entry`,
+/// the session's evaluated expression, when the frame is its), then evaluated, then written,
+/// so no override sees another's value; `halt` stops them (none is typed once it is
+/// requested). Gives the values as set, printed. Any failure sets nothing.
 fn set_locals(
     s: &mut Session,
     set: BTreeMap<String, String>,
@@ -1639,22 +1644,34 @@ fn set_locals(
     typer: &SetTyper,
     halt: &Halt,
 ) -> Result<BTreeMap<String, String>, DebugError> {
-    let mut shown = BTreeMap::new();
-    for (local, expr) in set {
-        let site = s.frame_site(None, 0)?;
-        let req = SetRequest {
+    if set.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let site = s.frame_site(None, 0)?;
+    let shapes = s.frame_shapes(site)?;
+    let reqs: Vec<SetRequest> = set
+        .iter()
+        .map(|(local, expr)| SetRequest {
             site,
             local: local.clone(),
-            expr,
-            shapes: s.frame_shapes(site)?,
+            expr: expr.clone(),
+            shapes: shapes.clone(),
             prog: s.program().clone(),
             entry: entry.clone(),
-        };
-        let v = typer(req).map_err(DebugError::Diagnostics)?;
-        let value = s.set_local(site, local.clone(), v, halt.clone())?;
-        shown.insert(local, value);
+        })
+        .collect();
+    // A cancelled or ended fork types nothing.
+    if halt.is_requested() {
+        return Err(DebugError::Diagnostics(one(Diagnostic::new(
+            "eval.cancelled",
+            "the fork was cancelled before its overrides were typed",
+        ))));
     }
-    Ok(shown)
+    let values = typer(reqs).map_err(DebugError::Diagnostics)?;
+    let locals: Vec<String> = set.into_keys().collect();
+    let sets = locals.iter().cloned().zip(values).collect();
+    let shown = s.set_locals(site, sets, halt.clone())?;
+    Ok(locals.into_iter().zip(shown).collect())
 }
 
 /// The hint for a probe's type mismatch on the frame's own type variables that the locals'

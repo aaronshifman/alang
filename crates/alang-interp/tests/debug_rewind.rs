@@ -728,6 +728,63 @@ fn an_override_of_a_heap_value_leaks_nothing() {
     });
 }
 
+/// Overrides are simultaneous (B10): each sees the frame as it was, so `{a: "x", b: a}` sets
+/// `b` to the old `a`; when one probe fails, none is set and the values already computed are
+/// released (leaks checked).
+#[test]
+fn overrides_are_simultaneous_and_all_or_nothing() {
+    within(|| {
+        let (cb, mut s, _, e) = session_opts(
+            "(def h (fn (a b) (string-append a b)))",
+            "(h (string-append \"a\" \"b\") (string-append \"c\" \"d\"))",
+            leak_checked(),
+        );
+        step_until(&mut s, "in h");
+        let snap = s.snapshot().unwrap();
+        let checked = || Resume {
+            config: Config {
+                check_leaks: true,
+                ..long()
+            },
+            ..resume_opts()
+        };
+        let (mut fork, _) = Session::fork(&snap, checked(), false, Arc::default());
+        let shown = set_locals(
+            &cb,
+            &e,
+            &mut fork,
+            &[("a", "\"x\""), ("b", "a")],
+            Halt::new(),
+        );
+        assert_eq!(shown.unwrap(), ["\"x\"", "\"ab\""]);
+        assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value \"xab\""]);
+
+        let (mut fork, _) = Session::fork(&snap, checked(), false, Arc::default());
+        let ds = refused(set_locals(
+            &cb,
+            &e,
+            &mut fork,
+            &[
+                ("a", "(string-append a \"z\")"),
+                ("b", "(if (< (/ 1 0) 1) a b)"),
+            ],
+            Halt::new(),
+        ));
+        assert_eq!(ds[0].code, "eval.div_by_zero", "{ds:?}");
+        // A refused name sets nothing either.
+        let ds = refused(set_locals(
+            &cb,
+            &e,
+            &mut fork,
+            &[("a", "\"q\""), ("nope", "a")],
+            Halt::new(),
+        ));
+        assert_eq!(ds[0].code, "debug.set_local", "{ds:?}");
+        assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value \"abcd\""]);
+        assert_eq!(steps(&mut s, &[Mode::Continue]), ["value \"abcd\""]);
+    });
+}
+
 /// An override must have exactly the local's type (A10, B10): another type is
 /// `debug.set_type`, naming both; the expression's own errors come back as they are; an
 /// unknown local, or one the frame no longer uses, is `debug.set_local`.

@@ -333,23 +333,42 @@ pub fn set_local_with(
     expr: &str,
     halt: Halt,
 ) -> Result<String, DebugError> {
+    let mut shown = set_locals(cb, entry, s, &[(name, expr)], halt)?;
+    Ok(shown.pop().expect("one value"))
+}
+
+/// Sets locals of the paused frame at once, the way the front ends do: each `(name, expr)`
+/// typed by `compile_set` at the frame's site and shapes, then one `Session::set_locals`.
+/// Returns the new values, shown, in order.
+pub fn set_locals(
+    cb: &Codebase,
+    entry: &Entry,
+    s: &mut Session,
+    sets: &[(&str, &str)],
+    halt: Halt,
+) -> Result<Vec<String>, DebugError> {
     let site = s.frame_site(None, 0)?;
+    let shapes = s.frame_shapes(site)?;
     let cx = cb.eval_context().unwrap();
-    let req = SetRequest {
-        site,
-        local: name.to_string(),
-        expr: expr.to_string(),
-        shapes: s.frame_shapes(site)?,
-        prog: s.program().clone(),
-        entry: Some(entry.clone()),
-    };
-    let value = compile_set(
-        cb,
-        &cx,
-        &req,
-        &Config::default(),
-        &mut Expansions::default(),
-    )
-    .map_err(DebugError::Diagnostics)?;
-    s.set_local(site, name.to_string(), value, halt)
+    let mut values = Vec::new();
+    for (name, expr) in sets {
+        let req = SetRequest {
+            site,
+            local: name.to_string(),
+            expr: expr.to_string(),
+            shapes: shapes.clone(),
+            prog: s.program().clone(),
+            entry: Some(entry.clone()),
+        };
+        let value = compile_set(
+            cb,
+            &cx,
+            &req,
+            &Config::default(),
+            &mut Expansions::default(),
+        )
+        .map_err(DebugError::Diagnostics)?;
+        values.push((name.to_string(), value));
+    }
+    s.set_locals(site, values, halt)
 }

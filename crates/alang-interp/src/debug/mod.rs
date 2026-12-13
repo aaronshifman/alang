@@ -668,15 +668,27 @@ impl Session {
         self.ask(|reply| Cmd::Watch(req, reply))
     }
 
-    /// Sets local `name` of the paused frame at `site` (frame 0 of the paused task) to the
-    /// value `v` (from `compile_set`) gives, run in that frame as `eval` runs a probe; returns
-    /// the value, printed (D2b A10, B10). `halt` stops the probe (`eval.cancelled`); a probe
-    /// that fails or is stopped sets nothing. The frame releases the value it held. Refused
-    /// with `debug.set_local` for a name the frame has no local of, a `letrec` member (it has
-    /// no variable of its own) and a local the frame does not use after this point. A closure
-    /// that captured the local before keeps its own copy, and a watch on the Ref or Array it
-    /// held keeps watching that object. Any session can be set; the MCP server offers it only
-    /// for a fork's overrides (A10). `Ended` at a final fault.
+    /// Sets locals of the paused frame at `site` (frame 0 of the paused task) to the values
+    /// `sets`' probes (from `compile_set`) give, each run in that frame as `eval` runs a probe;
+    /// returns the values, printed, in order (D2b A10, B10). The overrides are simultaneous:
+    /// every probe sees the frame as it was, so `{x: 1, y: x}` sets `y` to the old `x`. `halt`
+    /// stops the probes (`eval.cancelled`); a probe that fails or is stopped sets nothing, nor
+    /// does a refusal of any name. The frame releases the values it held. Refused with
+    /// `debug.set_local` for a name the frame has no local of, a `letrec` member (it has no
+    /// variable of its own), a local the frame does not use after this point, and a local named
+    /// twice. A closure that captured a local before keeps its own copy, and a watch on the Ref
+    /// or Array it held keeps watching that object. Any session can be set; the MCP server
+    /// offers it only for a fork's overrides (A10). `Ended` at a final fault.
+    pub fn set_locals(
+        &mut self,
+        site: FrameSite,
+        sets: Vec<(String, SetValue)>,
+        halt: Halt,
+    ) -> Result<Vec<String>, DebugError> {
+        self.ask(|reply| Cmd::Set(Box::new((site, sets, halt)), reply))
+    }
+
+    /// `set_locals` of one local `name`: its new value, printed.
     pub fn set_local(
         &mut self,
         site: FrameSite,
@@ -684,7 +696,8 @@ impl Session {
         v: SetValue,
         halt: Halt,
     ) -> Result<String, DebugError> {
-        self.ask(|reply| Cmd::Set(Box::new((site, name, v, halt)), reply))
+        let mut shown = self.set_locals(site, vec![(name, v)], halt)?;
+        Ok(shown.pop().expect("one value per local"))
     }
 
     /// Removes watch `id`; whether there was one.

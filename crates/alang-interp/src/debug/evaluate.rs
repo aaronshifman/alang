@@ -201,17 +201,19 @@ impl DebugHook {
         self.run_probe(m, r.site, &r.ext, &r.scope, r.halt)
     }
 
-    /// `Session::set_local` (D2b B10): runs `v`'s probe in the paused frame at `site` (`halt`
-    /// stops it) and stores its value in local `name`'s variable, releasing the value it held.
-    /// Returns the new value, printed.
-    pub(super) fn set(
+    /// `Session::set_locals` (D2b B10): sets the paused frame's locals at once. Every name is
+    /// checked first; then every probe of `sets` runs in the paused frame at `site` (`halt`
+    /// stops them), each seeing the frame as it was; only when all have given a value is each
+    /// stored in its local's variable, releasing the value it held. A refusal or a failed probe
+    /// sets nothing (the values already given are released). Returns the new values, printed,
+    /// in `sets`' order.
+    pub(super) fn set_all(
         &self,
         m: &mut Machine,
         site: FrameSite,
-        name: &str,
-        v: &SetValue,
+        sets: &[(String, SetValue)],
         halt: Halt,
-    ) -> Result<String, DebugError> {
+    ) -> Result<Vec<String>, DebugError> {
         let refuse = |message: String| {
             DebugError::Diagnostics(vec![Diagnostic::new("debug.set_local", message)])
         };
@@ -227,53 +229,79 @@ impl DebugHook {
             )));
         }
         cache_liveness(m, &[(site.task, 0)]);
-        let var = {
+        let mut vars = Vec::with_capacity(sets.len());
+        {
             let m: &Machine = m;
             let (fun, p, map) = self.located(m, site.task, 0)?;
             let fr = frame_ref(m, site.task, 0);
             let scope = map.scope(map.outermost(p.node));
             let owned = owned(m, fr, p);
             let held = visible(&scope, locals(fun, &scope, fr, &owned));
-            let Some(l) = held.iter().find(|l| l.name == name) else {
-                let names: Vec<&str> = held.iter().map(|l| l.name.as_str()).collect();
-                return Err(refuse(no_local(name, &names)));
-            };
-            if l.code.is_some() {
-                return Err(refuse(format!(
-                    "`{name}` is a `letrec` member: it has no variable of its own to set"
-                )));
+            for (name, _) in sets {
+                let Some(l) = held.iter().find(|l| &l.name == name) else {
+                    let names: Vec<&str> = held.iter().map(|l| l.name.as_str()).collect();
+                    return Err(refuse(no_local(name, &names)));
+                };
+                if l.code.is_some() {
+                    return Err(refuse(format!(
+                        "`{name}` is a `letrec` member: it has no variable of its own to set"
+                    )));
+                }
+                let &(var, _) = fun
+                    .binders
+                    .iter()
+                    .find(|(_, b)| *b == l.binder)
+                    .expect("a local that is not a member has a binder");
+                if !owned.contains(&var) {
+                    return Err(refuse(format!(
+                        "`{name}` is not used after this point, so setting it changes nothing"
+                    )));
+                }
+                if vars.contains(&var) {
+                    return Err(refuse(format!("`{name}` is set twice")));
+                }
+                vars.push(var);
             }
-            let &(var, _) = fun
-                .binders
-                .iter()
-                .find(|(_, b)| *b == l.binder)
-                .expect("a local that is not a member has a binder");
-            if !owned.contains(&var) {
-                return Err(refuse(format!(
-                    "`{name}` is not used after this point, so setting it changes nothing"
-                )));
+        }
+        // Every probe first, each on the frame as it was.
+        let mut words = Vec::with_capacity(sets.len());
+        for (_, v) in sets {
+            match self.run_probe_word(m, site, &v.ext, &v.scope, halt.clone()) {
+                Ok(w) => words.push(w),
+                Err(e) => {
+                    for w in words {
+                        let _ = m.heap.dec(w);
+                    }
+                    return Err(e);
+                }
             }
-            var
-        };
-        let w = self.run_probe_word(m, site, &v.ext, &v.scope, halt)?;
+        }
         // The paused task's frames are the machine's (`task_frames`).
+        let mut olds = Vec::with_capacity(sets.len());
         let fr = m.frames.last_mut().expect("a paused frame");
-        let old = std::mem::replace(&mut fr.locals[var as usize], w);
-        // The frame owned the old value (checked above). The local is set already: a failure
-        // here is the heap's, not the override's.
-        m.heap.dec(old).map_err(|f| {
-            DebugError::Diagnostics(vec![Diagnostic::new(
-                "internal",
-                format!(
-                    "the local was set, but releasing its old value failed: {}",
-                    f.message
-                ),
-            )])
-        })?;
-        Ok(
-            show_raw(&m.heap, m.prog, w, VALUE_BYTES, &mut show_budget())
-                .unwrap_or_else(|_| "…".into()),
-        )
+        for (&var, &w) in vars.iter().zip(&words) {
+            olds.push(std::mem::replace(&mut fr.locals[var as usize], w));
+        }
+        // The frame owned the old values (checked above). The locals are set already: a failure
+        // here is the heap's, not the overrides'.
+        for old in olds {
+            m.heap.dec(old).map_err(|f| {
+                DebugError::Diagnostics(vec![Diagnostic::new(
+                    "internal",
+                    format!(
+                        "the locals were set, but releasing an old value failed: {}",
+                        f.message
+                    ),
+                )])
+            })?;
+        }
+        Ok(words
+            .into_iter()
+            .map(|w| {
+                show_raw(&m.heap, m.prog, w, VALUE_BYTES, &mut show_budget())
+                    .unwrap_or_else(|_| "…".into())
+            })
+            .collect())
     }
 
     /// Runs `ext`'s entry (a probe's function) applied to the binders `scope` of the frame at

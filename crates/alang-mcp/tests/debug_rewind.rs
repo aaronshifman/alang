@@ -124,7 +124,9 @@ const DEFS: &str = "(def g (fn (n) (* n 2)))
 (def boom (fn (x) (/ 10 x)))
 (def bad (fn (u) (scope (fn (s) (let ((a (spawn (fn () (/ 1 0)) s))) (await a))))))
 (def noisy (fn (u) (let ((a (write-file \"x\" \"out.txt\")) (b (print \"a\")) (c (print \"b\"))) 1)))
-(def tri (fn (x) (* x 3)))";
+(def tri (fn (x) (* x 3)))
+(def mix (fn (a b) (- (* a 10) b)))
+(def spin (fn (n) (spin (+ n 1))))";
 
 /// A snapshot keeps a session open after its program ends; rewinding returns to the snapshot's
 /// stop, frames work there, and the run gives the same value again (B13).
@@ -516,6 +518,7 @@ fn a_wrong_typed_override_leaves_no_fork() {
     // The would-be fork (the next id) was ended at once.
     let e2 = f.err("debug_snapshots", json!({ "session": id + 1 }));
     assert_eq!(e2.code, "debug.ended", "{e2:?}");
+    assert!(e2.message.contains("refused"), "{e2:?}");
     let e = f.fork(id, "s1", Some(json!({ "nope": "1" }))).unwrap_err();
     assert_eq!(e[0].code, "debug.set_local", "{e:?}");
     assert_eq!(
@@ -687,4 +690,85 @@ fn a_fork_of_a_session_that_read_an_env_var_is_redacted() {
     };
     assert_eq!(of("debug_fork")[0]["result"], redacted, "{log}");
     assert_eq!(of("debug_frames")[0]["result"], redacted, "{log}");
+}
+
+/// Overrides are simultaneous (B10): each sees the snapshot's locals, so `b` gets the old `a`.
+#[test]
+fn a_forks_overrides_see_the_snapshots_locals() {
+    let f = fx(DEFS);
+    let id = f.start("(+ 0 (mix 5 7))");
+    f.ok("debug_break", json!({ "path": "mix" }));
+    f.step(id, "continue");
+    f.snapshot(id, None).unwrap();
+    let r = f
+        .fork(id, "s1", Some(json!({ "a": "1", "b": "a" })))
+        .unwrap();
+    assert_eq!(r["set"], json!({ "a": "1", "b": "5" }), "{r}");
+    let fork = r["session"].as_u64().unwrap();
+    assert_eq!(f.step(fork, "continue")["value"], "5");
+    assert_eq!(f.step(id, "continue")["value"], "43");
+}
+
+/// A fork whose override never ends, and how it is stopped.
+enum Stopping {
+    /// The request is cancelled.
+    Cancel,
+    /// The would-be fork is ended with `debug_end`.
+    End,
+}
+
+/// A fork whose override runs forever, stopped while it runs: the reply comes, and the
+/// would-be fork's id says it has ended, and why.
+fn a_running_override_is_stopped(how: Stopping) {
+    let f = fx(DEFS);
+    let r = f.ok(
+        "debug_start",
+        json!({ "expr": "(+ 0 (tri 5))", "max_steps": 1_000_000_000u64, "timeout_ms": 60000 }),
+    );
+    let id = r["session"].as_u64().unwrap();
+    f.ok("debug_break", json!({ "path": "tri" }));
+    f.step(id, "continue");
+    f.snapshot(id, None).unwrap();
+    let h = Halt::new();
+    let (w, halt) = (f.w.clone(), h.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let input = json!({ "session": id, "snapshot": "s1", "set": { "x": "(spin 0)" } });
+        let _ = tx.send(w.request_blocking(move |st| tools::route(st, "debug_fork", input, halt)));
+    });
+    // The parent is paused: the slot taken is the override's.
+    f.wait_running();
+    let fork = id + 1;
+    match how {
+        Stopping::Cancel => h.request(),
+        Stopping::End => {
+            f.ok("debug_end", json!({ "session": fork }));
+        }
+    }
+    let e = rx
+        .recv_timeout(WAIT)
+        .expect("the fork replies")
+        .expect_err("a stopped override fails");
+    assert_eq!(e[0].code, "eval.cancelled", "{e:?}");
+    let e2 = f.err("debug_snapshots", json!({ "session": fork }));
+    assert_eq!(e2.code, "debug.ended", "{e2:?}");
+    match how {
+        Stopping::Cancel => assert!(e2.message.contains("cancelled"), "{e2:?}"),
+        Stopping::End => {
+            assert!(e[0].message.contains("ended while this ran"), "{e:?}");
+            assert!(e2.message.contains("debug_end"), "{e2:?}");
+        }
+    }
+    // The parent is untouched.
+    assert_eq!(f.step(id, "continue")["value"], "15");
+}
+
+#[test]
+fn a_cancelled_fork_stops_its_running_override() {
+    a_running_override_is_stopped(Stopping::Cancel);
+}
+
+#[test]
+fn ending_a_fork_stops_its_running_override() {
+    a_running_override_is_stopped(Stopping::End);
 }

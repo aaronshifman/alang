@@ -366,18 +366,21 @@ impl Sessions {
         }
     }
 
-    /// After a change to the codebase (`State::changed`): frees every open session's program
-    /// and snapshots now (a busy one is interrupted, and its in-flight call ends it), keeping
-    /// its entry so its next call gets `debug.stale` as before. A finished session is left to
-    /// `sweep`.
+    /// After a change to the codebase (`State::changed`): frees every open session's snapshots
+    /// now, and the program of each idle one, keeping its entry so its next call gets
+    /// `debug.stale` as before. A busy session's run goes on (a change doesn't alter a run in
+    /// progress): its next call retires it, as `get` does any stale session. A finished
+    /// session is left to `sweep`.
     pub(crate) fn free_stale(&mut self) {
         for o in self.open.values_mut() {
             if o.freed || o.finished() {
                 continue;
             }
             o.snapshots = Snapshots::new();
-            o.cell.end();
-            o.freed = true;
+            if !o.cell.is_busy() {
+                o.cell.end();
+                o.freed = true;
+            }
         }
     }
 

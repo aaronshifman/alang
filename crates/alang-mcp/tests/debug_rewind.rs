@@ -3,7 +3,7 @@
 //! does. Every call is bounded by `WAIT`.
 #![allow(clippy::result_large_err)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alang_interp::Halt;
 use alang_mcp::{Reply, Worker, tools};
@@ -394,4 +394,51 @@ fn a_final_fault_rewinds() {
     assert_eq!(r["location"]["at"], "in expr: (boom 0)", "{r}");
     let r = f.step(id, "continue");
     assert_eq!(r["fault"]["code"], "eval.div_by_zero", "{r}");
+}
+
+/// A change doesn't alter a run in progress: a step running when a definition lands replies
+/// as usual (here: interrupted by its cancellation, not ended), and the session's next call
+/// says it is stale.
+#[test]
+fn a_change_leaves_a_running_step_alone() {
+    let f = fx("(def spin (fn (n) (spin (+ n 1))))");
+    let r = f.ok(
+        "debug_start",
+        json!({ "expr": "(spin 0)", "max_steps": 1_000_000_000u64, "timeout_ms": 60000 }),
+    );
+    let id = r["session"].as_u64().unwrap();
+    f.snapshot(id, None).unwrap();
+    let h = Halt::new();
+    let (w, halt) = (f.w.clone(), h.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let input = json!({ "session": id, "mode": "continue" });
+        let _ = tx.send(w.request_blocking(move |st| tools::route(st, "debug_step", input, halt)));
+    });
+    // The session's thread holds an eval slot only while it runs.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (w, (tx2, rx2)) = (f.w.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            let _ = tx2.send(w.call_blocking(|st| Ok(json!(st.pool.slots().running()))));
+        });
+        let running = rx2.recv_timeout(WAIT).expect("the worker answers").unwrap();
+        if running.as_u64().unwrap() >= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the step never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.ok("define", json!({ "source": "(def h 1)" }));
+    h.request();
+    let r = rx
+        .recv_timeout(WAIT)
+        .expect("the step replies")
+        .unwrap_or_else(|ds| panic!("{ds:?}"));
+    assert_eq!(r["interrupted"], true, "{r}");
+    assert!(r.get("ended").is_none(), "{r}");
+    assert_eq!(
+        f.err("debug_snapshots", json!({ "session": id })).code,
+        "debug.stale"
+    );
 }

@@ -93,8 +93,9 @@ fn minus_id(cmd: &str, id: &str, what: &str) -> Result<u32, Vec<Diagnostic>> {
 }
 
 /// Splits `s` into the texts of its top-level s-expressions, as the reader reads them: lists
-/// (`(…)`, `[…]`) nest, a string (`"…"`, `#x"…"`, `#f"…{…}…"`) may hold spaces, parens and `\`
-/// escapes, and `#\(` is a char. An error says what is unbalanced.
+/// (`(…)`, `[…]`) nest, a string (`"…"`, `#x"…"`, `#f"…{…}…"`, where `{{` and `}}` are
+/// braces) may hold spaces, parens and `\` escapes, `#\(` is a char, and `;` starts a comment
+/// that runs to the end of the line. An error says what is unbalanced.
 fn sexprs(s: &str) -> Result<Vec<&str>, String> {
     /// What the scanner is inside.
     enum In {
@@ -115,12 +116,26 @@ fn sexprs(s: &str) -> Result<Vec<&str>, String> {
         let c = b[i];
         let depth = stack.len();
         if let Some(In::Str { interp }) = stack.last() {
+            let interp = *interp;
             match c {
                 b'\\' => i += 1,
-                b'"' => drop(stack.pop()),
-                b'{' if *interp => stack.push(In::Hole),
+                b'"' => {
+                    stack.pop();
+                }
+                // A brace written twice is a brace.
+                b'{' | b'}' if interp && b.get(i + 1) == Some(&c) => i += 1,
+                b'{' if interp => stack.push(In::Hole),
                 _ => {}
             }
+        } else if c == b';' {
+            // A comment ends an atom at the top level, and runs to the end of the line.
+            if depth == 0
+                && let Some(st) = start.take()
+            {
+                out.push(&s[st..i]);
+            }
+            i = s[i..].find('\n').map_or(s.len(), |n| i + n);
+            continue;
         } else {
             // A delimiter ends an atom at the top level (`#x"…"` and `#f"…"` are one token).
             if depth == 0
@@ -148,10 +163,18 @@ fn sexprs(s: &str) -> Result<Vec<&str>, String> {
                 b'(' => stack.push(In::List(b')')),
                 b'[' => stack.push(In::List(b']')),
                 b')' | b']' => match stack.last() {
-                    Some(In::List(close)) if *close == c => drop(stack.pop()),
+                    Some(In::List(close)) if *close == c => {
+                        stack.pop();
+                    }
+                    Some(In::List(close)) => {
+                        let open = if *close == b')' { '(' } else { '[' };
+                        return Err(format!("`{}` does not close `{open}`", c as char));
+                    }
                     _ => return Err(format!("`{}` closes nothing", c as char)),
                 },
-                b'}' if matches!(stack.last(), Some(In::Hole)) => drop(stack.pop()),
+                b'}' if matches!(stack.last(), Some(In::Hole)) => {
+                    stack.pop();
+                }
                 _ => {}
             }
         }
@@ -193,7 +216,12 @@ fn fork_command(rest: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
     {
         return Err(bad_command(USAGE.into()));
     }
-    let set = parts.chunks(2).map(|p| (p[0], p[1])).collect();
+    let set: Vec<(&str, &str)> = parts.chunks(2).map(|p| (p[0], p[1])).collect();
+    for (i, (local, _)) in set.iter().enumerate() {
+        if set[..i].iter().any(|(l, _)| l == local) {
+            return Err(bad_command(format!("`fork` sets `{local}` twice")));
+        }
+    }
     Ok(Cmd::Fork { name, set })
 }
 
@@ -294,16 +322,22 @@ pub(crate) fn parse_command(line: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
 
 /// Whether diagnostics from `cmd` mean the session is gone (idle, stale, evicted, finished).
 /// A step in the inspect-only state after a final fault gets `debug.ended` while the frames are
-/// still there to inspect; a `fork` that ended is the new session's, not this one's; anything
-/// else getting it means the session has ended (unless it holds snapshots: see `Repl::kept`).
+/// still there to inspect; anything else getting it means the session has ended, unless
+/// `ask_first` says to ask the server.
 pub(crate) fn gone(cmd: &Cmd, inspect_only: bool, ds: &[Diagnostic]) -> bool {
     ds.iter().any(|d| match d.code.as_str() {
         "debug.stale" | "debug.no_session" => true,
-        "debug.ended" => {
-            !(inspect_only && matches!(cmd, Cmd::Step(_)) || matches!(cmd, Cmd::Fork { .. }))
-        }
+        "debug.ended" => !(inspect_only && matches!(cmd, Cmd::Step(_))),
         _ => false,
     })
+}
+
+/// Whether a `debug.ended` from `cmd` may not mean the session has gone, so the REPL asks the
+/// server (`Repl::open`) before it stops: when the session's program has ended but its
+/// snapshots keep it open (`finished`: calls that need a live run get `debug.ended`), and for a
+/// `fork`, whose `debug.ended` may be the new session's (it ended while an override ran).
+pub(crate) fn ask_first(cmd: &Cmd, finished: bool, ds: &[Diagnostic]) -> bool {
+    (finished || matches!(cmd, Cmd::Fork { .. })) && ds.iter().any(|d| d.code == "debug.ended")
 }
 
 /// A tool's text, reworded where it names a tool rather than a REPL command.
@@ -364,7 +398,7 @@ fn program_output(text: &str, out: &mut dyn Write) {
 /// What a stop says about the session.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Seen {
-    /// The session is gone.
+    /// The session is gone (not when its snapshots keep it open: `kept`).
     pub ended: bool,
     /// The run ended with a fault.
     pub faulted: bool,
@@ -661,13 +695,15 @@ fn diverged_line(name: &str, r: &Value) -> Option<String> {
             op
         })
         .collect();
-    if let Some(n) = r["io_dropped"].as_u64() {
-        ops.push(format!("and {n} more not listed"));
+    match r["io_dropped"].as_u64() {
+        Some(n) if ops.is_empty() => ops.push(format!("{n} operations (not listed)")),
+        Some(n) => ops.push(format!("and {n} more not listed")),
+        None => {}
     }
     Some(format!("diverged: io since {name}: {}", ops.join(", ")))
 }
 
-/// A REPL on one session.
+/// A REPL on a session, and on each fork it switches to.
 struct Repl {
     w: Worker,
     /// The session the commands go to: the one started, or the last fork.
@@ -677,7 +713,8 @@ struct Repl {
     /// The session is gone (its program finished, a final fault ended it outright, or it went
     /// idle, stale or was evicted).
     ended: bool,
-    /// The run ended with a fault, inspected or not: the REPL exits with 1.
+    /// The last run's fault (a rewind or fork replaces it), inspected or not: the REPL exits
+    /// with 1.
     faulted: bool,
     /// The program ended, but the session holds snapshots, so it stays open for `rewind`.
     finished: bool,
@@ -701,13 +738,10 @@ impl Repl {
         (self.ended, self.faulted, self.finished) = (s.ended, s.faulted, s.kept);
     }
 
-    /// Whether a session whose program has ended is still open, kept by its snapshots: an
-    /// error from a call that needs a live run doesn't mean it has gone.
-    fn kept(&self) -> bool {
-        self.finished
-            && self
-                .call("debug_snapshots", json!({ "session": self.session }))
-                .is_ok()
+    /// Whether the session is still open, as the server says.
+    fn open(&self) -> bool {
+        self.call("debug_snapshots", json!({ "session": self.session }))
+            .is_ok()
     }
 
     /// Ends the sessions the REPL forked from, which no one else knows of. Errors are
@@ -789,7 +823,7 @@ impl Repl {
                     let _ = writeln!(out, "no snapshot {name}");
                 }
                 // A session whose program ended ends with its last snapshot.
-                if self.finished && !self.kept() {
+                if self.finished && !self.open() {
                     let _ = writeln!(
                         out,
                         "session {session} has ended: its program finished and it has no \
@@ -856,9 +890,10 @@ fn break_input(path: &str, when: Option<&str>) -> Value {
 /// `alang debug`: sets `breaks` (`--break PATH [--when EXPR]`, printing each one's id), starts a
 /// session on `target` (`{expr}` or `{replay}`), prints where it paused, then runs commands
 /// from stdin until `q`, the end of input, or the session ending.
-/// Exits with 1 if the run faulted (a final fault, inspected afterwards or not), if the session
-/// could not start, or if stdin could not be read; the program's `exit n` is shown, not passed
-/// on.
+/// Exits with 1 if the last run faulted (a final fault, inspected afterwards or not; a rewind
+/// or fork replaces it), if the session could not start, if stdin could not be read, or if the
+/// session vanished; the program's `exit n` is shown, not passed on. Sessions forked from end
+/// with the REPL.
 pub(crate) fn run(
     codebase: PathBuf,
     mut target: Value,
@@ -942,7 +977,7 @@ pub(crate) fn run(
             let r = repl.command(&cmd);
             if let Err(ds) = &r
                 && gone(&cmd, repl.faulted, ds)
-                && !repl.kept()
+                && !(ask_first(&cmd, repl.finished, ds) && repl.open())
             {
                 repl.ended = true;
                 aborted = true;
@@ -1099,6 +1134,10 @@ mod tests {
                 vec![("s", r#"#f"n = {(show (+ n 1))} )""#), ("t", r#""x y""#)]
             )
         );
+        assert_eq!(
+            parse_command("fork a x 5 ; x was 4").unwrap(),
+            fork("a", vec![("x", "5")])
+        );
         for bad in [
             "snapshot a b",
             "snapshots a",
@@ -1113,6 +1152,7 @@ mod tests {
             "fork a x (+ 1",
             "fork a x 1)",
             r#"fork a x "open"#,
+            "fork a x 1 x 2",
         ] {
             let e = parse_command(bad).unwrap_err();
             assert_eq!(e[0].code, "cli.debug_command", "{bad}");
@@ -1139,8 +1179,23 @@ mod tests {
             sexprs(r#"#f"{(g "}")}" 2"#).unwrap(),
             [r#"#f"{(g "}")}""#, "2"]
         );
-        assert!(sexprs("(a]").is_err());
-        assert!(sexprs(")").is_err());
+        // `{{` and `}}` are braces in `#f"…"`, not a hole.
+        assert_eq!(
+            sexprs(r#"#f"{{ " }}" 1"#),
+            Err("a string is not closed".into())
+        );
+        assert_eq!(
+            sexprs(r#"#f"{{(}} {(g "}")}" 1"#).unwrap(),
+            [r#"#f"{{(}} {(g "}")}""#, "1"]
+        );
+        // `;` starts a comment, to the end of the line.
+        assert_eq!(
+            sexprs("a (b ;c)\n d) e;f g").unwrap(),
+            ["a", "(b ;c)\n d)", "e"]
+        );
+        assert_eq!(sexprs(r#""a;b" ; (c"#).unwrap(), [r#""a;b""#]);
+        assert_eq!(sexprs("(a]"), Err("`]` does not close `(`".into()));
+        assert_eq!(sexprs(")"), Err("`)` closes nothing".into()));
         assert!(sexprs("(a").is_err());
         assert!(sexprs(r#""a"#).is_err());
     }
@@ -1174,6 +1229,11 @@ mod tests {
             "diverged: io since a: print, and 7 more not listed"
         );
         assert_eq!(diverged_line("a", &json!({})), None);
+        let r = json!({ "diverged": true, "io": [], "io_dropped": 1200 });
+        assert_eq!(
+            diverged_line("a", &r).unwrap(),
+            "diverged: io since a: 1200 operations (not listed)"
+        );
     }
 
     #[test]
@@ -1237,13 +1297,20 @@ mod tests {
             assert!(gone(&bt, false, &d(code)), "{code}");
         }
         assert!(!gone(&bt, false, &d("type.mismatch")));
-        // A fork that ended (cancelled or refused) is the new session, not this one.
+        // A fork's `debug.ended` may be the new session's (a fork that ended while an override
+        // ran) or this one's (it was retired): the REPL asks the server first, as it does when
+        // a session whose program ended is kept by its snapshots.
         let fork = Cmd::Fork {
             name: "s1",
             set: vec![],
         };
-        assert!(!gone(&fork, false, &d("debug.ended")));
+        assert!(gone(&fork, false, &d("debug.ended")));
         assert!(gone(&fork, false, &d("debug.no_session")));
+        assert!(ask_first(&fork, false, &d("debug.ended")));
+        assert!(!ask_first(&fork, false, &d("debug.no_session")));
+        assert!(!ask_first(&bt, false, &d("debug.ended")));
+        assert!(ask_first(&bt, true, &d("debug.ended")));
+        assert!(!ask_first(&bt, true, &d("debug.stale")));
         assert!(!gone(&step, false, &d("debug.unavailable")));
     }
 

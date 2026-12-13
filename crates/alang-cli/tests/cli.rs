@@ -2319,12 +2319,14 @@ fn alang_with_stdin_for(args: &[&str], input: &[u8], limit: std::time::Duration)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Write stdin on a thread too, so a child that fills its stdout before reading all of its
+    // input can't block this one (and the deadline below still holds).
     let mut stdin = child.stdin.take().unwrap();
-    match stdin.write_all(input) {
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || match stdin.write_all(&input) {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
         r => r.unwrap(),
-    }
-    drop(stdin);
+    });
     // Read the pipes while waiting, so a full one can't block the child.
     let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
         std::thread::spawn(move || {
@@ -2349,6 +2351,7 @@ fn alang_with_stdin_for(args: &[&str], input: &[u8], limit: std::time::Duration)
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
+    writer.join().unwrap();
     Output {
         status,
         stdout: out.join().unwrap(),
@@ -2681,6 +2684,45 @@ fn debug_repl_forks_with_a_local_set() {
     );
     assert_eq!(stderr(&o), "");
     status(&o, 0);
+}
+
+/// The exit status is the last run's: a rewind or a fork replaces a final fault's 1.
+#[test]
+fn debug_repl_status_is_the_last_runs() {
+    let (_dir, db) = debug_codebase("debug-status", DEBUG_DEFS);
+    // A final fault, `rewind s1`, then `q` before the fault comes again: status 0.
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(+ 1 (loud 0))"],
+        "snapshot\nc\nrewind s1\nq\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in expr: (+ 1 (loud 0))\n\
+         snapshot s1 (step 0, 1 task)\n\
+         hi\n\
+         error[eval.div_by_zero]: division by zero\n\
+         in loud: (/ 10 x)\n\
+         \x20 in expr: (loud 0)\n\
+         rewound to s1\n\
+         diverged: io since s1: print\n\
+         in expr: (+ 1 (loud 0))\n"
+    );
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+    // The same with a fork that sets `x`, run to a clean end: status 0.
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(+ 1 (loud 0))"],
+        "b loud\nc\nsnapshot\nc\nfork s1 x 2\nc\n",
+    );
+    assert!(stdout(&o).ends_with("hi\n=> 6\n"), "{}", stdout(&o));
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+    // A rewind into the fault again: status 1.
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(+ 1 (loud 0))"],
+        "snapshot\nc\nrewind s1\nc\nq\n",
+    );
+    status(&o, 1);
 }
 
 /// `snapshots` lists them, with the io since each; `drop` drops one; rewinding past a `println`

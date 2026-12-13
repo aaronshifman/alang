@@ -3,9 +3,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use alang_lower::{Fun, Program};
-use alang_store::{Codebase, HDef, Hash, NodeId, SourceMap};
+use alang_store::{Codebase, HDef, Hash, NodeId, Redefinition, SourceMap};
 
 /// The source maps of a program's members and entry, and their display names.
+#[derive(Clone)]
 pub struct Maps {
     members: HashMap<(Hash, u32), SourceMap>,
     /// Every member's name, including those without a map.
@@ -15,48 +16,79 @@ pub struct Maps {
     failed: HashMap<Option<(Hash, u32)>, String>,
 }
 
+/// The members `prog` lowered, and any other member a function is reported against.
+fn member_keys(prog: &Program) -> BTreeSet<(Hash, u32)> {
+    prog.members
+        .keys()
+        .copied()
+        .chain(prog.funs.iter().filter_map(|f| f.origin))
+        .collect()
+}
+
 impl Maps {
     /// Builds a map for every member `prog` lowered (a member whose map fails gets none), and
     /// for the entry when `entry` (its source and HIR) is given.
     pub fn build(cb: &Codebase, prog: &Program, entry: Option<(&str, &HDef)>) -> Maps {
-        // The lowered members, and any other member a function is reported against.
-        let keys: BTreeSet<(Hash, u32)> = prog
-            .members
-            .keys()
-            .copied()
-            .chain(prog.funs.iter().filter_map(|f| f.origin))
-            .collect();
-        let mut members = HashMap::new();
-        let mut names = HashMap::new();
-        let mut failed = HashMap::new();
-        for (h, idx) in keys {
-            match cb.source_map(&h, idx) {
-                Ok(m) => {
-                    names.insert((h, idx), m.name().to_string());
-                    members.insert((h, idx), m);
-                }
-                Err(d) => {
-                    failed.insert(Some((h, idx)), d.message);
-                    let name = cb
-                        .term_name(&h, idx)
-                        .unwrap_or_else(|_| format!("#{}", h.short()));
-                    names.insert((h, idx), name);
-                }
-            }
+        let mut maps = Maps {
+            members: HashMap::new(),
+            names: HashMap::new(),
+            entry: None,
+            failed: HashMap::new(),
+        };
+        for k in member_keys(prog) {
+            maps.add_stored(cb, k);
         }
-        let entry = match entry.map(|(src, def)| SourceMap::for_expr(src, def, cb)) {
+        maps.entry = match entry.map(|(src, def)| SourceMap::for_expr(src, def, cb)) {
             Some(Ok(m)) => Some(m),
             Some(Err(d)) => {
-                failed.insert(None, d.message);
+                maps.failed.insert(None, d.message);
                 None
             }
             None => None,
         };
-        Maps {
-            members,
-            names,
-            entry,
-            failed,
+        maps
+    }
+
+    /// These maps, plus a map for every member `prog` has (lowered, or reported against) that
+    /// they lack (D2c B7): a redefinition's from `defs` (its `map`, named as it is), any other's
+    /// from the store, as `build` makes them.
+    pub fn extended(
+        &self,
+        cb: &Codebase,
+        prog: &Program,
+        defs: &[((Hash, u32), &Redefinition)],
+    ) -> Maps {
+        let mut maps = self.clone();
+        for k in member_keys(prog) {
+            if maps.names.contains_key(&k) {
+                continue;
+            }
+            match defs.iter().find(|(m, _)| *m == k) {
+                Some((_, r)) => {
+                    maps.names.insert(k, r.name.clone());
+                    maps.members.insert(k, r.map.clone());
+                }
+                None => maps.add_stored(cb, k),
+            }
+        }
+        maps
+    }
+
+    /// Adds the stored member `k`'s map and name, or, when its map can't be built, its name
+    /// and why.
+    fn add_stored(&mut self, cb: &Codebase, (h, idx): (Hash, u32)) {
+        match cb.source_map(&h, idx) {
+            Ok(m) => {
+                self.names.insert((h, idx), m.name().to_string());
+                self.members.insert((h, idx), m);
+            }
+            Err(d) => {
+                self.failed.insert(Some((h, idx)), d.message);
+                let name = cb
+                    .term_name(&h, idx)
+                    .unwrap_or_else(|_| format!("#{}", h.short()));
+                self.names.insert((h, idx), name);
+            }
         }
     }
 

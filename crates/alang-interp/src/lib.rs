@@ -26,7 +26,10 @@ pub use budget::{Budget, Config, Fault, FsPolicy, NetPolicy, Site, cancelled_fau
 pub use code::{Code, CodeTerm, source, to_expr};
 pub use control::{Halt, Link, RUN_STACK, Slot, Slots};
 pub use eval::{EvalOutcome, Evaluated, Failed, Prepared, eval, eval_with, prepare_eval};
-pub use expand::{Expansions, Phase, expansion, prepare, prepare_extension, prepare_with_data};
+pub use expand::{
+    Expansions, Phase, expansion, prepare, prepare_extension, prepare_extension_in,
+    prepare_with_data,
+};
 pub use heap::{Chan, Heap, Lost, Obj, Sock};
 pub use locate::locate;
 pub use machine::{CapturedIo, Inputs, Io, Outcome, ProcessIo, Shown, run, run_applied, run_shown};

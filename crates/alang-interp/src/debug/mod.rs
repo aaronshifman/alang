@@ -2,6 +2,7 @@
 //! `DebugHook` that pauses before source nodes and serves commands while paused.
 
 mod compile;
+mod edits;
 mod evaluate;
 mod hook;
 mod inspect;
@@ -31,6 +32,7 @@ use watch::WatchRequest;
 
 pub use alang_store::BreakAt;
 pub use compile::{compile_condition, compile_set, compile_watch};
+pub use edits::{Edits, RedirectInfo};
 pub use maps::Maps;
 pub use snapshot::{IoKind, IoLog, IoOp, Snapshot, Snapshots};
 

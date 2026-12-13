@@ -5,7 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use alang_lower::{
-    Collected, LowerError, LowerOptions, Member, Program, collect, lower_collected, lower_extension,
+    Collected, LowerError, LowerOptions, Member, Program, Source, collect, lower_collected,
+    lower_extension,
 };
 use alang_store::{Codebase, EvalContext, HCore, HDef, HRecBind, Hash, TermRef};
 use alang_syntax::{AstPath, DefDecl, Diagnostic, Lit, TopLevel};
@@ -100,6 +101,7 @@ pub fn prepare_with_data(
 ) -> Result<Program, Vec<Diagnostic>> {
     let mut ex = Expander {
         cb,
+        src: cb,
         cx,
         phase,
         splice_config: config.for_splice(),
@@ -139,9 +141,28 @@ pub fn prepare_extension(
     io: &mut CapturedIo,
     cache: &mut Expansions,
 ) -> Result<Program, Vec<Diagnostic>> {
+    prepare_extension_in(cb, cb, cx, base, entry, config, budget, io, cache)
+}
+
+/// `prepare_extension`, collecting groups through `src` (D2c B4: an overlay adding a debug
+/// session's redefinitions, which are not in the store, to `cb`). Splices still run against
+/// `cb`, but what they reach is collected through `src` too.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_extension_in(
+    cb: &Codebase,
+    src: &dyn Source,
+    cx: &EvalContext,
+    base: &Program,
+    entry: &HDef,
+    config: &Config,
+    budget: &mut Budget,
+    io: &mut CapturedIo,
+    cache: &mut Expansions,
+) -> Result<Program, Vec<Diagnostic>> {
     let phase = Phase::Eval;
     let mut ex = Expander {
         cb,
+        src,
         cx,
         phase,
         splice_config: config.for_splice(),
@@ -151,7 +172,7 @@ pub fn prepare_extension(
         active: Vec::new(),
         skip: base.members.keys().copied().collect(),
     };
-    let mut col = collect(cb, entry).map_err(|d| vec![d])?;
+    let mut col = collect(src, entry).map_err(|d| vec![d])?;
     // Before the first substitution, so base splices are not substituted only to be dropped.
     col.terms.retain(|k, _| !ex.skip.contains(k));
     ex.resolve(&mut col, entry, true)?;
@@ -190,6 +211,7 @@ pub fn expansion(
     col.terms.insert(key, Member { name, def });
     let mut ex = Expander {
         cb,
+        src: cb,
         cx: &cx,
         phase: Phase::Eval,
         splice_config: config.for_splice(),
@@ -205,6 +227,8 @@ pub fn expansion(
 
 struct Expander<'a> {
     cb: &'a Codebase,
+    /// Where groups are collected from: `cb`, or an overlay on it (`prepare_extension_in`).
+    src: &'a dyn Source,
     cx: &'a EvalContext,
     phase: Phase,
     /// What splices run under: the caller's config `for_splice()`.
@@ -279,7 +303,7 @@ impl Expander<'_> {
             }
             for k in pending {
                 let def = self.done[&k].0.clone();
-                let more = collect(self.cb, &def).map_err(|d| vec![d])?;
+                let more = collect(self.src, &def).map_err(|d| vec![d])?;
                 col.terms.get_mut(&k).expect("pending is in col").def = def;
                 col.expanded.insert(k);
                 absorb(col, more);
@@ -369,7 +393,7 @@ impl Expander<'_> {
     /// Runs a splice expression; its value is the generated code.
     fn run_splice(&mut self, name: &str, entry: &HDef) -> Result<(Code, Program), Vec<Diagnostic>> {
         let blame = |d: Diagnostic| vec![d.at_path(&AstPath::root(name))];
-        let mut col = collect(self.cb, entry).map_err(|d| vec![d])?;
+        let mut col = collect(self.src, entry).map_err(|d| vec![d])?;
         self.resolve(&mut col, entry, false)?;
         let prog = lower_collected(&col, entry, LowerOptions { allow_quote: true })
             .map_err(|e| blame(lower_diagnostic(self.phase, e)))?;

@@ -1,10 +1,10 @@
 //! The tools, as pure functions from parameters to JSON. Each runs on the worker with the
 //! codebase in hand; `route` maps a tool name and raw JSON input to one of them, and logs the
-//! call. `eval`, `debug_start`, `debug_step`, `debug_eval`, `debug_watch`, `debug_snapshot` and
-//! `debug_rewind` answer later: each prepares on the worker and runs off it (`eval` on the pool,
-//! a debug command on its session's thread).
+//! call. `eval`, `debug_start`, `debug_step`, `debug_eval`, `debug_watch`, `debug_snapshot`,
+//! `debug_rewind` and `debug_fork` answer later: each prepares on the worker and runs off it
+//! (`eval` on the pool, a debug command on its session's thread).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -461,6 +461,20 @@ pub struct DebugSnapshotRefParams {
     pub session: u64,
     /// The name of one of the session's snapshots, from `debug_snapshot` or `debug_snapshots`.
     pub snapshot: String,
+}
+
+/// `debug_fork`'s parameters (D2b A10, A13 (a)).
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugForkParams {
+    /// The session id of the parent, from `debug_start` (or `debug_fork`).
+    pub session: u64,
+    /// The name of one of the parent's snapshots, from `debug_snapshot` or `debug_snapshots`.
+    pub snapshot: String,
+    /// Locals of the paused frame to override in the fork, each with an expression typed in that
+    /// frame as `debug_eval`'s, of exactly the local's type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<BTreeMap<String, String>>,
 }
 
 pub(crate) fn one(d: Diagnostic) -> Vec<Diagnostic> {
@@ -2129,6 +2143,7 @@ pub const TOOLS: &[&str] = &[
     "debug_snapshots",
     "debug_rewind",
     "debug_drop",
+    "debug_fork",
     "debug_end",
     "notes",
     "note_add",
@@ -2394,6 +2409,7 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
         "debug_snapshots" => run(st, tool, &input, debug::snapshots),
         "debug_rewind" => run_answer(st, tool, &input, halt, debug::rewind),
         "debug_drop" => run(st, tool, &input, debug::drop_snapshot),
+        "debug_fork" => run_answer(st, tool, &input, halt, debug::fork),
         "debug_end" => run(st, tool, &input, debug::end),
         "notes" => run(st, tool, &input, notes),
         "note_add" => run(st, tool, &input, note_add),

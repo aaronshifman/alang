@@ -190,6 +190,7 @@ fn an_agent_session_over_stdio() {
         "debug_drop",
         "debug_end",
         "debug_eval",
+        "debug_fork",
         "debug_frames",
         "debug_rewind",
         "debug_snapshot",

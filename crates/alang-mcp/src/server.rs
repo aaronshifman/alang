@@ -460,6 +460,18 @@ impl AlangServer {
     }
 
     #[tool(
+        description = concat!("Start a new, independent session from a snapshot of `session`, paused where the snapshot was; the parent may be paused, running or ended. `set: {local: expr}` first overrides locals of the paused frame: each expression is typed there (as `debug_eval`) and must have exactly the local's type (`debug.set_type`; `debug.set_local` for a name that isn't a local the frame still uses); a refused override leaves no fork. The fork has no sockets (using one faults with `debug.socket_in_fork`), its own snapshots (none at first), the snapshot's watches and the server's breakpoints; it counts toward the 4 open sessions. When the parent did io since the snapshot, the fork is diverged from the world: \"diverged\": true and \"io\" (+ \"io_dropped\") as `debug_rewind` lists it. Result: {\"session\", \"forked_from\": {\"session\", \"snapshot\"}, \"set\"?: {local: value}, \"diverged\"?, \"io\"?, \"io_dropped\"?, ...the stop as `debug_step` reports it}. `debug.no_snapshot` for a name the parent doesn't have. A cancelled `debug_fork` ends its fork.", off_the_queue!()),
+        input_schema = schema::<tools::DebugForkParams>()
+    )]
+    async fn debug_fork(
+        &self,
+        args: JsonObject,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run_cancellable("debug_fork", args, cx).await
+    }
+
+    #[tool(
         description = concat!("End a debug session; later calls on it fail with `debug.ended`. A session whose command is still running is interrupted and ended. Result: {\"ended\": true}.", one_at_a_time!()),
         input_schema = schema::<tools::DebugSessionParams>()
     )]

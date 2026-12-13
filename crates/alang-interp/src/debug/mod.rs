@@ -447,12 +447,17 @@ impl Session {
     }
 
     /// A new session continuing from `snap` (D2b A10, B11), independent of the session that
-    /// took it: with its own io log (empty), no snapshots, `r`'s limits, interrupt, pool
-    /// gate and breakpoints, and no sockets (a socket the snapshot had faults
-    /// `debug.socket_in_fork` on use, B8). It inherits the snapshot's watches. It starts
+    /// took it: with its own io log `log` (a new one, as `Start::log`), no snapshots, `r`'s
+    /// limits, interrupt, pool gate and breakpoints, and no sockets (a socket the snapshot had
+    /// faults `debug.socket_in_fork` on use, B8). It inherits the snapshot's watches. It starts
     /// `diverged` as the front end says (B9: the parent did io since the snapshot), sticky as
     /// any session's. Its first report is the snapshot's stop.
-    pub fn fork(snap: &Snapshot, r: Resume, diverged: bool) -> (Session, Report) {
+    pub fn fork(
+        snap: &Snapshot,
+        r: Resume,
+        diverged: bool,
+        log: Arc<Mutex<IoLog>>,
+    ) -> (Session, Report) {
         let mut session = Session {
             // Replaced by `launch`.
             cmds: mpsc::channel().0,
@@ -460,7 +465,7 @@ impl Session {
             prog: snap.prog.clone(),
             ended: true,
             template: r.clone(),
-            log: Arc::default(),
+            log,
             diverged,
         };
         let (snap, log) = (snap.clone(), session.log.clone());

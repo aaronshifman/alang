@@ -1,6 +1,6 @@
-//! Snapshots and rewinds over MCP (D2b Task 8): `debug_snapshot`, `debug_snapshots`,
-//! `debug_rewind` and `debug_drop`, called through `tools::dispatch` on the worker as the server
-//! does. Every call is bounded by `WAIT`.
+//! Snapshots, rewinds and forks over MCP (D2b Tasks 8 and 9): `debug_snapshot`,
+//! `debug_snapshots`, `debug_rewind`, `debug_drop` and `debug_fork`, called through
+//! `tools::dispatch` on the worker as the server does. Every call is bounded by `WAIT`.
 #![allow(clippy::result_large_err)]
 
 use std::time::{Duration, Instant};
@@ -91,6 +91,31 @@ impl Fx {
     fn rewind(&self, id: u64, name: &str) -> Reply {
         self.call_within("debug_rewind", json!({ "session": id, "snapshot": name }))
     }
+
+    fn fork(&self, id: u64, name: &str, set: Option<Value>) -> Reply {
+        let mut input = json!({ "session": id, "snapshot": name });
+        if let Some(set) = set {
+            input["set"] = set;
+        }
+        self.call_within("debug_fork", input)
+    }
+
+    /// Waits until a session's run holds an eval slot (it holds one only while it runs).
+    fn wait_running(&self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (w, (tx, rx)) = (self.w.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || {
+                let _ = tx.send(w.call_blocking(|st| Ok(json!(st.pool.slots().running()))));
+            });
+            let running = rx.recv_timeout(WAIT).expect("the worker answers").unwrap();
+            if running.as_u64().unwrap() >= 1 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the step never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 const DEFS: &str = "(def g (fn (n) (* n 2)))
@@ -98,7 +123,8 @@ const DEFS: &str = "(def g (fn (n) (* n 2)))
 (def loud (fn (x) (let ((u (println \"hi\"))) (* x 2))))
 (def boom (fn (x) (/ 10 x)))
 (def bad (fn (u) (scope (fn (s) (let ((a (spawn (fn () (/ 1 0)) s))) (await a))))))
-(def noisy (fn (u) (let ((a (write-file \"x\" \"out.txt\")) (b (print \"a\")) (c (print \"b\"))) 1)))";
+(def noisy (fn (u) (let ((a (write-file \"x\" \"out.txt\")) (b (print \"a\")) (c (print \"b\"))) 1)))
+(def tri (fn (x) (* x 3)))";
 
 /// A snapshot keeps a session open after its program ends; rewinding returns to the snapshot's
 /// stop, frames work there, and the run gives the same value again (B13).
@@ -415,20 +441,7 @@ fn a_change_leaves_a_running_step_alone() {
         let input = json!({ "session": id, "mode": "continue" });
         let _ = tx.send(w.request_blocking(move |st| tools::route(st, "debug_step", input, halt)));
     });
-    // The session's thread holds an eval slot only while it runs.
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let (w, (tx2, rx2)) = (f.w.clone(), std::sync::mpsc::channel());
-        std::thread::spawn(move || {
-            let _ = tx2.send(w.call_blocking(|st| Ok(json!(st.pool.slots().running()))));
-        });
-        let running = rx2.recv_timeout(WAIT).expect("the worker answers").unwrap();
-        if running.as_u64().unwrap() >= 1 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the step never ran");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    f.wait_running();
     f.ok("define", json!({ "source": "(def h 1)" }));
     h.request();
     let r = rx
@@ -441,4 +454,237 @@ fn a_change_leaves_a_running_step_alone() {
         f.err("debug_snapshots", json!({ "session": id })).code,
         "debug.stale"
     );
+}
+
+/// A fork with an override is a new session, paused where the snapshot was, that runs to the
+/// new value; the parent runs on to the old one (A10, A13 (a)).
+#[test]
+fn a_fork_overrides_a_local_and_the_parent_keeps_its_own() {
+    let f = fx(DEFS);
+    let id = f.start("(+ 0 (tri 5))");
+    f.ok("debug_break", json!({ "path": "tri" }));
+    let at = f.step(id, "continue");
+    assert!(
+        at["location"]["at"].as_str().unwrap().starts_with("in tri"),
+        "{at}"
+    );
+    f.snapshot(id, None).unwrap();
+    let r = f.fork(id, "s1", Some(json!({ "x": "(+ 39 1)" }))).unwrap();
+    let fork = r["session"].as_u64().unwrap();
+    assert_ne!(fork, id, "{r}");
+    assert_eq!(
+        r["forked_from"],
+        json!({ "session": id, "snapshot": "s1" }),
+        "{r}"
+    );
+    assert_eq!(r["set"], json!({ "x": "40" }), "{r}");
+    assert_eq!(r["location"], at["location"], "{r}");
+    assert!(r.get("diverged").is_none() && r.get("io").is_none(), "{r}");
+    let fr = f.ok("debug_frames", json!({ "session": fork }));
+    assert_eq!(
+        fr["tasks"][0]["frames"][0]["locals"],
+        json!([{"name": "x", "value": "40"}]),
+        "{fr}"
+    );
+    // The fork starts with no snapshots of its own.
+    let list = f.ok("debug_snapshots", json!({ "session": fork }));
+    assert_eq!(list, json!({ "snapshots": [], "diverged": false }));
+    assert_eq!(f.step(fork, "continue")["value"], "120");
+    assert_eq!(f.step(id, "continue")["value"], "15");
+    // Without `set`, the fork is the snapshot as it was.
+    let r = f.fork(id, "s1", None).unwrap();
+    assert!(r.get("set").is_none(), "{r}");
+    let plain = r["session"].as_u64().unwrap();
+    assert_eq!(f.step(plain, "continue")["value"], "15");
+}
+
+/// An override of another type is refused (`debug.set_type`), and no fork is left behind; an
+/// unknown local is `debug.set_local`.
+#[test]
+fn a_wrong_typed_override_leaves_no_fork() {
+    let f = fx(DEFS);
+    let id = f.start("(+ 0 (tri 5))");
+    f.ok("debug_break", json!({ "path": "tri" }));
+    f.step(id, "continue");
+    f.snapshot(id, None).unwrap();
+    let e = f.fork(id, "s1", Some(json!({ "x": "\"a\"" }))).unwrap_err();
+    assert_eq!(e[0].code, "debug.set_type", "{e:?}");
+    assert!(
+        e[0].message.contains("Int") && e[0].message.contains("String"),
+        "{e:?}"
+    );
+    // The would-be fork (the next id) was ended at once.
+    let e2 = f.err("debug_snapshots", json!({ "session": id + 1 }));
+    assert_eq!(e2.code, "debug.ended", "{e2:?}");
+    let e = f.fork(id, "s1", Some(json!({ "nope": "1" }))).unwrap_err();
+    assert_eq!(e[0].code, "debug.set_local", "{e:?}");
+    assert_eq!(
+        f.err("debug_snapshots", json!({ "session": id + 2 })).code,
+        "debug.ended"
+    );
+    // Unknown snapshots and bad names are refused before any fork is made.
+    let e = f.fork(id, "s9", None).unwrap_err();
+    assert_eq!(e[0].code, "debug.no_snapshot", "{e:?}");
+    let e = f.fork(id, "a b", None).unwrap_err();
+    assert_eq!(e[0].code, "mcp.bad_params", "{e:?}");
+    // The parent is untouched.
+    assert_eq!(f.step(id, "continue")["value"], "15");
+}
+
+/// The server's breakpoints apply to a fork, also one set after the snapshot (A10).
+#[test]
+fn a_server_breakpoint_stops_a_fork() {
+    let f = fx(DEFS);
+    let id = f.start("(+ 0 (f 5))");
+    f.snapshot(id, None).unwrap();
+    f.ok("debug_break", json!({ "path": "g" }));
+    let fork = f.fork(id, "s1", None).unwrap()["session"].as_u64().unwrap();
+    let r = f.step(fork, "continue");
+    assert_eq!(r["location"]["at"], "in g: (* n 2)", "{r}");
+    assert_eq!(r["breakpoint"]["id"], 1, "{r}");
+}
+
+/// A parent that did io since the snapshot: the fork's reply says so and lists it, and the
+/// fork's `debug_snapshots` says it is diverged (B9).
+#[test]
+fn a_fork_after_io_is_diverged() {
+    let f = fx(DEFS);
+    let id = f.start("(loud 3)");
+    f.snapshot(id, None).unwrap();
+    let end = f.step(id, "continue");
+    assert_eq!(end["stdout"], "hi\n", "{end}");
+    let r = f.fork(id, "s1", None).unwrap();
+    assert_eq!(r["diverged"], true, "{r}");
+    assert_eq!(
+        r["io"],
+        json!([{ "kind": "console", "op": "print", "write": true }]),
+        "{r}"
+    );
+    let fork = r["session"].as_u64().unwrap();
+    let list = f.ok("debug_snapshots", json!({ "session": fork }));
+    assert_eq!(list["diverged"], true, "{list}");
+    // The parent did not diverge: it was not rewound.
+    let list = f.ok("debug_snapshots", json!({ "session": id }));
+    assert_eq!(list["diverged"], false, "{list}");
+    let end = f.step(fork, "continue");
+    assert_eq!(end["stdout"], "hi\n", "{end}");
+    assert_eq!(end["value"], "6", "{end}");
+}
+
+/// A fork has none of the parent's sockets: using one faults (A9, B8).
+#[test]
+fn a_fork_using_the_parents_socket_faults() {
+    let f = fx(
+        "(def ok (fn (r) (match r ((Ok x) x) ((Err e) (panic (show e))))))
+(def port-of (fn (l) (match (listener-addr l) ((Pair h p) p))))
+(def mark (fn (u) u))",
+    );
+    let id = f
+        .start("(let ((l (ok (tcp-listen \"127.0.0.1\" 0)))) (let ((u (mark unit))) (port-of l)))");
+    f.ok("debug_break", json!({ "path": "mark" }));
+    let at = f.step(id, "continue");
+    assert!(
+        at["location"]["at"]
+            .as_str()
+            .unwrap()
+            .starts_with("in mark"),
+        "{at}"
+    );
+    f.snapshot(id, None).unwrap();
+    let r = f.fork(id, "s1", None).unwrap();
+    let fork = r["session"].as_u64().unwrap();
+    // The parent's listen ran before the snapshot: no io since it.
+    assert!(r.get("diverged").is_none(), "{r}");
+    let r = f.step(fork, "continue");
+    assert_eq!(r["fault"]["code"], "debug.socket_in_fork", "{r}");
+    let end = f.step(id, "continue");
+    assert!(end["value"].as_str().is_some_and(|p| p != "0"), "{end}");
+}
+
+/// A fork reads only the parent's snapshots, so it works while the parent runs (B14).
+#[test]
+fn a_fork_works_while_the_parent_runs() {
+    let f = fx("(def spin (fn (n) (spin (+ n 1))))");
+    let r = f.ok(
+        "debug_start",
+        json!({ "expr": "(spin 0)", "max_steps": 1_000_000_000u64, "timeout_ms": 60000 }),
+    );
+    let id = r["session"].as_u64().unwrap();
+    let first = r["location"].clone();
+    f.snapshot(id, None).unwrap();
+    let h = Halt::new();
+    let (w, halt) = (f.w.clone(), h.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let input = json!({ "session": id, "mode": "continue" });
+        let _ = tx.send(w.request_blocking(move |st| tools::route(st, "debug_step", input, halt)));
+    });
+    f.wait_running();
+    let r = f.fork(id, "s1", None).unwrap();
+    assert_eq!(r["location"], first, "{r}");
+    let fork = r["session"].as_u64().unwrap();
+    // The parent is still busy; the fork is not.
+    assert_eq!(
+        f.err("debug_frames", json!({ "session": id })).code,
+        "debug.busy"
+    );
+    f.ok("debug_frames", json!({ "session": fork }));
+    h.request();
+    let r = rx
+        .recv_timeout(WAIT)
+        .expect("the step replies")
+        .unwrap_or_else(|ds| panic!("{ds:?}"));
+    assert_eq!(r["interrupted"], true, "{r}");
+}
+
+/// A cancelled `debug_fork` keeps no session: its reply, with the id, was dropped.
+#[test]
+fn a_cancelled_fork_is_not_kept() {
+    let f = fx(DEFS);
+    let id = f.start("(f 2)");
+    f.snapshot(id, None).unwrap();
+    let h = Halt::new();
+    h.request();
+    let r = f
+        .route_within("debug_fork", json!({ "session": id, "snapshot": "s1" }), h)
+        .unwrap();
+    assert_eq!(r["ended"], true, "{r}");
+    let fork = r["session"].as_u64().unwrap();
+    let e = f.err("debug_snapshots", json!({ "session": fork }));
+    assert_eq!(e.code, "debug.ended", "{e:?}");
+    assert!(e.message.contains("cancelled"), "{e:?}");
+}
+
+/// A fork of a session that read an env var is redacted in the log (F1 spec §6): its heap may
+/// hold what the parent read.
+#[test]
+fn a_fork_of_a_session_that_read_an_env_var_is_redacted() {
+    let secret = std::env::var("PATH").expect("PATH is set");
+    let f = fx(DEFS);
+    let id = f.start("(let ((h (env-var \"PATH\")) (r (g 1))) h)");
+    f.ok("debug_break", json!({ "path": "g" }));
+    f.step(id, "continue");
+    f.snapshot(id, None).unwrap();
+    let r = f.fork(id, "s1", None).unwrap();
+    let fork = r["session"].as_u64().unwrap();
+    let fr = f.ok("debug_frames", json!({ "session": fork }));
+    let start: String = secret.chars().take(24).collect();
+    assert!(fr.to_string().contains(&start), "{fr}");
+    let log =
+        std::fs::read_to_string(alang_mcp::log::path(&f._dir.path().join("code.db"))).unwrap();
+    assert!(!log.contains(&start), "{log}");
+    let redacted = json!({ "redacted": "env-var" });
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let of = |tool: &str| -> Vec<Value> {
+        lines
+            .iter()
+            .filter(|l| l["tool"] == tool)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(of("debug_fork")[0]["result"], redacted, "{log}");
+    assert_eq!(of("debug_frames")[0]["result"], redacted, "{log}");
 }

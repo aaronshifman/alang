@@ -11,7 +11,9 @@
 //!
 //! A session keeps its snapshots (D2b A7, B13): `debug_snapshot` and `debug_rewind` are pooled
 //! like a step, `debug_snapshots` and `debug_drop` are answered on the worker. A session whose
-//! program has ended stays open while it holds snapshots, so it can be rewound.
+//! program has ended stays open while it holds snapshots, so it can be rewound. `debug_fork`
+//! starts a new session from a snapshot (B11, B14); it reads only the parent's registry entry,
+//! so it works while the parent runs.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -20,8 +22,8 @@ use std::time::Instant;
 
 use alang_interp::debug::{
     BreakHit, Change, Condition, DebugError, FrameSite, IDLE, IoKind, IoLog, IoOp, Location, Maps,
-    Mode, Report, Rewound, Session, Snapshots, Start, Stop, TaskFrames, TypeRequest, WatchInfo,
-    compile_condition, compile_watch,
+    Mode, Report, Resume, Rewound, Session, SetRequest, SetValue, Snapshots, Start, Stop,
+    TaskFrames, TypeRequest, WatchInfo, compile_condition, compile_set, compile_watch,
 };
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
@@ -33,9 +35,10 @@ use serde_json::{Value, json};
 
 use crate::breaks::Break;
 use crate::tools::{
-    self, ClockParam, DebugBreakParams, DebugBreaksParams, DebugEvalParams, DebugSessionParams,
-    DebugSnapshotParams, DebugSnapshotRefParams, DebugStartParams, DebugStepParams,
-    DebugUnbreakParams, DebugUnwatchParams, DebugWatchParams, StepMode, bounded, one, run_seed,
+    self, ClockParam, DebugBreakParams, DebugBreaksParams, DebugEvalParams, DebugForkParams,
+    DebugSessionParams, DebugSnapshotParams, DebugSnapshotRefParams, DebugStartParams,
+    DebugStepParams, DebugUnbreakParams, DebugUnwatchParams, DebugWatchParams, StepMode, bounded,
+    one, run_seed,
 };
 use crate::worker::{Answer, Done, Reply, State};
 
@@ -201,8 +204,8 @@ struct Open {
     /// Set once the session's program has read an env var: every later logged reply on it is
     /// redacted (F1 spec §6).
     env_read: Arc<AtomicBool>,
-    /// The `debug_start` request's halt until the client uses the id; requested later means
-    /// the reply was dropped.
+    /// The `debug_start` (or `debug_fork`) request's halt until the client uses the id;
+    /// requested later means the reply was dropped.
     start_halt: Option<Halt>,
     /// The breakpoint registry's version the session last got (`Breaks::version`, D2a B9):
     /// a step re-sends the breakpoints when it has changed.
@@ -238,8 +241,12 @@ const IDLE_END: &str = "it was idle for 10 minutes";
 const STALE: &str = "the codebase changed since it started";
 const FINISHED: &str = "its program finished";
 const ENDED: &str = "it was ended with `debug_end`";
-/// A `debug_start` whose request was cancelled: its reply, with the id, never reached the client.
-const CANCELLED: &str = "the `debug_start` that started it was cancelled";
+/// A `debug_start` or `debug_fork` whose request was cancelled: its reply, with the id, never
+/// reached the client.
+const CANCELLED: &str = "the `debug_start` or `debug_fork` that started it was cancelled";
+/// A `debug_fork` refused after its session was made (an override failed): its reply, an
+/// error, never gave the id.
+const REFUSED: &str = "the `debug_fork` that started it was refused";
 /// A step after a fault that ends the run (the session is still open for inspection).
 const FINAL: &str = "its run ended with a final fault; `debug_frames` and `debug_eval` still work until `debug_end`";
 
@@ -1457,6 +1464,197 @@ pub fn drop_snapshot(st: &mut State, p: DebugSnapshotRefParams) -> Reply {
     let dropped = o.snapshots.drop(&p.snapshot);
     debug.tidy(p.session);
     Ok(json!({ "dropped": dropped }))
+}
+
+/// Starts a new session from a snapshot of `p.session` (D2b A10, B11, B14), paused at the
+/// snapshot's stop, and overrides locals of its paused frame. On the worker: the parent's
+/// registry entry gives the snapshot (so the parent may be running), its entry and limits, and
+/// the io it did since the snapshot (the fork starts diverged when there was any, B9); the fork
+/// is registered busy, with the server's breakpoints and its own `env_read` flag, set if the
+/// parent's is (its heap may hold what the parent read). Off the worker: the fork's thread
+/// starts, and each override is typed back on the worker (as `condition_typer` types a
+/// condition) and set in the paused frame. A failed override ends the fork, which is retired:
+/// the reply is the error and no session is left. A cancellation is handled as `start`'s.
+pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
+    if let Err(ds) = snapshot_name(&p.snapshot) {
+        return Answer::Now(Err(ds));
+    }
+    let set = p.set.unwrap_or_default();
+    for expr in set.values() {
+        if let Err(ds) = bounded("set", expr) {
+            return Answer::Now(Err(ds));
+        }
+    }
+    let parent = p.session;
+    let (snap, entry, config, read, io) = match st.debug.get(parent, st.generation) {
+        Ok(o) => match o.snapshots.get(&p.snapshot) {
+            Ok(snap) => {
+                let io = lock(&o.log).since(snap.io_mark());
+                (
+                    snap,
+                    o.entry.clone(),
+                    o.config.clone(),
+                    o.env_read.load(SeqCst),
+                    io,
+                )
+            }
+            Err(ds) => {
+                st.redact = Some(o.env_read.clone());
+                return Answer::Now(Err(ds));
+            }
+        },
+        Err(ds) => return Answer::Now(Err(ds)),
+    };
+    let diverged = !io.0.is_empty() || io.1 > 0;
+    let cell = Cell::new();
+    let env_read = Arc::new(AtomicBool::new(read));
+    st.redact = Some(env_read.clone());
+    let config = Config {
+        env_read: Some(env_read.clone()),
+        ..config
+    };
+    // The server's breakpoints, as the image now is (D2a B9, A10).
+    st.breaks.refresh(&st.cb, st.generation);
+    let resume = Resume {
+        config: config.clone(),
+        interrupt: cell.interrupt.clone(),
+        slots: Some(st.pool.slots().clone()),
+        idle: IDLE,
+        breaks: st.breaks.specs(),
+    };
+    let log: Arc<Mutex<IoLog>> = Arc::default();
+    st.debug.make_room();
+    let running = Running::claim(&cell).expect("a new cell is idle");
+    let id = st.debug.add(Open {
+        cell: cell.clone(),
+        generation: st.generation,
+        tick: 0,
+        used: Instant::now(),
+        entry: entry.clone(),
+        config: config.clone(),
+        env_read,
+        start_halt: Some(halt.clone()),
+        breaks_seen: st.breaks.version(),
+        snapshots: Snapshots::new(),
+        log: log.clone(),
+        diverged: Arc::new(AtomicBool::new(diverged)),
+        freed: false,
+    });
+    let typer = set_typer(st, config);
+    let (halt, name) = (halt.clone(), p.snapshot);
+    Answer::Later(Box::new(move || {
+        // The overrides' sub-runs: the request's cancellation and the fork's interrupt (ending
+        // it, e.g. by eviction) both halt them, as an eval's.
+        let sub = Halt::new();
+        let links = vec![halt.link(&sub), cell.interrupt.link(&sub)];
+        let (r, done, ended) = running.run(links, |slot| {
+            let (s, report) = Session::fork(&snap, resume, diverged, log);
+            let s = slot.insert(s);
+            let r = set_locals(s, set, &entry, &typer, &sub).map(|shown| (report, shown));
+            if r.is_err() {
+                s.end();
+            }
+            r
+        });
+        let (report, shown) = match r {
+            Ok(x) => x,
+            Err(e) => {
+                let ds = session_error(id, done, &[], e);
+                let why = if halt.is_requested() {
+                    CANCELLED
+                } else {
+                    REFUSED
+                };
+                return Done::OnWorker(Box::new(move |st| {
+                    st.debug.retire(id, why);
+                    Err(ds)
+                }));
+            }
+        };
+        let mut out = report_json(report, done || ended);
+        out["session"] = json!(id);
+        out["forked_from"] = json!({ "session": parent, "snapshot": name });
+        if !shown.is_empty() {
+            out["set"] = json!(shown);
+        }
+        let (io, io_dropped) = io;
+        if diverged {
+            out["diverged"] = json!(true);
+            out["io"] = io.iter().map(io_json).collect();
+            if io_dropped > 0 {
+                out["io_dropped"] = json!(io_dropped);
+            }
+        }
+        if !halt.is_requested() {
+            return Done::Reply(Ok(out));
+        }
+        // Retired, not just ended: a later call on the id says why.
+        Done::OnWorker(Box::new(move |st| {
+            st.debug.retire(id, CANCELLED);
+            out["ended"] = json!(true);
+            Ok(out)
+        }))
+    }))
+}
+
+/// A fork's typer of overrides (B10, B14): types a request back on the worker
+/// (`State::back`), at the image the parent started at, as `condition_typer` types a condition.
+type SetTyper = Box<dyn Fn(SetRequest) -> Result<SetValue, Vec<Diagnostic>> + Send>;
+
+/// The `SetTyper` of a fork with limits `config`.
+fn set_typer(st: &State, config: Config) -> SetTyper {
+    let (back, generation) = (st.back.clone(), st.generation);
+    Box::new(move |req| {
+        let config = config.clone();
+        back.call(move |st| {
+            if st.generation != generation {
+                return Err(diag(
+                    "debug.stale",
+                    "the codebase changed while the fork started",
+                    "start a new session with `debug_start`",
+                ));
+            }
+            let cx = st.cb.eval_context().map_err(one)?;
+            compile_set(&st.cb, &cx, &req, &config, &mut st.cache)
+        })
+        .unwrap_or_else(|| {
+            Err(one(Diagnostic::new(
+                "internal",
+                "the server stopped typing the fork's override",
+            )))
+        })
+    })
+}
+
+/// Sets each of `set`'s locals in the paused frame of the fork `s` (frame 0 of the paused
+/// task, A10), typed by `typer` (in `entry`, the session's evaluated expression, when the frame
+/// is its), halted by `halt`; gives the values as set, printed. Stops at the first that fails.
+fn set_locals(
+    s: &mut Session,
+    set: BTreeMap<String, String>,
+    entry: &Option<Entry>,
+    typer: &SetTyper,
+    halt: &Halt,
+) -> Result<BTreeMap<String, String>, DebugError> {
+    let mut shown = BTreeMap::new();
+    for (local, expr) in set {
+        let site = s.frame_site(None, 0)?;
+        let req = SetRequest {
+            site,
+            local: local.clone(),
+            expr,
+            shapes: s.frame_shapes(site)?,
+            prog: s.program().clone(),
+            entry: entry.clone(),
+        };
+        let v = typer(req).map_err(DebugError::Diagnostics)?;
+        let value = s.set_local(site, local.clone(), v, halt.clone())?;
+        shown.insert(local, value);
+    }
+    Ok(shown)
 }
 
 /// The hint for a probe's type mismatch on the frame's own type variables that the locals'

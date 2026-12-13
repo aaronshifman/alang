@@ -395,10 +395,16 @@ async fn every_tool_description_states_the_call_order() {
             assert!(d.contains("one at a time"), "{}: {d}", t.name);
         }
         if t.name == "debug_snapshot" {
-            assert!(d.contains("A cancelled `debug_snapshot` keeps nothing"), "{d}");
+            assert!(
+                d.contains("A cancelled `debug_snapshot` keeps nothing"),
+                "{d}"
+            );
         }
         if t.name == "debug_rewind" {
-            assert!(d.contains("A cancelled `debug_rewind` still rewinds"), "{d}");
+            assert!(
+                d.contains("A cancelled `debug_rewind` still rewinds"),
+                "{d}"
+            );
         }
     }
 }

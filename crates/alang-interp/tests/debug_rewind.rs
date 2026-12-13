@@ -179,7 +179,13 @@ fn a_snapshot_of_another_program_is_refused() {
         let (mut other, _) = session(F, "(f 5)");
         let snap = other.snapshot().unwrap();
         match s.rewind(&snap) {
-            Err(DebugError::Diagnostics(ds)) => assert_eq!(ds[0].code, "debug.no_snapshot"),
+            Err(DebugError::Diagnostics(ds)) => {
+                assert_eq!(ds[0].code, "debug.no_snapshot");
+                assert!(
+                    ds[0].hint.as_deref().unwrap_or("").contains("fork"),
+                    "{ds:?}"
+                );
+            }
             r => panic!("{r:?}"),
         }
         // The session is as it was.
@@ -811,7 +817,11 @@ fn a_wrong_typed_override_is_refused() {
         step_until(&mut fork, "in f: (+ y 1)");
         let ds = refused(set_local(&cb, &e, &mut fork, "x", "1"));
         assert_eq!(ds[0].code, "debug.set_local");
-        assert!(ds[0].message.contains("not used after"), "{ds:?}");
+        assert!(
+            ds[0].message.contains("no longer holds `x`")
+                && ds[0].message.contains("not used after"),
+            "{ds:?}"
+        );
         // Nothing was set.
         assert_eq!(steps(&mut fork, &[Mode::Continue]), ["value 11"]);
     });
@@ -1050,8 +1060,8 @@ fn more_overrides_are_refused() {
             "(let ((u (print \"x\"))) 1)",
         ));
         assert_eq!(ds[0].code, "debug.eval_effect", "{ds:?}");
-        let r = set_local(&cb, &e, &mut s, "x", "(/ 1 0)");
-        assert!(matches!(r, Err(DebugError::Diagnostics(_))), "{r:?}");
+        let ds = refused(set_local(&cb, &e, &mut s, "x", "(/ 1 0)"));
+        assert_eq!(ds[0].code, "eval.div_by_zero", "{ds:?}");
         assert_eq!(eval_at(&cb, &e, &mut s, 0, "x").unwrap(), "5");
         assert_eq!(steps(&mut s, &[Mode::Continue]), ["value 10"]);
 

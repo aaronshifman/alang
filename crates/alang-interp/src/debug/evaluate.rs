@@ -254,7 +254,8 @@ impl DebugHook {
                     .expect("a local that is not a member has a binder");
                 if !owned.contains(&var) {
                     return Err(refuse(format!(
-                        "`{name}` is not used after this point, so setting it changes nothing"
+                        "the frame no longer holds `{name}` here (it was moved, or is not used \
+                         after this point), so setting it changes nothing"
                     )));
                 }
                 if vars.contains(&var) {

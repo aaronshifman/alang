@@ -515,10 +515,14 @@ impl Session {
     /// program; `Ended` if the new thread does not start.
     pub fn rewind(&mut self, snap: &Snapshot) -> Result<Rewound, DebugError> {
         if !Arc::ptr_eq(&snap.prog, &self.prog) {
-            return Err(DebugError::Diagnostics(vec![Diagnostic::new(
+            let d = Diagnostic::new(
                 "debug.no_snapshot",
                 "the snapshot is of another session's program",
-            )]));
+            )
+            .hint(
+                "a session rewinds only to its own snapshots; fork one to run it in a new session",
+            );
+            return Err(DebugError::Diagnostics(vec![d]));
         }
         let live = match self.thread.take() {
             Some(t) => {

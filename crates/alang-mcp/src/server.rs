@@ -84,7 +84,7 @@ Workflow:
   3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; those that break go to `todo`, those whose effect rows grow move too. Holes: ? or ?name = unwritten code; todo/view show its type and fills; `fill` fills it; eval.hole if run.
   4. `build` a program's entry point, a definition of type (-> Unit Unit) such as (def main (fn () (println "hello"))), into a native executable.
   5. Debug: `debug_start {expr}` (or {replay: {property}}: re-run its failed check) pauses at the first expression; `debug_step` mode step/next/finish/continue; `debug_break {path, when?}` (any node path, server-wide; `debug_breaks`, `debug_unbreak`); `debug_frames` (tasks' frames and locals; locals and returned values raw, debug_eval and a run's final value canonical-via, as eval),
-     `debug_eval {frame, expr}` (pure: io, async and unhandled declared effects refused, `debug.eval_effect`; exn, div, st on own refs fine; type variables take what the locals' values show); `debug_watch {expr, index?}` (pause after a write changes a held Ref, Array or element; `debug_unwatch`); `debug_end`. Faults (eval too) give their location and a backtrace. Any codebase change makes open sessions stale (`debug.stale`).
+     `debug_eval {frame, expr}` (pure: io, async and unhandled declared effects refused, `debug.eval_effect`; exn, div, st on own refs fine; type variables take what the locals' values show); `debug_watch {expr, index?}` (pause after a write changes a held Ref, Array or element; `debug_unwatch`); `debug_end`; `debug_snapshot`/`debug_rewind`/`debug_fork` rewind or branch a paused session (see their descriptions). Faults (eval too) give their location and a backtrace. Any codebase change makes open sessions stale (`debug.stale`).
   Explore with `ls`, `view`, `find` (by type or name, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (pass `seed` to re-run; `exhaustive: true` re-checks passes on every input by size until time runs out: use it on properties you rely on; `unchecked` = out of time or blocked by `todo`).
 Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval, check and debug runs, which run off the queue: each sees the codebase as of its arrival at the server, and other calls don't wait for it. Pipelined requests may reach the server in any order, so wait for a reply before sending a call that depends on it. Each error is structured:
@@ -340,7 +340,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Start a debug session: run `expr` in the interpreter (as `eval` does), or with `replay: {property, implementation?}` re-run a property's most recent failing check with its counterexample (`debug.no_failure` if it has none), paused where the first source expression begins (for a replay: inside the property, its inputs bound). Then use `debug_step`, `debug_frames`, `debug_eval`, `debug_watch` and `debug_end` with the session id; breakpoints (`debug_break`) are server-wide. Limits: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000; time spent paused does not count); `seed` picks the interleaving as `eval`'s does, and the clock is always virtual; a session idle for 10 minutes ends; at most 4 are open, and starting a fifth ends the least recently used. Any change to the codebase (define, update, rename, unassume, libraries…), or an `internal` error the server recovered from, makes open sessions stale: their next call fails with `debug.stale`. Result: {\"session\", \"limits\": {\"max_steps\", \"timeout_ms\"}, ...a stop as `debug_step` reports it, \"notes\" included}. File access and the network follow eval's rules.", off_the_queue!()),
+        description = concat!("Start a debug session: run `expr` in the interpreter (as `eval` does), or with `replay: {property, implementation?}` re-run a property's most recent failing check with its counterexample (`debug.no_failure` if it has none), paused where the first source expression begins (for a replay: inside the property, its inputs bound). Then use `debug_step`, `debug_frames`, `debug_eval`, `debug_watch`, `debug_snapshot`/`debug_rewind` and `debug_end` with the session id; breakpoints (`debug_break`) are server-wide. Limits: `max_steps` (default 10000000, at most 1000000000) and `timeout_ms` (default 5000, at most 60000; time spent paused does not count); `seed` picks the interleaving as `eval`'s does, and the clock is always virtual; a session idle for 10 minutes ends; at most 4 are open, and starting a fifth ends the least recently used. Any change to the codebase (define, update, rename, unassume, libraries…), or an `internal` error the server recovered from, makes open sessions stale: their next call fails with `debug.stale`. Result: {\"session\", \"limits\": {\"max_steps\", \"timeout_ms\"}, ...a stop as `debug_step` reports it, \"notes\" included}. File access and the network follow eval's rules.", off_the_queue!()),
         input_schema = schema::<tools::DebugStartParams>()
     )]
     async fn debug_start(
@@ -425,6 +425,38 @@ impl AlangServer {
     )]
     async fn debug_unwatch(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         self.run("debug_unwatch", args).await
+    }
+
+    #[tool(
+        description = "Snapshot a paused session's whole state (heap, every task, breakpoint and watch state, output so far) under `name` (default s1, s2…). Not at a fault stop (`debug.snapshot_here`). Per session at most 32 snapshots and about 256 MB in all (`debug.snapshot_cap`: drop one with `debug_drop`). Snapshots live in server memory and keep a session open after its program ends, for `debug_rewind`. Result: {\"snapshot\", \"steps\", \"tasks\"}. `debug.busy` while the previous command on the session runs; it runs off the queue, so other calls proceed meanwhile; pipelined requests may run in any order, so wait for each reply before sending the next.",
+        input_schema = schema::<tools::DebugSnapshotParams>()
+    )]
+    async fn debug_snapshot(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_snapshot", args).await
+    }
+
+    #[tool(
+        description = concat!("List a session's snapshots. Result: {\"snapshots\": [{\"name\", \"steps\", \"tasks\", \"io_since\"}], \"diverged\"} (`io_since`: io operations run since the snapshot; `diverged`: a rewind went back past io).", one_at_a_time!()),
+        input_schema = schema::<tools::DebugSessionParams>()
+    )]
+    async fn debug_snapshots(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_snapshots", args).await
+    }
+
+    #[tool(
+        description = "Restore a snapshot of this session; it is kept, so you can rewind to it again. Works after the program ended. Io can't be undone: when any ran since the snapshot (console, files, network) the reply has \"diverged\": true and \"io\" lists it ([{\"kind\": \"console\"|\"file\"|\"network\", \"op\", \"target\"?, \"write\", \"count\"?}]: file and network operations with their path or address), and io runs again when the program re-executes it. A socket closed since the snapshot faults on use (`debug.socket_gone`); one still open is the same live connection: what was read from it since the snapshot is not read again. The io list keeps at most 1000 entries (the oldest; consecutive repeats merge with a count); later operations are only counted, in \"io_dropped\", so the list can be incomplete. Result: the snapshot's stop as `debug_step` reports it, plus \"rewound\", \"diverged\"?, \"io\"?, \"io_dropped\"?. `debug.no_snapshot` for a name the session doesn't have; `debug.busy` while the previous command on the session runs; it runs off the queue, so other calls proceed meanwhile; pipelined requests may run in any order, so wait for each reply before sending the next.",
+        input_schema = schema::<tools::DebugSnapshotRefParams>()
+    )]
+    async fn debug_rewind(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_rewind", args).await
+    }
+
+    #[tool(
+        description = concat!("Drop a snapshot of a session. A session whose program has ended ends with its last snapshot. Result: {\"dropped\": bool}.", one_at_a_time!()),
+        input_schema = schema::<tools::DebugSnapshotRefParams>()
+    )]
+    async fn debug_drop(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("debug_drop", args).await
     }
 
     #[tool(

@@ -170,6 +170,8 @@ pub(crate) fn run(s: Start, log: Arc<Mutex<IoLog>>, cmds: Receiver<Cmd>, first: 
         slots,
         interrupt,
         breaks,
+        // The session hands it over as `log`.
+        log: _,
     } = s;
     let out = Rc::new(RefCell::new(CapturedIo::with_limit(config.max_stdout)));
     let mut io = SharedIo {

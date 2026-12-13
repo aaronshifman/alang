@@ -120,6 +120,7 @@ pub fn session_applied(
         slots,
         interrupt,
         breaks: Vec::new(),
+        log: Default::default(),
     });
     (cb, s, r, (expr.to_string(), def))
 }

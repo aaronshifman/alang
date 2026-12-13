@@ -1,8 +1,8 @@
 //! The tools, as pure functions from parameters to JSON. Each runs on the worker with the
 //! codebase in hand; `route` maps a tool name and raw JSON input to one of them, and logs the
-//! call. `eval`, `debug_start`, `debug_step`, `debug_eval` and `debug_watch` answer later: each
-//! prepares on the worker and runs off it (`eval` on the pool, a debug command on its session's
-//! thread).
+//! call. `eval`, `debug_start`, `debug_step`, `debug_eval`, `debug_watch`, `debug_snapshot` and
+//! `debug_rewind` answer later: each prepares on the worker and runs off it (`eval` on the pool,
+//! a debug command on its session's thread).
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -440,6 +440,27 @@ pub struct DebugUnwatchParams {
     pub session: u64,
     /// The watch's id, from `debug_watch` or `debug_breaks`.
     pub id: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugSnapshotParams {
+    /// The session id from `debug_start`.
+    pub session: u64,
+    /// The snapshot's name: 1–64 letters, digits, `_`, `.` or `-` (default: the next of `s1`,
+    /// `s2`, … not in use).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// A session's snapshot by name: `debug_rewind`'s and `debug_drop`'s parameters.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugSnapshotRefParams {
+    /// The session id from `debug_start`.
+    pub session: u64,
+    /// The name of one of the session's snapshots, from `debug_snapshot` or `debug_snapshots`.
+    pub snapshot: String,
 }
 
 pub(crate) fn one(d: Diagnostic) -> Vec<Diagnostic> {
@@ -2104,6 +2125,10 @@ pub const TOOLS: &[&str] = &[
     "debug_eval",
     "debug_watch",
     "debug_unwatch",
+    "debug_snapshot",
+    "debug_snapshots",
+    "debug_rewind",
+    "debug_drop",
     "debug_end",
     "notes",
     "note_add",
@@ -2365,6 +2390,10 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
         "debug_eval" => run_answer(st, tool, &input, halt, debug::eval),
         "debug_watch" => run_answer(st, tool, &input, halt, debug::watch),
         "debug_unwatch" => run(st, tool, &input, debug::unwatch),
+        "debug_snapshot" => run_answer(st, tool, &input, halt, debug::snapshot),
+        "debug_snapshots" => run(st, tool, &input, debug::snapshots),
+        "debug_rewind" => run_answer(st, tool, &input, halt, debug::rewind),
+        "debug_drop" => run(st, tool, &input, debug::drop_snapshot),
         "debug_end" => run(st, tool, &input, debug::end),
         "notes" => run(st, tool, &input, notes),
         "note_add" => run(st, tool, &input, note_add),

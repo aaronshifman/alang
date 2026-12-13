@@ -34,6 +34,7 @@ fn start(cb: &Codebase, r: &Replay) -> (Session, Report) {
         slots: None,
         interrupt: alang_interp::Halt::new(),
         breaks: Vec::new(),
+        log: Default::default(),
     })
 }
 

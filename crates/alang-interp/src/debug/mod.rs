@@ -348,6 +348,9 @@ pub struct Start {
     pub interrupt: Halt,
     /// The breakpoints the run starts with (`Session::set_breaks` replaces them).
     pub breaks: Vec<BreakSpec>,
+    /// The log the session's io goes into, across its rewinds (D2b B7; `Session::io_log`):
+    /// usually a new one, which the front end may keep a handle on.
+    pub log: Arc<Mutex<IoLog>>,
 }
 
 /// What a session thread runs with besides its program and state (D2b B5, B11): a session
@@ -434,7 +437,7 @@ impl Session {
                 idle: s.idle,
                 breaks: s.breaks.clone(),
             },
-            log: Arc::default(),
+            log: s.log.clone(),
             diverged: false,
         };
         let log = session.log.clone();

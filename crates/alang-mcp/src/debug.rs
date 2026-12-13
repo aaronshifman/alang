@@ -8,6 +8,10 @@
 //! While one of those is in flight the session is busy: other calls on it get `debug.busy`,
 //! and ending it (e.g. `debug_end` or eviction) interrupts it and leaves the in-flight call to
 //! end it.
+//!
+//! A session keeps its snapshots (D2b A7, B13): `debug_snapshot` and `debug_rewind` are pooled
+//! like a step, `debug_snapshots` and `debug_drop` are answered on the worker. A session whose
+//! program has ended stays open while it holds snapshots, so it can be rewound.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -15,8 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alang_interp::debug::{
-    BreakHit, Change, Condition, DebugError, FrameSite, IDLE, Location, Maps, Mode, Report,
-    Session, Start, Stop, TaskFrames, TypeRequest, WatchInfo, compile_condition, compile_watch,
+    BreakHit, Change, Condition, DebugError, FrameSite, IDLE, IoKind, IoLog, IoOp, Location, Maps,
+    Mode, Report, Rewound, Session, Snapshots, Start, Stop, TaskFrames, TypeRequest, WatchInfo,
+    compile_condition, compile_watch,
 };
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
@@ -29,8 +34,8 @@ use serde_json::{Value, json};
 use crate::breaks::Break;
 use crate::tools::{
     self, ClockParam, DebugBreakParams, DebugBreaksParams, DebugEvalParams, DebugSessionParams,
-    DebugStartParams, DebugStepParams, DebugUnbreakParams, DebugUnwatchParams, DebugWatchParams,
-    StepMode, bounded, one, run_seed,
+    DebugSnapshotParams, DebugSnapshotRefParams, DebugStartParams, DebugStepParams,
+    DebugUnbreakParams, DebugUnwatchParams, DebugWatchParams, StepMode, bounded, one, run_seed,
 };
 use crate::worker::{Answer, Done, Reply, State};
 
@@ -202,12 +207,25 @@ struct Open {
     /// The breakpoint registry's version the session last got (`Breaks::version`, D2a B9):
     /// a step re-sends the breakpoints when it has changed.
     breaks_seen: u64,
+    /// The session's snapshots (D2b A7), in server memory: they keep the session open after
+    /// its program ends (B13).
+    snapshots: Snapshots,
+    /// The session's io log (`Start::log`): how much io ran since each snapshot.
+    log: Arc<Mutex<IoLog>>,
+    /// `Session::diverged`, as of the session's last rewind: readable while the session runs.
+    diverged: Arc<AtomicBool>,
 }
 
 impl Open {
     /// Idle for [`IDLE`]: its thread has ended on its own. A busy session is not idle.
     fn idle(&self) -> bool {
         !self.cell.is_busy() && self.used.elapsed() >= IDLE
+    }
+
+    /// Its program has ended and it holds no snapshot to rewind to (B13): nothing is left to
+    /// use.
+    fn finished(&self) -> bool {
+        self.cell.is_ended() && self.snapshots.is_empty()
     }
 }
 
@@ -234,6 +252,23 @@ fn ended(id: u64, why: &str) -> Vec<Diagnostic> {
     )
 }
 
+/// `debug.ended` for a run that has ended in a session that holds the snapshots `snaps` (B13):
+/// the hint says to rewind to one.
+fn ended_with(id: u64, why: &str, snaps: &[String]) -> Vec<Diagnostic> {
+    if snaps.is_empty() {
+        return ended(id, why);
+    }
+    let hint = format!(
+        "rewind with `debug_rewind {{session, snapshot}}` (snapshots: {})",
+        snaps.join(", ")
+    );
+    diag(
+        "debug.ended",
+        format!("debug session {id} has ended: {why}"),
+        &hint,
+    )
+}
+
 fn busy() -> Vec<Diagnostic> {
     diag(
         "debug.busy",
@@ -242,10 +277,11 @@ fn busy() -> Vec<Diagnostic> {
     )
 }
 
-/// A session error as diagnostics (A17); `gone`: the session's program has ended.
-fn session_error(id: u64, gone: bool, e: DebugError) -> Vec<Diagnostic> {
+/// A session error as diagnostics (A17); `gone`: the session's program has ended; `snaps`: the
+/// session's snapshots, which `debug.ended` says to rewind to (B13).
+fn session_error(id: u64, gone: bool, snaps: &[String], e: DebugError) -> Vec<Diagnostic> {
     match e {
-        DebugError::Ended => ended(id, if gone { FINISHED } else { FINAL }),
+        DebugError::Ended => ended_with(id, if gone { FINISHED } else { FINAL }, snaps),
         DebugError::BadFrame(m) => diag("mcp.bad_params", m, "`debug_frames` lists the frames"),
         DebugError::Unavailable(m) => diag(
             "debug.unavailable",
@@ -276,15 +312,15 @@ impl Sessions {
 
     /// Makes room for one more session before it starts, so that no more than
     /// [`MAX_SESSIONS`] programs (and their heaps) are open: ends the sessions that have
-    /// ended or gone idle, then the least recently used. (An evicted busy session's program
-    /// lives on until its in-flight call pauses and ends it.)
+    /// finished (ended, with no snapshot) or gone idle, then the least recently used. (An
+    /// evicted busy session's program lives on until its in-flight call pauses and ends it.)
     fn make_room(&mut self) {
         self.retire_cancelled_starts();
         let gone: Vec<(u64, &'static str)> = self
             .open
             .iter()
             .filter_map(|(id, o)| {
-                if o.cell.is_ended() {
+                if o.finished() {
                     Some((*id, FINISHED))
                 } else if o.idle() {
                     Some((*id, IDLE_END))
@@ -382,9 +418,11 @@ impl Sessions {
     /// After a call on session `id` answered on the worker: forgets it if its program has
     /// ended (its thread is gone), and turns a session error into diagnostics (A17).
     fn settle<T>(&mut self, id: u64, r: Result<T, DebugError>) -> Result<T, Vec<Diagnostic>> {
-        let gone = self.open.get(&id).is_none_or(|o| o.cell.is_ended());
+        let (gone, snaps) = self.open.get(&id).map_or((true, Vec::new()), |o| {
+            (o.cell.is_ended(), o.snapshots.names())
+        });
         self.tidy(id);
-        r.map_err(|e| session_error(id, gone, e))
+        r.map_err(|e| session_error(id, gone, &snaps, e))
     }
 
     /// Retires every session whose `debug_start` was cancelled after its run's own check, so
@@ -404,10 +442,10 @@ impl Sessions {
         }
     }
 
-    /// Forgets session `id` if its program has ended (its thread is gone). A busy session is
-    /// alive.
+    /// Forgets session `id` if its program has ended (its thread is gone) and it holds no
+    /// snapshot (B13). A busy session is alive.
     fn tidy(&mut self, id: u64) {
-        if self.open.get(&id).is_some_and(|o| o.cell.is_ended()) {
+        if self.open.get(&id).is_some_and(Open::finished) {
             self.retire(id, FINISHED);
         }
     }
@@ -427,7 +465,8 @@ fn location_json(l: &Location) -> Value {
     v
 }
 
-/// A stop as the tools report it; `ended`: the session can no longer be used at all.
+/// A stop as the tools report it; `ended`: the session can no longer be used at all, unless it
+/// holds snapshots to rewind to (B13).
 fn report_json(r: Report, ended: bool) -> Value {
     let interrupted = r.interrupted;
     let hit = r.breakpoint;
@@ -580,6 +619,7 @@ fn prepare_start(
     p: &DebugStartParams,
     interrupt: &Halt,
     env_read: &Arc<AtomicBool>,
+    log: &Arc<Mutex<IoLog>>,
 ) -> Result<(Start, Option<Entry>), Vec<Diagnostic>> {
     if p.clock == Some(ClockParam::Real) {
         return Err(diag(
@@ -625,6 +665,7 @@ fn prepare_start(
                 slots: Some(st.pool.slots().clone()),
                 interrupt: interrupt.clone(),
                 breaks,
+                log: log.clone(),
             };
             Ok((start, Some((expr.clone(), def))))
         }
@@ -650,6 +691,7 @@ fn prepare_start(
                 slots: Some(st.pool.slots().clone()),
                 interrupt: interrupt.clone(),
                 breaks,
+                log: log.clone(),
             };
             Ok((start, None))
         }
@@ -674,7 +716,9 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
     let cell = Cell::new();
     let env_read = Arc::new(AtomicBool::new(false));
     st.redact = Some(env_read.clone());
-    let (start, entry) = match prepare_start(st, &p, &cell.interrupt, &env_read) {
+    // The session's io goes here; the registry reads it for `debug_snapshots`.
+    let log = Arc::default();
+    let (start, entry) = match prepare_start(st, &p, &cell.interrupt, &env_read, &log) {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
@@ -691,6 +735,9 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         env_read,
         start_halt: Some(halt.clone()),
         breaks_seen: st.breaks.version(),
+        snapshots: Snapshots::new(),
+        log,
+        diverged: Arc::new(AtomicBool::new(false)),
     });
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
@@ -721,7 +768,8 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
 /// Runs the session to its next stop, off the worker. A cancellation interrupts the step: it
 /// pauses at the next stop and reports `"interrupted": true`. The session gets the server's
 /// breakpoints first if they changed since it last did (D2a B9); a breakpoint condition it
-/// needs typed is typed back on the worker (B5).
+/// needs typed is typed back on the worker (B5). When the program has ended, or the step
+/// failed, the reply is made on the worker, naming the session's snapshots (D2b B13).
 pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     if let Err(d) = st.pool.admit() {
         return Answer::Now(Err(one(d)));
@@ -764,10 +812,26 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
             Some(s) => s.step_with(mode, &mut typer),
             None => Err(DebugError::Ended),
         });
-        Done::Reply(
-            r.map(|r| report_json(r, done || ended))
-                .map_err(|e| session_error(id, done, e)),
-        )
+        // A paused session's reply names no snapshots, and one ended meanwhile has left the
+        // registry with its snapshots.
+        let plain = ended || (!done && r.is_ok());
+        let reply = move |snaps: &[String]| {
+            r.map(|r| {
+                let mut v = report_json(r, done || ended);
+                if !snaps.is_empty() {
+                    v["snapshots"] = json!(snaps);
+                }
+                v
+            })
+            .map_err(|e| session_error(id, done, snaps, e))
+        };
+        if plain {
+            return Done::Reply(reply(&[]));
+        }
+        Done::OnWorker(Box::new(move |st| {
+            let snaps = st.debug.open.get(&id).map(|o| o.snapshots.names());
+            reply(&snaps.unwrap_or_default())
+        }))
     }))
 }
 
@@ -954,7 +1018,7 @@ fn eval_reply(
             }
             Ok(v)
         }
-        Err(e) => Err(match session_error(id, done, e) {
+        Err(e) => Err(match session_error(id, done, &[], e) {
             mut ds if ended && ds.first().is_some_and(|d| d.code == "eval.cancelled") => {
                 ds[0].message = "the session was ended while this ran".into();
                 ds[0].hint = Some("start a new session with `debug_start`".into());
@@ -1164,6 +1228,179 @@ pub fn unwatch(st: &mut State, p: DebugUnwatchParams) -> Reply {
             "`debug_breaks` lists the watches and their ids",
         ))
     }
+}
+
+/// `mcp.bad_params` unless `name` can name a snapshot (B12).
+fn snapshot_name(name: &str) -> Result<(), Vec<Diagnostic>> {
+    if Snapshots::valid_name(name) {
+        return Ok(());
+    }
+    Err(diag(
+        "mcp.bad_params",
+        "a snapshot name is 1 to 64 ASCII letters, digits, `_`, `.` or `-`",
+        "`debug_snapshots` lists a session's snapshots; `debug_snapshot` without `name` picks \
+         the next of s1, s2, …",
+    ))
+}
+
+/// Snapshots the paused session off the worker, as a step runs (B14), then keeps the snapshot
+/// in the session's registry on the worker, where the caps and a taken name refuse it (B6,
+/// B12).
+pub fn snapshot(st: &mut State, p: DebugSnapshotParams, _halt: &Halt) -> Answer {
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
+    if let Some(n) = &p.name
+        && let Err(ds) = snapshot_name(n)
+    {
+        return Answer::Now(Err(ds));
+    }
+    let id = p.session;
+    let (cell, snaps) = match st.debug.get(id, st.generation) {
+        Ok(o) => {
+            st.redact = Some(o.env_read.clone());
+            (o.cell.clone(), o.snapshots.names())
+        }
+        Err(ds) => return Answer::Now(Err(ds)),
+    };
+    let Some(running) = Running::claim(&cell) else {
+        return Answer::Now(Err(busy()));
+    };
+    Answer::Later(Box::new(move || {
+        let (r, done, _) = running.run(Vec::new(), |s| match s {
+            Some(s) => s.snapshot(),
+            None => Err(DebugError::Ended),
+        });
+        let snap = match r {
+            Ok(snap) => snap,
+            Err(e) => return Done::Reply(Err(session_error(id, done, &snaps, e))),
+        };
+        Done::OnWorker(Box::new(move |st| {
+            // A session ended meanwhile says so.
+            let o = st.debug.get(id, st.generation)?;
+            let (steps, tasks) = (snap.steps(), snap.tasks());
+            let (name, _) = o.snapshots.add(p.name, snap)?;
+            Ok(json!({ "snapshot": name, "steps": steps, "tasks": tasks }))
+        }))
+    }))
+}
+
+/// Rewinds the session to one of its snapshots (B5, B9): the snapshot is taken from the
+/// registry on the worker, and the rewind runs off it, as a step does (B14). The session can be
+/// paused, at a final fault, or ended (B13: it is live again).
+pub fn rewind(st: &mut State, p: DebugSnapshotRefParams, _halt: &Halt) -> Answer {
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
+    if let Err(ds) = snapshot_name(&p.snapshot) {
+        return Answer::Now(Err(ds));
+    }
+    let id = p.session;
+    let (cell, snap, diverged) = match st.debug.get(id, st.generation) {
+        Ok(o) => {
+            st.redact = Some(o.env_read.clone());
+            match o.snapshots.get(&p.snapshot) {
+                Ok(snap) => (o.cell.clone(), snap, o.diverged.clone()),
+                Err(ds) => return Answer::Now(Err(ds)),
+            }
+        }
+        Err(ds) => return Answer::Now(Err(ds)),
+    };
+    let Some(running) = Running::claim(&cell) else {
+        return Answer::Now(Err(busy()));
+    };
+    Answer::Later(Box::new(move || {
+        let (r, done, ended) = running.run(Vec::new(), |s| match s {
+            Some(s) => {
+                let r = s.rewind(&snap);
+                diverged.store(s.diverged(), SeqCst);
+                r
+            }
+            None => Err(DebugError::Ended),
+        });
+        Done::Reply(
+            r.map(|r| rewound_json(r, &p.snapshot, done || ended))
+                .map_err(|e| session_error(id, done, &[], e)),
+        )
+    }))
+}
+
+/// `debug_rewind`'s reply (A13 (a)): the snapshot's stop, which snapshot, and the io since it
+/// when there was any (the session has diverged).
+fn rewound_json(r: Rewound, name: &str, ended: bool) -> Value {
+    let Rewound {
+        report,
+        io,
+        io_dropped,
+    } = r;
+    let mut v = report_json(report, ended);
+    v["rewound"] = json!(name);
+    if !io.is_empty() || io_dropped > 0 {
+        v["diverged"] = json!(true);
+        v["io"] = io.iter().map(io_json).collect();
+        if io_dropped > 0 {
+            v["io_dropped"] = json!(io_dropped);
+        }
+    }
+    v
+}
+
+/// An io operation as `debug_rewind` lists it: its `count` only when it stands for several.
+fn io_json(o: &IoOp) -> Value {
+    let kind = match o.kind {
+        IoKind::Console => "console",
+        IoKind::File => "file",
+        IoKind::Network => "network",
+    };
+    let mut v = json!({ "kind": kind, "op": o.op, "write": o.write });
+    if let Some(t) = &o.target {
+        v["target"] = json!(t);
+    }
+    if o.count > 1 {
+        v["count"] = json!(o.count);
+    }
+    v
+}
+
+/// Lists a session's snapshots on the worker, with how many io operations ran since each
+/// (dropped ones too), also while the session runs.
+pub fn snapshots(st: &mut State, p: DebugSessionParams) -> Reply {
+    let State {
+        debug,
+        generation,
+        redact,
+        ..
+    } = st;
+    let o = debug.get(p.session, *generation)?;
+    *redact = Some(o.env_read.clone());
+    let log = lock(&o.log);
+    let list: Vec<Value> = o
+        .snapshots
+        .list()
+        .map(|(name, s)| {
+            let (ops, dropped) = log.since(s.io_mark());
+            let io_since = ops.iter().map(|o| o.count).sum::<u64>() + dropped;
+            json!({ "name": name, "steps": s.steps(), "tasks": s.tasks(), "io_since": io_since })
+        })
+        .collect();
+    Ok(json!({ "snapshots": list, "diverged": o.diverged.load(SeqCst) }))
+}
+
+/// Drops a session's snapshot on the worker, also while the session runs. A session whose
+/// program has ended ends with its last snapshot (B13).
+pub fn drop_snapshot(st: &mut State, p: DebugSnapshotRefParams) -> Reply {
+    snapshot_name(&p.snapshot)?;
+    let State {
+        debug,
+        generation,
+        redact,
+        ..
+    } = st;
+    let o = debug.get(p.session, *generation)?;
+    *redact = Some(o.env_read.clone());
+    let dropped = o.snapshots.drop(&p.snapshot);
+    debug.tidy(p.session);
+    Ok(json!({ "dropped": dropped }))
 }
 
 /// The hint for a probe's type mismatch on the frame's own type variables that the locals'
@@ -1420,6 +1657,9 @@ mod tests {
             env_read: Arc::new(AtomicBool::new(false)),
             start_halt,
             breaks_seen: 0,
+            snapshots: Snapshots::new(),
+            log: Arc::default(),
+            diverged: Arc::new(AtomicBool::new(false)),
         };
         let running = Running::claim(&o.cell).expect("a new cell is idle");
         (s.add(o), running)

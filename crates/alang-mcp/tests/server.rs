@@ -377,6 +377,8 @@ async fn every_tool_description_states_the_call_order() {
         "debug_step",
         "debug_eval",
         "debug_watch",
+        "debug_snapshot",
+        "debug_rewind",
     ];
     for t in &tools {
         let d = t.description.as_deref().unwrap_or("");

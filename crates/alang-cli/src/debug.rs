@@ -16,7 +16,9 @@ use crate::{ERROR, open_existing, print_diagnostics, write_diagnostics};
 const COMMANDS: &str = "commands: s (step), n (next), f (finish), c (continue), \
 b PATH [when EXPR] / b -ID (set / remove a breakpoint), bl (breakpoints and watches), bt (frames), \
 p EXPR / p@K EXPR (evaluate in frame 0 / K), w EXPR [I] / w@K EXPR [I] / w -ID (watch a Ref, \
-an Array or element I / remove a watch), q (quit)";
+an Array or element I / remove a watch), snapshot [NAME] (snapshot the session), snapshots, \
+rewind NAME, fork NAME [LOCAL EXPR]… (a new session from a snapshot, with locals set), \
+drop NAME, q (quit)";
 
 /// One REPL command.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +49,20 @@ pub(crate) enum Cmd<'a> {
     },
     /// `w -ID`: removes watch `ID`.
     Unwatch(u32),
+    /// `snapshot [NAME]`: snapshots the paused session (named `s1`, `s2`, … if not given).
+    Snapshot(Option<&'a str>),
+    /// `snapshots`: the session's snapshots.
+    Snapshots,
+    /// `rewind NAME`: restores the session to snapshot `NAME`.
+    Rewind(&'a str),
+    /// `fork NAME [LOCAL EXPR]…`: a new session from snapshot `NAME`, with each `LOCAL` of the
+    /// paused frame set to its `EXPR`; the REPL goes on in it.
+    Fork {
+        name: &'a str,
+        set: Vec<(&'a str, &'a str)>,
+    },
+    /// `drop NAME`: drops snapshot `NAME`.
+    Drop(&'a str),
     Quit,
 }
 
@@ -74,6 +90,111 @@ fn minus_id(cmd: &str, id: &str, what: &str) -> Result<u32, Vec<Diagnostic>> {
             id.trim()
         ))
     })
+}
+
+/// Splits `s` into the texts of its top-level s-expressions, as the reader reads them: lists
+/// (`(…)`, `[…]`) nest, a string (`"…"`, `#x"…"`, `#f"…{…}…"`) may hold spaces, parens and `\`
+/// escapes, and `#\(` is a char. An error says what is unbalanced.
+fn sexprs(s: &str) -> Result<Vec<&str>, String> {
+    /// What the scanner is inside.
+    enum In {
+        /// A list, closed by this byte.
+        List(u8),
+        /// A string; `#f"…"` interpolates `{…}`.
+        Str { interp: bool },
+        /// Code interpolated into a `#f"…"` string, up to its `}`.
+        Hole,
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut stack: Vec<In> = Vec::new();
+    // Where the top-level s-expression being scanned starts.
+    let mut start: Option<usize> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let depth = stack.len();
+        if let Some(In::Str { interp }) = stack.last() {
+            match c {
+                b'\\' => i += 1,
+                b'"' => drop(stack.pop()),
+                b'{' if *interp => stack.push(In::Hole),
+                _ => {}
+            }
+        } else {
+            // A delimiter ends an atom at the top level (`#x"…"` and `#f"…"` are one token).
+            if depth == 0
+                && let Some(st) = start
+                && (c.is_ascii_whitespace()
+                    || matches!(c, b'(' | b'[')
+                    || (c == b'"' && !matches!(&s[st..i], "#f" | "#x")))
+            {
+                out.push(&s[st..i]);
+                start = None;
+            }
+            if depth == 0 && start.is_none() && !c.is_ascii_whitespace() {
+                start = Some(i);
+            }
+            match c {
+                // `#\` and the char after it, which may be a delimiter.
+                b'#' if b.get(i + 1) == Some(&b'\\') => {
+                    i += 2;
+                    i += s[i..].chars().next().map_or(0, char::len_utf8);
+                    continue;
+                }
+                b'"' => stack.push(In::Str {
+                    interp: s[..i].ends_with("#f"),
+                }),
+                b'(' => stack.push(In::List(b')')),
+                b'[' => stack.push(In::List(b']')),
+                b')' | b']' => match stack.last() {
+                    Some(In::List(close)) if *close == c => drop(stack.pop()),
+                    _ => return Err(format!("`{}` closes nothing", c as char)),
+                },
+                b'}' if matches!(stack.last(), Some(In::Hole)) => drop(stack.pop()),
+                _ => {}
+            }
+        }
+        i += 1;
+        // A list or string closing at the top level ends its s-expression.
+        if depth > 0
+            && stack.is_empty()
+            && let Some(st) = start.take()
+        {
+            out.push(&s[st..i.min(s.len())]);
+        }
+    }
+    match stack.last() {
+        None => {
+            out.extend(start.map(|st| &s[st..]));
+            Ok(out)
+        }
+        Some(In::List(close)) => Err(format!("a list is not closed (no `{}`)", *close as char)),
+        Some(_) => Err("a string is not closed".into()),
+    }
+}
+
+/// `fork NAME [LOCAL EXPR]…`'s arguments.
+fn fork_command(rest: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
+    const USAGE: &str = "`fork` takes a snapshot's name, then pairs of a local and an expression \
+                         (`fork s1 x 5 y (list 1 2)`)";
+    let (name, sets) = rest
+        .split_once(char::is_whitespace)
+        .map_or((rest, ""), |(n, s)| (n, s.trim()));
+    if name.is_empty() {
+        return Err(bad_command(USAGE.into()));
+    }
+    let parts = sexprs(sets).map_err(|e| bad_command(format!("`fork`: {e}")))?;
+    if parts.len() % 2 != 0
+        || parts
+            .iter()
+            .step_by(2)
+            .any(|l| l.starts_with(['(', '[', '"', '#']))
+    {
+        return Err(bad_command(USAGE.into()));
+    }
+    let set = parts.chunks(2).map(|p| (p[0], p[1])).collect();
+    Ok(Cmd::Fork { name, set })
 }
 
 /// Parses one non-empty, trimmed command line.
@@ -110,6 +231,11 @@ pub(crate) fn parse_command(line: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
             Err(bad_command(format!("`{cmd}` takes no argument")))
         }
     };
+    // The one snapshot name `cmd` takes.
+    let name = || match rest.split_whitespace().collect::<Vec<_>>()[..] {
+        [name] => Ok(name),
+        _ => Err(bad_command(format!("`{cmd}` takes a snapshot's name"))),
+    };
     match cmd {
         "s" => bare(Cmd::Step("step")),
         "n" => bare(Cmd::Step("next")),
@@ -118,6 +244,12 @@ pub(crate) fn parse_command(line: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
         "bt" => bare(Cmd::Frames),
         "bl" => bare(Cmd::Breaks),
         "q" => bare(Cmd::Quit),
+        "snapshots" => bare(Cmd::Snapshots),
+        "snapshot" if rest.is_empty() => Ok(Cmd::Snapshot(None)),
+        "snapshot" => name().map(|n| Cmd::Snapshot(Some(n))),
+        "rewind" => name().map(Cmd::Rewind),
+        "drop" => name().map(Cmd::Drop),
+        "fork" => fork_command(rest),
         "b" => {
             if let Some(id) = rest.strip_prefix('-') {
                 return minus_id("b", id, "breakpoint").map(Cmd::Unbreak);
@@ -162,18 +294,21 @@ pub(crate) fn parse_command(line: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
 
 /// Whether diagnostics from `cmd` mean the session is gone (idle, stale, evicted, finished).
 /// A step in the inspect-only state after a final fault gets `debug.ended` while the frames are
-/// still there to inspect; anything else getting it means the session has ended.
+/// still there to inspect; a `fork` that ended is the new session's, not this one's; anything
+/// else getting it means the session has ended (unless it holds snapshots: see `Repl::kept`).
 pub(crate) fn gone(cmd: &Cmd, inspect_only: bool, ds: &[Diagnostic]) -> bool {
     ds.iter().any(|d| match d.code.as_str() {
         "debug.stale" | "debug.no_session" => true,
-        "debug.ended" => !(inspect_only && matches!(cmd, Cmd::Step(_))),
+        "debug.ended" => {
+            !(inspect_only && matches!(cmd, Cmd::Step(_)) || matches!(cmd, Cmd::Fork { .. }))
+        }
         _ => false,
     })
 }
 
 /// A tool's text, reworded where it names a tool rather than a REPL command.
 fn reword(s: &mut String) {
-    const WORDS: [(&str, &str); 10] = [
+    const WORDS: [(&str, &str); 17] = [
         (
             "start a new one with `debug_start`",
             "run `alang debug` again",
@@ -189,6 +324,13 @@ fn reword(s: &mut String) {
         ("`debug_unwatch`", "`w -ID`"),
         ("`debug_eval`", "`p`"),
         ("`debug_end`", "`q`"),
+        ("`debug_rewind {session, snapshot}`", "`rewind NAME`"),
+        ("`debug_drop {session, snapshot}`", "`drop NAME`"),
+        ("`debug_snapshots`", "`snapshots`"),
+        ("`debug_snapshot`", "`snapshot`"),
+        ("`debug_rewind`", "`rewind NAME`"),
+        ("`debug_drop`", "`drop NAME`"),
+        ("`debug_fork`", "`fork NAME`"),
         ("`debug_start`", "`alang debug`"),
     ];
     for (from, to) in WORDS {
@@ -226,6 +368,8 @@ pub(crate) struct Seen {
     pub ended: bool,
     /// The run ended with a fault.
     pub faulted: bool,
+    /// The program ended, but the session holds snapshots to rewind to, so it stays open.
+    pub kept: bool,
 }
 
 /// A watch's target as the REPL shows it: `EXPR`, or `EXPR[I]` for an element.
@@ -253,9 +397,17 @@ pub(crate) fn report(r: &Value, out: &mut dyn Write, err: &mut dyn Write) -> See
     // A breakpoint condition's errors.
     let mut errors: Vec<Diagnostic> = Vec::new();
     let at = |l: &Value| l["at"].as_str().map(str::to_string);
+    let snapshots: Vec<&str> = r["snapshots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let ended = r["ended"].as_bool().unwrap_or(false);
     let mut seen = Seen {
-        ended: r["ended"].as_bool().unwrap_or(false),
+        ended: ended && snapshots.is_empty(),
         faulted: false,
+        kept: ended && !snapshots.is_empty(),
     };
     if let Some(f) = r.get("fault") {
         lines.push(format!(
@@ -316,6 +468,12 @@ pub(crate) fn report(r: &Value, out: &mut dyn Write, err: &mut dyn Write) -> See
         if !l.is_empty() {
             lines.push(l);
         }
+    }
+    if seen.kept {
+        lines.push(format!(
+            "snapshots: {} (rewind NAME to go back)",
+            snapshots.join(", ")
+        ));
     }
     for l in lines {
         let _ = writeln!(out, "{l}");
@@ -449,15 +607,80 @@ pub(crate) fn frames(v: &Value, out: &mut dyn Write) {
     let _ = out.flush();
 }
 
+/// `N task` or `N tasks`.
+fn tasks(n: &Value) -> String {
+    match n.as_u64() {
+        Some(1) => "1 task".into(),
+        _ => format!("{n} tasks"),
+    }
+}
+
+/// Writes `debug_snapshots`: `NAME: step N, T tasks, K io since` per snapshot (`no snapshots`
+/// for none), then `diverged` if the session has.
+fn snapshot_list(v: &Value, out: &mut dyn Write) {
+    let list = v["snapshots"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if list.is_empty() {
+        let _ = writeln!(out, "no snapshots");
+    }
+    for s in list {
+        let _ = writeln!(
+            out,
+            "{}: step {}, {}, {} io since",
+            s["name"].as_str().unwrap_or_default(),
+            s["steps"],
+            tasks(&s["tasks"]),
+            s["io_since"]
+        );
+    }
+    if v["diverged"] == true {
+        let _ = writeln!(out, "diverged");
+    }
+}
+
+/// For a `debug_rewind` or `debug_fork` reply that has diverged, the io since snapshot `name`
+/// on one line: `diverged: io since NAME: print ×2, write-file out.txt`.
+fn diverged_line(name: &str, r: &Value) -> Option<String> {
+    if r["diverged"] != true {
+        return None;
+    }
+    let mut ops: Vec<String> = r["io"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| {
+            let mut op = o["op"].as_str().unwrap_or_default().to_string();
+            if let Some(t) = o["target"].as_str() {
+                op.push_str(&format!(" {t}"));
+            }
+            if let Some(n) = o["count"].as_u64() {
+                op.push_str(&format!(" ×{n}"));
+            }
+            op
+        })
+        .collect();
+    if let Some(n) = r["io_dropped"].as_u64() {
+        ops.push(format!("and {n} more not listed"));
+    }
+    Some(format!("diverged: io since {name}: {}", ops.join(", ")))
+}
+
 /// A REPL on one session.
 struct Repl {
     w: Worker,
+    /// The session the commands go to: the one started, or the last fork.
     session: u64,
+    /// The sessions forked from, still open (as far as the REPL knows) until it quits.
+    parents: Vec<u64>,
     /// The session is gone (its program finished, a final fault ended it outright, or it went
     /// idle, stale or was evicted).
     ended: bool,
     /// The run ended with a fault, inspected or not: the REPL exits with 1.
     faulted: bool,
+    /// The program ended, but the session holds snapshots, so it stays open for `rewind`.
+    finished: bool,
 }
 
 impl Repl {
@@ -469,12 +692,112 @@ impl Repl {
     fn seen(&mut self, s: Seen) {
         self.ended |= s.ended;
         self.faulted |= s.faulted;
+        self.finished = s.kept;
+    }
+
+    /// A stop of a run that replaced the current one (a rewind, or a fork's start): its state
+    /// is the new run's alone.
+    fn restarted(&mut self, s: Seen) {
+        (self.ended, self.faulted, self.finished) = (s.ended, s.faulted, s.kept);
+    }
+
+    /// Whether a session whose program has ended is still open, kept by its snapshots: an
+    /// error from a call that needs a live run doesn't mean it has gone.
+    fn kept(&self) -> bool {
+        self.finished
+            && self
+                .call("debug_snapshots", json!({ "session": self.session }))
+                .is_ok()
+    }
+
+    /// Ends the sessions the REPL forked from, which no one else knows of. Errors are
+    /// ignored: such a session may have gone already (finished, idle or evicted).
+    fn end_parents(&mut self) {
+        for id in std::mem::take(&mut self.parents) {
+            let _ = self.call("debug_end", json!({ "session": id }));
+        }
     }
 
     /// Runs one command. Returns whether the REPL should stop.
     fn command(&mut self, cmd: &Cmd) -> Result<bool, Vec<Diagnostic>> {
         let (session, out) = (self.session, &mut std::io::stdout());
         match *cmd {
+            Cmd::Snapshot(name) => {
+                let mut input = json!({ "session": session });
+                if let Some(n) = name {
+                    input["name"] = json!(n);
+                }
+                let r = self.call("debug_snapshot", input)?;
+                let _ = writeln!(
+                    out,
+                    "snapshot {} (step {}, {})",
+                    r["snapshot"].as_str().unwrap_or_default(),
+                    r["steps"],
+                    tasks(&r["tasks"])
+                );
+            }
+            Cmd::Snapshots => snapshot_list(
+                &self.call("debug_snapshots", json!({ "session": session }))?,
+                out,
+            ),
+            Cmd::Rewind(name) => {
+                let r = self.call(
+                    "debug_rewind",
+                    json!({ "session": session, "snapshot": name }),
+                )?;
+                let _ = writeln!(out, "rewound to {name}");
+                if let Some(l) = diverged_line(name, &r) {
+                    let _ = writeln!(out, "{l}");
+                }
+                let s = report(&r, out, &mut std::io::stderr());
+                self.restarted(s);
+            }
+            Cmd::Fork { name, ref set } => {
+                let mut input = json!({ "session": session, "snapshot": name });
+                if !set.is_empty() {
+                    input["set"] = set
+                        .iter()
+                        .map(|&(l, e)| (l.to_string(), json!(e)))
+                        .collect();
+                }
+                let r = self.call("debug_fork", input)?;
+                let fork = r["session"].as_u64().unwrap_or_default();
+                self.parents.push(session);
+                self.session = fork;
+                let _ = writeln!(out, "session {fork} (fork of {session} at {name})");
+                for (local, _) in set {
+                    let _ = writeln!(
+                        out,
+                        "set {local} = {}",
+                        r["set"][local].as_str().unwrap_or_default()
+                    );
+                }
+                if let Some(l) = diverged_line(name, &r) {
+                    let _ = writeln!(out, "{l}");
+                }
+                let s = report(&r, out, &mut std::io::stderr());
+                self.restarted(s);
+            }
+            Cmd::Drop(name) => {
+                let r = self.call(
+                    "debug_drop",
+                    json!({ "session": session, "snapshot": name }),
+                )?;
+                if r["dropped"] == true {
+                    let _ = writeln!(out, "dropped {name}");
+                } else {
+                    let _ = writeln!(out, "no snapshot {name}");
+                }
+                // A session whose program ended ends with its last snapshot.
+                if self.finished && !self.kept() {
+                    let _ = writeln!(
+                        out,
+                        "session {session} has ended: its program finished and it has no \
+                         snapshots left"
+                    );
+                    self.ended = true;
+                }
+            }
             Cmd::Quit => return Ok(true),
             Cmd::Step(mode) => {
                 let r = self.call("debug_step", json!({ "session": session, "mode": mode }))?;
@@ -572,8 +895,10 @@ pub(crate) fn run(
     let mut repl = Repl {
         w,
         session: r["session"].as_u64().unwrap_or_default(),
+        parents: Vec::new(),
         ended: false,
         faulted: false,
+        finished: false,
     };
     let s = report(&r, &mut std::io::stdout(), &mut std::io::stderr());
     repl.seen(s);
@@ -617,6 +942,7 @@ pub(crate) fn run(
             let r = repl.command(&cmd);
             if let Err(ds) = &r
                 && gone(&cmd, repl.faulted, ds)
+                && !repl.kept()
             {
                 repl.ended = true;
                 aborted = true;
@@ -636,6 +962,7 @@ pub(crate) fn run(
     {
         print_diagnostics(&for_cli(ds));
     }
+    repl.end_parents();
     Ok(exit_status(repl.faulted, aborted))
 }
 
@@ -742,6 +1069,162 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_commands_parse() {
+        assert_eq!(parse_command("snapshot").unwrap(), Cmd::Snapshot(None));
+        assert_eq!(
+            parse_command("snapshot a").unwrap(),
+            Cmd::Snapshot(Some("a"))
+        );
+        assert_eq!(parse_command("snapshots").unwrap(), Cmd::Snapshots);
+        assert_eq!(parse_command("rewind a").unwrap(), Cmd::Rewind("a"));
+        assert_eq!(parse_command("drop  a").unwrap(), Cmd::Drop("a"));
+        let fork = |name, set| Cmd::Fork { name, set };
+        assert_eq!(parse_command("fork a").unwrap(), fork("a", vec![]));
+        assert_eq!(
+            parse_command("fork a x 5 y (list 1 2)").unwrap(),
+            fork("a", vec![("x", "5"), ("y", "(list 1 2)")])
+        );
+        // A string may hold spaces, parens and escaped quotes; `#\(` is a char.
+        assert_eq!(
+            parse_command(r#"fork s2 s (concat "a (b" " \")") c #\("#).unwrap(),
+            fork(
+                "s2",
+                vec![("s", r#"(concat "a (b" " \")")"#), ("c", r"#\(")]
+            )
+        );
+        assert_eq!(
+            parse_command(r#"fork a s #f"n = {(show (+ n 1))} )" t "x y""#).unwrap(),
+            fork(
+                "a",
+                vec![("s", r#"#f"n = {(show (+ n 1))} )""#), ("t", r#""x y""#)]
+            )
+        );
+        for bad in [
+            "snapshot a b",
+            "snapshots a",
+            "rewind",
+            "rewind a b",
+            "drop",
+            "drop a b",
+            "fork",
+            "fork a x",
+            "fork a x 5 y",
+            "fork a (x) 5",
+            "fork a x (+ 1",
+            "fork a x 1)",
+            r#"fork a x "open"#,
+        ] {
+            let e = parse_command(bad).unwrap_err();
+            assert_eq!(e[0].code, "cli.debug_command", "{bad}");
+            assert_eq!(e[0].hint.as_deref(), Some(COMMANDS), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sexprs_split_at_top_level() {
+        assert_eq!(sexprs("").unwrap(), Vec::<&str>::new());
+        assert_eq!(sexprs("  a  b ").unwrap(), ["a", "b"]);
+        assert_eq!(
+            sexprs("(a (b))(c) d[e]").unwrap(),
+            ["(a (b))", "(c)", "d", "[e]"]
+        );
+        assert_eq!(sexprs(r#"x"y z"w"#).unwrap(), ["x", r#""y z""#, "w"]);
+        assert_eq!(sexprs(r#"#x"00ff" 1"#).unwrap(), [r#"#x"00ff""#, "1"]);
+        assert_eq!(
+            sexprs(r"#\space #\) (f #\()").unwrap(),
+            [r"#\space", r"#\)", r"(f #\()"]
+        );
+        assert_eq!(sexprs(r#""a\\" b"#).unwrap(), [r#""a\\""#, "b"]);
+        assert_eq!(
+            sexprs(r#"#f"{(g "}")}" 2"#).unwrap(),
+            [r#"#f"{(g "}")}""#, "2"]
+        );
+        assert!(sexprs("(a]").is_err());
+        assert!(sexprs(")").is_err());
+        assert!(sexprs("(a").is_err());
+        assert!(sexprs(r#""a"#).is_err());
+    }
+
+    #[test]
+    fn snapshots_and_divergence_render() {
+        let v = json!({ "snapshots": [
+            { "name": "s1", "steps": 0, "tasks": 1, "io_since": 3 },
+            { "name": "mid", "steps": 12, "tasks": 2, "io_since": 0 },
+        ], "diverged": true });
+        assert_eq!(
+            text(|o| snapshot_list(&v, o)),
+            "s1: step 0, 1 task, 3 io since\nmid: step 12, 2 tasks, 0 io since\ndiverged\n"
+        );
+        let v = json!({ "snapshots": [], "diverged": false });
+        assert_eq!(text(|o| snapshot_list(&v, o)), "no snapshots\n");
+        let r = json!({ "diverged": true, "io": [
+            { "kind": "console", "op": "print", "write": true, "count": 2 },
+            { "kind": "file", "op": "write-file", "target": "out.txt", "write": true },
+            { "kind": "network", "op": "tcp-write", "target": "1.2.3.4:80", "write": true,
+              "count": 3 },
+        ] });
+        assert_eq!(
+            diverged_line("s1", &r).unwrap(),
+            "diverged: io since s1: print ×2, write-file out.txt, tcp-write 1.2.3.4:80 ×3"
+        );
+        let r = json!({ "diverged": true, "io": [{ "kind": "console", "op": "print",
+            "write": true }], "io_dropped": 7 });
+        assert_eq!(
+            diverged_line("a", &r).unwrap(),
+            "diverged: io since a: print, and 7 more not listed"
+        );
+        assert_eq!(diverged_line("a", &json!({})), None);
+    }
+
+    #[test]
+    fn an_end_with_snapshots_keeps_the_session() {
+        let mut out = Vec::new();
+        let s = report(
+            &json!({ "value": "12", "ended": true, "snapshots": ["s1", "s2"] }),
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            s,
+            Seen {
+                ended: false,
+                faulted: false,
+                kept: true
+            }
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "=> 12\nsnapshots: s1, s2 (rewind NAME to go back)\n"
+        );
+    }
+
+    #[test]
+    fn snapshot_hints_name_repl_commands() {
+        let ds = for_cli(vec![
+            Diagnostic::new(
+                "debug.ended",
+                "debug session 1 has ended: its program finished",
+            )
+            .hint("rewind with `debug_rewind {session, snapshot}` (snapshots: s1)"),
+            Diagnostic::new("debug.snapshot_cap", "m")
+                .hint("drop one with `debug_drop {session, snapshot}`"),
+            Diagnostic::new(
+                "m",
+                "`debug_snapshots`, `debug_snapshot`, `debug_rewind`, `debug_drop`, `debug_fork`",
+            ),
+        ]);
+        assert_eq!(
+            ds[0].hint.as_deref(),
+            Some("rewind with `rewind NAME` (snapshots: s1)")
+        );
+        assert_eq!(ds[1].hint.as_deref(), Some("drop one with `drop NAME`"));
+        assert_eq!(
+            ds[2].message,
+            "`snapshots`, `snapshot`, `rewind NAME`, `drop NAME`, `fork NAME`"
+        );
+    }
+
+    #[test]
     fn a_vanished_session_stops_the_repl() {
         let step = Cmd::Step("step");
         let bt = Cmd::Frames;
@@ -754,6 +1237,13 @@ mod tests {
             assert!(gone(&bt, false, &d(code)), "{code}");
         }
         assert!(!gone(&bt, false, &d("type.mismatch")));
+        // A fork that ended (cancelled or refused) is the new session, not this one.
+        let fork = Cmd::Fork {
+            name: "s1",
+            set: vec![],
+        };
+        assert!(!gone(&fork, false, &d("debug.ended")));
+        assert!(gone(&fork, false, &d("debug.no_session")));
         assert!(!gone(&step, false, &d("debug.unavailable")));
     }
 
@@ -898,7 +1388,8 @@ mod tests {
             s,
             Seen {
                 ended: false,
-                faulted: true
+                faulted: true,
+                kept: false
             }
         );
         assert_eq!(
@@ -973,7 +1464,8 @@ mod tests {
             ),
             Seen {
                 ended: true,
-                faulted: false
+                faulted: false,
+                kept: false
             }
         );
     }

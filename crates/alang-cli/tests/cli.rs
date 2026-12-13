@@ -2301,6 +2301,17 @@ fn debug_codebase(tag: &str, defs: &str) -> (tempfile::TempDir, String) {
 /// before reading all of it is fine. One still running after 180 s is killed and fails the
 /// test.
 fn alang_with_stdin(args: &[&str], input: impl AsRef<[u8]>) -> Output {
+    alang_with_stdin_for(args, input.as_ref(), std::time::Duration::from_secs(180))
+}
+
+/// `alang_with_stdin`, killing the child after 120 s (the debug tests' bound) instead.
+fn alang_with_stdin_within(args: &[&str], input: impl AsRef<[u8]>) -> Output {
+    alang_with_stdin_for(args, input.as_ref(), std::time::Duration::from_secs(120))
+}
+
+/// `alang args…` with `input` piped to its stdin, killed (failing the test) if it still runs
+/// after `limit`.
+fn alang_with_stdin_for(args: &[&str], input: &[u8], limit: std::time::Duration) -> Output {
     let mut child = Command::new(ALANG)
         .args(args)
         .stdin(Stdio::piped())
@@ -2309,7 +2320,7 @@ fn alang_with_stdin(args: &[&str], input: impl AsRef<[u8]>) -> Output {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    match stdin.write_all(input.as_ref()) {
+    match stdin.write_all(input) {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
         r => r.unwrap(),
     }
@@ -2326,7 +2337,7 @@ fn alang_with_stdin(args: &[&str], input: impl AsRef<[u8]>) -> Output {
     };
     let out = drain(child.stdout.take().map(|r| Box::new(r) as _));
     let err = drain(child.stderr.take().map(|r| Box::new(r) as _));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let deadline = std::time::Instant::now() + limit;
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
             break s;
@@ -2334,7 +2345,7 @@ fn alang_with_stdin(args: &[&str], input: impl AsRef<[u8]>) -> Output {
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("`alang {}` still ran after 180 s", args.join(" "));
+            panic!("`alang {}` still ran after {limit:?}", args.join(" "));
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
@@ -2591,6 +2602,129 @@ fn debug_repl_watches_a_ref() {
     );
     // The second `w -1`: there is no watch 1 any more.
     assert_eq!(codes(&o), ["debug.no_watch"], "{}", stderr(&o));
+    status(&o, 0);
+}
+
+/// `snapshot`, then the program ends (the snapshot keeps the session open), `rewind s1` goes
+/// back and the run gives the same value again.
+#[test]
+fn debug_repl_snapshots_and_rewinds() {
+    let (_dir, db) = debug_codebase("debug-rewind", DEBUG_DEFS);
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(+ 0 (f 5))"],
+        "snapshot\nc\nrewind s1\nc\nq\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in expr: (+ 0 (f 5))\n\
+         snapshot s1 (step 0, 1 task)\n\
+         => 12\n\
+         snapshots: s1 (rewind NAME to go back)\n\
+         rewound to s1\n\
+         in expr: (+ 0 (f 5))\n\
+         => 12\n\
+         snapshots: s1 (rewind NAME to go back)\n"
+    );
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+}
+
+/// `fork s1 x 40` switches the REPL to a new session where `x` is 40; `q` ends both.
+#[test]
+fn debug_repl_forks_with_a_local_set() {
+    let (_dir, db) = debug_codebase("debug-fork", DEBUG_DEFS);
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(+ 0 (f 5))"],
+        "s\ns\nsnapshot\nfork s1 x 40\nbt\nfork s1 x true\nfork\nb g\nc\np n\nq\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in expr: (+ 0 (f 5))\n\
+         in expr: (f 5)\n\
+         in f: (let ((y (+ x 1))) (+ 0 (g y)))\n\
+         snapshot s1 (step 3, 1 task)\n\
+         session 2 (fork of 1 at s1)\n\
+         set x = 40\n\
+         in f: (let ((y (+ x 1))) (+ 0 (g y)))\n\
+         #0 in f: (let ((y (+ x 1))) (+ 0 (g y)))\n    x = 40\n\
+         #1 in expr: (f 5)\n\
+         breakpoint 1 at g\n\
+         in g: (* n 2) (breakpoint 1)\n\
+         => 41\n"
+    );
+    // The fork has no snapshots of its own: `fork s1 x true` asks the fork for one; `fork`
+    // alone is a usage error.
+    assert_eq!(
+        codes(&o),
+        ["debug.no_snapshot", "cli.debug_command"],
+        "{}",
+        stderr(&o)
+    );
+    status(&o, 0);
+    // `c` in the fork runs it to the end with the overridden value; the program ending (no
+    // snapshots) ends the REPL. EOF after a fork ends it too.
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(+ 0 (f 5))"],
+        "s\ns\nsnapshot\nfork s1 x 40\nc\n",
+    );
+    assert!(stdout(&o).ends_with("=> 82\n"), "{}", stdout(&o));
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(+ 0 (f 5))"],
+        "snapshot\nfork s1\n",
+    );
+    assert!(
+        stdout(&o).ends_with("session 2 (fork of 1 at s1)\nin expr: (+ 0 (f 5))\n"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+}
+
+/// `snapshots` lists them, with the io since each; `drop` drops one; rewinding past a `println`
+/// says the session diverged. A finished session whose last snapshot is dropped ends the REPL.
+#[test]
+fn debug_repl_lists_and_drops_snapshots() {
+    let (_dir, db) = debug_codebase("debug-drop", DEBUG_DEFS);
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(+ 1 (loud 2))"],
+        "snapshots\nsnapshot\nsnapshot mid\nc\ns\nsnapshots\ndrop mid\ndrop mid\n\
+         rewind s1\nsnapshots\nrewind\nc\ndrop s1\nbt\n",
+    );
+    assert_eq!(
+        stdout(&o),
+        "in expr: (+ 1 (loud 2))\n\
+         no snapshots\n\
+         snapshot s1 (step 0, 1 task)\n\
+         snapshot mid (step 0, 1 task)\n\
+         hi\n\
+         => 6\n\
+         snapshots: s1, mid (rewind NAME to go back)\n\
+         s1: step 0, 1 task, 1 io since\n\
+         mid: step 0, 1 task, 1 io since\n\
+         dropped mid\n\
+         no snapshot mid\n\
+         rewound to s1\n\
+         diverged: io since s1: print\n\
+         in expr: (+ 1 (loud 2))\n\
+         s1: step 0, 1 task, 1 io since\n\
+         diverged\n\
+         hi\n\
+         => 6\n\
+         snapshots: s1 (rewind NAME to go back)\n\
+         dropped s1\n\
+         session 1 has ended: its program finished and it has no snapshots left\n"
+    );
+    // `s` after the end: the session is kept for rewinding; `rewind` without a name.
+    assert_eq!(
+        codes(&o),
+        ["debug.ended", "cli.debug_command"],
+        "{}",
+        stderr(&o)
+    );
+    assert!(stderr(&o).contains("`rewind NAME`"), "{}", stderr(&o));
     status(&o, 0);
 }
 

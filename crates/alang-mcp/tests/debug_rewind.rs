@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use alang_interp::Halt;
 use alang_mcp::{Reply, Worker, tools};
 use alang_syntax::Diagnostic;
 use serde_json::{Value, json};
@@ -39,6 +40,19 @@ impl Fx {
         let name = tool.clone();
         std::thread::spawn(move || {
             let _ = tx.send(w.call_blocking(move |st| tools::dispatch(st, &tool, input)));
+        });
+        rx.recv_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("{name} took longer than {WAIT:?}"))
+    }
+
+    /// `tool` routed as the server routes it, with the request's `halt`, failing the test after
+    /// `WAIT` instead of hanging.
+    fn route_within(&self, tool: &str, input: Value, halt: Halt) -> Reply {
+        let (w, tool) = (self.w.clone(), tool.to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let name = tool.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(w.request_blocking(move |st| tools::route(st, &tool, input, halt)));
         });
         rx.recv_timeout(WAIT)
             .unwrap_or_else(|_| panic!("{name} took longer than {WAIT:?}"))
@@ -83,7 +97,8 @@ const DEFS: &str = "(def g (fn (n) (* n 2)))
 (def f (fn (x) (let ((y (+ x 1))) (+ 0 (g y)))))
 (def loud (fn (x) (let ((u (println \"hi\"))) (* x 2))))
 (def boom (fn (x) (/ 10 x)))
-(def bad (fn (u) (scope (fn (s) (let ((a (spawn (fn () (/ 1 0)) s))) (await a))))))";
+(def bad (fn (u) (scope (fn (s) (let ((a (spawn (fn () (/ 1 0)) s))) (await a))))))
+(def noisy (fn (u) (let ((a (write-file \"x\" \"out.txt\")) (b (print \"a\")) (c (print \"b\"))) 1)))";
 
 /// A snapshot keeps a session open after its program ends; rewinding returns to the snapshot's
 /// stop, frames work there, and the run gives the same value again (B13).
@@ -292,4 +307,91 @@ fn snapshot_names_are_checked_and_unique() {
     // A session can't rewind to a name only another one has.
     let e = f.rewind(id, "s1").unwrap_err();
     assert_eq!(e[0].code, "debug.no_snapshot", "{e:?}");
+}
+
+/// The io list gives a file operation's path, and merges consecutive repeats with a count.
+#[test]
+fn the_io_list_has_targets_and_counts() {
+    let f = fx(DEFS);
+    let id = f.start("(noisy unit)");
+    f.snapshot(id, None).unwrap();
+    let end = f.step(id, "continue");
+    assert_eq!(end["value"], "1", "{end}");
+    let r = f.rewind(id, "s1").unwrap();
+    assert_eq!(
+        r["io"],
+        json!([
+            { "kind": "file", "op": "write-file", "target": "out.txt", "write": true },
+            { "kind": "console", "op": "print", "write": true, "count": 2 },
+        ]),
+        "{r}"
+    );
+    let list = f.ok("debug_snapshots", json!({ "session": id }));
+    assert_eq!(list["snapshots"][0]["io_since"], 3, "{list}");
+}
+
+/// A cancelled `debug_snapshot` keeps nothing: its reply, naming the snapshot, was dropped.
+#[test]
+fn a_cancelled_snapshot_is_not_kept() {
+    let f = fx(DEFS);
+    let id = f.start("(f 2)");
+    let h = Halt::new();
+    h.request();
+    let e = f
+        .route_within("debug_snapshot", json!({ "session": id }), h)
+        .unwrap_err();
+    assert_eq!(e[0].code, "mcp.cancelled", "{e:?}");
+    let list = f.ok("debug_snapshots", json!({ "session": id }));
+    assert_eq!(list["snapshots"], json!([]), "{list}");
+}
+
+/// Snapshots don't keep a session from being evicted as the least recently used (A12).
+#[test]
+fn a_session_with_snapshots_is_still_evicted() {
+    let f = fx(DEFS);
+    let id = f.start("(f 2)");
+    f.snapshot(id, None).unwrap();
+    for i in 0..4 {
+        f.start(&format!("(f {i})"));
+    }
+    let e = f.rewind(id, "s1").unwrap_err();
+    assert_eq!(e[0].code, "debug.ended", "{e:?}");
+    assert!(e[0].message.contains("to make room"), "{e:?}");
+}
+
+/// A change to the codebase makes a session with snapshots stale, as any other.
+#[test]
+fn a_change_makes_a_session_with_snapshots_stale() {
+    let f = fx(DEFS);
+    let id = f.start("(f 2)");
+    f.snapshot(id, None).unwrap();
+    f.ok("define", json!({ "source": "(def h 1)" }));
+    assert_eq!(f.rewind(id, "s1").unwrap_err()[0].code, "debug.stale");
+    let e = f.err("debug_snapshots", json!({ "session": id }));
+    assert_eq!(e.code, "debug.ended", "{e:?}");
+    assert!(e.message.contains("the codebase changed"), "{e:?}");
+}
+
+/// At a final fault the session can't step, and says to rewind; a rewind runs it again.
+#[test]
+fn a_final_fault_rewinds() {
+    let f = fx(DEFS);
+    let id = f.start("(boom 0)");
+    let first = f.snapshot(id, None).unwrap();
+    assert_eq!(first["snapshot"], "s1");
+    let r = f.step(id, "continue");
+    assert_eq!(r["final"], true, "{r}");
+    assert!(r.get("ended").is_none(), "{r}");
+    let e = f.err("debug_step", json!({ "session": id, "mode": "step" }));
+    assert_eq!(e.code, "debug.ended", "{e:?}");
+    assert!(e.message.contains("final fault"), "{e:?}");
+    let hint = e.hint.unwrap_or_default();
+    assert!(
+        hint.contains("debug_rewind") && hint.contains("s1"),
+        "{hint}"
+    );
+    let r = f.rewind(id, "s1").unwrap();
+    assert_eq!(r["location"]["at"], "in expr: (boom 0)", "{r}");
+    let r = f.step(id, "continue");
+    assert_eq!(r["fault"]["code"], "eval.div_by_zero", "{r}");
 }

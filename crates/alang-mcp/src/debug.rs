@@ -214,6 +214,9 @@ struct Open {
     log: Arc<Mutex<IoLog>>,
     /// `Session::diverged`, as of the session's last rewind: readable while the session runs.
     diverged: Arc<AtomicBool>,
+    /// The codebase changed since it started, and its program and snapshots were freed then
+    /// (`Sessions::free_stale`): only its id is left, for `get` to report `debug.stale`.
+    freed: bool,
 }
 
 impl Open {
@@ -223,9 +226,9 @@ impl Open {
     }
 
     /// Its program has ended and it holds no snapshot to rewind to (B13): nothing is left to
-    /// use.
+    /// use. A session freed as stale is not finished: it is stale.
     fn finished(&self) -> bool {
-        self.cell.is_ended() && self.snapshots.is_empty()
+        !self.freed && self.cell.is_ended() && self.snapshots.is_empty()
     }
 }
 
@@ -315,22 +318,16 @@ impl Sessions {
     /// finished (ended, with no snapshot) or gone idle, then the least recently used. (An
     /// evicted busy session's program lives on until its in-flight call pauses and ends it.)
     fn make_room(&mut self) {
-        self.retire_cancelled_starts();
-        let gone: Vec<(u64, &'static str)> = self
+        self.sweep();
+        // Sessions freed as stale hold nothing but their place.
+        let stale: Vec<u64> = self
             .open
             .iter()
-            .filter_map(|(id, o)| {
-                if o.finished() {
-                    Some((*id, FINISHED))
-                } else if o.idle() {
-                    Some((*id, IDLE_END))
-                } else {
-                    None
-                }
-            })
+            .filter(|(_, o)| o.freed)
+            .map(|(id, _)| *id)
             .collect();
-        for (id, why) in gone {
-            self.retire(id, why);
+        for id in stale {
+            self.retire(id, STALE);
         }
         while self.open.len() >= MAX_SESSIONS {
             match self
@@ -342,6 +339,45 @@ impl Sessions {
                 Some(id) => self.retire(id, EVICTED),
                 None => break,
             }
+        }
+    }
+
+    /// Retires, without waiting on any session, those that can't be used any more: sessions
+    /// whose `debug_start` was cancelled, those that finished (ended, with no snapshot) and those
+    /// gone idle, so that snapshots never outlive the idle limit (B13). Done on every call that
+    /// looks a session up. A session freed as stale is left for `get` to report `debug.stale`.
+    fn sweep(&mut self) {
+        self.retire_cancelled_starts();
+        let gone: Vec<(u64, &'static str)> = self
+            .open
+            .iter()
+            .filter_map(|(id, o)| {
+                if o.finished() {
+                    Some((*id, FINISHED))
+                } else if !o.freed && o.idle() {
+                    Some((*id, IDLE_END))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, why) in gone {
+            self.retire(id, why);
+        }
+    }
+
+    /// After a change to the codebase (`State::changed`): frees every open session's program
+    /// and snapshots now (a busy one is interrupted, and its in-flight call ends it), keeping
+    /// its entry so its next call gets `debug.stale` as before. A finished session is left to
+    /// `sweep`.
+    pub(crate) fn free_stale(&mut self) {
+        for o in self.open.values_mut() {
+            if o.freed || o.finished() {
+                continue;
+            }
+            o.snapshots = Snapshots::new();
+            o.cell.end();
+            o.freed = true;
         }
     }
 
@@ -361,9 +397,8 @@ impl Sessions {
     /// or it idled out), `debug.stale` (and ended) if the image changed since it started,
     /// `debug.no_session` if it never existed.
     fn get(&mut self, id: u64, generation: u64) -> Result<&mut Open, Vec<Diagnostic>> {
-        self.retire_cancelled_starts();
         // A pooled call whose program finished could not tidy the registry.
-        self.tidy(id);
+        self.sweep();
         match self.open.get(&id) {
             Some(o) if o.generation != generation => {
                 self.retire(id, STALE);
@@ -416,7 +451,8 @@ impl Sessions {
     }
 
     /// After a call on session `id` answered on the worker: forgets it if its program has
-    /// ended (its thread is gone), and turns a session error into diagnostics (A17).
+    /// ended (its thread is gone) and it holds no snapshot (B13), and turns a session error into
+    /// diagnostics (A17).
     fn settle<T>(&mut self, id: u64, r: Result<T, DebugError>) -> Result<T, Vec<Diagnostic>> {
         let (gone, snaps) = self.open.get(&id).map_or((true, Vec::new()), |o| {
             (o.cell.is_ended(), o.snapshots.names())
@@ -738,6 +774,7 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         snapshots: Snapshots::new(),
         log,
         diverged: Arc::new(AtomicBool::new(false)),
+        freed: false,
     });
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
@@ -768,8 +805,8 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
 /// Runs the session to its next stop, off the worker. A cancellation interrupts the step: it
 /// pauses at the next stop and reports `"interrupted": true`. The session gets the server's
 /// breakpoints first if they changed since it last did (D2a B9); a breakpoint condition it
-/// needs typed is typed back on the worker (B5). When the program has ended, or the step
-/// failed, the reply is made on the worker, naming the session's snapshots (D2b B13).
+/// needs typed is typed back on the worker (B5). When the program has ended, or the run had
+/// (`debug.ended`), the reply is made on the worker, naming the session's snapshots (D2b B13).
 pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     if let Err(d) = st.pool.admit() {
         return Answer::Now(Err(one(d)));
@@ -812,9 +849,9 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
             Some(s) => s.step_with(mode, &mut typer),
             None => Err(DebugError::Ended),
         });
-        // A paused session's reply names no snapshots, and one ended meanwhile has left the
+        // Only an ended run's reply names snapshots, and a session ended meanwhile has left the
         // registry with its snapshots.
-        let plain = ended || (!done && r.is_ok());
+        let plain = ended || !(done || matches!(r, Err(DebugError::Ended)));
         let reply = move |snaps: &[String]| {
             r.map(|r| {
                 let mut v = report_json(r, done || ended);
@@ -1244,9 +1281,10 @@ fn snapshot_name(name: &str) -> Result<(), Vec<Diagnostic>> {
 }
 
 /// Snapshots the paused session off the worker, as a step runs (B14), then keeps the snapshot
-/// in the session's registry on the worker, where the caps and a taken name refuse it (B6,
-/// B12).
-pub fn snapshot(st: &mut State, p: DebugSnapshotParams, _halt: &Halt) -> Answer {
+/// in the session's registry on the worker, where the byte cap may still refuse it (B6). A
+/// taken name and the count cap are refused before (B12). A cancelled request keeps nothing:
+/// its reply, naming the snapshot, is dropped.
+pub fn snapshot(st: &mut State, p: DebugSnapshotParams, halt: &Halt) -> Answer {
     if let Err(d) = st.pool.admit() {
         return Answer::Now(Err(one(d)));
     }
@@ -1259,6 +1297,9 @@ pub fn snapshot(st: &mut State, p: DebugSnapshotParams, _halt: &Halt) -> Answer 
     let (cell, snaps) = match st.debug.get(id, st.generation) {
         Ok(o) => {
             st.redact = Some(o.env_read.clone());
+            if let Err(ds) = o.snapshots.can_add(p.name.as_deref()) {
+                return Answer::Now(Err(ds));
+            }
             (o.cell.clone(), o.snapshots.names())
         }
         Err(ds) => return Answer::Now(Err(ds)),
@@ -1266,6 +1307,7 @@ pub fn snapshot(st: &mut State, p: DebugSnapshotParams, _halt: &Halt) -> Answer 
     let Some(running) = Running::claim(&cell) else {
         return Answer::Now(Err(busy()));
     };
+    let halt = halt.clone();
     Answer::Later(Box::new(move || {
         let (r, done, _) = running.run(Vec::new(), |s| match s {
             Some(s) => s.snapshot(),
@@ -1276,6 +1318,13 @@ pub fn snapshot(st: &mut State, p: DebugSnapshotParams, _halt: &Halt) -> Answer 
             Err(e) => return Done::Reply(Err(session_error(id, done, &snaps, e))),
         };
         Done::OnWorker(Box::new(move |st| {
+            if halt.is_requested() {
+                return Err(diag(
+                    "mcp.cancelled",
+                    "the request was cancelled: no snapshot was kept",
+                    "take it again with `debug_snapshot`",
+                ));
+            }
             // A session ended meanwhile says so.
             let o = st.debug.get(id, st.generation)?;
             let (steps, tasks) = (snap.steps(), snap.tasks());
@@ -1296,11 +1345,16 @@ pub fn rewind(st: &mut State, p: DebugSnapshotRefParams, _halt: &Halt) -> Answer
         return Answer::Now(Err(ds));
     }
     let id = p.session;
-    let (cell, snap, diverged) = match st.debug.get(id, st.generation) {
+    let (cell, snap, diverged, snaps) = match st.debug.get(id, st.generation) {
         Ok(o) => {
             st.redact = Some(o.env_read.clone());
             match o.snapshots.get(&p.snapshot) {
-                Ok(snap) => (o.cell.clone(), snap, o.diverged.clone()),
+                Ok(snap) => (
+                    o.cell.clone(),
+                    snap,
+                    o.diverged.clone(),
+                    o.snapshots.names(),
+                ),
                 Err(ds) => return Answer::Now(Err(ds)),
             }
         }
@@ -1320,7 +1374,7 @@ pub fn rewind(st: &mut State, p: DebugSnapshotRefParams, _halt: &Halt) -> Answer
         });
         Done::Reply(
             r.map(|r| rewound_json(r, &p.snapshot, done || ended))
-                .map_err(|e| session_error(id, done, &[], e)),
+                .map_err(|e| session_error(id, done, &snaps, e)),
         )
     }))
 }
@@ -1378,8 +1432,7 @@ pub fn snapshots(st: &mut State, p: DebugSessionParams) -> Reply {
         .snapshots
         .list()
         .map(|(name, s)| {
-            let (ops, dropped) = log.since(s.io_mark());
-            let io_since = ops.iter().map(|o| o.count).sum::<u64>() + dropped;
+            let io_since = log.ops_since(s.io_mark());
             json!({ "name": name, "steps": s.steps(), "tasks": s.tasks(), "io_since": io_since })
         })
         .collect();
@@ -1660,6 +1713,7 @@ mod tests {
             snapshots: Snapshots::new(),
             log: Arc::default(),
             diverged: Arc::new(AtomicBool::new(false)),
+            freed: false,
         };
         let running = Running::claim(&o.cell).expect("a new cell is idle");
         (s.add(o), running)

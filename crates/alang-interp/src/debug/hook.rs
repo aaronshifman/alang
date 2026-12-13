@@ -158,8 +158,8 @@ impl Io for SharedIo {
 }
 
 /// The session thread: runs the program under a `DebugHook`, answering `first` with the first
-/// stop, then reports how the run ended. Its io goes into `log`.
-pub(crate) fn run(s: Start, log: Arc<Mutex<IoLog>>, cmds: Receiver<Cmd>, first: Reply<Progress>) {
+/// stop, then reports how the run ended. Its io goes into `s.log`.
+pub(crate) fn run(s: Start, cmds: Receiver<Cmd>, first: Reply<Progress>) {
     let Start {
         prog,
         maps,
@@ -170,8 +170,7 @@ pub(crate) fn run(s: Start, log: Arc<Mutex<IoLog>>, cmds: Receiver<Cmd>, first: 
         slots,
         interrupt,
         breaks,
-        // The session hands it over as `log`.
-        log: _,
+        log,
     } = s;
     let out = Rc::new(RefCell::new(CapturedIo::with_limit(config.max_stdout)));
     let mut io = SharedIo {

@@ -82,10 +82,12 @@ impl State {
     }
 
     /// Records a change to the image (or a cache that can no longer be trusted): drops the
-    /// expansion cache and makes every open debug session stale.
+    /// expansion cache and makes every open debug session stale, freeing its program and
+    /// snapshots at once (its next call still says `debug.stale`).
     pub fn changed(&mut self) {
         self.cache.clear();
         self.generation += 1;
+        self.debug.free_stale();
     }
 }
 

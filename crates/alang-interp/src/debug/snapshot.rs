@@ -145,6 +145,9 @@ impl Default for Snapshots {
     }
 }
 
+/// The hint of `debug.snapshot_cap`.
+const DROP_ONE: &str = "drop one with `debug_drop {session, snapshot}`";
+
 /// `n` bytes, in MiB (rounded up) when there is at least one.
 fn mib(n: usize) -> String {
     const MIB: usize = 1 << 20;
@@ -176,15 +179,12 @@ impl Snapshots {
         }
     }
 
-    /// Keeps `snap` as `name`, or by default as the next of `s1`, `s2`, … not in use (the
-    /// counter never goes back). `name` is not checked here (`valid_name`). Refused with `debug.snapshot_exists` for a name in
-    /// use (checked first), and `debug.snapshot_cap` over a cap.
-    pub fn add(
-        &mut self,
-        name: Option<String>,
-        snap: Snapshot,
-    ) -> Result<(String, Arc<Snapshot>), Vec<Diagnostic>> {
-        if let Some(n) = &name
+    /// Whether a snapshot named `name` (by default: the next free name) could be added, not
+    /// counting its bytes: `debug.snapshot_exists` for a name in use (checked first), and
+    /// `debug.snapshot_cap` when the registry holds `max` snapshots already. A front end can ask
+    /// before taking the snapshot; `add` asks again.
+    pub fn can_add(&self, name: Option<&str>) -> Result<(), Vec<Diagnostic>> {
+        if let Some(n) = name
             && self.position(n).is_some()
         {
             return Err(vec![
@@ -195,16 +195,27 @@ impl Snapshots {
                 .hint("drop it first with `debug_drop`, or pick another name"),
             ]);
         }
-        let drop_one = "drop one with `debug_drop {session, snapshot}`";
         if self.list.len() >= self.max {
             return Err(vec![
                 Diagnostic::new(
                     "debug.snapshot_cap",
                     format!("this session holds {} snapshots, the most", self.max),
                 )
-                .hint(drop_one),
+                .hint(DROP_ONE),
             ]);
         }
+        Ok(())
+    }
+
+    /// Keeps `snap` as `name`, or by default as the next of `s1`, `s2`, … not in use (the
+    /// counter never goes back). `name` is not checked here (`valid_name`). Refused as
+    /// `can_add` refuses, and with `debug.snapshot_cap` over the byte cap.
+    pub fn add(
+        &mut self,
+        name: Option<String>,
+        snap: Snapshot,
+    ) -> Result<(String, Arc<Snapshot>), Vec<Diagnostic>> {
+        self.can_add(name.as_deref())?;
         let total = self.list.iter().map(|(_, s)| s.bytes).sum::<usize>() + snap.bytes;
         if total > self.max_bytes {
             return Err(vec![
@@ -216,7 +227,7 @@ impl Snapshots {
                         mib(self.max_bytes)
                     ),
                 )
-                .hint(drop_one),
+                .hint(DROP_ONE),
             ]);
         }
         let name = match name {
@@ -359,6 +370,12 @@ impl IoLog {
         self.len
     }
 
+    /// How many operations were logged from `mark` on, kept or not: what `since` lists,
+    /// counted without copying it.
+    pub fn ops_since(&self, mark: u64) -> u64 {
+        self.len.saturating_sub(mark)
+    }
+
     /// No operation was logged.
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -495,5 +512,22 @@ mod tests {
         let mark = IoLog::CAP as u64 - 1;
         assert_eq!(log.since(mark), (vec![counted(last, 2)], 3));
         assert_eq!(log.since(log.len() - 1), (vec![], 1));
+    }
+
+    /// `ops_since` counts what `since` lists, merged and dropped operations too.
+    #[test]
+    fn ops_since_counts_what_since_lists() {
+        let mut log = IoLog::default();
+        for i in 0..IoLog::CAP + 3 {
+            log.push(op("print", None));
+            let path = i.to_string();
+            log.push(op("write-file", Some(&path)));
+        }
+        for mark in [0, 1, 7, IoLog::CAP as u64, log.len() - 1, log.len()] {
+            let (ops, dropped) = log.since(mark);
+            let listed = ops.iter().map(|o| o.count).sum::<u64>() + dropped;
+            assert_eq!(log.ops_since(mark), listed, "mark {mark}");
+        }
+        assert_eq!(log.ops_since(log.len() + 5), 0);
     }
 }

@@ -440,9 +440,8 @@ impl Session {
             log: s.log.clone(),
             diverged: false,
         };
-        let log = session.log.clone();
         let report = session
-            .launch(move |cmds, first| hook::run(s, log, cmds, first))
+            .launch(move |cmds, first| hook::run(s, cmds, first))
             .unwrap_or_else(internal);
         (session, report)
     }

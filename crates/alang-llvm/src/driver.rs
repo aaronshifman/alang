@@ -97,22 +97,20 @@ pub fn compile_with(ll: &str, out: &Path, sanitize: Option<&str>) -> Result<(), 
             .hint("check that clang is installed and runnable, or set ALANG_CLANG")
         })
     };
-    // The archive and its link flags (A10). Dead stripping keeps only the parts used.
+    // The archive and its link flags (A10). Dead stripping keeps only the parts used. On macOS it
+    // also drops the libc imports of unused runtime code, which dyld would otherwise bind at
+    // startup, so every build strips.
     let mut link: Vec<OsString> = Vec::new();
+    if cfg!(target_os = "macos") {
+        link.push("-Wl,-dead_strip".into());
+    }
     if tls {
         let lib = dir.0.join("libalang_tls.a");
         std::fs::write(&lib, TLS_LIB).map_err(io)?;
         link.push(lib.into_os_string());
         if cfg!(target_os = "macos") {
             link.extend(
-                [
-                    "-framework",
-                    "Security",
-                    "-framework",
-                    "CoreFoundation",
-                    "-Wl,-dead_strip",
-                ]
-                .map(OsString::from),
+                ["-framework", "Security", "-framework", "CoreFoundation"].map(OsString::from),
             );
         } else {
             link.extend(["-Wl,--gc-sections", "-lpthread", "-lm", "-ldl"].map(OsString::from));

@@ -1,0 +1,408 @@
+//! Edit-and-continue over MCP (D2c Task 6): `debug_redefine`, called through `tools::dispatch`
+//! on the worker as the server does, and the session's edits reaching rewinds, forks and
+//! `debug_eval`. Every call is bounded by `WAIT`; std is installed once for the whole binary.
+#![allow(clippy::result_large_err)]
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use alang_interp::Halt;
+use alang_mcp::{Reply, Worker, tools};
+use alang_syntax::Diagnostic;
+use serde_json::{Value, json};
+
+/// The longest any call may take before the test fails instead of hanging.
+const WAIT: Duration = Duration::from_secs(120);
+
+/// An image with std, made once for the whole binary: each fixture copies it (debug-test
+/// hygiene: std installed once per test binary).
+fn template() -> &'static std::path::Path {
+    static T: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &T.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("alang-d2c-tpl-")
+            .tempdir()
+            .unwrap();
+        let p = dir.path().join("code.db");
+        let mut cb = alang_store::Codebase::open(&p).unwrap();
+        cb.install(
+            &alang_mcp::stdlib::std_bundle(),
+            None,
+            alang_mcp::stdlib::BUILTIN,
+        )
+        .unwrap();
+        drop(cb);
+        (dir, p)
+    })
+    .1
+}
+
+/// A codebase in a temporary directory, removed when dropped.
+struct Fx {
+    w: Worker,
+    _dir: tempfile::TempDir,
+}
+
+/// A copy of the template image (with any SQLite side file left beside it), with `defs`
+/// defined.
+fn fx(defs: &str) -> Fx {
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-redefine-")
+        .tempdir()
+        .unwrap();
+    let p = dir.path().join("code.db");
+    for ext in ["", "-wal", "-shm", "-journal"] {
+        let (mut from, mut to) = (template().as_os_str().to_owned(), p.as_os_str().to_owned());
+        from.push(ext);
+        to.push(ext);
+        if std::path::Path::new(&from).exists() {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+    let w = Worker::open(p).unwrap();
+    let f = Fx { w, _dir: dir };
+    if !defs.is_empty() {
+        f.ok("define", json!({ "source": defs }));
+    }
+    f
+}
+
+impl Fx {
+    /// `tool` through the worker, failing the test after `WAIT` instead of hanging.
+    fn call_within(&self, tool: &str, input: Value) -> Reply {
+        let (w, tool) = (self.w.clone(), tool.to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let name = tool.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(w.call_blocking(move |st| tools::dispatch(st, &tool, input)));
+        });
+        rx.recv_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("{name} took longer than {WAIT:?}"))
+    }
+
+    fn ok(&self, tool: &str, input: Value) -> Value {
+        self.call_within(tool, input)
+            .unwrap_or_else(|ds| panic!("{tool}: {ds:#?}"))
+    }
+
+    /// The first error of a call expected to fail.
+    fn err(&self, tool: &str, input: Value) -> Diagnostic {
+        match self.call_within(tool, input) {
+            Ok(v) => panic!("{tool}: expected an error, got {v}"),
+            Err(ds) => ds.into_iter().next().expect("an error"),
+        }
+    }
+
+    fn start(&self, expr: &str) -> u64 {
+        let r = self.ok("debug_start", json!({ "expr": expr }));
+        r["session"].as_u64().unwrap_or_else(|| panic!("{r}"))
+    }
+
+    fn step(&self, id: u64, mode: &str) -> Value {
+        self.ok("debug_step", json!({ "session": id, "mode": mode }))
+    }
+
+    /// Waits until a session's run holds an eval slot (it holds one only while it runs).
+    fn wait_running(&self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (w, (tx, rx)) = (self.w.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || {
+                let _ = tx.send(w.call_blocking(|st| Ok(json!(st.pool.slots().running()))));
+            });
+            let running = rx.recv_timeout(WAIT).expect("the worker answers").unwrap();
+            if running.as_u64().unwrap() >= 1 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the step never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+const FG: &str = "(def f (fn (x) (+ x 1)))\n(def g (fn (y) (let ((a (f y))) (let ((b (f a))) b))))";
+
+/// A small std function, `lib.std.int.abs`, and a user definition alpha-equivalent to it, so
+/// both names share its hash (A16).
+const STD_ALIAS_DEFS: &str = "(def my-alias : (-> Int (! [] Int)) (fn (y) (if (< y 0) (- 0 y) y)))";
+const STD_NAME: &str = "lib.std.int.abs";
+const STD_EXPR: &str = "(lib.std.int.abs (- 0 5))";
+const STD_NEW: &str = "(def abs (fn (x) (* x 10)))";
+const STD_EXPECTED: &str = "-50";
+
+fn redefine(f: &Fx, id: u64, name: &str, src: &str) -> Reply {
+    f.call_within(
+        "debug_redefine",
+        json!({"session": id, "name": name, "source": src}),
+    )
+}
+
+/// Same type: new calls run the new code (A21), reply shape (B13).
+#[test]
+fn redefine_takes_effect_for_new_calls() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    let r = redefine(&f, id, "f", "(def f (fn (x) (* x 2)))").unwrap();
+    assert_eq!(r["live"], true, "{r}");
+    assert_eq!(r["name"], "f", "{r}");
+    assert_eq!(r["names"], json!(["f"]), "{r}");
+    assert_eq!(r["type"], "(-> Int Int)", "{r}");
+    let redirects = r["redirects"].as_array().unwrap();
+    assert_eq!(redirects.len(), 1, "{r}");
+    assert_eq!(redirects[0]["name"], "f", "{r}");
+    assert_eq!(redirects[0]["to"], r["hash"], "{r}");
+    assert!(
+        redirects[0]["from"].as_str().unwrap().starts_with('#'),
+        "{r}"
+    );
+    assert!(r["hash"].as_str().unwrap().starts_with('#'), "{r}");
+    assert!(r.get("removed").is_none(), "{r}");
+    // Live: the paused stop, reported again.
+    assert!(r["location"]["at"].is_string(), "{r}");
+    assert_eq!(f.step(id, "continue")["value"], "40");
+}
+
+/// Different type refused; the session is unchanged (A21).
+#[test]
+fn a_different_type_is_refused() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    let e = redefine(&f, id, "f", "(def f (fn (x) \"a\"))").unwrap_err();
+    assert_eq!(e[0].code, "debug.redefine_type", "{e:#?}");
+    assert_eq!(f.step(id, "continue")["value"], "12");
+}
+
+/// Only `def` terms can be redefined (A22 d).
+#[test]
+fn a_data_type_is_refused() {
+    let f = fx("(data Box (Box Int))\n(def un (fn (b) (match b ((Box n) n))))");
+    let id = f.start("(un (Box 1))");
+    let e = redefine(&f, id, "Box", "(data Box (Box Int Int))").unwrap_err();
+    assert_eq!(e[0].code, "debug.redefine_kind", "{e:#?}");
+}
+
+/// A std target: redirected for this session; every name sharing its hash listed (A16, A21).
+#[test]
+fn a_std_definition_can_be_redefined() {
+    let f = fx(STD_ALIAS_DEFS);
+    let id = f.start(STD_EXPR);
+    let r = redefine(&f, id, STD_NAME, STD_NEW).unwrap();
+    let names: Vec<&str> = r["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&STD_NAME) && names.contains(&"my-alias"),
+        "{names:?}"
+    );
+    assert_eq!(f.step(id, "continue")["value"], STD_EXPECTED);
+    // Session-only: a new session runs the stored code.
+    let other = f.start(STD_EXPR);
+    assert_eq!(f.step(other, "continue")["value"], "5");
+}
+
+/// Chain, then back: redirect removed (A21).
+#[test]
+fn a_chain_then_back_removes_the_redirect() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    let first = redefine(&f, id, "f", "(def f (fn (x) (* x 2)))").unwrap();
+    let second = redefine(&f, id, "f", "(def f (fn (x) (* x 3)))").unwrap();
+    // The redirect is from the original, to the latest version.
+    assert_eq!(
+        second["redirects"][0]["from"],
+        first["redirects"][0]["from"]
+    );
+    assert_eq!(second["redirects"][0]["to"], second["hash"]);
+    let back = redefine(&f, id, "f", "(def f (fn (x) (+ x 1)))").unwrap();
+    assert_eq!(back["removed"], true, "{back}");
+    assert_eq!(back["redirects"], json!([]), "{back}");
+    assert_eq!(back["hash"], first["redirects"][0]["from"], "{back}");
+    assert_eq!(f.step(id, "continue")["value"], "12");
+}
+
+/// Rewind after redefine runs the new code; fork inherits (A21). A run that ended takes the
+/// redefine as not live (A22 b).
+#[test]
+fn rewind_and_fork_keep_the_redirects() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    f.ok("debug_snapshot", json!({"session": id, "name": "a"}));
+    assert_eq!(f.step(id, "continue")["value"], "12");
+    let r = redefine(&f, id, "f", "(def f (fn (x) (* x 2)))").unwrap();
+    assert_eq!(r["live"], false, "{r}");
+    assert!(r.get("location").is_none(), "{r}");
+    let fork = f.ok("debug_fork", json!({"session": id, "snapshot": "a"}));
+    let fid = fork["session"].as_u64().unwrap();
+    assert_eq!(f.step(fid, "continue")["value"], "40");
+    f.ok("debug_rewind", json!({"session": id, "snapshot": "a"}));
+    assert_eq!(f.step(id, "continue")["value"], "40");
+}
+
+/// A fork of a session that redefined, and then redefines itself, leaves the parent's code
+/// alone (A18: edits are per session).
+#[test]
+fn a_fork_redefines_on_its_own() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    redefine(&f, id, "f", "(def f (fn (x) (* x 2)))").unwrap();
+    f.ok("debug_snapshot", json!({"session": id, "name": "a"}));
+    let fid = f.ok("debug_fork", json!({"session": id, "snapshot": "a"}))["session"]
+        .as_u64()
+        .unwrap();
+    redefine(&f, fid, "f", "(def f (fn (x) (* x 3)))").unwrap();
+    assert_eq!(f.step(fid, "continue")["value"], "90");
+    assert_eq!(f.step(id, "continue")["value"], "40");
+}
+
+/// A fork's override in a frame of new code types there (B3 over MCP).
+#[test]
+fn a_fork_override_types_in_new_code() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    redefine(&f, id, "f", "(def f (fn (x) (let ((k 7)) (* x k))))").unwrap();
+    let at = step_into(&f, id, "f", "k");
+    assert!(at["location"].is_object(), "{at}");
+    f.ok("debug_snapshot", json!({"session": id, "name": "a"}));
+    let fork = f.ok(
+        "debug_fork",
+        json!({"session": id, "snapshot": "a", "set": {"k": "100"}}),
+    );
+    assert_eq!(fork["set"]["k"], "100", "{fork}");
+    let fid = fork["session"].as_u64().unwrap();
+    // (f 10) gives 1000, then (f 1000) gives 7000.
+    assert_eq!(f.step(fid, "continue")["value"], "7000");
+}
+
+/// A holed body faults eval.hole when called (A21).
+#[test]
+fn a_holed_body_faults_eval_hole() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    redefine(&f, id, "f", "(def f (fn (x) ?))").unwrap();
+    assert_eq!(f.step(id, "continue")["fault"]["code"], "eval.hole");
+}
+
+/// Steps `id` until it pauses in a frame of `def` where `local` is in scope; gives that stop.
+fn step_into(f: &Fx, id: u64, def: &str, local: &str) -> Value {
+    for _ in 0..200 {
+        let at = f.step(id, "step");
+        assert!(at.get("value").is_none(), "the run ended first: {at}");
+        if at["location"]["name"] == def {
+            let frames = f.ok("debug_frames", json!({"session": id}));
+            let locals = &frames["tasks"][0]["frames"][0]["locals"];
+            if locals.to_string().contains(&format!("\"{local}\"")) {
+                return at;
+            }
+        }
+    }
+    panic!("never paused in {def} with {local}");
+}
+
+/// debug_eval in a frame of the new code (B3 over MCP): its own locals type there.
+#[test]
+fn eval_works_in_new_code_over_mcp() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    redefine(&f, id, "f", "(def f (fn (x) (let ((k 7)) (* x k))))").unwrap();
+    step_into(&f, id, "f", "k");
+    let v = f.ok(
+        "debug_eval",
+        json!({"session": id, "frame": 0, "expr": "(+ x k)"}),
+    );
+    assert_eq!(v["value"], "17", "{v}");
+}
+
+/// A watch typed in a frame of new code (B3 over MCP).
+#[test]
+fn watch_works_in_new_code_over_mcp() {
+    let f = fx("(def f (fn (x) (ref-get (ref (+ x 1)))))\n(def g (fn (y) (f y)))");
+    let id = f.start("(g 10)");
+    let src = "(def f (fn (x) (let ((r (ref x)) (u (ref-set! (+ x 5) r))) (ref-get r))))";
+    redefine(&f, id, "f", src).unwrap();
+    step_into(&f, id, "f", "r");
+    let w = f.ok(
+        "debug_watch",
+        json!({"session": id, "frame": 0, "expr": "r"}),
+    );
+    assert_eq!(w["value"], "(ref 10)", "{w}");
+    let hit = f.step(id, "continue");
+    assert_eq!(hit["watch"]["new"], "15", "{hit}");
+}
+
+/// A breakpoint condition still types and runs after a redefine has relinked the session's
+/// program (its conditions were dropped with the old program, B9): `g` is stored code, so
+/// its condition types in the stored member.
+#[test]
+fn a_condition_still_types_after_a_redefine() {
+    let f = fx("(def f (fn (x) (+ x 1)))\n(def g (fn (y) (+ (f y) (f (+ y 1)))))");
+    let id = f.start("(g 10)");
+    redefine(&f, id, "f", "(def f (fn (x) (* x 2)))").unwrap();
+    let b = f.ok("debug_break", json!({"path": "g", "when": "(> y 5)"}));
+    assert!(b.get("orphaned").is_none(), "{b}");
+    let hit = f.step(id, "continue");
+    assert_eq!(hit["breakpoint"]["id"], b["id"], "{hit}");
+    assert!(hit["breakpoint"].get("errors").is_none(), "{hit}");
+    assert_eq!(f.step(id, "continue")["value"], "42");
+}
+
+/// A busy session refuses; an unknown session as `get` says.
+#[test]
+fn busy_and_unknown_sessions_are_refused() {
+    let f = fx("(def f (fn (x) x))\n(def spin (fn (n) (spin (+ n 1))))");
+    assert_eq!(
+        redefine(&f, 99, "f", "(def f (fn (x) x))").unwrap_err()[0].code,
+        "debug.no_session"
+    );
+    let r = f.ok(
+        "debug_start",
+        json!({ "expr": "(spin 0)", "max_steps": 1_000_000_000u64, "timeout_ms": 60000 }),
+    );
+    let id = r["session"].as_u64().unwrap();
+    let h = Halt::new();
+    let (w, halt) = (f.w.clone(), h.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let input = json!({ "session": id, "mode": "continue" });
+        let _ = tx.send(w.request_blocking(move |st| tools::route(st, "debug_step", input, halt)));
+    });
+    f.wait_running();
+    assert_eq!(
+        redefine(&f, id, "f", "(def f (fn (x) (+ x 1)))").unwrap_err()[0].code,
+        "debug.busy"
+    );
+    h.request();
+    let r = rx
+        .recv_timeout(WAIT)
+        .expect("the step replies")
+        .unwrap_or_else(|ds| panic!("{ds:?}"));
+    assert_eq!(r["interrupted"], true, "{r}");
+}
+
+/// `commit` is refused until it is implemented (D2c Task 8); `false` is the default.
+#[test]
+fn commit_is_not_taken_yet() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    let e = f.err(
+        "debug_redefine",
+        json!({"session": id, "name": "f", "source": "(def f (fn (x) (* x 2)))", "commit": true}),
+    );
+    assert_eq!(e.code, "mcp.bad_params", "{e:?}");
+    let r = f.ok(
+        "debug_redefine",
+        json!({"session": id, "name": "f", "source": "(def f (fn (x) (* x 2)))", "commit": false}),
+    );
+    assert_eq!(r["live"], true, "{r}");
+}
+
+/// The template copy is a working image with std: a std name resolves.
+#[test]
+fn the_template_copy_has_std() {
+    let f = fx("");
+    let v = f.ok("eval", json!({"expr": "(lib.std.int.max 2 3)"}));
+    assert_eq!(v["value"], "3", "{v}");
+}

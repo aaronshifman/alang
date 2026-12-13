@@ -722,7 +722,6 @@ impl DebugHook {
         };
         Ok(Box::new(Snapshot::new(
             self.prog.clone(),
-            self.maps.clone(),
             m,
             self.state(),
             self.out.borrow().clone(),

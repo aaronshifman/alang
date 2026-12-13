@@ -8,7 +8,7 @@ use alang_lower::{BlockId, Program, Var};
 use alang_syntax::Diagnostic;
 
 use super::hook::{Breaks, Point, Reported};
-use super::{Args, BreakHit, Edits, Maps, Mode, Stop};
+use super::{Args, BreakHit, Mode, Stop};
 use crate::machine::{CapturedIo, Machine};
 use crate::state::MachineState;
 use crate::tasks::{State, TaskId};
@@ -18,10 +18,9 @@ use crate::tasks::{State, TaskId};
 /// times (each rewind and fork clones it).
 #[derive(Clone)]
 pub struct Snapshot {
-    /// The program and its source maps the run had when it was taken. A resumed thread runs
-    /// and reports with the program it is given (D2c B10), which extends this one.
+    /// The program the run had when it was taken. A resumed thread runs and reports with the
+    /// program and maps it is given (D2c B10), which extend this one.
     pub(crate) prog: Arc<Program>,
-    pub(crate) maps: Arc<Maps>,
     /// The program its session started with (`Edits::base`): a fork of it checks (debug
     /// builds) that the edits it runs extend it (D2c B10).
     pub(crate) base: Arc<Program>,
@@ -78,7 +77,6 @@ impl Snapshot {
     /// them (`Session::snapshot`).
     pub(crate) fn new(
         prog: Arc<Program>,
-        maps: Arc<Maps>,
         m: &Machine,
         hook: HookState,
         out: CapturedIo,
@@ -95,7 +93,6 @@ impl Snapshot {
         Snapshot {
             base: prog.clone(),
             prog,
-            maps,
             machine,
             hook,
             out,
@@ -133,12 +130,6 @@ impl Snapshot {
     /// after it.
     pub fn io_mark(&self) -> u64 {
         self.io_mark
-    }
-
-    /// No edits on the program the snapshot was taken in: what a fork of a session that
-    /// never redefined anything runs. (D2c T6: front ends pass the parent's edits instead.)
-    pub fn unedited(&self) -> Edits {
-        Edits::new(self.prog.clone(), self.maps.clone())
     }
 }
 

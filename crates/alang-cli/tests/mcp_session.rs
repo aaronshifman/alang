@@ -192,6 +192,7 @@ fn an_agent_session_over_stdio() {
         "debug_eval",
         "debug_fork",
         "debug_frames",
+        "debug_redefine",
         "debug_rewind",
         "debug_snapshot",
         "debug_snapshots",

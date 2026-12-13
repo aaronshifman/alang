@@ -1,7 +1,7 @@
 //! The tools, as pure functions from parameters to JSON. Each runs on the worker with the
 //! codebase in hand; `route` maps a tool name and raw JSON input to one of them, and logs the
 //! call. `eval`, `debug_start`, `debug_step`, `debug_eval`, `debug_watch`, `debug_snapshot`,
-//! `debug_rewind` and `debug_fork` answer later: each prepares on the worker and runs off it
+//! `debug_rewind`, `debug_fork` and `debug_redefine` answer later: each prepares on the worker and runs off it
 //! (`eval` on the pool, a debug command on its session's thread).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -475,6 +475,22 @@ pub struct DebugForkParams {
     /// frame as `debug_eval`'s, of exactly the local's type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<BTreeMap<String, String>>,
+}
+
+/// `debug_redefine`'s parameters (D2c A15, B13).
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct DebugRedefineParams {
+    /// The session id from `debug_start` (or `debug_fork`).
+    pub session: u64,
+    /// The current name of the `def` term to redefine, e.g. `geo.area`.
+    pub name: String,
+    /// The new definition: a `def` form naming it (in full or relative to its namespace), as
+    /// `update` takes it.
+    pub source: String,
+    /// Also `update` the codebase. Not taken yet: `true` is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<bool>,
 }
 
 pub(crate) fn one(d: Diagnostic) -> Vec<Diagnostic> {
@@ -2144,6 +2160,7 @@ pub const TOOLS: &[&str] = &[
     "debug_rewind",
     "debug_drop",
     "debug_fork",
+    "debug_redefine",
     "debug_end",
     "notes",
     "note_add",
@@ -2410,6 +2427,7 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
         "debug_rewind" => run_answer(st, tool, &input, halt, debug::rewind),
         "debug_drop" => run(st, tool, &input, debug::drop_snapshot),
         "debug_fork" => run_answer(st, tool, &input, halt, debug::fork),
+        "debug_redefine" => run_answer(st, tool, &input, halt, debug::redefine),
         "debug_end" => run(st, tool, &input, debug::end),
         "notes" => run(st, tool, &input, notes),
         "note_add" => run(st, tool, &input, note_add),

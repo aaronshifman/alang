@@ -380,10 +380,13 @@ async fn every_tool_description_states_the_call_order() {
         "debug_snapshot",
         "debug_rewind",
         "debug_fork",
+        "debug_redefine",
     ];
-    // Pooled, and a cancellation halts it (`run_cancellable`): `debug_rewind` is pooled but
-    // runs to its end.
-    let cancellable = pooled.iter().filter(|&&t| t != "debug_rewind");
+    // Pooled, and a cancellation halts it (`run_cancellable`): `debug_rewind` and
+    // `debug_redefine` are pooled but run to their end.
+    let cancellable = pooled
+        .iter()
+        .filter(|&&t| t != "debug_rewind" && t != "debug_redefine");
     for t in &tools {
         let d = t.description.as_deref().unwrap_or("");
         if pooled.contains(&t.name.as_ref()) {
@@ -405,6 +408,15 @@ async fn every_tool_description_states_the_call_order() {
                 d.contains("A cancelled `debug_rewind` still rewinds"),
                 "{d}"
             );
+        }
+        if t.name == "debug_redefine" {
+            assert!(
+                d.contains("a cancelled `debug_redefine` still applies"),
+                "{d}"
+            );
+        }
+        if t.name == "debug_start" {
+            assert!(d.contains("`debug_redefine`"), "{d}");
         }
     }
 }

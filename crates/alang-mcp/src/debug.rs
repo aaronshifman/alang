@@ -14,6 +14,11 @@
 //! program has ended stays open while it holds snapshots, so it can be rewound. `debug_fork`
 //! starts a new session from a snapshot (B11, B14); it reads only the parent's registry entry,
 //! so it works while the parent runs.
+//!
+//! A session has edits (D2c): `debug_redefine` checks and lowers a new definition on the
+//! worker and runs it off the worker, as a rewind runs. The registry mirrors each session's
+//! edits, so its forks inherit them and `debug_eval`, watches, conditions and fork overrides
+//! type in its new code.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -21,14 +26,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alang_interp::debug::{
-    BreakHit, Change, Condition, DebugError, FrameSite, IDLE, IoKind, IoLog, IoOp, Location, Maps,
-    Mode, Report, Resume, Rewound, Session, SetRequest, SetValue, Snapshots, Start, Stop,
-    TaskFrames, TypeRequest, WatchInfo, compile_condition, compile_set, compile_watch,
+    BreakHit, Change, Condition, DebugError, Edits, FrameSite, IDLE, IoKind, IoLog, IoOp, Location,
+    Maps, Mode, RedirectInfo, Relinked, Report, Resume, Rewound, Session, SetRequest, SetValue,
+    Snapshots, Start, Stop, TaskFrames, TypeRequest, WatchInfo, compile_condition, compile_set,
+    compile_watch,
 };
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
 };
-use alang_store::{Codebase, EvalContext, HDef, Held, Polymorphic, ProbeAt};
+use alang_store::{Codebase, EvalContext, HDef, Hash, Held, Polymorphic, ProbeAt};
 use alang_syntax::{Diagnostic, Expr, parse_eval};
 use alang_types::{Opacity, Shape};
 use serde_json::{Value, json};
@@ -36,9 +42,9 @@ use serde_json::{Value, json};
 use crate::breaks::Break;
 use crate::tools::{
     self, ClockParam, DebugBreakParams, DebugBreaksParams, DebugEvalParams, DebugForkParams,
-    DebugSessionParams, DebugSnapshotParams, DebugSnapshotRefParams, DebugStartParams,
-    DebugStepParams, DebugUnbreakParams, DebugUnwatchParams, DebugWatchParams, StepMode, bounded,
-    one, run_seed,
+    DebugRedefineParams, DebugSessionParams, DebugSnapshotParams, DebugSnapshotRefParams,
+    DebugStartParams, DebugStepParams, DebugUnbreakParams, DebugUnwatchParams, DebugWatchParams,
+    StepMode, bounded, one, run_seed,
 };
 use crate::worker::{Answer, Done, Reply, State};
 
@@ -217,6 +223,14 @@ struct Open {
     log: Arc<Mutex<IoLog>>,
     /// `Session::diverged`, as of the session's last rewind: readable while the session runs.
     diverged: Arc<AtomicBool>,
+    /// The session's edits (D2c B6), as of its last redefine: readable while the session runs,
+    /// for typing in its frames and for its forks (A18).
+    edits: Arc<Edits>,
+    /// Bumped on each redefine: `edits` changed.
+    edits_version: u64,
+    /// The `edits_version` the session last got breakpoints for (D2c B11): a step re-sends
+    /// them when it has changed.
+    edits_seen: u64,
     /// The codebase changed since it started, and its program and snapshots were freed then
     /// (`Sessions::free_stale`): only its id is left, for `get` to report `debug.stale`.
     freed: bool,
@@ -769,6 +783,8 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         Err(ds) => return Answer::Now(Err(ds)),
     };
     let config = start.config.clone();
+    // As `Session::start` makes them, from the same program: no edits yet.
+    let edits = Arc::new(Edits::new(start.prog.clone(), start.maps.clone()));
     st.debug.make_room();
     let running = Running::claim(&cell).expect("a new cell is idle");
     let id = st.debug.add(Open {
@@ -784,6 +800,9 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         snapshots: Snapshots::new(),
         log,
         diverged: Arc::new(AtomicBool::new(false)),
+        edits,
+        edits_version: 0,
+        edits_seen: 0,
         freed: false,
     });
     let halt = halt.clone();
@@ -831,10 +850,11 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     let id = p.session;
     st.breaks.refresh(&st.cb, st.generation);
     let version = st.breaks.version();
-    let (cell, seen, config) = match st.debug.get(id, st.generation) {
+    let (cell, current, config, edits) = match st.debug.get(id, st.generation) {
         Ok(o) => {
             st.redact = Some(o.env_read.clone());
-            (o.cell.clone(), o.breaks_seen, o.config.clone())
+            let current = o.breaks_seen == version && o.edits_seen == o.edits_version;
+            (o.cell.clone(), current, o.config.clone(), o.edits.clone())
         }
         Err(ds) => return Answer::Now(Err(ds)),
     };
@@ -842,16 +862,17 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
         return Answer::Now(Err(busy()));
     };
     // Claimed: no one else holds the session, so this does not wait on a run.
-    if seen != version {
+    if !current {
         let specs = st.breaks.specs();
         if with_session(&cell, |s| s.set_breaks(specs)).is_ok()
             && let Some(o) = st.debug.open.get_mut(&id)
         {
             o.breaks_seen = version;
+            o.edits_seen = o.edits_version;
         }
         // A session that has ended says so when it steps.
     }
-    let typer = condition_typer(st, config);
+    let typer = condition_typer(st, config, edits);
     let halt = halt.clone();
     Answer::Later(Box::new(move || {
         let mut typer = typer;
@@ -888,14 +909,16 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
 /// (`State::back`), at the image the session started at; a session the image changed under
 /// gets `debug.stale` for that stop. It never touches the session's cell, which the step holds.
 /// The session waits for the answer: a cancel or `debug_end` meanwhile takes effect once it
-/// comes, after the worker's current job and the typing (the condition is then not run).
+/// comes, after the worker's current job and the typing (the condition is then not run). A
+/// condition on a member of the session's new code types in that code (`edits`, D2c B3).
 fn condition_typer(
     st: &State,
     config: Config,
+    edits: Arc<Edits>,
 ) -> impl FnMut(&TypeRequest) -> Result<Condition, Vec<Diagnostic>> + Send + 'static {
     let (back, generation) = (st.back.clone(), st.generation);
     move |req: &TypeRequest| {
-        let (req, config) = (req.clone(), config.clone());
+        let (req, config, edits) = (req.clone(), config.clone(), edits.clone());
         back.call(move |st| {
             if st.generation != generation {
                 return Err(diag(
@@ -905,8 +928,7 @@ fn condition_typer(
                 ));
             }
             let cx = st.cb.eval_context().map_err(one)?;
-            // D2c T6: the session's `Edits::member_at`.
-            let at = ProbeAt::Member(req.member.0, req.member.1);
+            let at = edits.member_at(req.member);
             compile_condition(&st.cb, &cx, at, &req, &config, &mut st.cache)
         })
         .unwrap_or_else(|| {
@@ -1080,20 +1102,29 @@ fn eval_reply(
     }
 }
 
-/// Where an expression in the frame at `site` is typed: its definition's member, or the
-/// session's evaluated expression. The check harness has no source (`BadFrame`). (D2c T6:
-/// the session's `Edits::probe_at`, so a frame of new code types there.)
-fn probe_at(site: FrameSite, entry: &Option<Entry>) -> Result<ProbeAt<'_>, DebugError> {
+/// Where an expression in the frame at `site` is typed, as the session's `edits` say (D2c B3):
+/// its definition's member (in a redefinition's source for a frame of new code), or the
+/// session's evaluated expression `entry`. `None` for the check harness, which has no source.
+fn probe_at<'a>(
+    edits: &'a Edits,
+    site: FrameSite,
+    entry: &'a Option<Entry>,
+) -> Option<ProbeAt<'a>> {
     match (site.member, entry) {
-        (Some((h, i)), _) => Ok(ProbeAt::Member(h, i)),
-        (None, Some((src, def))) => Ok(ProbeAt::Entry(src, def)),
-        (None, None) => Err(DebugError::BadFrame(format!(
-            "frame {} is the check harness, which has no source; evaluate in a frame of the \
-             property or what it calls",
-            site.frame
-        ))),
+        (None, None) => None,
+        (Some(m), None) => Some(edits.member_at(m)),
+        (m, Some((src, def))) => Some(edits.probe_at(m, (src, def))),
     }
 }
+
+/// Why nothing can be typed in frame `frame`, the check harness (`probe_at` gave `None`),
+/// then `advice`.
+fn harness_frame(frame: usize, advice: &str) -> String {
+    format!("frame {frame} is the check harness, which has no source; {advice}")
+}
+
+/// `harness_frame`'s advice to `debug_eval` and `debug_watch`.
+const IN_THE_PROPERTY: &str = "use a frame of the property or what it calls";
 
 /// `ds`, from typing an expression in the frame at `site`, with the D1.5 hint added to each
 /// type mismatch on the frame's own type variables that the locals' values didn't show.
@@ -1148,9 +1179,12 @@ fn eval_prepare(
     } = st;
     let cell = debug.idle_cell(p.session, *generation, redact)?;
     let o = debug.open.get(&p.session).expect("idle_cell found it");
+    // Held here, so the probe can borrow from it.
+    let edits = o.edits.clone();
     let r = with_session(&cell, |s| {
         let site = s.frame_site(p.task, p.frame)?;
-        let at = probe_at(site, &o.entry)?;
+        let at = probe_at(&edits, site, &o.entry)
+            .ok_or_else(|| DebugError::BadFrame(harness_frame(site.frame, IN_THE_PROPERTY)))?;
         let cx = cb
             .eval_context()
             .map_err(|d| DebugError::Diagnostics(one(d)))?;
@@ -1245,9 +1279,12 @@ fn watch_prepare(
     } = st;
     let cell = debug.idle_cell(p.session, *generation, redact)?;
     let o = debug.open.get(&p.session).expect("idle_cell found it");
+    // Held here, so the probe can borrow from it.
+    let edits = o.edits.clone();
     let r = with_session(&cell, |s| {
         let site = s.frame_site(p.task, p.frame)?;
-        let at = probe_at(site, &o.entry)?;
+        let at = probe_at(&edits, site, &o.entry)
+            .ok_or_else(|| DebugError::BadFrame(harness_frame(site.frame, IN_THE_PROPERTY)))?;
         let cx = cb
             .eval_context()
             .map_err(|d| DebugError::Diagnostics(one(d)))?;
@@ -1495,7 +1532,7 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
         }
     }
     let parent = p.session;
-    let (snap, entry, config, read, io) = match st.debug.get(parent, st.generation) {
+    let (snap, entry, config, read, io, edits) = match st.debug.get(parent, st.generation) {
         Ok(o) => match o.snapshots.get(&p.snapshot) {
             Ok(snap) => {
                 let io = lock(&o.log).since(snap.io_mark());
@@ -1505,6 +1542,8 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
                     o.config.clone(),
                     o.env_read.load(SeqCst),
                     io,
+                    // The parent's edits as they are now (D2c A18).
+                    o.edits.clone(),
                 )
             }
             Err(ds) => {
@@ -1547,9 +1586,12 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
         snapshots: Snapshots::new(),
         log: log.clone(),
         diverged: Arc::new(AtomicBool::new(diverged)),
+        edits: edits.clone(),
+        edits_version: 0,
+        edits_seen: 0,
         freed: false,
     });
-    let typer = set_typer(st, config);
+    let typer = set_typer(st, config, edits.clone());
     let (halt, name) = (halt.clone(), p.snapshot);
     Answer::Later(Box::new(move || {
         // The overrides' sub-runs: the request's cancellation and the fork's interrupt (ending
@@ -1557,8 +1599,6 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
         let sub = Halt::new();
         let links = vec![halt.link(&sub), cell.interrupt.link(&sub)];
         let (r, done, ended) = running.run(links, |slot| {
-            // D2c T6: the parent's edits.
-            let edits = Arc::new(snap.unedited());
             let (s, report) = Session::fork(&snap, resume, diverged, log, edits);
             let s = slot.insert(s);
             // A failed override leaves the fork to the retire below, which ends it: so no sweep
@@ -1612,11 +1652,12 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
 /// a condition. Stops at the first that fails.
 type SetTyper = Box<dyn Fn(Vec<SetRequest>) -> Result<Vec<SetValue>, Vec<Diagnostic>> + Send>;
 
-/// The `SetTyper` of a fork with limits `config`.
-fn set_typer(st: &State, config: Config) -> SetTyper {
+/// The `SetTyper` of a fork with limits `config` and edits `edits` (D2c A18): an override in
+/// a frame of new code types in that code (B3).
+fn set_typer(st: &State, config: Config, edits: Arc<Edits>) -> SetTyper {
     let (back, generation) = (st.back.clone(), st.generation);
     Box::new(move |reqs| {
-        let config = config.clone();
+        let (config, edits) = (config.clone(), edits.clone());
         back.call(move |st| {
             if st.generation != generation {
                 return Err(diag(
@@ -1628,13 +1669,17 @@ fn set_typer(st: &State, config: Config) -> SetTyper {
             let cx = st.cb.eval_context().map_err(one)?;
             reqs.iter()
                 .map(|req| {
-                    // Only `BadFrame`: the check harness, as `session_error` reports it.
-                    let at = probe_at(req.site, &req.entry).map_err(|e| {
-                        let m = match e {
-                            DebugError::BadFrame(m) => m,
-                            e => format!("{e:?}"),
-                        };
-                        diag("mcp.bad_params", m, "`debug_frames` lists the frames")
+                    // The check harness, as `session_error` reports a bad frame.
+                    let at = probe_at(&edits, req.site, &req.entry).ok_or_else(|| {
+                        let m = harness_frame(
+                            req.site.frame,
+                            "a fork overrides locals of the frame its snapshot paused in",
+                        );
+                        diag(
+                            "mcp.bad_params",
+                            m,
+                            "fork from a snapshot taken in the property or what it calls",
+                        )
                     })?;
                     compile_set(&st.cb, &cx, at, req, &config, &mut st.cache)
                 })
@@ -1765,6 +1810,158 @@ fn polymorphic_hint(poly: &Polymorphic, printed: &[(String, String)], shapes: &H
             )
         }
     }
+}
+
+/// Redefines a `def` term for this session only (D2c A15, B13): on the worker, the new source
+/// is checked at the old type (`Codebase::debug_redefinition`) and lowered into the session's
+/// edits; off it, the session gets the server's breakpoints and runs the new edits
+/// (`Session::redefine`), as a rewind runs: a paused run continues on the relinked program,
+/// paused where it was; a run at a fault stop, a final fault or ended only keeps the edits
+/// (`"live": false`). Back on the worker, the registry's mirror of the edits is updated and
+/// the reply made. It runs no program, so a cancellation does not stop it.
+pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer {
+    if let Err(d) = st.pool.admit() {
+        return Answer::Now(Err(one(d)));
+    }
+    let id = p.session;
+    let prepared = redefine_prepare(st, &p);
+    let (cell, edits, r, snaps) = match prepared {
+        Ok(x) => x,
+        Err(ds) => return Answer::Now(Err(ds)),
+    };
+    // Idle until now: `redefine_prepare` checked, on this worker.
+    let Some(running) = Running::claim(&cell) else {
+        return Answer::Now(Err(busy()));
+    };
+    // The server's breakpoints, which `redefine_prepare` refreshed (D2a B9).
+    let (specs, version) = (st.breaks.specs(), st.breaks.version());
+    let sent = edits.clone();
+    Answer::Later(Box::new(move || {
+        // Whether the session got the breakpoints, and whether it took the edits (it does even
+        // when its new run's thread fails to start).
+        let ((relinked, breaks, took), done, ended) = running.run(Vec::new(), |s| match s {
+            Some(s) => {
+                // An ended run keeps them for its next rewind (`set_breaks`).
+                let breaks = s.set_breaks(specs).is_ok();
+                (s.redefine(sent), breaks, true)
+            }
+            None => (Err(DebugError::Ended), false, false),
+        });
+        Done::OnWorker(Box::new(move |st| {
+            if took && let Some(o) = st.debug.open.get_mut(&id) {
+                o.edits = edits.clone();
+                o.edits_version += 1;
+                if breaks {
+                    o.breaks_seen = version;
+                    o.edits_seen = o.edits_version;
+                }
+            }
+            let relinked = relinked.map_err(|e| session_error(id, done, &snaps, e))?;
+            let mut v = redefined_json(&r, &edits, relinked);
+            if ended {
+                v["ended"] = json!(true);
+            }
+            Ok(v)
+        }))
+    }))
+}
+
+/// What a redefinition's reply says of it, kept from `redefine_prepare` (the `Redefinition`
+/// itself moves into the session's edits).
+struct Redefined {
+    /// The name as given, in full.
+    name: String,
+    /// The member the session's calls go to now: the new code, or the stored member when the
+    /// source is the stored code again (`removed`).
+    member: (Hash, u32),
+    /// Every current name bound to the old member.
+    names: Vec<String>,
+    /// The (unchanged) type, as `typeof` prints it.
+    type_text: String,
+    /// The source is the stored code again: the member's redirect is removed.
+    removed: bool,
+}
+
+/// A prepared `debug_redefine`: the session's cell, its edits with the redefinition, what the
+/// reply says of it, and the session's snapshots' names (for `debug.ended`).
+type RedefineRun = (Arc<Cell>, Arc<Edits>, Redefined, Vec<String>);
+
+/// `debug_redefine` on the worker: the open, idle session `p.session`, the new source checked
+/// at the old type, and the session's edits with it lowered (B13 steps 1–4).
+fn redefine_prepare(
+    st: &mut State,
+    p: &DebugRedefineParams,
+) -> Result<RedefineRun, Vec<Diagnostic>> {
+    if p.commit == Some(true) {
+        return Err(diag(
+            "mcp.bad_params",
+            "`commit` comes in a later change: `debug_redefine` does not update the codebase yet",
+            "leave `commit` out, and `update` the definition yourself to keep the change",
+        ));
+    }
+    bounded("name", &p.name)?;
+    bounded("source", &p.source)?;
+    st.breaks.refresh(&st.cb, st.generation);
+    let State {
+        cb,
+        cache,
+        debug,
+        generation,
+        redact,
+        ..
+    } = st;
+    let cell = debug.idle_cell(p.session, *generation, redact)?;
+    let o = debug.open.get(&p.session).expect("idle_cell found it");
+    let cx = cb.eval_context().map_err(one)?;
+    let r = cb.debug_redefinition(&cx, &p.name, &p.source)?;
+    let redefined = Redefined {
+        name: r.name.clone(),
+        member: if r.same_as_stored { r.old } else { r.new },
+        names: r.names.clone(),
+        type_text: r.type_text.clone(),
+        removed: r.same_as_stored,
+    };
+    let edits = o.edits.redefine(cb, &cx, r, &o.config, cache)?;
+    Ok((cell, Arc::new(edits), redefined, o.snapshots.names()))
+}
+
+/// A member as `debug_redefine` prints it: `#` and its group's short hash, then `.INDEX` for
+/// a member of a recursive group other than its first.
+fn member_text((h, i): (Hash, u32)) -> String {
+    match i {
+        0 => format!("#{}", h.short()),
+        i => format!("#{}.{i}", h.short()),
+    }
+}
+
+/// `debug_redefine`'s reply (A22 a): the redefinition, the session's redirects after it, and
+/// whether the paused run took it at once (with its stop's location).
+fn redefined_json(r: &Redefined, edits: &Edits, relinked: Relinked) -> Value {
+    let redirects: Vec<Value> = edits
+        .redirects()
+        .iter()
+        .map(|RedirectInfo { name, from, to }| {
+            json!({ "name": name, "from": member_text(*from), "to": member_text(*to) })
+        })
+        .collect();
+    let mut v = json!({
+        "name": r.name,
+        "hash": member_text(r.member),
+        "names": r.names,
+        "type": r.type_text,
+        "redirects": redirects,
+        "live": relinked.live,
+    });
+    if r.removed {
+        v["removed"] = json!(true);
+    }
+    if let Some(report) = relinked.report {
+        let stop = report_json(report, false);
+        if !stop["location"].is_null() {
+            v["location"] = stop["location"].clone();
+        }
+    }
+    v
 }
 
 /// Ends the session. A session the codebase changed under ends here too, without an error. A
@@ -1931,6 +2128,29 @@ mod tests {
         assert_eq!(ds[0].message, "the session was ended while this ran");
     }
 
+    /// No edits, on a program of the expression `0` in an empty image.
+    fn no_edits() -> Arc<Edits> {
+        let cb = Codebase::open_in_memory().unwrap();
+        let cx = cb.eval_context().unwrap();
+        let (d, e) = parse_eval("0").unwrap();
+        let e = cx.resolve_expr(&d, &e).unwrap();
+        let def = cx.convert(&cx.check_expr(&e).unwrap()).unwrap();
+        let config = Config::default();
+        let prog = prepare(
+            &cb,
+            &cx,
+            &def,
+            Phase::Eval,
+            &config,
+            &mut Budget::new(&config),
+            &mut CapturedIo::with_limit(0),
+            &mut Default::default(),
+        )
+        .unwrap();
+        let maps = Maps::build(&cb, &prog, None);
+        Arc::new(Edits::new(Arc::new(prog), Arc::new(maps)))
+    }
+
     /// Registers a session as `start` does: its cell busy with the start's run, so `add`'s
     /// `tidy` keeps it (a cell with no `Session` that is not busy counts as ended). Dropping the
     /// `Running` is the run finishing.
@@ -1948,6 +2168,9 @@ mod tests {
             snapshots: Snapshots::new(),
             log: Arc::default(),
             diverged: Arc::new(AtomicBool::new(false)),
+            edits: no_edits(),
+            edits_version: 0,
+            edits_seen: 0,
             freed: false,
         };
         let running = Running::claim(&o.cell).expect("a new cell is idle");

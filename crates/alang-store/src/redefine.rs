@@ -1,13 +1,14 @@
 //! A debug session's redefinition (debugger D2c A15): a new definition checked at the old one's
 //! exact type, never stored.
 
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::collections::BTreeSet;
 
 use alang_syntax::{AstPath, DefDecl, Diagnostic, Form, TopLevel};
 use alang_types::{Scheme, annotation_scheme, letter_name, type_text};
-use rusqlite::Connection;
 
-use crate::codebase::{Codebase, Prepared, not_found, prepare, resolve_update, stored_form};
+use crate::codebase::{
+    Codebase, Prepared, not_found, one, prepare, resolve_update, stored_form, update_mismatch,
+};
 use crate::context::EvalContext;
 use crate::db::{Kind, MemberRef, get_name, internal, names_pointing_to};
 use crate::decode::decode_term_group;
@@ -26,7 +27,8 @@ pub struct Redefinition {
     pub new: (Hash, u32),
     /// The new group (one member), as `term_group` would give it if stored.
     pub group: Vec<HDef>,
-    /// The source as given, which locations quote.
+    /// The canonical (resolved) source, as a stored member's: full names, and no annotation
+    /// beyond the one written.
     pub source: String,
     /// The new member's source map, named `name` (paths `NAME/body/...`).
     pub map: SourceMap,
@@ -44,14 +46,15 @@ pub struct Redefinition {
 const TYPE_HINT: &str = "a session's redefinition must keep the type exactly; change the type \
                          with `update` and start a new session";
 
-/// `scheme` printed with its type variables named by position, so two schemes print alike
-/// exactly when they are the same type up to the variables' names.
+/// `scheme` printed exactly (every row) with its type variables named by position, so two
+/// schemes print alike exactly when they are the same type up to the variables' names
+/// (`annotation` puts the quantifiers in a canonical order).
 fn canonical(scheme: &Scheme) -> String {
     let mut s = scheme.clone();
     for (i, v) in s.vars.iter_mut().enumerate() {
         v.name = letter_name(i);
     }
-    type_text(&s.to_surface())
+    type_text(&s.to_surface_exact())
 }
 
 /// `debug.redefine_kind`: `name` is bound, but not to a `def` term (`what` says to what).
@@ -64,25 +67,38 @@ fn not_a_term(name: &str, what: &str) -> Diagnostic {
     .hint("change it with `update` and start a new session")
 }
 
-/// `debug.redefine_type`: the old type `old` and the new definition's type `new` differ.
-fn wrong_type(name: &str, old: &str, new: &str) -> Diagnostic {
+/// `debug.redefine_type`: `name`'s old type `old` and the new definition's type `new` differ.
+/// The types are shown as `typeof` shows them, or exactly (every row) where those agree. It
+/// points at the written annotation when `annotated`.
+fn wrong_type(name: &str, old: &Scheme, new: &Scheme, annotated: bool) -> Diagnostic {
+    let (mut o, mut n) = (type_text(&old.to_surface()), type_text(&new.to_surface()));
+    if o == n {
+        (o, n) = (
+            type_text(&old.to_surface_exact()),
+            type_text(&new.to_surface_exact()),
+        );
+    }
+    let path = if annotated {
+        AstPath::root(name).ty()
+    } else {
+        AstPath::root(name)
+    };
     Diagnostic::new(
         "debug.redefine_type",
-        format!("`{name}` has type {old}; the new definition has type {new}"),
+        format!("`{name}` has type {o}; the new definition has type {n}"),
     )
-    .at_path(&AstPath::root(name))
+    .at_path(&path)
     .hint(TYPE_HINT)
 }
 
-/// What `kind` reads as in `not_a_term`.
+/// What `kind` (not a term) reads as in `not_a_term`.
 fn kind_text(kind: Kind) -> &'static str {
     match kind {
         Kind::Data => "a data type",
         Kind::Effect => "an effect",
         Kind::Spec => "a spec row",
         Kind::Law => "a law",
-        Kind::Assumption => "an assumption",
-        Kind::Term => "a term",
+        Kind::Assumption | Kind::Term => "an assumption",
     }
 }
 
@@ -101,7 +117,7 @@ impl Codebase {
     ) -> Result<Redefinition, Vec<Diagnostic>> {
         let conn = &self.conn;
         let Some(old) = get_name(conn, Kind::Term, name).map_err(one)? else {
-            for kind in Kind::ALL {
+            for kind in Kind::ALL.into_iter().filter(|k| *k != Kind::Term) {
                 if get_name(conn, kind, name).map_err(one)?.is_some() {
                     return Err(one(not_a_term(name, kind_text(kind))));
                 }
@@ -110,16 +126,15 @@ impl Codebase {
         };
         let form = resolve_update(conn, name, source)?;
         if form.name() != name {
-            return Err(one(Diagnostic::new(
-                "store.update_mismatch",
-                format!("the source defines `{}`, not `{name}`", form.name()),
-            )
-            .at_path(&AstPath::root(name))));
+            return Err(one(update_mismatch(name, form.name())));
         }
         let Form::Top(TopLevel::Def(def)) = form else {
             return Err(one(Diagnostic::new(
                 "debug.redefine_kind",
-                format!("only `def` terms can be redefined in a session; the source for `{name}` is not a `def`"),
+                format!(
+                    "only `def` terms can be redefined in a session; the source for `{name}` \
+                     is not a `def`"
+                ),
             )
             .at_path(&AstPath::root(name))
             .hint("give a (def …) form for it")));
@@ -129,11 +144,11 @@ impl Codebase {
             .get(old.idx as usize)
             .and_then(|d| cx.scheme_of(d, old.hash))
             .ok_or_else(|| one(internal(format!("`{name}`'s stored type does not load"))))?;
-        let old_text = type_text(&scheme.to_surface());
+        let annotated = def.ann.is_some();
         // An unannotated source is checked at the old scheme, as `checkable` checks a stored
         // member (`probe.rs`).
         let mut checked = def.clone();
-        if checked.ann.is_none() {
+        if !annotated {
             checked.ann = Some(scheme.to_surface_exact());
         }
         let p = match self
@@ -141,28 +156,20 @@ impl Codebase {
             .map_err(one)?
         {
             Ok(p) => p,
-            Err(ds) => return Err(self.why_not(cx, name, &def, &scheme, &old_text, ds)),
+            Err(ds) => return Err(self.why_not(cx, name, &def, &scheme, ds)),
         };
         let (new, group) = new_member(&p, name)?;
         // A written annotation that typed: its type must be the old one exactly.
-        if def.ann.is_some() {
+        if annotated {
             let s = new_scheme(cx, new, &group)?;
             if canonical(&s) != canonical(&scheme) {
-                let new_text = type_text(&s.to_surface());
-                return Err(one(wrong_type(name, &old_text, &new_text)));
+                return Err(one(wrong_type(name, &scheme, &s, true)));
             }
         }
-        let same_as_stored =
-            new.0 == old.hash || self.same_group(name, old, &def, def.ann.is_some())?;
-        let canonical_source = TopLevel::Def(def).to_sexpr().to_string();
-        let map = map_of(
-            self,
-            Kind::Term,
-            name,
-            &canonical_source,
-            &group[new.1 as usize],
-        )
-        .map_err(one)?;
+        let same_as_stored = new.0 == old.hash || self.same_group(name, old, &def, annotated)?;
+        // Printed as a stored member's source is (`Prepared::source_of`).
+        let source = TopLevel::Def(def).to_sexpr().to_string();
+        let map = map_of(self, Kind::Term, name, &source, &group[new.1 as usize]).map_err(one)?;
         let names = names_pointing_to(conn, Kind::Term, &old.hash)
             .map_err(one)?
             .into_iter()
@@ -174,31 +181,30 @@ impl Codebase {
             old: (old.hash, old.idx),
             new,
             group,
-            source: source.to_string(),
+            source,
             map,
             names,
-            type_text: old_text,
+            type_text: type_text(&scheme.to_surface()),
             same_as_stored,
         })
     }
 
-    /// Why `def` (as written) did not check at the old type, given the check's errors `ds`:
-    /// `debug.redefine_type` when it types at another type (its annotation's, when it has one),
-    /// else `ds`, the source's own errors.
+    /// Why `def` (as written) did not check at the old type `scheme`, given the check's errors
+    /// `ds`: `debug.redefine_type` when it types at another type (its annotation's, when it
+    /// has one), else `ds`, the source's own errors.
     fn why_not(
         &self,
         cx: &EvalContext,
         name: &str,
         def: &DefDecl,
         scheme: &Scheme,
-        old_text: &str,
         ds: Vec<Diagnostic>,
     ) -> Vec<Diagnostic> {
         if let Some(ann) = &def.ann {
             let path = AstPath::root(name).ty();
             return match annotation_scheme(cx.env(), ann, &path) {
                 Ok(s) if canonical(&s) != canonical(scheme) => {
-                    vec![wrong_type(name, old_text, &type_text(&s.to_surface()))]
+                    vec![wrong_type(name, scheme, &s, true)]
                 }
                 _ => ds,
             };
@@ -210,7 +216,9 @@ impl Codebase {
             Err(d) => return vec![d],
         };
         match new_member(&p, name).and_then(|(new, group)| new_scheme(cx, new, &group)) {
-            Ok(s) => vec![wrong_type(name, old_text, &type_text(&s.to_surface()))],
+            // At the old type after all: the check's own errors say why it failed there.
+            Ok(s) if canonical(&s) == canonical(scheme) => ds,
+            Ok(s) => vec![wrong_type(name, scheme, &s, false)],
             Err(e) => e,
         }
     }
@@ -227,49 +235,30 @@ impl Codebase {
         def: &DefDecl,
         alone: bool,
     ) -> Result<bool, Vec<Diagnostic>> {
+        // One sibling member per form, though it may have several names.
+        let mut seen = BTreeSet::new();
         let siblings: Vec<String> = names_pointing_to(&self.conn, Kind::Term, &old.hash)
             .map_err(one)?
             .into_iter()
-            .filter(|(_, m)| m.idx != old.idx)
+            .filter(|(_, m)| m.idx != old.idx && seen.insert(m.idx))
             .map(|(n, _)| n)
             .collect();
         if siblings.is_empty() && alone {
             return Ok(false);
         }
         let hash = self
-            .rolled_back(|c| -> Result<Option<Hash>, Vec<Diagnostic>> {
+            .rolled_back(|c| {
                 let mut forms = vec![TopLevel::Def(def.clone())];
                 for s in &siblings {
-                    forms.push(stored_form(c, Kind::Term, s).map_err(one)?);
+                    // A sibling whose source does not load cannot be compared: not the same.
+                    forms.push(stored_form(c, Kind::Term, s).ok()?);
                 }
-                Ok(prepare(c, forms)
+                prepare(c, forms)
                     .ok()
-                    .map(|p| p.new_ref(Kind::Term, name).hash))
+                    .map(|p| p.new_ref(Kind::Term, name).hash)
             })
-            .map_err(one)??;
+            .map_err(one)?;
         Ok(hash == Some(old.hash))
-    }
-
-    /// Runs `f` on the connection inside a savepoint that is always rolled back, even if `f`
-    /// panics, so a check leaves the store as it was (as `scratch` does, for `&self`).
-    fn rolled_back<R>(&self, f: impl FnOnce(&Connection) -> R) -> Result<R, Diagnostic> {
-        let outermost = self.conn.is_autocommit();
-        self.conn
-            .execute_batch("SAVEPOINT alang_redefine")
-            .map_err(internal)?;
-        let r = catch_unwind(AssertUnwindSafe(|| f(&self.conn)));
-        let undo = self
-            .conn
-            .execute_batch("ROLLBACK TO alang_redefine; RELEASE alang_redefine")
-            .map_err(internal);
-        // As in `scratch`: never leave the connection inside a transaction this call began.
-        if undo.is_err() && outermost && !self.conn.is_autocommit() {
-            let _ = self.conn.execute_batch("ROLLBACK");
-        }
-        match r {
-            Ok(v) => undo.map(|()| v),
-            Err(p) => resume_unwind(p),
-        }
     }
 }
 
@@ -304,10 +293,6 @@ fn new_scheme(
         .get(new.1 as usize)
         .and_then(|d| cx.scheme_of(d, new.0))
         .ok_or_else(|| one(internal("the redefinition's type does not load")))
-}
-
-fn one(d: Diagnostic) -> Vec<Diagnostic> {
-    vec![d]
 }
 
 #[cfg(test)]
@@ -508,5 +493,78 @@ mod tests {
             .debug_redefinition(&cx, "geo.area", "(def geo.area (fn (r) (* r 3)))")
             .unwrap();
         assert_eq!(full.new, r.new);
+        // The source is canonical, as a stored member's: full names.
+        assert!(r.source.contains("geo.area"), "{}", r.source);
+    }
+
+    /// The exact type, rows included: an annotation that differs only in a row (closed where
+    /// the stored one is open) is refused, though both display alike, and the message then
+    /// shows the exact forms.
+    #[test]
+    fn a_row_difference_is_a_different_type() {
+        let c = cb("(def h : (-> Int Int) (fn (n) n))");
+        let cx = c.eval_context().unwrap();
+        let e = c
+            .debug_redefinition(&cx, "h", "(def h : (-> Int (! [] Int)) (fn (n) n))")
+            .unwrap_err();
+        assert_eq!(e[0].code, "debug.redefine_type", "{e:#?}");
+        assert!(e[0].message.contains('!'), "{}", e[0].message);
+        assert_eq!(e[0].path.as_deref(), Some("h/type"), "{e:#?}");
+    }
+
+    /// Quantifiers in another order are the same type.
+    #[test]
+    fn quantifier_order_does_not_matter() {
+        let c = cb("(def k : (forall (a b) (-> a b a)) (fn (x y) x))");
+        let cx = c.eval_context().unwrap();
+        let r = c.debug_redefinition(&cx, "k", "(def k : (forall (b a) (-> a b a)) (fn (x y) x))");
+        assert!(r.is_ok(), "{:#?}", r.err());
+    }
+
+    /// Checked inside an outer transaction (`scratch`, `atomically`), a redefinition rolls back
+    /// only its own work: the outer write survives and the outer transaction stays open.
+    #[test]
+    fn a_check_nests_in_an_outer_transaction() {
+        let mut c = cb("(def g (fn (n) (* n 2)))");
+        c.atomically(|c| {
+            c.define("(def w 1)")?;
+            let cx = c.eval_context().unwrap();
+            c.debug_redefinition(&cx, "g", "(def g (fn (n) (* n 3)))")
+                .unwrap();
+            assert!(
+                c.debug_redefinition(&cx, "g", "(def g (fn (n) \"a\"))")
+                    .is_err()
+            );
+            assert!(!c.conn.is_autocommit());
+            assert!(c.view("w").is_ok());
+            Ok(())
+        })
+        .unwrap();
+        assert!(c.view("w").is_ok());
+        c.scratch(|c| {
+            c.define("(def s 1)").unwrap();
+            let cx = c.eval_context().unwrap();
+            c.debug_redefinition(&cx, "g", "(def g (fn (n) (* n 3)))")
+                .unwrap();
+            assert!(!c.conn.is_autocommit());
+            assert!(c.view("s").is_ok());
+        })
+        .unwrap();
+        assert!(c.conn.is_autocommit());
+    }
+
+    /// `same_as_stored` follows the group hash, which does not keep a written annotation: the
+    /// stored code with its own type written on it is the stored code again, for a singleton
+    /// and for a recursive group's member. A written annotation of another type is refused.
+    #[test]
+    fn a_written_annotation_of_the_stored_type_is_the_stored_code() {
+        let c = cb("(def g (fn (n) (* n 2)))\n\
+                    (def ev (fn (n) (if (eq n 0) true (od (- n 1)))))\n\
+                    (def od (fn (n) (if (eq n 0) false (ev (- n 1)))))");
+        let cx = c.eval_context().unwrap();
+        let ev = "(def ev : (-> Int Bool) (fn (n) (if (eq n 0) true (od (- n 1)))))";
+        assert!(c.debug_redefinition(&cx, "ev", ev).unwrap().same_as_stored);
+        let g = "(def g : (-> Int Int) (fn (n) (* n 2)))";
+        assert!(c.debug_redefinition(&cx, "g", g).unwrap().same_as_stored);
     }
 }

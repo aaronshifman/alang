@@ -224,8 +224,18 @@ pub struct Source {
 
 type Res<T> = Result<T, Vec<Diagnostic>>;
 
-fn one(d: Diagnostic) -> Vec<Diagnostic> {
+pub(crate) fn one(d: Diagnostic) -> Vec<Diagnostic> {
     vec![d]
+}
+
+/// `store.update_mismatch`: an update's (or a session redefinition's) source for `name`
+/// defines `found` instead.
+pub(crate) fn update_mismatch(name: &str, found: &str) -> Diagnostic {
+    Diagnostic::new(
+        "store.update_mismatch",
+        format!("the source defines `{found}`, not `{name}`"),
+    )
+    .at_path(&AstPath::root(name))
 }
 
 pub(crate) fn kind_of(f: &TopLevel) -> Kind {
@@ -2920,11 +2930,7 @@ impl Codebase {
         refuse_read_only(&self.conn, name).map_err(one)?;
         let form = resolve_update(&self.conn, name, source)?;
         if form.name() != name {
-            return Err(one(Diagnostic::new(
-                "store.update_mismatch",
-                format!("the source defines `{}`, not `{name}`", form.name()),
-            )
-            .at_path(&AstPath::root(name))));
+            return Err(one(update_mismatch(name, form.name())));
         }
         // An effect's laws replace its law rows once its operations are updated.
         let mut split = split_effect_laws(vec![form]).into_iter();

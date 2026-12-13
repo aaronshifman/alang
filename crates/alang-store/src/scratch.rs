@@ -62,6 +62,32 @@ impl Codebase {
         }
     }
 
+    /// Runs `f` on the connection inside a savepoint that is always rolled back, even if `f`
+    /// panics: a `scratch` for `&self`, so a check (a debug session's redefinition, D2c B1)
+    /// leaves the store as it was. It nests inside `scratch`, `atomically` and other savepoints.
+    pub(crate) fn rolled_back<R>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> R,
+    ) -> Result<R, Diagnostic> {
+        let outermost = self.conn.is_autocommit();
+        self.conn
+            .execute_batch("SAVEPOINT alang_rolled_back")
+            .map_err(internal)?;
+        let r = catch_unwind(AssertUnwindSafe(|| f(&self.conn)));
+        let undo = self
+            .conn
+            .execute_batch("ROLLBACK TO alang_rolled_back; RELEASE alang_rolled_back")
+            .map_err(internal);
+        // As in `scratch`: never leave the connection inside a transaction this call began.
+        if undo.is_err() && outermost && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        match r {
+            Ok(v) => undo.map(|()| v),
+            Err(p) => resume_unwind(p),
+        }
+    }
+
     /// Whether the current `(kind, from)` reaches the definition `target`, directly or through
     /// other members.
     pub fn depends_on(&self, kind: Kind, from: &str, target: &str) -> Result<bool, Diagnostic> {

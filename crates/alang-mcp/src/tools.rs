@@ -831,11 +831,70 @@ fn caught(r: std::thread::Result<Result<Vec<CheckResult>, Diagnostic>>) -> Mutat
 /// Defines `p.source` and runs the checks it left pending.
 pub fn define_report(st: &mut State, p: DefineParams) -> Result<DefineReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
-    let defined = st.cb.define(&p.source)?;
+    let defined = match st.cb.define(&p.source) {
+        Ok(d) => d,
+        Err(ds) => {
+            remember_failed(st, &p.source, &ds);
+            return Err(ds);
+        }
+    };
+    for i in &defined.items {
+        st.failed_defines.remove(&i.name);
+    }
     st.changed();
     let scope = Scope::touched(defined.items.iter().map(|i| (i.kind, i.name.as_str())));
     let checks = mutation_checks_report(st, scope);
     Ok(DefineReport { defined, checks })
+}
+
+/// Remembers the `def` binders of a failed define batch with its first error (A1 D-2).
+fn remember_failed(st: &mut State, source: &str, ds: &[Diagnostic]) {
+    let Some(first) = ds.first() else { return };
+    let Ok(batch) = alang_syntax::parse_batch(source) else {
+        return; // unparsable: no names
+    };
+    let ns = batch.directives.namespace.clone();
+    for f in &batch.forms {
+        if let alang_syntax::Form::Top(alang_syntax::TopLevel::Def(d)) = f {
+            let full = match &ns {
+                Some(ns) if !d.name.contains('.') => format!("{ns}.{}", d.name),
+                _ => d.name.clone(),
+            };
+            st.failed_defines
+                .insert(full, format!("{}: {}", first.code, first.message));
+        }
+    }
+}
+
+/// Adds the failed-define hint to each `resolve.unknown_var` naming a remembered binder: an
+/// exact match first, else the sorted first `.NAME` suffix match (A1 D-2).
+fn explain_failed(failed: &std::collections::HashMap<String, String>, ds: &mut [Diagnostic]) {
+    if failed.is_empty() {
+        return;
+    }
+    for d in ds.iter_mut().filter(|d| d.code == "resolve.unknown_var") {
+        let Some(name) = d
+            .message
+            .strip_prefix("unknown variable `")
+            .and_then(|s| s.strip_suffix('`'))
+        else {
+            continue;
+        };
+        let suffix = format!(".{name}");
+        let first = failed.get(name).or_else(|| {
+            failed
+                .iter()
+                .filter(|(k, _)| k.ends_with(&suffix))
+                .min_by_key(|(k, _)| k.as_str())
+                .map(|(_, v)| v)
+        });
+        let Some(first) = first else { continue };
+        let why = format!("`{name}` was in a define that failed: {first}");
+        d.hint = Some(match d.hint.take() {
+            Some(h) => format!("{why}; {h}"),
+            None => why,
+        });
+    }
 }
 
 /// Marks each of `entries` (JSON objects for the `(kind, name)`s beside them) whose term is in
@@ -908,6 +967,7 @@ pub(crate) fn update_report_keeping(
 ) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
     let updated = st.cb.update(&p.name, &p.source)?;
+    st.failed_defines.remove(&p.name);
     Ok(updated_report(st, updated, p.name, keep))
 }
 
@@ -915,6 +975,7 @@ pub(crate) fn update_report_keeping(
 pub fn fill_report(st: &mut State, p: FillParams) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
     let updated = st.cb.fill(&p.name, &p.hole, &p.source)?;
+    st.failed_defines.remove(&p.name);
     Ok(updated_report(st, updated, p.name, None))
 }
 
@@ -1923,6 +1984,7 @@ pub fn rename(st: &mut State, p: RenameParams) -> Reply {
         None => guessed_kind(st, &p.old),
     };
     st.cb.rename(kind, &p.old, &p.new)?;
+    st.failed_defines.remove(&p.new);
     st.changed();
     Ok(json!({}))
 }
@@ -2292,8 +2354,12 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
         start,
         redact: st.redact.take(),
     };
+    let failed = st.failed_defines.clone();
     let work = match answer {
-        Answer::Now(reply) => {
+        Answer::Now(mut reply) => {
+            if let Err(ds) = &mut reply {
+                explain_failed(&failed, ds);
+            }
             call.log(&reply);
             return Answer::Now(reply);
         }
@@ -2303,18 +2369,24 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
         let done =
             catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|p| Done::Reply(Err(crashed(&*p))));
         match done {
-            Done::Reply(reply) => {
+            Done::Reply(mut reply) => {
+                if let Err(ds) = &mut reply {
+                    explain_failed(&failed, ds);
+                }
                 // Logged before the reply is sent, so a sequential client's lines are in order.
                 call.log(&reply);
                 Done::Reply(reply)
             }
             Done::OnWorker(last) => Done::OnWorker(Box::new(move |st| {
-                let reply = catch_unwind(AssertUnwindSafe(|| last(st))).unwrap_or_else(|p| {
+                let mut reply = catch_unwind(AssertUnwindSafe(|| last(st))).unwrap_or_else(|p| {
                     // A last step may write the image (a check's merge, C5b), and a panic may
                     // leave a cache half-updated.
                     st.changed();
                     Err(crashed(&*p))
                 });
+                if let Err(ds) = &mut reply {
+                    explain_failed(&st.failed_defines, ds);
+                }
                 call.log(&reply);
                 reply
             })),

@@ -61,6 +61,9 @@ pub struct State {
     /// debug session's) `env_read` flag here, and `route` takes it, so the call's log line is
     /// redacted if an env var was read (F1 spec §6).
     pub redact: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Names of `def`s in define batches that failed, with the batch's first error (A1 D-2).
+    /// In memory only.
+    pub failed_defines: std::collections::HashMap<String, String>,
 }
 
 /// The environment variable that sets [`State::check_time`], in milliseconds.
@@ -372,6 +375,7 @@ impl Worker {
                             allow_net: opts.allow_net,
                             fs,
                             redact: None,
+                            failed_defines: Default::default(),
                         }
                     }
                     Err(d) => {

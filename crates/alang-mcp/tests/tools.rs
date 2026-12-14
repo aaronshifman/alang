@@ -2368,3 +2368,66 @@ fn over_application_reports_the_arity() {
         "type.not_a_function"
     );
 }
+
+/// D-2: a name from a failed define batch explains itself, until it is defined.
+#[test]
+fn a_failed_batch_explains_its_missing_names() {
+    let f = fx();
+    let ds = f
+        .call(
+            "define",
+            json!({"source": "(def a1 (fn (x) x))\n(def kaboom (+ 1 \"x\"))"}),
+        )
+        .unwrap_err();
+    let first = format!("{}: {}", ds[0].code, ds[0].message);
+    let ds = f.call("eval", json!({"expr": "(a1 1)"})).unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var");
+    let hint = ds[0].hint.clone().unwrap_or_default();
+    assert!(
+        hint.starts_with(&format!("`a1` was in a define that failed: {first}")),
+        "{hint}"
+    );
+    f.ok("define", json!({"source": "(def a1 (fn (x) x))"}));
+    f.ok(
+        "update",
+        json!({"name": "a1", "source": "(def a1 (fn (x) (+ x 0)))"}),
+    );
+    let ds = f
+        .call("typeof", json!({"expr": "(kaboom-not-there)"}))
+        .unwrap_err();
+    assert!(
+        !ds[0]
+            .hint
+            .clone()
+            .unwrap_or_default()
+            .contains("define that failed")
+    );
+    // a1 is defined now: no unknown_var at all; kaboom is still remembered.
+    let ds = f.call("typeof", json!({"expr": "kaboom"})).unwrap_err();
+    assert!(
+        ds[0]
+            .hint
+            .clone()
+            .unwrap_or_default()
+            .starts_with("`kaboom` was in a define that failed")
+    );
+}
+
+/// D-2: names under a batch's `(namespace …)` match by their short name too.
+#[test]
+fn a_failed_namespaced_batch_explains_its_names() {
+    let f = fx();
+    f.call(
+        "define",
+        json!({"source": "(namespace geo)\n(def area 1)\n(def bad (+ 1 \"x\"))"}),
+    )
+    .unwrap_err();
+    for expr in ["(area)", "(geo.area)"] {
+        let ds = f.call("eval", json!({ "expr": expr })).unwrap_err();
+        let hint = ds[0].hint.clone().unwrap_or_default();
+        assert!(
+            hint.contains("was in a define that failed"),
+            "{expr}: {ds:#?}"
+        );
+    }
+}

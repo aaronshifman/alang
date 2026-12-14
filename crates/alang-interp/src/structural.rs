@@ -99,12 +99,15 @@ fn holding<'p, W: Walk<'p>, T>(
 /// The Ref and Array objects a walk is inside, by heap slot, innermost last (A1 §2.5, H-3):
 /// entered on the way down and left once their contents are done, so meeting one again is a
 /// cycle, while the same object twice side by side is not. A walk leaves them in the order it
-/// entered them, so leaving pops. Membership is a scan of the stack while it is at most
-/// `PATH_SCAN` deep, then a set (as runtime.c's), so a long chain of Refs costs O(1) per entry.
-/// Only Ref/Array values touch it.
+/// entered them, so leaving pops. The stack's first `PATH_SCAN` entries live inline in `first`,
+/// the rest in `more`; while none has gone past `first`, membership is a scan of it, with no
+/// allocation (A1-B), and from then on a set (as runtime.c's), so a long chain of Refs costs O(1)
+/// per entry. Only Ref/Array values touch it.
 #[derive(Default)]
 struct OnPath {
-    stack: Vec<usize>,
+    first: [usize; PATH_SCAN],
+    len: usize,
+    more: Vec<usize>,
     set: Option<HashSet<usize>>,
 }
 
@@ -114,6 +117,19 @@ impl OnPath {
     /// Enters `w` (a Ref or Array); false when it is already on the path (a cycle).
     fn enter(&mut self, w: Word) -> bool {
         let slot = Heap::slot(w).expect("a Ref or Array is always a pointer");
+        if self.set.is_none() && self.len < PATH_SCAN {
+            if self.first[..self.len].contains(&slot) {
+                return false;
+            }
+            self.first[self.len] = slot;
+            self.len += 1;
+            return true;
+        }
+        self.enter_deep(slot)
+    }
+    /// `enter` once `first` is full or the set exists.
+    #[cold]
+    fn enter_deep(&mut self, slot: usize) -> bool {
         match &mut self.set {
             Some(set) => {
                 if !set.insert(slot) {
@@ -121,26 +137,39 @@ impl OnPath {
                 }
             }
             None => {
-                if self.stack.contains(&slot) {
+                if self.first.contains(&slot) {
                     return false;
                 }
-                if self.stack.len() == PATH_SCAN {
-                    self.set = Some(self.stack.iter().copied().chain([slot]).collect());
-                }
+                let set = self.first.iter().copied().chain([slot]).collect();
+                self.set = Some(set);
             }
         }
-        self.stack.push(slot);
+        if self.len < PATH_SCAN {
+            self.first[self.len] = slot;
+        } else {
+            self.more.push(slot);
+        }
+        self.len += 1;
         true
     }
     /// Leaves `w`, the innermost object on the path.
     fn leave(&mut self, w: Word) {
-        let slot = self.stack.pop();
+        let Some(len) = self.len.checked_sub(1) else {
+            debug_assert!(false, "a walk leaves only what it entered");
+            return;
+        };
+        self.len = len;
+        let slot = if len < PATH_SCAN {
+            self.first[len]
+        } else {
+            self.more.pop().unwrap_or_default()
+        };
         debug_assert_eq!(
-            slot,
+            Some(slot),
             Heap::slot(w),
             "a walk leaves in reverse order of entering"
         );
-        if let (Some(set), Some(slot)) = (&mut self.set, slot) {
+        if let Some(set) = &mut self.set {
             set.remove(&slot);
         }
     }

@@ -5315,11 +5315,13 @@ static void held_release(Held *h) {
 /* The Ref and Array objects a walk is inside, innermost last (A1 §2.5, H-3): entered on the way
  * down and left once their contents are done, so meeting one again is a cycle, while the same
  * object twice side by side is not. Only Ref/Array values touch it, and a walk leaves them in
- * the order it entered them, so leaving pops. Membership is a scan of the stack while it is at
- * most PATH_SCAN deep, then a lookup in `set` (open addressing, linear probing, 0 for empty: a
- * Ref or Array is never the null pointer), so a long chain of Refs costs O(1) per entry. */
-typedef struct { W *v; size_t n, cap; W *set; size_t mask; } OnPath;
+ * the order it entered them, so leaving pops. The stack's first PATH_SCAN entries live in `in`,
+ * inside the walk's guard on the C stack, the rest in `v`. While no entry has gone past `in`,
+ * membership is an inline scan of it (A1-B); from then on it is a lookup in `set` (open
+ * addressing, linear probing, 0 for empty: a Ref or Array is never the null pointer), so a long
+ * chain of Refs costs O(1) per entry. */
 #define PATH_SCAN 16
+typedef struct { W in[PATH_SCAN]; size_t n; W *v; size_t cap; W *set; size_t mask; } OnPath;
 static size_t path_hash(W w) {
     uint64_t h = (uint64_t)w * 0x9E3779B97F4A7C15ULL;
     return (size_t)(h ^ (h >> 29));
@@ -5336,45 +5338,75 @@ static void set_del(W *set, size_t mask, W w) {
     while (set[i] != w) i = (i + 1) & mask;
     set[i] = 0;
 }
+/* The path's i-th entry from the bottom. */
+static W path_at(const OnPath *p, size_t i) { return i < PATH_SCAN ? p->in[i] : p->v[i - PATH_SCAN]; }
 /* Makes `set` hold the stack, with `size` (a power of two) slots. */
 static void path_rehash(int32_t fid, OnPath *p, size_t size) {
     free(p->set);
     p->set = calloc(size, sizeof(W));
     if (!p->set) OOM(fid);
     p->mask = size - 1;
-    for (size_t i = 0; i < p->n; i++) set_put(p->set, p->mask, p->v[i]);
+    for (size_t i = 0; i < p->n; i++) set_put(p->set, p->mask, path_at(p, i));
 }
-/* Enters w; 0 when it is already on the path (a cycle). Not inlined: it would crowd the walks'
- * loops, which every value goes through (A1 perf check). */
-__attribute__((noinline)) static int path_enter(int32_t fid, OnPath *p, W w) {
+/* path_enter once `in` is full or the set exists. Out of line: it would crowd the walks' loops,
+ * which every value goes through (A1 perf check). */
+__attribute__((noinline)) static int path_enter_deep(int32_t fid, OnPath *p, W w) {
     if (p->set) {
         for (size_t i = path_hash(w) & p->mask; p->set[i]; i = (i + 1) & p->mask)
             if (p->set[i] == w) return 0;
     } else {
-        for (size_t i = 0; i < p->n; i++)
-            if (p->v[i] == w) return 0;
+        for (size_t i = 0; i < PATH_SCAN; i++) /* `in` is full */
+            if (p->in[i] == w) return 0;
     }
-    if (p->n == p->cap) {
-        p->cap = p->cap ? p->cap * 2 : PATH_SCAN;
-        p->v = realloc(p->v, p->cap * sizeof(W));
-        if (!p->v) OOM(fid);
+    if (p->n < PATH_SCAN) p->in[p->n] = w;
+    else {
+        size_t k = p->n - PATH_SCAN;
+        if (k == p->cap) {
+            p->cap = p->cap ? p->cap * 2 : PATH_SCAN;
+            p->v = realloc(p->v, p->cap * sizeof(W));
+            if (!p->v) OOM(fid);
+        }
+        p->v[k] = w;
     }
-    p->v[p->n++] = w;
+    p->n++;
     if (p->set) {
         if (p->n * 2 > p->mask + 1) path_rehash(fid, p, (p->mask + 1) * 2); /* at most half full */
         else set_put(p->set, p->mask, w);
-    } else if (p->n > PATH_SCAN) path_rehash(fid, p, 4 * PATH_SCAN);
+    } else path_rehash(fid, p, 4 * PATH_SCAN); /* the first entry past `in` */
     return 1;
 }
-static void path_leave(OnPath *p) {
+/* Enters w; 0 when it is already on the path (a cycle). */
+static inline int path_enter(int32_t fid, OnPath *p, W w) {
+    if (__builtin_expect(p->n < PATH_SCAN && !p->set, 1)) {
+        for (size_t i = 0; i < p->n; i++)
+            if (p->in[i] == w) return 0;
+        p->in[p->n++] = w;
+        return 1;
+    }
+    return path_enter_deep(fid, p, w);
+}
+/* path_leave once the set exists, and the underflow check. */
+__attribute__((noinline)) static void path_leave_deep(OnPath *p) {
     if (!p->n) INTERNAL(-1, "path stack underflow");
-    W w = p->v[--p->n];
-    if (p->set) set_del(p->set, p->mask, w);
+    p->n--;
+    set_del(p->set, p->mask, path_at(p, p->n));
+}
+static inline void path_leave(OnPath *p) {
+    if (__builtin_expect(p->n && !p->set, 1)) p->n--;
+    else path_leave_deep(p);
+}
+/* An empty path; `in` is left unset, since only its first n entries are read. */
+static inline void path_init(OnPath *p) {
+    p->n = 0;
+    p->v = NULL;
+    p->cap = 0;
+    p->set = NULL;
 }
 static void path_free(OnPath *p) {
     free(p->v);
     free(p->set);
 }
+
 /* `op` met a Ref or Array inside itself. */
 __attribute__((noreturn)) static void cyclic(int32_t fid, const char *op) {
     rt_fault(fid, "eval.cyclic_value", "`%s` reached a cyclic value: a Ref or Array that contains itself", op);
@@ -5393,7 +5425,14 @@ static void cmp_unwind(CmpGuard *g) {
 /* `op` (eq or compare) names the builtin in a cycle's fault. */
 static int compare_words(int32_t fid, W a0, W b0, const char *op) {
     Thr *t = thr();
-    CmpGuard g __attribute__((cleanup(cmp_unwind))) = { t, t->csp, 0, {0}, {0}, {0} };
+    /* Field by field: an initializer would zero the paths' `in` on every call. */
+    CmpGuard g __attribute__((cleanup(cmp_unwind)));
+    g.t = t;
+    g.base = t->csp;
+    g.called = 0;
+    g.held = (Held){0};
+    path_init(&g.l);
+    path_init(&g.r);
     size_t base = g.base;
     int canon = alang_canon_count != 0;
     cpush(t, fid, (CItem){a0, b0, 0, 0, CMP_PAIR});
@@ -5490,7 +5529,10 @@ static void hash_unwind(HashGuard *g) { free(g->st); held_release(&g->held); pat
 #define HASH_LEAVE ((W)4)
 W rt_p_hash(int32_t fid, W w0) {
     uint64_t fnv = 0xcbf29ce484222325ULL;
-    HashGuard g __attribute__((cleanup(hash_unwind))) = { NULL, {0}, {0} };
+    HashGuard g __attribute__((cleanup(hash_unwind))); /* field by field, as in compare_words */
+    g.st = NULL;
+    g.held = (Held){0};
+    path_init(&g.p);
     size_t sp = 0, cap = 0;
     int canon = alang_canon_count != 0;
 #define HPUSH(x) do { if (sp == cap) { cap = cap ? cap * 2 : 256; g.st = realloc(g.st, cap * sizeof(W)); if (!g.st) OOM(fid); } g.st[sp++] = (x); } while (0)
@@ -5773,7 +5815,11 @@ enum { SHOW_RELEASE, SHOW_LEAVE };
 static void show_unwind(ShowGuard *g) { free(g->st); free(g->out->b); held_release(&g->held); path_free(&g->p); }
 W rt_p_show(int32_t fid, W w0) {
     Buf out = {.fid = fid};
-    ShowGuard g __attribute__((cleanup(show_unwind))) = { NULL, &out, {0}, {0} };
+    ShowGuard g __attribute__((cleanup(show_unwind))); /* field by field, as in compare_words */
+    g.st = NULL;
+    g.out = &out;
+    g.held = (Held){0};
+    path_init(&g.p);
     size_t sp = 0, cap = 0;
     int canon = alang_canon_count != 0;
 #define SPUSH(x, t) do { if (sp == cap) { cap = cap ? cap * 2 : 256; g.st = realloc(g.st, cap * sizeof(SItem)); if (!g.st) OOM(fid); } g.st[sp++] = (SItem){(x), (t)}; } while (0)

@@ -2354,11 +2354,10 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
         start,
         redact: st.redact.take(),
     };
-    let failed = st.failed_defines.clone();
     let work = match answer {
         Answer::Now(mut reply) => {
             if let Err(ds) = &mut reply {
-                explain_failed(&failed, ds);
+                explain_failed(&st.failed_defines, ds);
             }
             call.log(&reply);
             return Answer::Now(reply);
@@ -2369,10 +2368,8 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
         let done =
             catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|p| Done::Reply(Err(crashed(&*p))));
         match done {
-            Done::Reply(mut reply) => {
-                if let Err(ds) = &mut reply {
-                    explain_failed(&failed, ds);
-                }
+            // A pooled reply is a runtime fault, never `resolve.unknown_var`: no hint needed.
+            Done::Reply(reply) => {
                 // Logged before the reply is sent, so a sequential client's lines are in order.
                 call.log(&reply);
                 Done::Reply(reply)

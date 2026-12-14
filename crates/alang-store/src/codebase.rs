@@ -4267,52 +4267,64 @@ impl Codebase {
         Ok(out)
     }
 
-    /// The names with a stored todo entry that the expression `def` reaches through stored
-    /// dependencies (its own references are the roots). Nothing is walked when no todo entry
-    /// is stored.
+    /// The names with a stored todo entry (holes' aside) that the expression `def` reaches
+    /// through stored dependencies: its own references, definitions, data types and effects, are
+    /// the roots, as a stored definition's `deps` would be. References a splice generates when
+    /// the expression is expanded are not roots. Nothing is walked when no such entry is stored.
     pub fn stale_reached(&self, def: &HDef) -> Result<Vec<Stale>, Diagnostic> {
-        self.stale_from(crate::refs::term_refs(def, Hash([0; 32])))
+        let group = Hash([0; 32]);
+        let roots = term_refs(def, group)
+            .into_iter()
+            .chain(term_effect_refs(def, group).into_iter().map(effect_member));
+        self.stale_from_members(roots)
     }
 
-    /// As `stale_reached`, from the member `name` is bound to (build's main), that member included.
-    pub fn stale_from_name(&self, name: &str) -> Result<Vec<Stale>, Diagnostic> {
-        let (_, m, _) = self.lookup(name)?;
-        self.stale_from([m])
+    /// As `stale_reached`, from the members `names` are bound to (`lookup`'s names: a replay's
+    /// property and implementation), those members included. A name bound to nothing adds no root.
+    pub fn stale_from_names(&self, names: &[&str]) -> Result<Vec<Stale>, Diagnostic> {
+        let mut roots = Vec::new();
+        for name in names {
+            match self.lookup(name) {
+                Ok((_, m, _)) => roots.push(m),
+                Err(d) if d.code == "store.not_found" => {}
+                Err(d) => return Err(d),
+            }
+        }
+        self.stale_from_members(roots)
     }
 
-    fn stale_from(
+    /// As `stale_reached`, from the definition `main` names, as `holes_reachable` resolves it:
+    /// build's check. Empty when `main` is no stored definition (a builtin or prelude function).
+    pub fn stale_from_main(&self, main: &str) -> Result<Vec<Stale>, Diagnostic> {
+        match get_name(&self.conn, Kind::Term, main)? {
+            Some(m) => self.stale_from_members([m]),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The stored todo names (holes' aside) that `roots` reach, roots included, sorted by name.
+    /// The walk goes backwards, from each todo name's member over its dependents, so its cost
+    /// follows the todo set, not the code the roots reach (std, say).
+    pub fn stale_from_members(
         &self,
         roots: impl IntoIterator<Item = MemberRef>,
     ) -> Result<Vec<Stale>, Diagnostic> {
         // A hole's entries (`type.hole`, `type.hole_dependency`) hold the current code, not a
         // version from before a change: `eval.hole` and `build.has_holes` speak for them.
         let mut stored = todos(&self.conn)?;
-        stored.retain(|(_, _, r)| {
-            let code = r.split_once(':').map_or(r.as_str(), |(c, _)| c);
-            code != "type.hole" && code != "type.hole_dependency"
-        });
+        stored.retain(|(_, _, r)| !crate::holes::is_hole_reason(r));
         if stored.is_empty() {
             return Ok(Vec::new());
         }
-        let mut bound: HashMap<MemberRef, Vec<Stale>> = HashMap::new();
-        for (kind, name, reason) in stored {
-            if let Some(m) = get_name(&self.conn, kind, &name)? {
-                bound
-                    .entry(m)
-                    .or_default()
-                    .push(Stale { kind, name, reason });
-            }
-        }
-        let (mut seen, mut work) = (HashSet::new(), roots.into_iter().collect::<Vec<_>>());
+        let roots: HashSet<MemberRef> = roots.into_iter().collect();
         let mut out = Vec::new();
-        while let Some(m) = work.pop() {
-            if !seen.insert(m) {
+        for (kind, name, reason) in stored {
+            let Some(m) = get_name(&self.conn, kind, &name)? else {
                 continue;
+            };
+            if reaching(&self.conn, m)?.iter().any(|r| roots.contains(r)) {
+                out.push(Stale { kind, name, reason });
             }
-            if let Some(es) = bound.get(&m) {
-                out.extend(es.iter().cloned());
-            }
-            work.extend(dependencies(&self.conn, m)?);
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)

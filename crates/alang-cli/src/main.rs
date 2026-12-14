@@ -362,9 +362,10 @@ fn write_diagnostics(ds: &[Diagnostic], err: &mut dyn Write) {
 /// Prints `ds` and returns the status for them: 101 if any is a fault, else 1.
 fn fail(ds: &[Diagnostic]) -> ExitCode {
     print_diagnostics(ds);
+    // An `eval.stale` note rides along with the errors (A1 T7): it is no fault itself.
     if ds
         .iter()
-        .any(|d| d.code.starts_with("eval.") || d.code == "splice.io")
+        .any(|d| (d.code.starts_with("eval.") && d.code != "eval.stale") || d.code == "splice.io")
     {
         ExitCode::from(FAULT)
     } else {

@@ -3198,10 +3198,6 @@ fn native_agrees_with_eval(tag: &str, src: &str) -> Option<String> {
 /// differently.
 #[test]
 fn an_old_version_of_a_type_keeps_its_canonical_function_under_eval() {
-    if alang_llvm::find_clang().is_none() {
-        eprintln!("warning: clang not found; skipping stale-canonical");
-        return;
-    }
     let tmp = temp_dir("stale-canonical");
     let dir = tmp.path();
     let db = dir.join("code.db");

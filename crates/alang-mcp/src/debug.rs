@@ -800,16 +800,10 @@ fn prepare_start(
                 env_read,
             );
             // The property's (and implementation's) stored dependencies, as an expression's.
-            let mut reached = Vec::new();
-            for name in std::iter::once(&r.property).chain(r.implementation.as_ref()) {
-                match st.cb.stale_from_name(name) {
-                    Ok(s) => reached.extend(s),
-                    Err(d) if d.code == "store.not_found" => {}
-                    Err(d) => return Err(one(d)),
-                }
-            }
-            reached.sort_by(|a, b| a.name.cmp(&b.name));
-            reached.dedup();
+            let names: Vec<&str> = std::iter::once(r.property.as_str())
+                .chain(r.implementation.as_deref())
+                .collect();
+            let reached = st.cb.stale_from_names(&names).map_err(one)?;
             let stale = stale_notes(&reached, "ran");
             let maps = Maps::build(&st.cb, &replay.prog, None);
             let start = Start {

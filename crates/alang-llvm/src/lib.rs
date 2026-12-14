@@ -48,6 +48,7 @@ pub fn build_sanitized(
     out: &Path,
     kind: &str,
 ) -> Result<Built, Vec<Diagnostic>> {
+    refuse_stale(cb, main)?;
     build_inner(cb, main, out, &mut Expansions::default(), Some(kind))
 }
 
@@ -55,11 +56,7 @@ pub fn build_sanitized(
 /// from before the change (A1 T7, H-2). A builtin or prelude `main` is no stored name and reaches
 /// nothing.
 fn refuse_stale(cb: &Codebase, main: &str) -> Result<(), Vec<Diagnostic>> {
-    let stale = match cb.stale_from_name(main) {
-        Ok(s) => s,
-        Err(d) if d.code == "store.not_found" => Vec::new(),
-        Err(d) => return Err(vec![d]),
-    };
+    let stale = cb.stale_from_main(main).map_err(|d| vec![d])?;
     if stale.is_empty() {
         return Ok(());
     }

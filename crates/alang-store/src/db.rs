@@ -755,6 +755,35 @@ pub(crate) fn insert_dep(conn: &Connection, from: MemberRef, to: MemberRef) -> D
     Ok(())
 }
 
+/// `to` and every member that reaches it through `deps`, transitively (one recursive query over
+/// the `deps_to` index; `UNION` stops at cycles). Unordered.
+pub(crate) fn reaching(conn: &Connection, to: MemberRef) -> DbResult<Vec<MemberRef>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "WITH RECURSIVE up(h, i) AS (
+                 SELECT ?1, ?2
+                 UNION
+                 SELECT d.from_hash, d.from_idx FROM deps d JOIN up ON d.to_hash = up.h AND d.to_idx = up.i
+             )
+             SELECT h, i FROM up",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![&to.hash.0[..], to.idx], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?))
+        })
+        .map_err(internal)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (h, i) = row.map_err(internal)?;
+        out.push(MemberRef {
+            hash: hash_of(h)?,
+            idx: i,
+        });
+    }
+    Ok(out)
+}
+
 pub(crate) fn dependents(conn: &Connection, to: MemberRef) -> DbResult<Vec<MemberRef>> {
     refs(
         conn,

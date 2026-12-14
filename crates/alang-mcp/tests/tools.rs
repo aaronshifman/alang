@@ -2438,7 +2438,7 @@ fn stale_code_is_flagged() {
     let f = fx();
     f.ok(
         "define",
-        json!({"source": "(def sp (fn (c) (< c 5)))\n(def words (fn (s) (if (sp s) 0 1)))\n(def main (fn () (words 3)))"}),
+        json!({"source": "(def sp (fn (c) (< c 5)))\n(def words (fn (s) (if (sp s) 0 1)))\n(def main (fn () (println (show (words 3)))))"}),
     );
     // A type change to sp breaks words: words goes to todo, keeping its old version.
     let r = f.ok(
@@ -2472,6 +2472,12 @@ fn stale_code_is_flagged() {
             .ends_with("this ran its version from before that change"),
         "{n}"
     );
+    // A faulting eval carries the notes after its errors.
+    let ds = f
+        .call("eval", json!({"expr": "(do (words 3) (/ 1 0))"}))
+        .unwrap_err();
+    let codes: Vec<&str> = ds.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["eval.div_by_zero", "eval.stale"], "{ds:#?}");
     let r = f.ok("typeof", json!({"expr": "(words 3)"}));
     let n = r["notes"]
         .as_array()
@@ -2496,4 +2502,26 @@ fn stale_code_is_flagged() {
         f.err("build", json!({"main": "main", "output": "a1-out"})),
         "build.stale"
     );
+}
+
+/// A1 T7: at most 20 `eval.stale` notes, then one counting the rest.
+#[test]
+fn stale_notes_are_capped() {
+    let stale: Vec<alang_store::Stale> = (0..21)
+        .map(|i| alang_store::Stale {
+            kind: alang_store::Kind::Term,
+            name: format!("n{i:02}"),
+            reason: "type.mismatch: x".to_string(),
+        })
+        .collect();
+    let notes = tools::stale_notes(&stale, "ran");
+    assert_eq!(notes.len(), 21);
+    assert!(notes.iter().all(|d| d.code == "eval.stale"));
+    assert!(
+        notes[19].message.starts_with("`n19` is in todo ("),
+        "{:?}",
+        notes[19]
+    );
+    assert_eq!(notes[20].message, "1 more names in todo are reached");
+    assert_eq!(tools::stale_notes(&stale[..20], "ran").len(), 20);
 }

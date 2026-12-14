@@ -28,6 +28,7 @@ use crate::view::member_name;
 pub enum ProbeAt<'a> {
     Member(Hash, u32),
     Entry(&'a str, &'a HDef),
+    /// A frame of a session's redefinition: typed in its source, at its member's scheme.
     Redefined(&'a Redefinition),
 }
 
@@ -630,9 +631,13 @@ impl Codebase {
         let mentions = |t: &str, v: &str| type_words(t).any(|w| w == v);
         // Each local's type, as `debug_eval` of its name reports it. An inner binder shadows
         // an outer one of the same name, so each name is probed once.
+        let stored;
         let map = match at {
-            ProbeAt::Member(h, i) => self.source_map(&h, i).ok()?,
-            ProbeAt::Redefined(r) => r.map.clone(),
+            ProbeAt::Member(h, i) => {
+                stored = self.source_map(&h, i).ok()?;
+                &stored
+            }
+            ProbeAt::Redefined(r) => &r.map,
             ProbeAt::Entry(..) => return None,
         };
         if node as usize >= map.len() {
@@ -739,7 +744,10 @@ fn redefined(cx: &EvalContext, r: &Redefinition) -> Result<Checkable, Vec<Diagno
         )));
     };
     if d.ann.is_none()
-        && let Some(s) = r.group.first().and_then(|def| cx.scheme_of(def, r.new.0))
+        && let Some(s) = r
+            .group
+            .get(r.new.1 as usize)
+            .and_then(|def| cx.scheme_of(def, r.new.0))
     {
         d.ann = Some(s.to_surface_exact());
     }
@@ -817,10 +825,11 @@ mod tests {
             .debug_probe(&cx, ProbeAt::Redefined(&r), node, "(+ k n)")
             .unwrap();
         assert_eq!(p.type_text, "Int");
-        // Not a binder of the stored code's: `k` is the new code's.
+        // Not a binder of the stored code's: `k` is the new code's, in scope as an `Int`.
         let e = cb
             .debug_probe(&cx, ProbeAt::Redefined(&r), node, "(+ k \"a\")")
             .unwrap_err();
+        assert_eq!(e[0].code, "type.mismatch", "{e:#?}");
         assert!(e[0].path.as_deref().unwrap().starts_with("expr"), "{e:#?}");
         // A more general body is typed at the old type: `x` is an `Int` here.
         let id = cb

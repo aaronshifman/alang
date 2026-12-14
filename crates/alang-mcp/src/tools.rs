@@ -488,7 +488,9 @@ pub struct DebugRedefineParams {
     /// The new definition: a `def` form naming it (in full or relative to its namespace), as
     /// `update` takes it.
     pub source: String,
-    /// Also `update` the codebase. Not taken yet: `true` is refused.
+    /// Also `update` the codebase with `source` once the session has taken it (`commit: true`):
+    /// this session stays usable, every other one goes stale. A refused update changes nothing,
+    /// and the redefinition stays this session's only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<bool>,
 }
@@ -889,21 +891,37 @@ fn refines_json(rs: &[alang_store::Refinement]) -> Value {
 
 /// Replaces `p.name`'s definition with `p.source` and runs the checks it left pending.
 pub fn update_report(st: &mut State, p: UpdateParams) -> Result<UpdateReport, Vec<Diagnostic>> {
+    update_report_keeping(st, p, None)
+}
+
+/// As `update_report`, keeping debug session `keep` (if any) open, at the new generation:
+/// `debug_redefine`'s commit (D2c A19, B12). Every other session goes stale.
+pub(crate) fn update_report_keeping(
+    st: &mut State,
+    p: UpdateParams,
+    keep: Option<u64>,
+) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
     let updated = st.cb.update(&p.name, &p.source)?;
-    Ok(updated_report(st, updated, p.name))
+    Ok(updated_report(st, updated, p.name, keep))
 }
 
 /// Fills hole `p.hole` of `p.name` with `p.source` (TH1), then as `update_report`.
 pub fn fill_report(st: &mut State, p: FillParams) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
     let updated = st.cb.fill(&p.name, &p.hole, &p.source)?;
-    Ok(updated_report(st, updated, p.name))
+    Ok(updated_report(st, updated, p.name, None))
 }
 
 /// The report of an `update` or a `fill` that replaced `name`: runs the checks it left pending.
-fn updated_report(st: &mut State, updated: alang_store::Updated, name: String) -> UpdateReport {
-    st.changed();
+/// Every open debug session goes stale but `keep` (`State::changed_keeping`).
+fn updated_report(
+    st: &mut State,
+    updated: alang_store::Updated,
+    name: String,
+    keep: Option<u64>,
+) -> UpdateReport {
+    st.changed_keeping(keep);
     let scope = Scope::touched(
         updated
             .moved

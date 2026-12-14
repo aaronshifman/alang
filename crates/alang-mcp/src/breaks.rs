@@ -187,8 +187,15 @@ impl Breaks {
     /// commit's alias) has its path resolved again in the member new calls run now, as the
     /// session's maps locate it: in the redefinition, or, for new code alpha-equal to a stored
     /// member, in that member. Its `when` is typed there, as `add` types it. It moves there
-    /// when both work, and is left out (orphaned in this session) otherwise. Every other
-    /// breakpoint is as [`Breaks::specs`] gives it.
+    /// when both work, and is left out (orphaned in this session) otherwise.
+    ///
+    /// A breakpoint the registry moved onto a member a commit bound (B12) goes back to what
+    /// the session runs for that member's original, in the same way: its latest version, or
+    /// the original itself (the session never runs the committed member, unless it is that
+    /// latest version). Where that fails for a member the session did not redefine (its
+    /// program lacks the original), the breakpoint is kept as it is, as it was before the
+    /// commit. A breakpoint already on the member the session runs is not retargeted. Every
+    /// other breakpoint is as [`Breaks::specs`] gives it.
     pub fn session_specs(
         &self,
         cb: &Codebase,
@@ -198,15 +205,18 @@ impl Breaks {
         let (mut specs, mut retargets) = (Vec::new(), Vec::new());
         for b in self.list.values().filter(|b| b.orphaned.is_none()) {
             let from = edits.original(b.target.member);
-            let Some(to) = edits.latest(from) else {
+            let latest = edits.latest(from);
+            let to = latest.unwrap_or(from);
+            if to == b.target.member {
                 specs.push(b.spec());
                 continue;
-            };
+            }
             match retarget(cb, cx, edits, b, to) {
                 Ok(spec) => {
                     specs.push(spec);
                     retargets.push(Retarget::Moved { id: b.id, from, to });
                 }
+                Err(_) if latest.is_none() => specs.push(b.spec()),
                 Err(why) => retargets.push(Retarget::Orphaned {
                     id: b.id,
                     from,
@@ -219,10 +229,11 @@ impl Breaks {
 }
 
 /// What a session's edits did to one breakpoint (D2c B11). `from` is the original member the
-/// session redefined.
+/// session redefined, or a commit's alias continues (B12).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Retarget {
-    /// It stops in member `to`, the redefinition's code, in this session.
+    /// It stops in member `to` in this session: the redefinition's code, or what the session
+    /// runs for a committed member (B12).
     Moved {
         id: u32,
         from: (Hash, u32),

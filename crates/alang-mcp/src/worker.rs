@@ -85,9 +85,20 @@ impl State {
     /// expansion cache and makes every open debug session stale, freeing its program and
     /// snapshots at once (its next call still says `debug.stale`).
     pub fn changed(&mut self) {
+        self.changed_keeping(None);
+    }
+
+    /// As `changed`, except that debug session `keep` (if any and open) stays usable: it moves
+    /// to the new generation with its program and snapshots (`debug_redefine`'s commit, D2c
+    /// A19, B12).
+    pub fn changed_keeping(&mut self, keep: Option<u64>) {
         self.cache.clear();
+        let was = self.generation;
         self.generation += 1;
-        self.debug.free_stale();
+        self.debug.free_stale(keep);
+        if let Some(id) = keep {
+            self.debug.move_to(id, was, self.generation);
+        }
     }
 }
 

@@ -414,6 +414,14 @@ async fn every_tool_description_states_the_call_order() {
                 d.contains("a cancelled `debug_redefine` still applies"),
                 "{d}"
             );
+            // The commit rule (A19): this session is kept, others go stale; a refusal keeps
+            // the redefinition session-only.
+            assert!(
+                d.contains("this session stays usable")
+                    && d.contains("every other session goes stale")
+                    && d.contains("\"commit_refused\""),
+                "{d}"
+            );
         }
         if t.name == "debug_start" {
             assert!(d.contains("`debug_redefine`"), "{d}");

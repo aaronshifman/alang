@@ -1,7 +1,7 @@
-//! Edit-and-continue over MCP (D2c Tasks 6, 7): `debug_redefine`, called through
+//! Edit-and-continue over MCP (D2c Tasks 6–8): `debug_redefine`, called through
 //! `tools::dispatch` on the worker as the server does, and the session's edits reaching
-//! rewinds, forks, `debug_eval` and its breakpoints. Every call is bounded by `WAIT`; std is
-//! installed once for the whole binary.
+//! rewinds, forks, `debug_eval` and its breakpoints, and its commits. Every call is bounded by
+//! `WAIT`; std is installed once for the whole binary.
 #![allow(clippy::result_large_err)]
 
 use std::path::{Path, PathBuf};
@@ -409,21 +409,168 @@ fn busy_and_unknown_sessions_are_refused() {
     assert_eq!(r["interrupted"], true, "{r}");
 }
 
-/// `commit` is refused until it is implemented (D2c Task 8); `false` is the default.
+/// `commit: false` is the default: the store is untouched, so other sessions are not stale.
 #[test]
-fn commit_is_not_taken_yet() {
+fn without_commit_the_store_is_untouched() {
     let f = fx(FG);
-    let id = f.start("(g 10)");
-    let e = f.err(
-        "debug_redefine",
-        json!({"session": id, "name": "f", "source": "(def f (fn (x) (* x 2)))", "commit": true}),
-    );
-    assert_eq!(e.code, "mcp.bad_params", "{e:?}");
+    let (id, other) = (f.start("(g 10)"), f.start("(g 10)"));
     let r = f.ok(
         "debug_redefine",
         json!({"session": id, "name": "f", "source": "(def f (fn (x) (* x 2)))", "commit": false}),
     );
     assert_eq!(r["live"], true, "{r}");
+    assert!(r.get("commit").is_none() && r.get("commit_refused").is_none());
+    assert_eq!(f.step(other, "continue")["value"], "12");
+    assert_eq!(f.ok("eval", json!({"expr": "(g 10)"}))["value"], "12");
+}
+
+/// `debug_redefine` with `commit: true`.
+fn commit(f: &Fx, id: u64, name: &str, src: &str) -> Value {
+    f.ok(
+        "debug_redefine",
+        json!({"session": id, "name": name, "source": src, "commit": true}),
+    )
+}
+
+/// A successful commit runs `update` (todo/checks in the reply), keeps this session live
+/// (its redirects and snapshots usable), and makes every other session stale (A19, A21).
+#[test]
+fn a_commit_keeps_this_session_and_stales_the_others() {
+    let f = fx(FG);
+    let (a, other) = (f.start("(g 10)"), f.start("(g 10)"));
+    f.ok("debug_snapshot", json!({"session": a, "name": "s"}));
+    let r = commit(&f, a, "f", "(def f (fn (x) (* x 2)))");
+    assert!(r["commit"]["moved"].as_array().is_some(), "{r}");
+    assert!(r["commit"]["todo"].as_array().is_some(), "{r}");
+    assert!(r.get("commit_refused").is_none(), "{r}");
+    assert_eq!(r["live"], true, "{r}");
+    // Not in a recursive group: the committed member is the session's new code.
+    let moved = r["commit"]["moved"].as_array().unwrap();
+    let committed = moved.iter().find(|m| m["name"] == "f").expect("f moved");
+    assert!(same_member(&committed["new"], &r["hash"]), "{r}");
+    assert_eq!(f.step(a, "continue")["value"], "40");
+    f.ok("debug_rewind", json!({"session": a, "snapshot": "s"}));
+    assert_eq!(f.step(a, "continue")["value"], "40");
+    assert_eq!(
+        f.err("debug_step", json!({"session": other, "mode": "continue"}))
+            .code,
+        "debug.stale"
+    );
+    // The store has the new code.
+    assert_eq!(f.ok("eval", json!({"expr": "(g 10)"}))["value"], "40");
+}
+
+/// A refused commit (a std name is read-only) keeps the redirect session-only (A19).
+#[test]
+fn a_refused_commit_keeps_the_redirect_session_only() {
+    let f = fx(STD_ALIAS_DEFS);
+    let (a, other) = (f.start(STD_EXPR), f.start(STD_EXPR));
+    let r = commit(&f, a, STD_NAME, STD_NEW);
+    assert!(r["commit_refused"][0]["code"].is_string(), "{r}");
+    assert!(r.get("commit").is_none(), "{r}");
+    assert_eq!(r["redirects"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(f.step(a, "continue")["value"], STD_EXPECTED);
+    // Nothing changed in the store: the other session is not stale.
+    assert_eq!(f.step(other, "continue")["value"], "5");
+}
+
+/// After a commit, a second redefine by the same name continues the session's chain, and a
+/// breakpoint the registry moved to the committed member still hits here (B12).
+#[test]
+fn after_a_commit_the_name_still_continues_the_chain() {
+    let f = fx("(def f (fn (x) (+ x 1)))\n(def g (fn (y) (f y)))");
+    let a = f.start("(g 10)");
+    let first = commit(&f, a, "f", "(def f (fn (x) (* x 2)))");
+    assert!(first["commit"].is_object(), "{first}");
+    let bid = f.ok("debug_break", json!({"path": "f"}))["id"].clone();
+    let r = f.ok(
+        "debug_redefine",
+        json!({"session": a, "name": "f", "source": "(def f (fn (x) (* x 3)))"}),
+    );
+    assert_eq!(r["redirects"].as_array().unwrap().len(), 1, "{r}");
+    // From the session's original f, as before the commit.
+    assert_eq!(r["redirects"][0]["from"], first["redirects"][0]["from"]);
+    assert_eq!(f.step(a, "continue")["breakpoint"]["id"], bid);
+    assert_eq!(f.step(a, "continue")["value"], "30");
+}
+
+/// After a commit, a breakpoint on the committed member, which is also the session's latest
+/// version, applies as it is: no retarget is reported (B11). Redefining back to the code the
+/// session started with removes the redirect, with the original's hash, and the breakpoint
+/// the registry holds on the committed member follows the session's code back.
+#[test]
+fn after_a_commit_the_committed_member_is_the_latest() {
+    let f = fx("(def f (fn (x) (+ x 1)))\n(def g (fn (y) (f y)))");
+    let a = f.start("(g 10)");
+    let first = commit(&f, a, "f", "(def f (fn (x) (* x 2)))");
+    let bid = f.ok("debug_break", json!({"path": "f"}))["id"].clone();
+    let listed = f.ok("debug_breaks", json!({"session": a}));
+    assert!(
+        listed["breakpoints"][0].get("session").is_none(),
+        "{listed}"
+    );
+    assert_eq!(listed["redirects"], first["redirects"], "{listed}");
+    let back = f.ok(
+        "debug_redefine",
+        json!({"session": a, "name": "f", "source": "(def f (fn (x) (+ x 1)))"}),
+    );
+    assert_eq!(back["removed"], true, "{back}");
+    assert_eq!(back["redirects"], json!([]), "{back}");
+    assert_eq!(back["hash"], first["redirects"][0]["from"], "{back}");
+    let listed = f.ok("debug_breaks", json!({"session": a}));
+    assert_eq!(
+        listed["breakpoints"][0]["session"]["moved_to"], back["hash"],
+        "{listed}"
+    );
+    assert_eq!(f.step(a, "continue")["breakpoint"]["id"], bid);
+    assert_eq!(f.step(a, "continue")["value"], "11");
+}
+
+/// Whether `full` (a member as `update` prints it, `HASH` or `HASH:N`) is `short` (as
+/// `debug_redefine` prints it, `#SHORT` or `#SHORT:N`).
+fn same_member(full: &Value, short: &Value) -> bool {
+    let (full, short) = (full.as_str().unwrap(), short.as_str().unwrap());
+    let split = |m: &str| {
+        let (h, i) = m.split_once(':').unwrap_or((m, "0"));
+        (h.trim_start_matches('#').to_string(), i.to_string())
+    };
+    let ((fh, fi), (sh, si)) = (split(full), split(short));
+    fh.starts_with(&sh) && fi == si
+}
+
+/// Two definitions calling each other: a recursive group.
+const EVOD: &str = "(def ev (fn (n) (if (< n 1) true (od (- n 1)))))\n\
+                    (def od (fn (n) (if (< n 1) false (ev (- n 1)))))\n\
+                    (def use (fn (n) (ev n)))";
+
+/// A committed member of a recursive group is checked with its siblings, so its hash is not the
+/// session's new code's: the commit's aliases still take the registry's breakpoints, moved
+/// onto the committed group, to the session's code (B12).
+#[test]
+fn a_commit_in_a_recursive_group_keeps_breakpoints_working() {
+    let f = fx(EVOD);
+    let ev = f.ok("debug_break", json!({"path": "ev"}))["id"].clone();
+    let od = f.ok("debug_break", json!({"path": "od"}))["id"].clone();
+    let a = f.start("(use 2)");
+    // Kept open by its snapshot once its program ends.
+    f.ok("debug_snapshot", json!({"session": a, "name": "s"}));
+    let src = "(def ev (fn (n) (if (< n 1) false (od (- n 1)))))";
+    let r = commit(&f, a, "ev", src);
+    let moved = r["commit"]["moved"].as_array().unwrap();
+    let committed = moved.iter().find(|m| m["name"] == "ev").expect("ev moved");
+    assert!(!same_member(&committed["new"], &r["hash"]), "{r}");
+    // The new ev, then the stored od, then the new ev again: (use 2) is false.
+    for id in [&ev, &od, &ev] {
+        let hit = f.step(a, "continue");
+        assert_eq!(&hit["breakpoint"]["id"], id, "{hit}");
+    }
+    assert_eq!(f.step(a, "continue")["value"], "false");
+    // Another redefine by the name continues the session's chain.
+    let again = f.ok(
+        "debug_redefine",
+        json!({"session": a, "name": "ev", "source": "(def ev (fn (n) (< n 1)))"}),
+    );
+    assert_eq!(again["redirects"][0]["from"], r["redirects"][0]["from"]);
 }
 
 /// The template copy is a working image with std: a std name resolves.
@@ -612,4 +759,18 @@ fn a_redefine_through_an_alias_moves_the_other_name_s_breakpoint() {
     assert_eq!(r["breakpoints"]["moved"], json!([bid]), "{r}");
     assert_eq!(f.step(id, "continue")["breakpoint"]["id"], bid);
     assert_eq!(f.step(id, "continue")["value"], "30");
+}
+
+/// The kept session moves to the commit's generation (B12): a breakpoint condition its next
+/// step types is typed at the image as it is now, not refused as stale.
+#[test]
+fn a_condition_types_after_a_commit() {
+    let f = fx("(def f (fn (x) (+ x 1)))\n(def g (fn (y) (+ (f y) (f (+ y 1)))))");
+    let a = f.start("(g 10)");
+    commit(&f, a, "f", "(def f (fn (x) (* x 2)))");
+    let b = f.ok("debug_break", json!({"path": "f", "when": "(> x 10)"}));
+    let hit = f.step(a, "continue");
+    assert_eq!(hit["breakpoint"]["id"], b["id"], "{hit}");
+    assert!(hit["breakpoint"].get("errors").is_none(), "{hit}");
+    assert_eq!(f.step(a, "continue")["value"], "42");
 }

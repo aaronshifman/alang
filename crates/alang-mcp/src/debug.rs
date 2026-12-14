@@ -18,7 +18,8 @@
 //! A session has edits (D2c): `debug_redefine` checks and lowers a new definition on the
 //! worker and runs it off the worker, as a rewind runs. The registry mirrors each session's
 //! edits, so its forks inherit them and `debug_eval`, watches, conditions and fork overrides
-//! type in its new code.
+//! type in its new code. A commit (`commit: true`) then runs the normal `update`, keeping the
+//! redefining session open at the new generation while every other session goes stale.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -34,7 +35,7 @@ use alang_interp::debug::{
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
 };
-use alang_store::{Codebase, EvalContext, HDef, Hash, Held, Polymorphic, ProbeAt};
+use alang_store::{Codebase, EvalContext, HDef, Hash, Held, Kind, Polymorphic, ProbeAt};
 use alang_syntax::{Diagnostic, Expr, parse_eval};
 use alang_types::{Opacity, Shape};
 use serde_json::{Value, json};
@@ -44,7 +45,7 @@ use crate::tools::{
     self, ClockParam, DebugBreakParams, DebugBreaksParams, DebugEvalParams, DebugForkParams,
     DebugRedefineParams, DebugSessionParams, DebugSnapshotParams, DebugSnapshotRefParams,
     DebugStartParams, DebugStepParams, DebugUnbreakParams, DebugUnwatchParams, DebugWatchParams,
-    StepMode, bounded, one, run_seed,
+    StepMode, UpdateParams, bounded, one, run_seed,
 };
 use crate::worker::{Answer, Done, Reply, State};
 
@@ -407,10 +408,11 @@ impl Sessions {
     /// now, and the program of each idle one, keeping its entry so its next call gets
     /// `debug.stale` as before. A busy session's run goes on (a change doesn't alter a run in
     /// progress): its next call retires it, as `get` does any stale session. A finished
-    /// session is left to `sweep`.
-    pub(crate) fn free_stale(&mut self) {
-        for o in self.open.values_mut() {
-            if o.freed || o.finished() {
+    /// session is left to `sweep`. Session `keep`, if any, is left alone (a commit keeps its
+    /// session, D2c B12: `move_to` then moves it to the new generation).
+    pub(crate) fn free_stale(&mut self, keep: Option<u64>) {
+        for (id, o) in self.open.iter_mut() {
+            if o.freed || o.finished() || keep == Some(*id) {
                 continue;
             }
             o.snapshots = Snapshots::new();
@@ -418,6 +420,19 @@ impl Sessions {
                 o.cell.end();
                 o.freed = true;
             }
+        }
+    }
+
+    /// Moves open session `id` from image generation `from` to `to`, so `get` doesn't call it
+    /// stale: the change was its own commit (D2c B12). A session already stale (freed, or
+    /// started before `from`) stays stale.
+    pub(crate) fn move_to(&mut self, id: u64, from: u64, to: u64) {
+        if let Some(o) = self
+            .open
+            .get_mut(&id)
+            .filter(|o| !o.freed && o.generation == from)
+        {
+            o.generation = to;
         }
     }
 
@@ -933,8 +948,9 @@ fn session_specs(
     st: &State,
     edits: &Edits,
 ) -> Result<(Vec<BreakSpec>, Vec<Retarget>), Vec<Diagnostic>> {
-    // Only a redirected member's breakpoints are retargeted.
-    if !edits.has_redirects() {
+    // Only a redirected member's breakpoints are retargeted, and those the registry moved onto
+    // a member a commit bound (B12).
+    if !edits.has_redirects() && !edits.has_aliases() {
         return Ok((st.breaks.specs(), Vec::new()));
     }
     let cx = st.cb.eval_context().map_err(one)?;
@@ -1888,15 +1904,16 @@ fn polymorphic_hint(poly: &Polymorphic, printed: &[(String, String)], shapes: &H
 /// (`Session::redefine`), as a rewind runs: a paused run continues on the relinked program,
 /// paused where it was; a run at a fault stop, a final fault or ended only keeps the edits
 /// (`"live": false`). The registry's mirror of the edits is updated as the session takes
-/// them, before the cell is idle again; the reply is made back on the worker. It runs no
-/// program, so a cancellation does not stop it.
+/// them, before the cell is idle again; the reply is made back on the worker, after the
+/// commit `commit: true` asks for (A19, B12). It runs no program, so a cancellation does not
+/// stop it.
 pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer {
     if let Err(d) = st.pool.admit() {
         return Answer::Now(Err(one(d)));
     }
     let id = p.session;
-    let prepared = redefine_prepare(st, &p);
-    let (cell, shared, edits, r, snaps, specs) = match prepared {
+    let prepared = redefine_prepare(st, p);
+    let (cell, shared, edits, r, snaps, specs, commit) = match prepared {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
@@ -1933,7 +1950,14 @@ pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer 
                 o.edits_seen = seen;
             }
             let relinked = relinked.map_err(|e| session_error(id, done, &snaps, e))?;
-            Ok(redefined_json(&r, &edits, relinked, done || ended))
+            let mut v = redefined_json(&r, &edits, relinked, done || ended);
+            if let Some(c) = commit {
+                match commit_redefinition(st, id, c) {
+                    Ok(u) => v["commit"] = u,
+                    Err(ds) => v["commit_refused"] = json!(ds),
+                }
+            }
+            Ok(v)
         }))
     }))
 }
@@ -1943,22 +1967,31 @@ pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer 
 struct Redefined {
     /// The name as given, in full.
     name: String,
-    /// The member the session's calls go to now: the new code, or the stored member when the
-    /// source is the stored code again (`removed`).
+    /// The member the session's calls go to now: the new code (or the stored member, when the
+    /// source is the stored code again), or the original member when its redirect is
+    /// `removed`.
     member: (Hash, u32),
     /// Every current name bound to the old member.
     names: Vec<String>,
     /// The (unchanged) type, as `typeof` prints it.
     type_text: String,
-    /// The source is the stored code again: the member's redirect is removed.
+    /// The session runs the original member again: its redirect is removed (or there was
+    /// none).
     removed: bool,
     /// What the new edits did to the redefined member's breakpoints in this session (B11).
     breakpoints: Vec<Retarget>,
 }
 
+/// A `debug_redefine`'s commit (A19, B12): the `update` to run once the session has taken the
+/// redefinition, and the image generation the redefinition was checked at.
+struct Commit {
+    update: UpdateParams,
+    generation: u64,
+}
+
 /// A prepared `debug_redefine`: the session's cell and edits mirror, its edits with the
 /// redefinition, what the reply says of it, the session's snapshots' names (for
-/// `debug.ended`) and the breakpoints it gets with the new edits.
+/// `debug.ended`), the breakpoints it gets with the new edits, and the commit, if asked.
 type RedefineRun = (
     Arc<Cell>,
     Arc<Mutex<Mirror>>,
@@ -1966,6 +1999,7 @@ type RedefineRun = (
     Redefined,
     Vec<String>,
     Vec<BreakSpec>,
+    Option<Commit>,
 );
 
 /// `debug_redefine` on the worker: the open, idle session `p.session`, the new source checked
@@ -1973,15 +2007,8 @@ type RedefineRun = (
 /// retargeted for them (B13 steps 1–4, B11).
 fn redefine_prepare(
     st: &mut State,
-    p: &DebugRedefineParams,
+    p: DebugRedefineParams,
 ) -> Result<RedefineRun, Vec<Diagnostic>> {
-    if p.commit == Some(true) {
-        return Err(diag(
-            "mcp.bad_params",
-            "`commit` comes in a later change: `debug_redefine` does not update the codebase yet",
-            "leave `commit` out, and `update` the definition yourself to keep the change",
-        ));
-    }
     bounded("name", &p.name)?;
     bounded("source", &p.source)?;
     st.breaks.refresh(&st.cb, st.generation);
@@ -1999,17 +2026,34 @@ fn redefine_prepare(
     let cx = cb.eval_context().map_err(one)?;
     let r = cb.debug_redefinition(&cx, &p.name, &p.source)?;
     let old = o.edits();
-    // The chain the redefinition continues (B13 step 3).
+    // The chain the redefinition continues (B13 step 3), as the edits before any alias this
+    // call's commit adds.
     let original = old.original(r.old);
+    let target = if r.same_as_stored { r.old } else { r.new };
+    let commit = (p.commit == Some(true)).then(|| Commit {
+        update: UpdateParams {
+            name: r.name.clone(),
+            // As given: `update` resolves a relative name itself.
+            source: p.source,
+        },
+        generation: *generation,
+    });
     let mut redefined = Redefined {
         name: r.name.clone(),
-        member: if r.same_as_stored { r.old } else { r.new },
+        member: target,
         names: r.names.clone(),
         type_text: r.type_text.clone(),
-        removed: r.same_as_stored,
+        removed: false,
         breakpoints: Vec::new(),
     };
     let edits = old.redefine(cb, &cx, r, &o.config, cache)?;
+    // Removed when no redirect from the chain's original is left: back to the code the
+    // session started with, whether or not that is the stored code now (after a commit, it
+    // is not).
+    if !edits.redirects().iter().any(|i| i.from == original) {
+        redefined.removed = true;
+        redefined.member = original;
+    }
     let (specs, mut retargets) = breaks.session_specs(cb, &cx, &edits);
     retargets.retain(|t| t.from() == original);
     redefined.breakpoints = retargets;
@@ -2021,7 +2065,58 @@ fn redefine_prepare(
         redefined,
         snaps,
         specs,
+        commit,
     ))
+}
+
+/// Runs a redefinition's commit (A19, B12) after session `id` took it: the normal `update`,
+/// keeping this session (at the new generation) and making every other one stale. Each term
+/// it moved is recorded as continuing the original its old member continues, in the session's
+/// edits and their mirror, so the breakpoints the registry moves onto the committed members
+/// still resolve in the session's code (B11), and a later redefine by the name continues the
+/// session's chain. The update's own diagnostics if it is refused, which changes nothing:
+/// the redirect stays session-only. `debug.stale` if the codebase changed since the
+/// redefinition was checked (the session is then stale too).
+fn commit_redefinition(st: &mut State, id: u64, c: Commit) -> Result<Value, Vec<Diagnostic>> {
+    if st.generation != c.generation {
+        return Err(diag(
+            "debug.stale",
+            "the codebase changed while the redefinition ran; nothing was committed",
+            "`update` the definition to keep the change",
+        ));
+    }
+    let report = tools::update_report_keeping(st, c.update, Some(id))?;
+    let moved: Vec<((Hash, u32), (Hash, u32))> = report
+        .updated
+        .moved
+        .iter()
+        .filter(|m| m.kind == Kind::Term)
+        .filter_map(|m| {
+            let old = m.old.as_ref()?;
+            Some(((m.new.hash, m.new.idx), (old.hash, old.idx)))
+        })
+        .collect();
+    if let Some(o) = st.debug.open.get(&id) {
+        let mut m = lock(&o.edits);
+        let mut edits = Edits::clone(&m.edits);
+        for &(new, old) in &moved {
+            edits = edits.with_alias(new, old);
+        }
+        m.edits = Arc::new(edits);
+        // The session's next step gets breakpoints for the aliases.
+        m.version += 1;
+        // An idle cell's session is held by no one (only the worker marks a cell busy). A busy
+        // one (a call pipelined after this one) takes the aliases with its next redefine, from
+        // the mirror; what it runs is the same either way.
+        if !o.cell.is_busy()
+            && let Some(s) = o.cell.lock().as_mut()
+        {
+            for &(new, old) in &moved {
+                s.alias(new, old);
+            }
+        }
+    }
+    Ok(tools::update_json(&report))
 }
 
 /// A member as `debug_redefine` prints it: `#` and its group's short hash, then `:INDEX` for

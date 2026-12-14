@@ -831,6 +831,12 @@ impl Session {
         self.edits.clone()
     }
 
+    /// Records that a commit bound store member `from` to continue `to`'s original (D2c B12,
+    /// `Edits::with_alias`). What the session runs is unchanged, so nothing is handed over.
+    pub fn alias(&mut self, from: (Hash, u32), to: (Hash, u32)) {
+        self.edits = Arc::new(self.edits.with_alias(from, to));
+    }
+
     /// Sends the command `cmd` builds around its reply channel, and waits for the answer.
     fn ask<T>(&mut self, cmd: impl FnOnce(Reply<T>) -> Cmd) -> Result<T, DebugError> {
         if self.ended {

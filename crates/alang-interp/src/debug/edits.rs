@@ -405,6 +405,12 @@ impl Edits {
             .any(|(o, chain)| chain.last().is_some_and(|v| v.member != *o))
     }
 
+    /// Whether a commit bound any store member to an original member (B12): a breakpoint the
+    /// registry moved onto such a member may then run elsewhere in this session.
+    pub fn has_aliases(&self) -> bool {
+        !self.aliases.is_empty()
+    }
+
     /// The member new calls of the original member `original` run, when that isn't `original`
     /// itself: its chain's latest version (B5). A breakpoint on `original` resolves there in
     /// this session (B11).

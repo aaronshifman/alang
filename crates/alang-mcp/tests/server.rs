@@ -338,11 +338,14 @@ async fn the_limits_and_the_call_order_are_stated() {
     // A1 Task 0: eval's limits and the call order live in the tool descriptions.
     let f = fx().await;
     let tools = f.client.list_all_tools().await.unwrap();
-    let eval = tools
-        .iter()
-        .find(|t| t.name == "eval")
-        .and_then(|t| t.description.as_deref())
-        .unwrap_or("");
+    let d = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.description.as_deref())
+            .expect("a tool with a description")
+    };
+    let eval = d("eval");
     for s in [
         "default 10000000",
         "default 5000",
@@ -355,6 +358,8 @@ async fn the_limits_and_the_call_order_are_stated() {
     ] {
         assert!(eval.contains(s), "eval: {s}");
     }
+    // The call order of a tool answered on the worker (`one_at_a_time!`).
+    assert!(d("define").contains("wait for each reply"), "define");
 }
 
 #[tokio::test(flavor = "multi_thread")]

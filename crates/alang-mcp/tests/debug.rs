@@ -285,7 +285,7 @@ fn limits_are_clamped() {
     let r = f.ok("debug_start", json!({ "expr": "(f 1)" }));
     assert_eq!(
         r["limits"],
-        json!({ "max_steps": 10_000_000, "timeout_ms": 5000 }),
+        json!({ "max_steps": 1_000_000_000u64, "timeout_ms": 5000 }),
         "{r}"
     );
     // A small budget runs out like eval's.

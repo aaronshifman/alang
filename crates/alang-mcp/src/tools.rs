@@ -79,7 +79,7 @@ pub struct EvalParams {
     /// names.
     pub expr: String,
     /// The most interpreter steps to run before failing with `eval.budget_exceeded`
-    /// (default 10000000, at most 1000000000).
+    /// (default and maximum 1000000000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<u64>,
     /// The most wall-clock milliseconds to run before failing with `eval.timeout`
@@ -310,8 +310,8 @@ pub struct DebugStartParams {
     /// counterexample bound. Give exactly one of `expr` and `replay`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayParams>,
-    /// The most interpreter steps the session may run, paused time aside (default 10000000,
-    /// clamped to 1..=1000000000).
+    /// The most interpreter steps the session may run, paused time aside (default and maximum
+    /// 1000000000, clamped to 1..=1000000000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<u64>,
     /// The most milliseconds the session may run, not counting time spent paused (default
@@ -1284,14 +1284,15 @@ pub const MAX_STEPS: u64 = 1_000_000_000;
 pub const MAX_TIMEOUT_MS: u64 = 60_000;
 
 /// `config` with a run's requested limits, clamped to `1..=MAX_STEPS` and
-/// `1..=MAX_TIMEOUT_MS`; a limit not asked for is eval's default.
+/// `1..=MAX_TIMEOUT_MS`. Steps not asked for are `MAX_STEPS` (D-1: the time limit binds
+/// first); time not asked for is eval's default.
 pub(crate) fn limits(
     max_steps: Option<u64>,
     timeout_ms: Option<u64>,
     mut config: Config,
 ) -> Config {
     let d = Config::default();
-    config.max_steps = max_steps.unwrap_or(d.max_steps).clamp(1, MAX_STEPS);
+    config.max_steps = max_steps.unwrap_or(MAX_STEPS).clamp(1, MAX_STEPS);
     let ms = timeout_ms
         .unwrap_or(d.timeout.as_millis() as u64)
         .clamp(1, MAX_TIMEOUT_MS);
@@ -2498,7 +2499,7 @@ mod tests {
         assert_eq!((c.max_steps, c.timeout), (1, Duration::from_millis(1)));
         let c = limits(None, None, Config::default());
         let d = Config::default();
-        assert_eq!((c.max_steps, c.timeout), (d.max_steps, d.timeout));
+        assert_eq!((c.max_steps, c.timeout), (MAX_STEPS, d.timeout));
         let c = limits(Some(7), Some(300), Config::default());
         assert_eq!((c.max_steps, c.timeout), (7, Duration::from_millis(300)));
     }

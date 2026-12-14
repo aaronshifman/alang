@@ -2282,3 +2282,18 @@ fn ls_marks_effect_laws_and_shows_conformance_status() {
         "{r}"
     );
 }
+
+/// D-1: a 1M-iteration loop (about 14M steps) runs under eval's default budget.
+#[test]
+fn a_million_iterations_fit_the_default_budget() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def spin (fn (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1)))))"}),
+    );
+    let r = f.ok(
+        "eval",
+        json!({"expr": "(spin 1000000 0)", "timeout_ms": 60000}),
+    );
+    assert_eq!(r["value"], json!("1000000"));
+}

@@ -515,6 +515,7 @@ fn eval(
     let config = Config {
         seed,
         real_clock,
+        max_steps: alang_mcp::tools::MAX_STEPS,
         ..Config::default()
     };
     let w = open_existing(codebase)?;

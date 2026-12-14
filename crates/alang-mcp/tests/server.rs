@@ -347,9 +347,8 @@ async fn the_limits_and_the_call_order_are_stated() {
     };
     let eval = d("eval");
     for s in [
-        "default 10000000",
         "default 5000",
-        "at most 1000000000",
+        "default and maximum 1000000000",
         "at most 60000",
         "heap",
         "1 MiB of captured output",
@@ -359,6 +358,10 @@ async fn the_limits_and_the_call_order_are_stated() {
         assert!(eval.contains(s), "eval: {s}");
     }
     // The call order of a tool answered on the worker (`one_at_a_time!`).
+    assert!(
+        d("debug_start").contains("default and maximum 1000000000"),
+        "debug_start"
+    );
     assert!(d("define").contains("wait for each reply"), "define");
 }
 

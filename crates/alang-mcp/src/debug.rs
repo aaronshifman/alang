@@ -241,11 +241,38 @@ struct Mirror {
     edits: Arc<Edits>,
     /// Bumped on each redefine the session takes.
     version: u64,
+    /// The session itself runs older edits: a commit recorded its aliases here while the
+    /// session was busy (B12). Its next step, rewind or redefine takes these first
+    /// ([`catch_up`]).
+    behind: bool,
 }
 
 /// A new session's mirror of `edits`.
 fn mirror(edits: Arc<Edits>) -> Arc<Mutex<Mirror>> {
-    Arc::new(Mutex::new(Mirror { edits, version: 0 }))
+    Arc::new(Mutex::new(Mirror {
+        edits,
+        version: 0,
+        behind: false,
+    }))
+}
+
+/// Hands session `s` over to its mirror's edits when it is behind them (`Mirror::behind`), as
+/// a redefine does, so the call about to run on it runs the commit's aliases' routes; off the
+/// worker, with the cell claimed. The mark is cleared unless another commit landed meanwhile.
+fn catch_up(s: &mut Session, shared: &Mutex<Mirror>) {
+    let edits = {
+        let m = lock(shared);
+        if !m.behind {
+            return;
+        }
+        m.edits.clone()
+    };
+    // A run whose new thread fails to start has ended, as the call about to run says.
+    let _ = s.redefine(edits.clone());
+    let mut m = lock(shared);
+    if Arc::ptr_eq(&m.edits, &edits) {
+        m.behind = false;
+    }
 }
 
 impl Open {
@@ -880,16 +907,25 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     let id = p.session;
     st.breaks.refresh(&st.cb, st.generation);
     let version = st.breaks.version();
-    let (cell, current, config, edits, edits_version) = match st.debug.get(id, st.generation) {
-        Ok(o) => {
-            st.redact = Some(o.env_read.clone());
-            let m = lock(&o.edits);
-            let current = o.breaks_seen == version && o.edits_seen == m.version;
-            let edits = m.edits.clone();
-            (o.cell.clone(), current, o.config.clone(), edits, m.version)
-        }
-        Err(ds) => return Answer::Now(Err(ds)),
-    };
+    let (cell, current, config, edits, edits_version, shared) =
+        match st.debug.get(id, st.generation) {
+            Ok(o) => {
+                st.redact = Some(o.env_read.clone());
+                let m = lock(&o.edits);
+                let current = o.breaks_seen == version && o.edits_seen == m.version;
+                let edits = m.edits.clone();
+                let shared = o.edits.clone();
+                (
+                    o.cell.clone(),
+                    current,
+                    o.config.clone(),
+                    edits,
+                    m.version,
+                    shared,
+                )
+            }
+            Err(ds) => return Answer::Now(Err(ds)),
+        };
     let Some(running) = Running::claim(&cell) else {
         return Answer::Now(Err(busy()));
     };
@@ -914,7 +950,12 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
         let mut typer = typer;
         let link = halt.link(&cell.interrupt);
         let (r, done, ended) = running.run(vec![link], |s| match s {
-            Some(s) => s.step_with(mode, &mut typer),
+            Some(s) => {
+                // A commit while the session was busy (B12): its conditions type against the
+                // aliases' routes too.
+                catch_up(s, &shared);
+                s.step_with(mode, &mut typer)
+            }
             None => Err(DebugError::Ended),
         });
         // Only the reply of a run that ended (a final fault too) names snapshots, and a session
@@ -1275,7 +1316,8 @@ fn eval_prepare(
         let probe = cb
             .debug_probe_held(&cx, at, site.node, &p.expr, &shapes)
             .map_err(|ds| polymorphic_hints(cb, &cx, at, s, site, &shapes, ds))?;
-        let base = s.program().clone();
+        // The mirror's program: the session's own lags it after a commit while busy (B12).
+        let base = edits.program().clone();
         let ext = prepare_extension(
             cb,
             &cx,
@@ -1371,7 +1413,8 @@ fn watch_prepare(
             .eval_context()
             .map_err(|d| DebugError::Diagnostics(one(d)))?;
         let shapes = cx.name_shapes(s.frame_shapes(site)?);
-        let base = s.program().clone();
+        // The mirror's program: the session's own lags it after a commit while busy (B12).
+        let base = edits.program().clone();
         let target = compile_watch(
             cb, &cx, at, site.node, &p.expr, &shapes, p.index, &base, &o.config, cache,
         )
@@ -1479,7 +1522,7 @@ pub fn rewind(st: &mut State, p: DebugSnapshotRefParams, _halt: &Halt) -> Answer
         return Answer::Now(Err(ds));
     }
     let id = p.session;
-    let (cell, snap, diverged, snaps) = match st.debug.get(id, st.generation) {
+    let (cell, snap, diverged, snaps, shared) = match st.debug.get(id, st.generation) {
         Ok(o) => {
             st.redact = Some(o.env_read.clone());
             match o.snapshots.get(&p.snapshot) {
@@ -1488,6 +1531,7 @@ pub fn rewind(st: &mut State, p: DebugSnapshotRefParams, _halt: &Halt) -> Answer
                     snap,
                     o.diverged.clone(),
                     o.snapshots.names(),
+                    o.edits.clone(),
                 ),
                 Err(ds) => return Answer::Now(Err(ds)),
             }
@@ -1500,6 +1544,8 @@ pub fn rewind(st: &mut State, p: DebugSnapshotRefParams, _halt: &Halt) -> Answer
     Answer::Later(Box::new(move || {
         let (r, done, ended) = running.run(Vec::new(), |s| match s {
             Some(s) => {
+                // The rewound run runs the session's edits: a commit's too (B12).
+                catch_up(s, &shared);
                 let r = s.rewind(&snap);
                 diverged.store(s.diverged(), SeqCst);
                 r
@@ -1936,11 +1982,16 @@ pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer 
                 // after this redefine was prepared without them (a pipelined call): they are
                 // carried over, both into what the session takes and into what the mirror
                 // stores, so one landing while the session takes the edits is kept too.
-                let sent = Arc::new(sent.with_aliases_from(&lock(&shared).edits));
+                let before = lock(&shared).edits.clone();
+                let sent = Arc::new(sent.with_aliases_from(&before));
                 let relinked = s.redefine(sent);
                 // Stored while the cell is busy, as a rewind stores `diverged`: a call on the
                 // session after this one sees these edits.
                 let mut m = lock(&shared);
+                // Caught up, unless a commit landed meanwhile (`Mirror::behind`).
+                if Arc::ptr_eq(&m.edits, &before) {
+                    m.behind = false;
+                }
                 m.edits = Arc::new(s.edits().with_aliases_from(&m.edits));
                 m.version += 1;
                 (relinked, breaks, Some(m.version))
@@ -2078,8 +2129,9 @@ fn redefine_prepare(
 /// keeping this session (at the new generation) and making every other one stale. Each term
 /// it moved is recorded as continuing the original its old member continues, in the session's
 /// edits and their mirror, so the breakpoints the registry moves onto the committed members
-/// still resolve in the session's code (B11), and a later redefine by the name continues the
-/// session's chain. The update's own diagnostics if it is refused, which changes nothing:
+/// still resolve in the session's code (B11), a later redefine by the name continues the
+/// session's chain, and code that names a committed member runs the session's code for it
+/// (`Edits::with_aliases`). The update's own diagnostics if it is refused, which changes nothing:
 /// the redirect stays session-only. `debug.stale` if the codebase changed since the
 /// redefinition was checked (the session is then stale too). It runs even when the session
 /// was ended (or evicted) while it took the redefinition: the update was asked for, and there
@@ -2104,21 +2156,27 @@ fn commit_redefinition(st: &mut State, id: u64, c: Commit) -> Result<Value, Vec<
         })
         .collect();
     if let Some(o) = st.debug.open.get(&id) {
-        let mut m = lock(&o.edits);
-        m.edits = Arc::new(m.edits.with_aliases(&moved));
-        // The session's next step gets breakpoints for the aliases.
-        m.version += 1;
-        // An idle cell's session is held by no one (only the worker marks a cell busy). A busy
-        // one is running a call pipelined after this one: a redefine carries the mirror's
-        // aliases over when it writes the mirror (`Edits::with_aliases_from`), so they are not
-        // lost; the session's own copy may lack them until its next redefine, which runs the
-        // same program either way.
+        let aliased = {
+            let mut m = lock(&o.edits);
+            m.edits = Arc::new(m.edits.with_aliases(&moved));
+            // The session's next step gets breakpoints for the aliases.
+            m.version += 1;
+            m.behind = true;
+            m.edits.clone()
+        };
+        // The aliases relink the program (`Edits::with_aliases`): the session hands its paused
+        // run over to it, as a redefine does, so the run, and the conditions typed against
+        // it, reach the session's code through a committed member too (a run that can't
+        // continue just keeps the edits). An idle cell's session is held by no one (only the
+        // worker marks a cell busy). A busy one is running a call pipelined after this one;
+        // it takes the mirror's edits at its next step, rewind or redefine (`Mirror::behind`),
+        // and meanwhile evals and watches are lowered on the mirror's program.
         if !o.cell.is_busy()
             && let Some(s) = o.cell.lock().as_mut()
         {
-            for &(new, old) in &moved {
-                s.alias(new, old);
-            }
+            // A run whose new thread fails to start has ended, as its next call says.
+            let _ = s.redefine(aliased);
+            lock(&o.edits).behind = false;
         }
     }
     Ok(tools::update_json(&report))

@@ -871,3 +871,30 @@ fn a_redefined_dependent_of_a_commit_runs_everywhere() {
     assert_eq!(v["value"], "1002", "{v}");
     assert_eq!(f.step(a, "continue")["value"], "1020");
 }
+
+/// After a commit, the paused run itself takes the aliases' routes (B12): a breakpoint
+/// condition, typed against the program the run runs, that names a committed sibling runs
+/// the session's code. In the session `(od 0)` is `true`; the stored `od` gives `false`.
+#[test]
+fn a_condition_naming_a_committed_sibling_runs_the_session_s_code() {
+    let f = fx(EVOD);
+    let a = f.start("(use 4)");
+    redefine(
+        &f,
+        a,
+        "od",
+        "(def od (fn (n) (if (< n 1) true (ev (- n 1)))))",
+    )
+    .unwrap();
+    let r = commit(
+        &f,
+        a,
+        "ev",
+        "(def ev (fn (n) (if (< n 2) true (od (- n 1)))))",
+    );
+    assert!(r["commit"].is_object(), "{r}");
+    let b = f.ok("debug_break", json!({"path": "ev", "when": "(od 0)"}));
+    let hit = f.step(a, "continue");
+    assert_eq!(hit["breakpoint"]["id"], b["id"], "{hit}");
+    assert!(hit["breakpoint"].get("errors").is_none(), "{hit}");
+}

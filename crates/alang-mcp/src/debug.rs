@@ -1932,11 +1932,16 @@ pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer 
             Some(s) => {
                 // An ended run keeps them for its next rewind (`set_breaks`).
                 let breaks = s.set_breaks(specs).is_ok();
+                // A commit's aliases (B12) are recorded on the mirror, by the worker, possibly
+                // after this redefine was prepared without them (a pipelined call): they are
+                // carried over, both into what the session takes and into what the mirror
+                // stores, so one landing while the session takes the edits is kept too.
+                let sent = Arc::new(sent.with_aliases_from(&lock(&shared).edits));
                 let relinked = s.redefine(sent);
                 // Stored while the cell is busy, as a rewind stores `diverged`: a call on the
                 // session after this one sees these edits.
                 let mut m = lock(&shared);
-                m.edits = s.edits();
+                m.edits = Arc::new(s.edits().with_aliases_from(&m.edits));
                 m.version += 1;
                 (relinked, breaks, Some(m.version))
             }
@@ -2076,7 +2081,9 @@ fn redefine_prepare(
 /// still resolve in the session's code (B11), and a later redefine by the name continues the
 /// session's chain. The update's own diagnostics if it is refused, which changes nothing:
 /// the redirect stays session-only. `debug.stale` if the codebase changed since the
-/// redefinition was checked (the session is then stale too).
+/// redefinition was checked (the session is then stale too). It runs even when the session
+/// was ended (or evicted) while it took the redefinition: the update was asked for, and there
+/// is just no session left to keep.
 fn commit_redefinition(st: &mut State, id: u64, c: Commit) -> Result<Value, Vec<Diagnostic>> {
     if st.generation != c.generation {
         return Err(diag(
@@ -2106,8 +2113,10 @@ fn commit_redefinition(st: &mut State, id: u64, c: Commit) -> Result<Value, Vec<
         // The session's next step gets breakpoints for the aliases.
         m.version += 1;
         // An idle cell's session is held by no one (only the worker marks a cell busy). A busy
-        // one (a call pipelined after this one) takes the aliases with its next redefine, from
-        // the mirror; what it runs is the same either way.
+        // one is running a call pipelined after this one: a redefine carries the mirror's
+        // aliases over when it writes the mirror (`Edits::with_aliases_from`), so they are not
+        // lost; the session's own copy may lack them until its next redefine, which runs the
+        // same program either way.
         if !o.cell.is_busy()
             && let Some(s) = o.cell.lock().as_mut()
         {
@@ -2441,5 +2450,34 @@ mod tests {
         h.request();
         s.retire_cancelled_starts();
         assert!(s.open.contains_key(&id));
+    }
+
+    /// A commit keeps its session (D2c B12): `free_stale(keep)` frees the others, and
+    /// `move_to` moves the kept one to the new generation. A session already stale (started at
+    /// an older generation, or freed) is not moved.
+    #[test]
+    fn a_commit_keeps_only_its_current_session() {
+        let mut s = Sessions::default();
+        let (kept, _a) = add_started(&mut s, None);
+        let (other, _b) = add_started(&mut s, None);
+        let (old, _c) = add_started(&mut s, None);
+        s.open.get_mut(&old).unwrap().generation = 0;
+        for id in [kept, other] {
+            s.open.get_mut(&id).unwrap().generation = 1;
+        }
+        s.free_stale(Some(kept));
+        s.move_to(kept, 1, 2);
+        s.move_to(old, 1, 2);
+        assert_eq!(s.open[&kept].generation, 2);
+        assert_eq!(s.open[&old].generation, 0);
+        assert!(s.get(kept, 2).is_ok());
+        assert_eq!(s.get(other, 2).err().expect("stale")[0].code, "debug.stale");
+        assert_eq!(s.get(old, 2).err().expect("stale")[0].code, "debug.stale");
+        // A session freed as stale stays stale, even at the generation it was moved from.
+        let (freed, _d) = add_started(&mut s, None);
+        let o = s.open.get_mut(&freed).unwrap();
+        (o.generation, o.freed) = (2, true);
+        s.move_to(freed, 2, 3);
+        assert_eq!(s.open[&freed].generation, 2);
     }
 }

@@ -192,8 +192,8 @@ impl Breaks {
     /// A breakpoint the registry moved onto a member a commit bound (B12) goes back to what
     /// the session runs for that member's original, in the same way: its latest version, or
     /// the original itself (the session never runs the committed member, unless it is that
-    /// latest version). Where that fails for a member the session did not redefine (its
-    /// program lacks the original), the breakpoint is kept as it is, as it was before the
+    /// latest version). Where that fails for a member the session did not redefine (the path
+    /// or `when` does not work in the original), the breakpoint is kept as it is, as before the
     /// commit. A breakpoint already on the member the session runs is not retargeted. Every
     /// other breakpoint is as [`Breaks::specs`] gives it.
     pub fn session_specs(
@@ -440,6 +440,38 @@ mod tests {
         assert_eq!(retargets.len(), 2);
         // The registry itself is untouched.
         assert_eq!(bs.specs().len(), 3);
+    }
+
+    /// A breakpoint on a member a commit bound (D2c B12) goes back to its original, which the
+    /// session runs: it moves there when its path resolves there, and else stays as it is, as
+    /// before the commit (its original was never redefined, so it is not orphaned).
+    #[test]
+    fn session_specs_follow_an_alias_or_keep_the_breakpoint() {
+        let cb = codebase(
+            "(def f (fn (x) (+ x 1)))\n(def g (fn (y) (f y)))\n\
+             (def h (fn (n) (* n 2)))\n(def k (fn (n) (if (< n 0) 0 (* n 3))))",
+        );
+        let mut bs = Breaks::default();
+        bs.add(&cb, "k/body/fn-body/else", None).unwrap();
+        bs.add(&cb, "k", None).unwrap();
+        let cx = cb.eval_context().unwrap();
+        let (h, k) = (
+            cx.resolver().term("h").unwrap(),
+            cx.resolver().term("k").unwrap(),
+        );
+        let edits = redefined(&cb, "(g 1)", "f", "(def f (fn (x) (* x 2)))");
+        let (specs, retargets) = bs.session_specs(&cb, &cx, &edits.with_alias(k, h));
+        let got: Vec<(u32, (Hash, u32))> = specs.iter().map(|s| (s.id, s.member)).collect();
+        // `h` has no `else`: that breakpoint stays on `k`; the entry one moves to `h`.
+        assert_eq!(got, [(1, k), (2, h)]);
+        assert_eq!(
+            retargets,
+            [Retarget::Moved {
+                id: 2,
+                from: h,
+                to: h
+            }]
+        );
     }
 
     #[test]

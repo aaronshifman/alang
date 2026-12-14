@@ -419,7 +419,9 @@ async fn every_tool_description_states_the_call_order() {
             assert!(
                 d.contains("this session stays usable")
                     && d.contains("every other session goes stale")
-                    && d.contains("\"commit_refused\""),
+                    && d.contains("\"commit_refused\"")
+                    && d.contains("even if the session was ended meanwhile")
+                    && d.contains("back to the code the session started with removes"),
                 "{d}"
             );
         }

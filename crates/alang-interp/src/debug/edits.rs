@@ -483,6 +483,17 @@ impl Edits {
         e
     }
 
+    /// These edits, with every alias of `other` they lack (B12): a commit's aliases, recorded
+    /// on a session's earlier edits, carried over to edits made without them (a redefine
+    /// prepared before the commit landed). An alias these edits already have is kept.
+    pub fn with_aliases_from(&self, other: &Edits) -> Edits {
+        let mut e = self.clone();
+        for (from, to) in &other.aliases {
+            e.aliases.entry(*from).or_insert(*to);
+        }
+        e
+    }
+
     /// What the session runs.
     pub fn program(&self) -> &Arc<Program> {
         &self.prog
@@ -820,6 +831,33 @@ mod tests {
         assert!(e4.redirects().is_empty() && !e4.has_redirects());
         // The superseded versions still route to the stored code, so the copy is still run.
         assert!(!Arc::ptr_eq(e4.program(), e4.base()));
+    }
+
+    /// A commit's aliases survive edits made without them (B12): `with_aliases_from` carries
+    /// over the ones missing and keeps the ones present.
+    #[test]
+    fn aliases_carry_over_to_edits_made_without_them() {
+        let (cb, edits) = edits_for("(def f (fn (x) (+ x 1)))\n(def g (fn (y) (f y)))", "(g 1)");
+        let cx = cb.eval_context().unwrap();
+        let (f, g) = (
+            cx.resolver().term("f").unwrap(),
+            cx.resolver().term("g").unwrap(),
+        );
+        let e2 = redefine(&cb, &edits, "f", "(def f (fn (x) (* x 2)))");
+        let committed = e2.latest(f).expect("f is redirected");
+        // The commit recorded its alias on the edits the session had then; a redefine
+        // prepared before it made `e3` from `e2`, without it.
+        let aliased = e2.with_alias(committed, f);
+        let e3 = redefine(&cb, &e2, "f", "(def f (fn (x) (* x 3)))");
+        assert_eq!(e3.original(committed), committed);
+        let merged = e3.with_aliases_from(&aliased);
+        assert!(merged.has_aliases());
+        assert_eq!(merged.original(committed), f);
+        assert_eq!(merged.redirects(), e3.redirects());
+        assert!(Arc::ptr_eq(merged.program(), e3.program()));
+        // An alias already present wins over the other edits'.
+        let own = e3.with_alias(committed, g);
+        assert_eq!(own.with_aliases_from(&aliased).original(committed), g);
     }
 
     /// A superseded version routes to the latest too: code still running it that recurses

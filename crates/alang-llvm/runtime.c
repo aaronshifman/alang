@@ -5348,6 +5348,8 @@ static void path_rehash(int32_t fid, OnPath *p, size_t size) {
     p->mask = size - 1;
     for (size_t i = 0; i < p->n; i++) set_put(p->set, p->mask, path_at(p, i));
 }
+/* Once the set exists it stays for the rest of the walk, and every later enter and leave goes
+ * through the deep path: freeing it would need a rehash on regrowth. */
 /* path_enter once `in` is full or the set exists. Out of line: it would crowd the walks' loops,
  * which every value goes through (A1 perf check). */
 __attribute__((noinline)) static int path_enter_deep(int32_t fid, OnPath *p, W w) {
@@ -5395,7 +5397,8 @@ static inline void path_leave(OnPath *p) {
     if (__builtin_expect(p->n && !p->set, 1)) p->n--;
     else path_leave_deep(p);
 }
-/* An empty path; `in` is left unset, since only its first n entries are read. */
+/* An empty path; `in` is left unset, since only its first n entries are read, and `mask` is read
+ * only when `set` is non-NULL. */
 static inline void path_init(OnPath *p) {
     p->n = 0;
     p->v = NULL;

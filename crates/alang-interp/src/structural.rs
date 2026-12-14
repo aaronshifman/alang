@@ -162,7 +162,9 @@ impl OnPath {
         let slot = if len < PATH_SCAN {
             self.first[len]
         } else {
-            self.more.pop().unwrap_or_default()
+            self.more
+                .pop()
+                .expect("len > PATH_SCAN implies more is non-empty")
         };
         debug_assert_eq!(
             Some(slot),

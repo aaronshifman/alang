@@ -934,7 +934,7 @@ fn session_specs(
     edits: &Edits,
 ) -> Result<(Vec<BreakSpec>, Vec<Retarget>), Vec<Diagnostic>> {
     // Only a redirected member's breakpoints are retargeted.
-    if edits.redirects().is_empty() {
+    if !edits.has_redirects() {
         return Ok((st.breaks.specs(), Vec::new()));
     }
     let cx = st.cb.eval_context().map_err(one)?;
@@ -1062,7 +1062,7 @@ pub fn breaks(st: &mut State, p: DebugBreaksParams) -> Reply {
                 None => {}
             }
         }
-        if !edits.redirects().is_empty() {
+        if edits.has_redirects() {
             redirects = Some(redirects_json(&edits));
         }
     }

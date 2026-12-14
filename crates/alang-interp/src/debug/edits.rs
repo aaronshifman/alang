@@ -398,6 +398,13 @@ impl Edits {
             .collect()
     }
 
+    /// Whether any redirect is active (`redirects()` is not empty), without listing them.
+    pub fn has_redirects(&self) -> bool {
+        self.chains
+            .iter()
+            .any(|(o, chain)| chain.last().is_some_and(|v| v.member != *o))
+    }
+
     /// The member new calls of the original member `original` run, when that isn't `original`
     /// itself: its chain's latest version (B5). A breakpoint on `original` resolves there in
     /// this session (B11).
@@ -615,6 +622,7 @@ mod tests {
         let e2 = redefine(&cb, &edits, "f", "(def f (fn (x) (* x 2)))");
         assert_eq!(value(e2.program()), "40");
         assert_eq!(e2.redirects().len(), 1);
+        assert!(e2.has_redirects());
         let f = cb.eval_context().unwrap().resolver().term("f").unwrap();
         let Lowered::Fun { id, .. } = edits.program().members[&f] else {
             panic!("f is a function")
@@ -741,7 +749,7 @@ mod tests {
         let (cb, edits) = edits_for("(def f (fn (x) (+ x 1)))", "(f 10)");
         let e = redefine(&cb, &edits, "f", "(def f (fn (x) (+ x 1)))");
         assert!(Arc::ptr_eq(e.program(), e.base()));
-        assert!(e.redirects().is_empty());
+        assert!(e.redirects().is_empty() && !e.has_redirects());
         assert_eq!(value(e.program()), "11");
     }
 
@@ -803,7 +811,7 @@ mod tests {
         assert_eq!(e3.redirects().len(), 1);
         let e4 = redefine(&cb, &e3, "f", "(def f (fn (x) (+ x 1)))");
         assert_eq!(value(e4.program()), "11");
-        assert!(e4.redirects().is_empty());
+        assert!(e4.redirects().is_empty() && !e4.has_redirects());
         // The superseded versions still route to the stored code, so the copy is still run.
         assert!(!Arc::ptr_eq(e4.program(), e4.base()));
     }

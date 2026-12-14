@@ -541,3 +541,75 @@ fn a_fork_starts_with_retargeted_breakpoints() {
     assert_eq!(hit["breakpoint"]["id"], bid, "{hit}");
     assert_eq!(f.step(fid, "continue")["value"], "20");
 }
+
+/// A breakpoint moved into the new code does not stop in a frame still running the old code
+/// (A15, A17): the frame paused in the old `f` finishes there without stopping at its `else`.
+#[test]
+fn a_moved_breakpoint_does_not_stop_in_an_old_frame() {
+    let f = fx(IF_FG);
+    let id = f.start("(g 10)");
+    step_into(&f, id, "f", "x");
+    let bid = f.ok("debug_break", json!({"path": "f/body/fn-body/else"}))["id"].clone();
+    let r = redefine(&f, id, "f", "(def f (fn (x) (if (< x 0) 1 (* x 2))))").unwrap();
+    assert_eq!(r["breakpoints"]["moved"], json!([bid]), "{r}");
+    // The old frame gives (f 10) = 11, and nothing calls f again.
+    let end = f.step(id, "continue");
+    assert_eq!(end["value"], "11", "{end}");
+}
+
+/// A `when` that no longer types in the new code orphans the breakpoint in this session only
+/// (B11): the new code names its parameter `y`.
+#[test]
+fn a_when_that_no_longer_types_orphans_in_this_session() {
+    let f = fx(IF_FG);
+    let bid = f.ok(
+        "debug_break",
+        json!({"path": "f/body/fn-body/else", "when": "(> x 1)"}),
+    )["id"]
+        .clone();
+    let (a, other) = (f.start("(g 10)"), f.start("(g 10)"));
+    let r = redefine(&f, a, "f", "(def f (fn (y) (if (< y 0) 1 (* y 2))))").unwrap();
+    assert_eq!(r["breakpoints"]["orphaned"][0]["id"], bid, "{r}");
+    let why = r["breakpoints"]["orphaned"][0]["why"].as_str().unwrap();
+    assert!(why.contains("no longer types"), "{why}");
+    assert_eq!(f.step(a, "continue")["value"], "20");
+    assert_eq!(f.step(other, "continue")["breakpoint"]["id"], bid);
+}
+
+/// New code alpha-equal to a stored member the session's program has (`h`) runs as that
+/// member: a moved breakpoint's map, and probes in its frames, are the stored member's, with
+/// its names (B3, B7). Being that member, the breakpoint stops in `h`'s own calls too.
+#[test]
+fn new_code_alpha_equal_to_a_stored_member_is_that_member() {
+    let f = fx("(def f (fn (x) (+ x 1)))\n(def h (fn (z) (* z 2)))\n(def g (fn (y) (f y)))");
+    let bid = f.ok("debug_break", json!({"path": "f/body/fn-body"}))["id"].clone();
+    let id = f.start("(let ((a (g 10))) (+ a (h 1)))");
+    let r = redefine(&f, id, "f", "(def f (fn (x) (* x 2)))").unwrap();
+    assert_eq!(r["breakpoints"]["moved"], json!([bid]), "{r}");
+    let hit = f.step(id, "continue");
+    assert_eq!(hit["breakpoint"]["id"], bid, "{hit}");
+    assert_eq!(hit["location"]["name"], "h", "{hit}");
+    let v = f.ok(
+        "debug_eval",
+        json!({"session": id, "frame": 0, "expr": "z"}),
+    );
+    assert_eq!(v["value"], "10", "{v}");
+    // The expression's own call of h.
+    let again = f.step(id, "continue");
+    assert_eq!(again["breakpoint"]["id"], bid, "{again}");
+    assert_eq!(f.step(id, "continue")["value"], "22");
+}
+
+/// A redefine through one name of a member moves a breakpoint set through another name of it
+/// (A16, B11): `a` and `b` share a hash.
+#[test]
+fn a_redefine_through_an_alias_moves_the_other_name_s_breakpoint() {
+    let f = fx("(def a (fn (n) (* n 2)))\n(def b (fn (n) (* n 2)))\n(def g (fn (y) (a y)))");
+    let bid = f.ok("debug_break", json!({"path": "b"}))["id"].clone();
+    let id = f.start("(g 10)");
+    let r = redefine(&f, id, "a", "(def a (fn (n) (* n 3)))").unwrap();
+    assert_eq!(r["names"], json!(["a", "b"]), "{r}");
+    assert_eq!(r["breakpoints"]["moved"], json!([bid]), "{r}");
+    assert_eq!(f.step(id, "continue")["breakpoint"]["id"], bid);
+    assert_eq!(f.step(id, "continue")["value"], "30");
+}

@@ -1761,3 +1761,55 @@ fn a_cancelled_debug_watch_sets_no_watch() {
         .unwrap();
     assert_eq!(r["value"], "1", "{r}");
 }
+
+/// A1 T7 (H-2): debug_start reaching todo code runs its stored version and says so in `notes`.
+#[test]
+fn debug_start_notes_stale_code() {
+    let f = fx("(def sp (fn (c) (< c 5)))\n(def words (fn (s) (if (sp s) 0 1)))");
+    f.ok(
+        "update",
+        json!({"name": "sp", "source": "(def sp (fn (c) 0))"}),
+    );
+    assert!(f.ok("todo", json!({})).to_string().contains("words"));
+    let r = f.ok("debug_start", json!({ "expr": "(words 3)" }));
+    let id = r["session"].as_u64().unwrap();
+    let n = r["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["code"] == "eval.stale")
+        .unwrap()
+        .clone();
+    assert!(
+        n["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("`words` is in todo ("),
+        "{r}"
+    );
+    f.ok("debug_end", json!({ "session": id }));
+    // Code that reaches no todo name has no notes.
+    let r = f.ok("debug_start", json!({ "expr": "(sp 1)" }));
+    assert!(r.get("notes").is_none(), "{r}");
+    f.ok("debug_end", json!({ "session": r["session"] }));
+}
+
+/// A1 T7: a replay of a property that reaches todo code carries the same note.
+#[test]
+fn debug_start_replay_notes_stale_code() {
+    let f = fx(DEFS);
+    f.ok("check", json!({}));
+    f.ok(
+        "update",
+        json!({"name": "small", "source": "(def small (fn (n) 0))"}),
+    );
+    let todo = f.ok("todo", json!({})).to_string();
+    assert!(todo.contains("all_small"), "{todo}");
+    let r = f.ok(
+        "debug_start",
+        json!({ "replay": { "property": "all_small" } }),
+    );
+    let notes = r["notes"].as_array().unwrap_or_else(|| panic!("{r}"));
+    assert!(notes.iter().any(|n| n["code"] == "eval.stale"), "{r}");
+    f.ok("debug_end", json!({ "session": r["session"] }));
+}

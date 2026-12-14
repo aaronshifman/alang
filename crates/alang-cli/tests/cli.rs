@@ -3192,11 +3192,12 @@ fn native_agrees_with_eval(tag: &str, src: &str) -> Option<String> {
     Some(native)
 }
 
-/// Code in todo that still holds an old version of a canonical type runs natively with that
-/// version's canonical function, as under eval: `main` and `h` are stale after `T` changes, and
-/// the current `t-id` takes the new `T`, whose constructors are numbered differently.
+/// Code in todo that still holds an old version of a canonical type runs under eval with that
+/// version's canonical function, and `build` refuses it (A1 T7, H-2): `main` and `h` are stale
+/// after `T` changes, and the current `t-id` takes the new `T`, whose constructors are numbered
+/// differently.
 #[test]
-fn an_old_version_of_a_type_keeps_its_canonical_function_natively() {
+fn an_old_version_of_a_type_keeps_its_canonical_function_under_eval() {
     if alang_llvm::find_clang().is_none() {
         eprintln!("warning: clang not found; skipping stale-canonical");
         return;
@@ -3229,13 +3230,8 @@ fn an_old_version_of_a_type_keeps_its_canonical_function_natively() {
         "-o",
         out.to_str().unwrap(),
     ]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    let run = Command::new(&out)
-        .env("ALANG_CHECK_LEAKS", "1")
-        .output()
-        .unwrap();
-    assert_eq!(run.status.code(), Some(0), "stderr: {}", stderr(&run));
-    assert_eq!(stdout(&run), "(Pair \"5\" false)\n");
+    assert_ne!(o.status.code(), Some(0));
+    assert!(stderr(&o).contains("build.stale"), "{}", stderr(&o));
     let o = Command::new(ALANG)
         .args(["eval", "--codebase", &db, "(main unit)"])
         .env("ALANG_CHECK_LEAKS", "1")
@@ -4078,4 +4074,51 @@ fn adequacy_notes_mutants_stuck_in_todo() {
         )),
         "{out}"
     );
+}
+
+/// A1 T7 (Q4): `eval` and `typeof` of code that reaches todo print `eval.stale` on stderr and
+/// still exit 0; `build` refuses with `build.stale`.
+#[test]
+fn stale_code_warns_on_eval_and_refuses_build() {
+    let tmp = temp_dir("stale");
+    let dir = tmp.path();
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    let run = |args: &[&str]| alang(args);
+    let src = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let a = src(
+        "a.al",
+        "(def sp (fn (c) (< c 5)))\n(def words (fn (s) (if (sp s) 0 1)))\n(def main (fn () (println (show (words 3)))))",
+    );
+    let o = run(&["define", "--codebase", &db, &a]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let b = src("b.al", "(def sp (fn (c) 0))");
+    let o = run(&["update", "--codebase", &db, "sp", &b]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("todo term words"), "{}", stdout(&o));
+    for cmd in ["eval", "typeof"] {
+        let o = run(&[cmd, "--codebase", &db, "(words 3)"]);
+        assert_eq!(o.status.code(), Some(0), "{cmd}: {}", stderr(&o));
+        let line = stderr(&o).lines().next().unwrap_or_default().to_string();
+        let d: serde_json::Value =
+            serde_json::from_str(&line).unwrap_or_else(|_| panic!("{cmd}: {line}"));
+        assert_eq!(d["code"], "eval.stale", "{cmd}: {line}");
+    }
+    let o = run(&["eval", "--codebase", &db, "(sp 1)"]);
+    assert_eq!(stderr(&o), "");
+    let out = dir.join("bin");
+    let o = run(&[
+        "build",
+        "--codebase",
+        &db,
+        "--main",
+        "main",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(stderr(&o).contains("build.stale"), "{}", stderr(&o));
 }

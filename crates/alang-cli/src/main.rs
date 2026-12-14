@@ -49,7 +49,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use alang_interp::{Config, EvalOutcome, ProcessIo, eval_with};
+use alang_interp::{Config, EvalOutcome, ProcessIo, prepare_eval};
 use alang_mcp::{Options, Reply, State, Worker};
 use alang_store::Kind;
 use alang_syntax::Diagnostic;
@@ -521,7 +521,21 @@ fn eval(
     let w = open_existing(codebase)?;
     let r: Reply = w.call_blocking(move |st| {
         let mut io = ProcessIo { args: Vec::new() };
-        let e = eval_with(&st.cb, &expr, &config, &mut st.cache, Some(&mut io))?;
+        let prepared = prepare_eval(&st.cb, &expr, &config, &mut st.cache)?;
+        // Code in todo runs as stored: say so on stderr (A1 T7); the status is unchanged.
+        let stale = tools::stale_notes(
+            &st.cb.stale_reached(prepared.def()).map_err(|d| vec![d])?,
+            "ran",
+        );
+        let e = match prepared.run(Some(&mut io)) {
+            Ok(e) => e,
+            Err(f) => {
+                let mut ds = f.locate(&st.cb);
+                ds.extend(stale);
+                return Err(ds);
+            }
+        };
+        print_diagnostics(&stale);
         let mut out = json!({ "type": e.type_text });
         match e.outcome {
             EvalOutcome::Value(v) => out["value"] = json!(v),
@@ -879,9 +893,16 @@ fn typeof_(codebase: PathBuf, expr: String, json: bool) -> Result<ExitCode, Exit
     report_command(
         open_existing(codebase)?,
         json,
-        move |st| tools::type_of_report(st, TypeofParams { expr }),
-        |t| tools::type_of_json(t),
-        |t| vec![t.clone()],
+        move |st| {
+            let t = tools::type_of_report(st, TypeofParams { expr })?;
+            // Plain output carries the stale notes on stderr; `--json` has them in `notes`.
+            if !json {
+                print_diagnostics(&t.notes);
+            }
+            Ok(t)
+        },
+        tools::type_of_json,
+        |t| vec![t.ty.clone()],
     )
 }
 

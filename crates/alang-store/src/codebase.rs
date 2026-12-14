@@ -180,6 +180,14 @@ pub struct Moved {
     pub new_type: Option<String>,
 }
 
+/// A todo name that code reaches (A1 §2.1): its kind, name and stored todo reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stale {
+    pub kind: Kind,
+    pub name: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TodoItem {
     pub kind: Kind,
@@ -4256,6 +4264,57 @@ impl Codebase {
             item.matched_notes = ids;
             out.push(item);
         }
+        Ok(out)
+    }
+
+    /// The names with a stored todo entry that the expression `def` reaches through stored
+    /// dependencies (its own references are the roots). Nothing is walked when no todo entry
+    /// is stored.
+    pub fn stale_reached(&self, def: &HDef) -> Result<Vec<Stale>, Diagnostic> {
+        self.stale_from(crate::refs::term_refs(def, Hash([0; 32])))
+    }
+
+    /// As `stale_reached`, from the member `name` is bound to (build's main), that member included.
+    pub fn stale_from_name(&self, name: &str) -> Result<Vec<Stale>, Diagnostic> {
+        let (_, m, _) = self.lookup(name)?;
+        self.stale_from([m])
+    }
+
+    fn stale_from(
+        &self,
+        roots: impl IntoIterator<Item = MemberRef>,
+    ) -> Result<Vec<Stale>, Diagnostic> {
+        // A hole's entries (`type.hole`, `type.hole_dependency`) hold the current code, not a
+        // version from before a change: `eval.hole` and `build.has_holes` speak for them.
+        let mut stored = todos(&self.conn)?;
+        stored.retain(|(_, _, r)| {
+            let code = r.split_once(':').map_or(r.as_str(), |(c, _)| c);
+            code != "type.hole" && code != "type.hole_dependency"
+        });
+        if stored.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut bound: HashMap<MemberRef, Vec<Stale>> = HashMap::new();
+        for (kind, name, reason) in stored {
+            if let Some(m) = get_name(&self.conn, kind, &name)? {
+                bound
+                    .entry(m)
+                    .or_default()
+                    .push(Stale { kind, name, reason });
+            }
+        }
+        let (mut seen, mut work) = (HashSet::new(), roots.into_iter().collect::<Vec<_>>());
+        let mut out = Vec::new();
+        while let Some(m) = work.pop() {
+            if !seen.insert(m) {
+                continue;
+            }
+            if let Some(es) = bound.get(&m) {
+                out.extend(es.iter().cloned());
+            }
+            work.extend(dependencies(&self.conn, m)?);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 

@@ -155,6 +155,11 @@ impl Failed {
 }
 
 impl Prepared {
+    /// The converted entry expression: what it reaches, for the stale-code check (A1 T7).
+    pub fn def(&self) -> &HDef {
+        &self.def
+    }
+
     /// The second half of `eval_with`: runs the program and shows its value. `io: None` captures
     /// the output into `Evaluated.stdout`; `Some(io)` sends it there. Time since preparing ended
     /// does not count against the timeout.

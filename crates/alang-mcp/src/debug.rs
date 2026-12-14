@@ -45,7 +45,7 @@ use crate::tools::{
     self, ClockParam, DebugBreakParams, DebugBreaksParams, DebugEvalParams, DebugForkParams,
     DebugRedefineParams, DebugSessionParams, DebugSnapshotParams, DebugSnapshotRefParams,
     DebugStartParams, DebugStepParams, DebugUnbreakParams, DebugUnwatchParams, DebugWatchParams,
-    StepMode, UpdateParams, bounded, one, run_seed,
+    StepMode, UpdateParams, bounded, one, run_seed, stale_notes,
 };
 use crate::worker::{Answer, Done, Reply, State};
 
@@ -738,7 +738,7 @@ fn prepare_start(
     interrupt: &Halt,
     env_read: &Arc<AtomicBool>,
     log: &Arc<Mutex<IoLog>>,
-) -> Result<(Start, Option<Entry>), Vec<Diagnostic>> {
+) -> Result<(Start, Option<Entry>, Vec<Diagnostic>), Vec<Diagnostic>> {
     if p.clock == Some(ClockParam::Real) {
         return Err(diag(
             "mcp.bad_params",
@@ -761,6 +761,7 @@ fn prepare_start(
                 .check_expr(&e)
                 .map_err(|ds| no_edge_handler(&cx, &e, ds))?;
             let def = cx.convert(&checked).map_err(one)?;
+            let stale = stale_notes(&st.cb.stale_reached(&def).map_err(one)?, "ran");
             // Splices expand as eval's do.
             let prog = prepare(
                 &st.cb,
@@ -785,7 +786,7 @@ fn prepare_start(
                 breaks,
                 log: log.clone(),
             };
-            Ok((start, Some((expr.clone(), def))))
+            Ok((start, Some((expr.clone(), def)), stale))
         }
         (None, Some(r)) => {
             let replay = alang_check::replay(&st.cb, &r.property, r.implementation.as_deref())?;
@@ -798,6 +799,18 @@ fn prepare_start(
                 &st.fs,
                 env_read,
             );
+            // The property's (and implementation's) stored dependencies, as an expression's.
+            let mut reached = Vec::new();
+            for name in std::iter::once(&r.property).chain(r.implementation.as_ref()) {
+                match st.cb.stale_from_name(name) {
+                    Ok(s) => reached.extend(s),
+                    Err(d) if d.code == "store.not_found" => {}
+                    Err(d) => return Err(one(d)),
+                }
+            }
+            reached.sort_by(|a, b| a.name.cmp(&b.name));
+            reached.dedup();
+            let stale = stale_notes(&reached, "ran");
             let maps = Maps::build(&st.cb, &replay.prog, None);
             let start = Start {
                 prog: replay.prog.clone(),
@@ -811,7 +824,7 @@ fn prepare_start(
                 breaks,
                 log: log.clone(),
             };
-            Ok((start, None))
+            Ok((start, None, stale))
         }
         _ => Err(diag(
             "mcp.bad_params",
@@ -836,7 +849,7 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
     st.redact = Some(env_read.clone());
     // The session's io goes here; the registry reads it for `debug_snapshots`.
     let log = Arc::default();
-    let (start, entry) = match prepare_start(st, &p, &cell.interrupt, &env_read, &log) {
+    let (start, entry, stale) = match prepare_start(st, &p, &cell.interrupt, &env_read, &log) {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
@@ -872,6 +885,11 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         });
         let mut out = report_json(report, done || ended);
         out["session"] = json!(id);
+        if !stale.is_empty() {
+            let mut notes = out["notes"].as_array().cloned().unwrap_or_default();
+            notes.extend(stale.iter().map(|d| json!(d)));
+            out["notes"] = json!(notes);
+        }
         out["limits"] = json!({
             "max_steps": config.max_steps,
             "timeout_ms": config.timeout.as_millis() as u64,

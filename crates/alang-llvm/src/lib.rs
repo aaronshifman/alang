@@ -29,13 +29,14 @@ pub fn build(cb: &Codebase, main: &str, out: &Path) -> Result<Built, Vec<Diagnos
 }
 
 /// `build` with a caller-provided expansion cache: expansions already in `cache` are reused and
-/// new ones are added to it.
+/// new ones are added to it. Refuses (`build.stale`) when `main` reaches code in todo (A1 T7).
 pub fn build_with(
     cb: &Codebase,
     main: &str,
     out: &Path,
     cache: &mut Expansions,
 ) -> Result<Built, Vec<Diagnostic>> {
+    refuse_stale(cb, main)?;
     let sanitize = driver::sanitize_from_env();
     build_inner(cb, main, out, cache, sanitize.as_deref())
 }
@@ -48,6 +49,33 @@ pub fn build_sanitized(
     kind: &str,
 ) -> Result<Built, Vec<Diagnostic>> {
     build_inner(cb, main, out, &mut Expansions::default(), Some(kind))
+}
+
+/// `build.stale`, one per name in todo that `main` reaches: a binary would bake in the version
+/// from before the change (A1 T7, H-2). A builtin or prelude `main` is no stored name and reaches
+/// nothing.
+fn refuse_stale(cb: &Codebase, main: &str) -> Result<(), Vec<Diagnostic>> {
+    let stale = match cb.stale_from_name(main) {
+        Ok(s) => s,
+        Err(d) if d.code == "store.not_found" => Vec::new(),
+        Err(d) => return Err(vec![d]),
+    };
+    if stale.is_empty() {
+        return Ok(());
+    }
+    Err(stale
+        .iter()
+        .map(|s| {
+            Diagnostic::new(
+                "build.stale",
+                format!(
+                    "`{main}` reaches `{}`, which is in todo ({})",
+                    s.name, s.reason
+                ),
+            )
+            .hint("fix it first: see `todo`, then `update` it")
+        })
+        .collect())
 }
 
 /// `build.has_holes` when `holed` (definitions as `name (?1, ?acc)`) is not empty.

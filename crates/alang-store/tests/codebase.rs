@@ -990,3 +990,37 @@ fn stored_via_names_are_loaded_under_the_types_namespace() {
     c.define("(namespace other)\n(def bag-of 5)").unwrap();
     c.update("other.bag-of", "(def bag-of (fn (n) n))").unwrap();
 }
+
+/// A1 T7: `stale_from_name` finds stored todo names a member reaches, transitively.
+#[test]
+fn stale_from_name_reaches_stored_todo_names() {
+    let mut c = cb();
+    c.define("(def one 1)\n(def two (+ one 1))\n(def three (+ two 1))\n(def other 5)")
+        .unwrap();
+    assert!(
+        c.stale_from_name("three").unwrap().is_empty(),
+        "no todo, nothing walked"
+    );
+    c.update("one", "(def one \"s\")").unwrap();
+    assert_eq!(c.todo().unwrap().len(), 1, "two is in todo");
+    let s = c.stale_from_name("three").unwrap();
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!((s[0].kind, s[0].name.as_str()), (Kind::Term, "two"));
+    assert!(s[0].reason.starts_with("type.mismatch"), "{}", s[0].reason);
+    assert_eq!(
+        c.stale_from_name("two").unwrap().len(),
+        1,
+        "the member itself counts"
+    );
+    assert!(c.stale_from_name("other").unwrap().is_empty());
+}
+
+/// A1 T7: a hole's todo entries are not stale code (`eval.hole` and `build.has_holes` say it).
+#[test]
+fn holes_are_not_stale() {
+    let mut c = cb();
+    c.define("(def inc (fn (x) (+ x ?)))\n(def main (fn () (inc 1)))")
+        .unwrap();
+    assert!(!c.todo().unwrap().is_empty());
+    assert!(c.stale_from_name("main").unwrap().is_empty());
+}

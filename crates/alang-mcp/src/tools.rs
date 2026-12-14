@@ -21,7 +21,8 @@ use alang_interp::{
     Config, EvalOutcome, Evaluated, FsPolicy, Halt, NetPolicy, Prepared, expansion, prepare_eval,
 };
 use alang_store::{
-    Codebase, HCore, HoleInfo, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, TodoItem,
+    Codebase, HCore, HoleInfo, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, Stale,
+    TodoItem,
 };
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::type_text;
@@ -1392,6 +1393,10 @@ pub fn eval(st: &mut State, p: EvalParams, halt: &Halt) -> Answer {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
+    let stale = match st.cb.stale_reached(prepared.def()) {
+        Ok(s) => stale_notes(&s, "ran"),
+        Err(d) => return Answer::Now(Err(one(d))),
+    };
     let capped = Capped::of(&p);
     let (slots, halt) = (st.pool.slots().clone(), halt.clone());
     Answer::Later(Box::new(move || {
@@ -1402,10 +1407,15 @@ pub fn eval(st: &mut State, p: EvalParams, halt: &Halt) -> Answer {
             ))));
         };
         match prepared.run(None) {
-            Ok(e) => Done::Reply(Ok(eval_json(&e, seed))),
-            Err(failed) => {
-                Done::OnWorker(Box::new(move |st| Err(capped.note(failed.locate(&st.cb)))))
+            Ok(mut e) => {
+                e.notes.extend(stale);
+                Done::Reply(Ok(eval_json(&e, seed)))
             }
+            Err(failed) => Done::OnWorker(Box::new(move |st| {
+                let mut ds = capped.note(failed.locate(&st.cb));
+                ds.extend(stale);
+                Err(ds)
+            })),
         }
     }))
 }
@@ -1538,20 +1548,71 @@ fn eval_json(e: &Evaluated, seed: Option<u64>) -> Value {
     out
 }
 
+/// The most `eval.stale` notes one reply carries; the rest are counted in one more.
+const MAX_STALE_NOTES: usize = 20;
+
+/// One `eval.stale` note per todo name an expression reaches, sorted, at most
+/// `MAX_STALE_NOTES` and then one counting the rest (A1 T7, H-2). `verb` is "ran" or "typed".
+pub fn stale_notes(stale: &[Stale], verb: &str) -> Vec<Diagnostic> {
+    let hint = "see `todo`; `update` it to the current code";
+    let mut out: Vec<Diagnostic> = stale
+        .iter()
+        .take(MAX_STALE_NOTES)
+        .map(|s| {
+            Diagnostic::new(
+                "eval.stale",
+                format!(
+                    "`{}` is in todo ({}): this {verb} its version from before that change",
+                    s.name, s.reason
+                ),
+            )
+            .hint(hint)
+        })
+        .collect();
+    if stale.len() > MAX_STALE_NOTES {
+        out.push(
+            Diagnostic::new(
+                "eval.stale",
+                format!(
+                    "{} more names in todo are reached",
+                    stale.len() - MAX_STALE_NOTES
+                ),
+            )
+            .hint(hint),
+        );
+    }
+    out
+}
+
+/// What `typeof` found: the type, and the stale-code notes.
+pub struct Typed {
+    pub ty: String,
+    pub notes: Vec<Diagnostic>,
+}
+
 /// The type of `p.expr`, as surface text: as eval checks it (`check_edge_expr`).
-pub fn type_of_report(st: &mut State, p: TypeofParams) -> Result<String, Vec<Diagnostic>> {
+pub fn type_of_report(st: &mut State, p: TypeofParams) -> Result<Typed, Vec<Diagnostic>> {
     bounded("expr", &p.expr)?;
     let (d, e) = parse_eval(&p.expr).map_err(one)?;
     let cx = st.cb.eval_context().map_err(one)?;
     let e = cx.resolve_expr(&d, &e)?;
     // The type eval runs: an expression leaving only std's Fs is typed inside with-real-fs.
     let checked = cx.check_edge_expr(&e)?;
-    Ok(type_text(&checked.scheme.to_surface()))
+    let def = cx.convert(&checked).map_err(one)?;
+    let notes = stale_notes(&st.cb.stale_reached(&def).map_err(one)?, "typed");
+    Ok(Typed {
+        ty: type_text(&checked.scheme.to_surface()),
+        notes,
+    })
 }
 
-/// The `typeof` tool's reply for a type: `{"type": …}`.
-pub fn type_of_json(t: &str) -> Value {
-    json!({ "type": t })
+/// The `typeof` tool's reply: `{"type": …}`, and `notes` when it reached todo code.
+pub fn type_of_json(t: &Typed) -> Value {
+    let mut out = json!({ "type": t.ty });
+    if !t.notes.is_empty() {
+        out["notes"] = json!(t.notes);
+    }
+    out
 }
 
 /// The `typeof` tool: `type_of_report` rendered by `type_of_json`.

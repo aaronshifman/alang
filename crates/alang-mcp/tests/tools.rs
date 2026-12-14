@@ -2431,3 +2431,69 @@ fn a_failed_namespaced_batch_explains_its_names() {
         );
     }
 }
+
+/// A1 T7 (R3.1, H-2): eval and typeof warn when they reach todo code; build refuses.
+#[test]
+fn stale_code_is_flagged() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def sp (fn (c) (< c 5)))\n(def words (fn (s) (if (sp s) 0 1)))\n(def main (fn () (words 3)))"}),
+    );
+    // A type change to sp breaks words: words goes to todo, keeping its old version.
+    let r = f.ok(
+        "update",
+        json!({"name": "sp", "source": "(def sp (fn (c) 0))"}),
+    );
+    assert!(
+        r["todo"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "words"),
+        "{r}"
+    );
+    let t = f.ok("todo", json!({}));
+    assert!(t.to_string().contains("words"), "{t}");
+    let r = f.ok("eval", json!({"expr": "(words 3)"}));
+    let notes = r["notes"].as_array().unwrap();
+    let n = notes.iter().find(|n| n["code"] == "eval.stale").unwrap();
+    assert!(
+        n["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("`words` is in todo ("),
+        "{n}"
+    );
+    assert!(
+        n["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("this ran its version from before that change"),
+        "{n}"
+    );
+    let r = f.ok("typeof", json!({"expr": "(words 3)"}));
+    let n = r["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["code"] == "eval.stale")
+        .unwrap()
+        .clone();
+    assert!(
+        n["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("this typed its version from before that change"),
+        "{n}"
+    );
+    // Not reaching todo code: no notes key.
+    let r = f.ok("eval", json!({"expr": "(sp 1)"}));
+    assert!(r.get("notes").is_none(), "{r}");
+    let r = f.ok("typeof", json!({"expr": "(sp 1)"}));
+    assert!(r.get("notes").is_none(), "{r}");
+    assert_eq!(
+        f.err("build", json!({"main": "main", "output": "a1-out"})),
+        "build.stale"
+    );
+}

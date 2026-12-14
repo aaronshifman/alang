@@ -835,6 +835,61 @@ fn no_such_hole(name: &str, hole: &str) -> Diagnostic {
         .hint("`view` or `todo` lists a definition's holes: fill takes a hole's number (1, 2, …) or its name (acc for ?acc)")
 }
 
+/// The fewest hash digits a prefix may have (A1 Q6).
+const MIN_PREFIX: usize = 8;
+/// The most candidates an ambiguous prefix lists (A1 Q6).
+const MAX_CANDIDATES: usize = 10;
+
+/// `MIN_PREFIX`, or one more than the longest prefix `hex` shares with any of `others`, capped
+/// at 64.
+fn needed_len(hex: &str, others: impl Iterator<Item = String>) -> usize {
+    others
+        .map(|o| {
+            hex.bytes()
+                .zip(o.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+                + 1
+        })
+        .fold(MIN_PREFIX, usize::max)
+        .min(64)
+}
+
+/// The one hash in `found` (the hashes a prefix `query` matched, at most `MAX_CANDIDATES + 1`),
+/// `None` when there are none, and `store.ambiguous` listing up to `MAX_CANDIDATES` of them,
+/// each as `label` gives it, when there are several.
+fn resolve_prefix(
+    query: &str,
+    found: &[Hash],
+    label: impl Fn(&Hash) -> Result<String, Diagnostic>,
+) -> Result<Option<Hash>, Diagnostic> {
+    match found {
+        [] => Ok(None),
+        [h] => Ok(Some(*h)),
+        _ => {
+            let listed = found
+                .iter()
+                .take(MAX_CANDIDATES)
+                .map(&label)
+                .collect::<Result<Vec<_>, _>>()?;
+            let more = if found.len() > MAX_CANDIDATES {
+                ", and more"
+            } else {
+                ""
+            };
+            Err(Diagnostic::new(
+                "store.ambiguous",
+                format!(
+                    "`{query}` matches several members: {}{more}",
+                    listed.join(", ")
+                ),
+            )
+            .at_path(&AstPath::root(query))
+            .hint("use a longer prefix"))
+        }
+    }
+}
+
 pub(crate) fn not_found(conn: &Connection, name: &str) -> Diagnostic {
     let d = Diagnostic::new("store.not_found", format!("nothing is named `{name}`"))
         .at_path(&AstPath::root(name));
@@ -3828,10 +3883,20 @@ impl Codebase {
         Ok(EvalContext::new(load_view(&self.conn, &[])?))
     }
 
+    /// The shortest prefix of `h`'s hex that no other stored member's hash starts with, at
+    /// least 8 digits (A1 §2.7, H-4). `lookup` resolves it back to `h`.
+    pub fn short_hash(&self, h: &Hash) -> Result<String, Diagnostic> {
+        let hex = h.to_string();
+        let neighbours = crate::db::hash_neighbours(&self.conn, h)?;
+        let n = needed_len(&hex, neighbours.iter().map(|o| o.to_string()));
+        Ok(hex[..n].to_string())
+    }
+
     /// Finds the member `name` refers to: a current name, a display name `Name#prefix` (a member
-    /// first stored as `Name` whose hash starts with the hex `prefix`), or a full hex hash, alone
-    /// for member 0 of its group or as `HASH:N` for member N. The third element is `name` when
-    /// it is a current name.
+    /// first stored as `Name` whose hash starts with the hex `prefix`), or a hex hash or hash
+    /// prefix of at least 8 digits (`PREFIX`, `#PREFIX`), alone for member 0 of its group or as
+    /// `PREFIX:N` for member N. Names are tried first. The third element is `name` when it is a
+    /// current name.
     fn lookup(&self, name: &str) -> Result<(Kind, MemberRef, Option<String>), Diagnostic> {
         if let Some(m) = get_name(&self.conn, Kind::Term, name)? {
             return Ok((Kind::Term, m, Some(name.to_string())));
@@ -3846,7 +3911,7 @@ impl Codebase {
                 return Ok((kind, m, Some(name.to_string())));
             }
         }
-        if let Some((display, prefix)) = name.split_once('#') {
+        if let Some((display, prefix)) = name.split_once('#').filter(|(d, _)| !d.is_empty()) {
             let hex = |c: char| matches!(c, '0'..='9' | 'a'..='f');
             let found: Vec<(Kind, MemberRef)> = if prefix.chars().all(hex) {
                 members_named(&self.conn, display)?
@@ -3878,11 +3943,31 @@ impl Codebase {
                 }
             };
         }
-        let (hex, idx) = match name.split_once(':') {
+        // A hash or a hash prefix of at least `MIN_PREFIX` digits, with or without a leading
+        // `#`, alone for member 0 of its group or as `HASH:N` for member N.
+        let bare = name.strip_prefix('#').unwrap_or(name);
+        let (hex, idx) = match bare.split_once(':') {
             Some((h, i)) => (h, i.parse::<u32>().ok()),
-            None => (name, Some(0)),
+            None => (bare, Some(0)),
         };
-        if let (Some(hash), Some(idx)) = (Hash::from_hex(hex), idx) {
+        let is_hex = (MIN_PREFIX..=64).contains(&hex.len())
+            && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+        let (true, Some(idx)) = (is_hex, idx) else {
+            return Err(not_found(&self.conn, name));
+        };
+        let found = crate::db::hashes_with_prefix(&self.conn, hex, MAX_CANDIDATES + 1)?;
+        let label = |h: &Hash| -> Result<String, Diagnostic> {
+            let m = MemberRef { hash: *h, idx: 0 };
+            let kind = member(&self.conn, m)?
+                .ok_or_else(|| internal(format!("missing member {h:?}/0")))?
+                .kind;
+            Ok(format!(
+                "{} ({})",
+                self.short_hash(h)?,
+                member_name(&self.conn, kind, m)?
+            ))
+        };
+        if let Some(hash) = resolve_prefix(name, &found, label)? {
             let m = MemberRef { hash, idx };
             if let Some(row) = member(&self.conn, m)? {
                 return Ok((row.kind, m, None));
@@ -4459,6 +4544,35 @@ impl Codebase {
 mod tests {
     use super::*;
     use crate::locks::{LockState, all_locks};
+
+    #[test]
+    fn a_short_hash_differs_from_its_neighbours_in_at_least_8_digits() {
+        let hex = "abcdef0123456789".repeat(4);
+        let o = |s: &str| s.to_string();
+        assert_eq!(needed_len(&hex, std::iter::empty()), 8);
+        assert_eq!(needed_len(&hex, [o("ff")].into_iter()), 8);
+        assert_eq!(needed_len(&hex, [o("abcdef01ff")].into_iter()), 9);
+        // Equal first 9 digits: 10 are needed.
+        assert_eq!(needed_len(&hex, [o("ab"), o("abcdef012f")].into_iter()), 10);
+        assert_eq!(needed_len(&hex, [hex.clone()].into_iter()), 64);
+    }
+
+    #[test]
+    fn a_prefix_resolves_to_one_hash_or_lists_the_candidates() {
+        let h = |b: u8| Hash([b; 32]);
+        let label = |x: &Hash| Ok(format!("{} (f{})", x.short(), x.0[0]));
+        assert_eq!(resolve_prefix("0101", &[], label).unwrap(), None);
+        assert_eq!(resolve_prefix("0101", &[h(1)], label).unwrap(), Some(h(1)));
+        let d = resolve_prefix("0101", &[h(1), h(2)], label).unwrap_err();
+        assert_eq!(d.code, "store.ambiguous");
+        assert!(d.message.contains("01010101 (f1), 02020202 (f2)"), "{d:?}");
+        assert!(!d.message.contains("more"), "{d:?}");
+        let eleven: Vec<Hash> = (1..=11).map(h).collect();
+        let d = resolve_prefix("0101", &eleven, label).unwrap_err();
+        assert!(d.message.contains("0a0a0a0a (f10)"), "{d:?}");
+        assert!(!d.message.contains("(f11)"), "at most 10 candidates: {d:?}");
+        assert!(d.message.ends_with("and more"), "{d:?}");
+    }
 
     #[test]
     fn row_widened_compares_arrows_written_without_bang() {

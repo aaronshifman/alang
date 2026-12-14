@@ -1032,3 +1032,52 @@ fn holes_are_not_stale() {
     assert!(!c.todo().unwrap().is_empty());
     assert!(c.stale_from_main("main").unwrap().is_empty());
 }
+
+#[test]
+fn hashes_print_short_and_resolve_from_prefixes() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(def one 1)\n(def two (+ one 1))").unwrap();
+    let item = cb.view("one").unwrap().item;
+    let short = cb.short_hash(&item.hash).unwrap();
+    assert!(
+        short.len() >= 8 && item.hash.to_string().starts_with(&short),
+        "{short}"
+    );
+    for q in [
+        short.clone(),
+        format!("#{short}"),
+        format!("{short}:0"),
+        format!("#{short}:0"),
+        item.hash.to_string(),
+        format!("#{}", item.hash),
+    ] {
+        assert_eq!(cb.view(&q).unwrap().item.hash, item.hash, "{q}");
+    }
+    // Dependents and dependencies take prefixes through the same lookup.
+    assert_eq!(cb.dependents(&short).unwrap()[0].name, "two");
+    let two = cb.short_hash(&cb.view("two").unwrap().item.hash).unwrap();
+    assert_eq!(cb.dependencies(&two).unwrap()[0].name, "one");
+    // Fewer than 8 digits is not a prefix (Q6), nor is a member index past the group's end.
+    assert_eq!(cb.view(&short[..7]).unwrap_err().code, "store.not_found");
+    assert_eq!(
+        cb.view(&format!("#{}", &short[..7])).unwrap_err().code,
+        "store.not_found"
+    );
+    assert_eq!(
+        cb.view(&format!("{short}:5")).unwrap_err().code,
+        "store.not_found"
+    );
+    // A defined name wins over a hash prefix it happens to spell (one starting with a letter,
+    // so that it can be a name).
+    let src: String = (0..20).map(|i| format!("(def k{i} {i})\n")).collect();
+    cb.define(&src).unwrap();
+    let spelled = (0..20)
+        .map(|i| cb.view(&format!("k{i}")).unwrap().item.hash)
+        .map(|h| cb.short_hash(&h).unwrap())
+        .find(|s| s.starts_with(|c: char| c.is_ascii_lowercase()))
+        .expect("a hash starting with a letter");
+    assert_ne!(cb.view(&spelled).unwrap().item.name, spelled);
+    let name = format!("(def {spelled} 7)");
+    cb.define(&name).unwrap();
+    assert_eq!(cb.view(&spelled).unwrap().source, name);
+}

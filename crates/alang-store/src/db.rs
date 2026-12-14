@@ -715,6 +715,50 @@ pub(crate) fn member(conn: &Connection, m: MemberRef) -> DbResult<Option<MemberR
     .transpose()
 }
 
+/// The stored member hashes just below and just above `h`, in order (at most 2, neither `h`).
+pub(crate) fn hash_neighbours(conn: &Connection, h: &Hash) -> DbResult<Vec<Hash>> {
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT hash FROM members WHERE hash < ?1 ORDER BY hash DESC LIMIT 1",
+        "SELECT hash FROM members WHERE hash > ?1 ORDER BY hash ASC LIMIT 1",
+    ] {
+        let row: Option<Vec<u8>> = conn
+            .query_row(sql, params![&h.0[..]], |r| r.get(0))
+            .optional()
+            .map_err(internal)?;
+        if let Some(b) = row {
+            out.push(hash_of(b)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The distinct stored member hashes whose hex starts with `prefix` (1 to 64 lowercase hex
+/// digits), in order, at most `limit`.
+pub(crate) fn hashes_with_prefix(
+    conn: &Connection,
+    prefix: &str,
+    limit: usize,
+) -> DbResult<Vec<Hash>> {
+    let bound = |fill: char| {
+        let rest: String = std::iter::repeat_n(fill, 64 - prefix.len().min(64)).collect();
+        Hash::from_hex(&format!("{prefix}{rest}"))
+            .ok_or_else(|| internal(format!("`{prefix}` is not a hex hash prefix")))
+    };
+    let (lo, hi) = (bound('0')?, bound('f')?);
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT hash FROM members WHERE hash BETWEEN ?1 AND ?2 ORDER BY hash LIMIT ?3",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![&lo.0[..], &hi.0[..], limit as i64], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .map_err(internal)?;
+    rows.map(|r| hash_of(r.map_err(internal)?)).collect()
+}
+
 /// Every member first stored under `display_name`, with its kind.
 pub(crate) fn members_named(
     conn: &Connection,
@@ -1127,6 +1171,41 @@ mod tests {
             hash: Hash([b; 32]),
             idx,
         }
+    }
+
+    /// A hash whose hex starts with `prefix`, the rest `fill`.
+    fn hx(prefix: &str, fill: char) -> Hash {
+        let rest: String = std::iter::repeat_n(fill, 64 - prefix.len()).collect();
+        Hash::from_hex(&format!("{prefix}{rest}")).unwrap()
+    }
+
+    fn put(c: &Connection, h: Hash, idx: u32) {
+        let row = MemberRow {
+            kind: Kind::Term,
+            display_name: "f".into(),
+            source: "(def f 1)".into(),
+            first_order: false,
+        };
+        insert_member(c, MemberRef { hash: h, idx }, &row).unwrap();
+    }
+
+    #[test]
+    fn hash_prefixes_find_members_and_neighbours() {
+        let c = conn();
+        let (a, b, z) = (hx("abcdef0123", '0'), hx("abcdef0124", '0'), hx("ff", '1'));
+        for h in [a, b, z] {
+            put(&c, h, 0);
+        }
+        put(&c, a, 1);
+        assert_eq!(hashes_with_prefix(&c, "abcdef01", 11).unwrap(), vec![a, b]);
+        assert_eq!(hashes_with_prefix(&c, "abcdef01", 1).unwrap(), vec![a]);
+        assert_eq!(hashes_with_prefix(&c, "abcdef012", 11).unwrap(), vec![a, b]);
+        assert_eq!(hashes_with_prefix(&c, "abcdef0124", 11).unwrap(), vec![b]);
+        assert_eq!(hashes_with_prefix(&c, "abcdef02", 11).unwrap(), vec![]);
+        assert_eq!(hashes_with_prefix(&c, &z.to_string(), 11).unwrap(), vec![z]);
+        assert_eq!(hash_neighbours(&c, &a).unwrap(), vec![b]);
+        assert_eq!(hash_neighbours(&c, &b).unwrap(), vec![a, z]);
+        assert_eq!(hash_neighbours(&c, &z).unwrap(), vec![b]);
     }
 
     #[test]

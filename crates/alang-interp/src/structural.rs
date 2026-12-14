@@ -96,22 +96,52 @@ fn holding<'p, W: Walk<'p>, T>(
     r.and_then(|t| released.map(|()| t))
 }
 
-/// The Ref and Array objects a walk is inside, by heap slot (A1 §2.5, H-3): entered on the way
-/// down and left once their contents are done, so meeting one again is a cycle, while the same
-/// object twice side by side is not. Only Ref/Array values touch it: the set is made on the
-/// first one.
+/// The Ref and Array objects a walk is inside, by heap slot, innermost last (A1 §2.5, H-3):
+/// entered on the way down and left once their contents are done, so meeting one again is a
+/// cycle, while the same object twice side by side is not. A walk leaves them in the order it
+/// entered them, so leaving pops. Membership is a scan of the stack while it is at most
+/// `PATH_SCAN` deep, then a set (as runtime.c's), so a long chain of Refs costs O(1) per entry.
+/// Only Ref/Array values touch it.
 #[derive(Default)]
-struct OnPath(Option<HashSet<usize>>);
+struct OnPath {
+    stack: Vec<usize>,
+    set: Option<HashSet<usize>>,
+}
+
+const PATH_SCAN: usize = 16;
 
 impl OnPath {
     /// Enters `w` (a Ref or Array); false when it is already on the path (a cycle).
     fn enter(&mut self, w: Word) -> bool {
         let slot = Heap::slot(w).expect("a Ref or Array is always a pointer");
-        self.0.get_or_insert_with(HashSet::new).insert(slot)
+        match &mut self.set {
+            Some(set) => {
+                if !set.insert(slot) {
+                    return false;
+                }
+            }
+            None => {
+                if self.stack.contains(&slot) {
+                    return false;
+                }
+                if self.stack.len() == PATH_SCAN {
+                    self.set = Some(self.stack.iter().copied().chain([slot]).collect());
+                }
+            }
+        }
+        self.stack.push(slot);
+        true
     }
+    /// Leaves `w`, the innermost object on the path.
     fn leave(&mut self, w: Word) {
-        if let Some(s) = &mut self.0 {
-            s.remove(&Heap::slot(w).expect("a Ref or Array is always a pointer"));
+        let slot = self.stack.pop();
+        debug_assert_eq!(
+            slot,
+            Heap::slot(w),
+            "a walk leaves in reverse order of entering"
+        );
+        if let (Some(set), Some(slot)) = (&mut self.set, slot) {
+            set.remove(&slot);
         }
     }
 }
@@ -976,6 +1006,40 @@ mod tests {
         let other = h.alloc(Obj::Array(vec![inner, inner]));
         assert!(eq(&h, &prog(), outer, other, &mut budget()).unwrap());
         hash(&h, &prog(), outer, &mut budget()).unwrap();
+    }
+
+    /// Paths deeper than `PATH_SCAN`, where membership is the set: a chain of 40 Refs shared
+    /// three times side by side is no cycle, and closing the chain into a ring makes one.
+    #[test]
+    fn deep_paths_leave_and_meet_cycles() {
+        let mut h = Heap::new();
+        let mut refs = vec![h.alloc(Obj::Ref(Word::int(0)))];
+        for _ in 1..40 {
+            let r = h.alloc(Obj::Ref(*refs.last().unwrap()));
+            refs.push(r);
+        }
+        let top = *refs.last().unwrap();
+        let a = h.alloc(Obj::Array(vec![top, top, top]));
+        let b = h.alloc(Obj::Array(vec![top, top, top]));
+        let chain = format!("{}0{}", "(ref ".repeat(40), ")".repeat(40));
+        assert_eq!(
+            show(&h, &prog(), a, &mut budget()).unwrap(),
+            format!("(array {chain} {chain} {chain})")
+        );
+        assert!(eq(&h, &prog(), a, b, &mut budget()).unwrap());
+        hash(&h, &prog(), a, &mut budget()).unwrap();
+        if let Some(Obj::Ref(x)) = h.get_mut(refs[0]) {
+            *x = top;
+        }
+        let shown = show(&h, &prog(), top, &mut budget()).unwrap();
+        assert_eq!(
+            shown,
+            format!("{}<cycle>{}", "(ref ".repeat(40), ")".repeat(40))
+        );
+        assert_eq!(
+            hash(&h, &prog(), a, &mut budget()).unwrap_err().code,
+            "eval.cyclic_value"
+        );
     }
 
     #[test]

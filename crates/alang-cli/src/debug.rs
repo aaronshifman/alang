@@ -18,7 +18,8 @@ b PATH [when EXPR] / b -ID (set / remove a breakpoint), bl (breakpoints and watc
 p EXPR / p@K EXPR (evaluate in frame 0 / K), w EXPR [I] / w@K EXPR [I] / w -ID (watch a Ref, \
 an Array or element I / remove a watch), snapshot [NAME] (snapshot the session), snapshots, \
 rewind NAME, fork NAME [LOCAL EXPR]… (a new session from a snapshot, with locals set), \
-drop NAME, q (quit)";
+drop NAME, redefine NAME FILE [--commit] (run FILE's def for NAME in this session; --commit also \
+updates the codebase), q (quit)";
 
 /// One REPL command.
 #[derive(Debug, PartialEq, Eq)]
@@ -63,6 +64,13 @@ pub(crate) enum Cmd<'a> {
     },
     /// `drop NAME`: drops snapshot `NAME`.
     Drop(&'a str),
+    /// `redefine NAME FILE [--commit]`: the def form in `FILE` (relative to the cwd) replaces
+    /// `NAME` for this session (`debug_redefine`); `--commit` also updates the codebase.
+    Redefine {
+        name: &'a str,
+        file: &'a str,
+        commit: bool,
+    },
     Quit,
 }
 
@@ -278,6 +286,22 @@ pub(crate) fn parse_command(line: &str) -> Result<Cmd<'_>, Vec<Diagnostic>> {
         "rewind" => name().map(Cmd::Rewind),
         "drop" => name().map(Cmd::Drop),
         "fork" => fork_command(rest),
+        "redefine" => {
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            let commit = words.contains(&"--commit");
+            match words[..] {
+                [name, file] | [name, file, "--commit"]
+                    if !name.starts_with("--") && !file.starts_with("--") =>
+                {
+                    Ok(Cmd::Redefine { name, file, commit })
+                }
+                _ => Err(bad_command(
+                    "`redefine` takes a name and a file holding its new def form, then \
+                     optionally `--commit` (`redefine f new.al --commit`)"
+                        .into(),
+                )),
+            }
+        }
         "b" => {
             if let Some(id) = rest.strip_prefix('-') {
                 return minus_id("b", id, "breakpoint").map(Cmd::Unbreak);
@@ -342,7 +366,7 @@ pub(crate) fn ask_first(cmd: &Cmd, finished: bool, ds: &[Diagnostic]) -> bool {
 
 /// A tool's text, reworded where it names a tool rather than a REPL command.
 fn reword(s: &mut String) {
-    const WORDS: [(&str, &str); 17] = [
+    const WORDS: [(&str, &str); 18] = [
         (
             "start a new one with `debug_start`",
             "run `alang debug` again",
@@ -365,6 +389,7 @@ fn reword(s: &mut String) {
         ("`debug_rewind`", "`rewind NAME`"),
         ("`debug_drop`", "`drop NAME`"),
         ("`debug_fork`", "`fork NAME`"),
+        ("`debug_redefine`", "`redefine NAME FILE`"),
         ("`debug_start`", "`alang debug`"),
     ];
     for (from, to) in WORDS {
@@ -703,6 +728,88 @@ fn diverged_line(name: &str, r: &Value) -> Option<String> {
     Some(format!("diverged: io since {name}: {}", ops.join(", ")))
 }
 
+/// Writes `debug_redefine`'s reply (B14): `redefined NAME: #OLD -> #NEW`, where `OLD` is the
+/// code the session's calls were redirected from (the redirect to the new code's `from`: the
+/// code the session started with, also after earlier redefinitions), or `redefined NAME: back
+/// to #OLD` when the redirect is removed. Then, indented, `also names: …` for the other names
+/// sharing the old code, `breakpoint N moved` / `breakpoint N orphaned here: WHY`, and
+/// `(applies at the next rewind)` when the paused run did not take it. A commit's update is
+/// printed as `alang update` prints it, and a refused commit's errors are written to `err`.
+fn redefined(r: &Value, out: &mut dyn Write, err: &mut dyn Write) {
+    let name = r["name"].as_str().unwrap_or_default();
+    let new = r["hash"].as_str().unwrap_or_default();
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let names: Vec<&str> = r["names"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut lines = vec![if r["removed"] == true {
+        format!("redefined {name}: back to {new}")
+    } else {
+        // Two definitions redefined to the same code share a `to`: the one by a name of this
+        // definition's is its redirect.
+        let to_new: Vec<Value> = list(&r["redirects"])
+            .into_iter()
+            .filter(|d| d["to"] == new)
+            .collect();
+        let ours = |d: &&Value| {
+            d["name"]
+                .as_str()
+                .is_some_and(|n| n == name || names.contains(&n))
+        };
+        let from = to_new
+            .iter()
+            .find(ours)
+            .or(to_new.first())
+            .and_then(|d| d["from"].as_str());
+        match from {
+            Some(old) => format!("redefined {name}: {old} -> {new}"),
+            None => format!("redefined {name}: {new}"),
+        }
+    }];
+    let others: Vec<&str> = names.iter().copied().filter(|n| *n != name).collect();
+    if !others.is_empty() {
+        lines.push(format!("  also names: {}", others.join(", ")));
+    }
+    for id in list(&r["breakpoints"]["moved"]) {
+        lines.push(format!("  breakpoint {id} moved"));
+    }
+    for b in list(&r["breakpoints"]["orphaned"]) {
+        lines.push(format!(
+            "  breakpoint {} orphaned here: {}",
+            b["id"],
+            b["why"].as_str().unwrap_or_default()
+        ));
+    }
+    if r["live"] != true {
+        lines.push("  (applies at the next rewind)".into());
+    }
+    if let Some(u) = r.get("commit") {
+        lines.extend(crate::render::update_lines(
+            &crate::render::update_report_of(u),
+        ));
+    }
+    for l in lines {
+        let _ = writeln!(out, "{l}");
+    }
+    let _ = out.flush();
+    let refused: Vec<Diagnostic> = list(&r["commit_refused"])
+        .into_iter()
+        .map(|d| {
+            serde_json::from_value(d.clone()).unwrap_or_else(|_| {
+                Diagnostic::new(
+                    "internal",
+                    format!("a commit error is not a diagnostic: {d}"),
+                )
+            })
+        })
+        .collect();
+    write_diagnostics(&for_cli(refused), err);
+    let _ = err.flush();
+}
+
 /// A REPL on a session, and on each fork it switches to.
 struct Repl {
     w: Worker,
@@ -831,6 +938,23 @@ impl Repl {
                     );
                     self.ended = true;
                 }
+            }
+            Cmd::Redefine { name, file, commit } => {
+                let source = std::fs::read_to_string(file).map_err(|e| {
+                    vec![Diagnostic::new(
+                        "cli.read",
+                        format!("cannot read `{file}`: {e}"),
+                    )]
+                })?;
+                let mut input = json!({ "session": session, "name": name, "source": source });
+                if commit {
+                    input["commit"] = json!(true);
+                }
+                redefined(
+                    &self.call("debug_redefine", input)?,
+                    out,
+                    &mut std::io::stderr(),
+                );
             }
             Cmd::Quit => return Ok(true),
             Cmd::Step(mode) => {
@@ -1161,6 +1285,35 @@ mod tests {
     }
 
     #[test]
+    fn redefine_commands_parse() {
+        let redefine = |name, file, commit| Cmd::Redefine { name, file, commit };
+        assert_eq!(
+            parse_command("redefine f new.al").unwrap(),
+            redefine("f", "new.al", false)
+        );
+        assert_eq!(
+            parse_command("redefine f new.al --commit").unwrap(),
+            redefine("f", "new.al", true)
+        );
+        assert_eq!(
+            parse_command("redefine  lib.std.int.abs  ../a.al").unwrap(),
+            redefine("lib.std.int.abs", "../a.al", false)
+        );
+        for bad in [
+            "redefine",
+            "redefine f",
+            "redefine f a.al b.al",
+            "redefine f a.al --commit --commit",
+            "redefine f a.al --keep",
+            "redefine f --commit",
+        ] {
+            let e = parse_command(bad).unwrap_err();
+            assert_eq!(e[0].code, "cli.debug_command", "{bad}");
+            assert_eq!(e[0].hint.as_deref(), Some(COMMANDS), "{bad}");
+        }
+    }
+
+    #[test]
     fn sexprs_split_at_top_level() {
         assert_eq!(sexprs("").unwrap(), Vec::<&str>::new());
         assert_eq!(sexprs("  a  b ").unwrap(), ["a", "b"]);
@@ -1363,6 +1516,74 @@ mod tests {
             Some("`bl` lists the breakpoints and their ids")
         );
         assert_eq!(ds[1].message, "`b -ID`, `w`, `w -ID`");
+    }
+
+    /// `redefine`'s lines (B14): the old and new code, the other names, the breakpoints, and
+    /// whether it is live; a redefine back to the stored code; a commit as `alang update`
+    /// prints it, and a refused one as diagnostics.
+    #[test]
+    fn redefines_render() {
+        let both = |r: Value| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            redefined(&r, &mut out, &mut err);
+            (
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        let r = json!({
+            "name": "my-abs", "hash": "#cdcdcdcd", "names": ["lib.std.int.abs", "my-abs"],
+            "type": "(-> Int (! [] Int))",
+            // `g` was redefined to the same code: its redirect shares the `to`.
+            "redirects": [
+                { "name": "g", "from": "#01010101", "to": "#cdcdcdcd" },
+                { "name": "lib.std.int.abs", "from": "#abababab", "to": "#cdcdcdcd" },
+            ],
+            "breakpoints": { "moved": [1, 3], "orphaned": [{ "id": 2, "why": "no path" }] },
+            "live": false, "ended": true,
+        });
+        assert_eq!(
+            both(r),
+            (
+                "redefined my-abs: #abababab -> #cdcdcdcd\n  also names: lib.std.int.abs\n  \
+                 breakpoint 1 moved\n  breakpoint 3 moved\n  breakpoint 2 orphaned here: no \
+                 path\n  (applies at the next rewind)\n"
+                    .into(),
+                String::new()
+            )
+        );
+        // Back to the code the session started with: `hash` is that code's.
+        let r = json!({ "name": "f", "hash": "#abababab:1", "names": ["f"], "type": "Int",
+            "redirects": [], "removed": true, "live": true, "location": {} });
+        assert_eq!(
+            both(r),
+            ("redefined f: back to #abababab:1\n".into(), String::new())
+        );
+        // A commit prints what `alang update` prints.
+        let hash = |b: u8| alang_store::Hash([b; 32]).to_string();
+        let r = json!({ "name": "f", "hash": "#cdcdcdcd", "names": ["f"], "type": "Int",
+            "redirects": [{ "name": "f", "from": "#abababab", "to": "#cdcdcdcd" }],
+            "live": true, "commit": { "moved": [
+                { "kind": "term", "name": "f", "old": hash(0xab), "new": hash(0xcd) },
+            ], "todo": [], "checks": [] } });
+        assert_eq!(
+            both(r),
+            (
+                "redefined f: #abababab -> #cdcdcdcd\nmoved term f abababab -> cdcdcdcd\n".into(),
+                String::new()
+            )
+        );
+        // A refused commit: its diagnostics, reworded for the REPL.
+        let r = json!({ "name": "f", "hash": "#cdcdcdcd", "names": ["f"], "type": "Int",
+            "redirects": [{ "name": "f", "from": "#abababab", "to": "#cdcdcdcd" }],
+            "live": true, "commit_refused": [
+                { "code": "debug.stale", "message": "changed", "hint": "see `debug_redefine`" },
+            ] });
+        let (out, err) = both(r);
+        assert_eq!(out, "redefined f: #abababab -> #cdcdcdcd\n");
+        let d: Diagnostic = serde_json::from_str(err.trim()).unwrap();
+        assert_eq!(d.code, "debug.stale");
+        assert_eq!(d.hint.as_deref(), Some("see `redefine NAME FILE`"));
     }
 
     fn text(f: impl FnOnce(&mut Vec<u8>)) -> String {

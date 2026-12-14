@@ -5,6 +5,7 @@ use alang_mcp::tools::{
     DefineReport, FindReport, LsReport, MutationChecks, UpdateReport, ViewReport,
 };
 use alang_store::{HoleInfo, Kind, MemberRef, TodoItem};
+use serde_json::Value;
 
 /// The line `define`, `find` and `import` print for an item.
 pub fn item_line(i: &alang_store::Item) -> String {
@@ -154,6 +155,177 @@ pub fn update_lines(r: &UpdateReport) -> Vec<String> {
         out.push(format!("refines {}: mapped {}", f.law, f.mapped.join(", ")));
     }
     out
+}
+
+/// The report behind an `update` reply (`tools::update_json`), as far as `update_lines` prints
+/// it: `debug_redefine`'s `commit` is that reply, and `redefine --commit` prints it as
+/// `alang update` does (D2c B14). What the lines leave out (hole spans) is left empty; an
+/// unknown kind reads as a term, and an unknown status as unchecked.
+pub fn update_report_of(v: &Value) -> UpdateReport {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let texts =
+        |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().map(text).collect() };
+    let kind = |v: &Value| {
+        Kind::ALL
+            .into_iter()
+            .find(|k| v.as_str() == Some(k.as_str()))
+            .unwrap_or(Kind::Term)
+    };
+    // `HASH` or `HASH:N`, as `update_json` writes a member.
+    let member = |v: &Value| {
+        let s = v.as_str()?;
+        let (h, idx) = s.split_once(':').unwrap_or((s, "0"));
+        Some(MemberRef {
+            hash: alang_store::Hash::from_hex(h)?,
+            idx: idx.parse().ok()?,
+        })
+    };
+    let entries = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let mut effects_inferred = Vec::new();
+    let mut moved = Vec::new();
+    for m in entries(&v["moved"]) {
+        if m["effects_inferred"] == true {
+            effects_inferred.push(text(&m["name"]));
+        }
+        moved.extend(member(&m["new"]).map(|new| alang_store::Moved {
+            kind: kind(&m["kind"]),
+            name: text(&m["name"]),
+            old: member(&m["old"]),
+            new,
+        }));
+    }
+    let hole = |h: &Value| HoleInfo {
+        label: text(&h["label"]),
+        number: h["number"].as_u64().unwrap_or_default() as u32,
+        name: h["name"].as_str().map(str::to_string),
+        paths: texts(&h["paths"]),
+        spans: Vec::new(),
+        expected: text(&h["expected"]),
+        effects: text(&h["effects"]),
+        locals: entries(&h["locals"])
+            .iter()
+            .map(|l| (text(&l["name"]), text(&l["type"])))
+            .collect(),
+        candidates: texts(&h["candidates"]),
+    };
+    let todo = entries(&v["todo"])
+        .iter()
+        .map(|t| TodoItem {
+            kind: kind(&t["kind"]),
+            name: text(&t["name"]),
+            reason: text(&t["reason"]),
+            holes: entries(&t["holes"]).iter().map(hole).collect(),
+        })
+        .collect();
+    let warnings = entries(&v["warnings"])
+        .iter()
+        .map(|w| alang_syntax::Diagnostic::new(text(&w["code"]), text(&w["message"])))
+        .collect();
+    let refines = entries(&v["refines"])
+        .iter()
+        .map(|r| alang_store::Refinement {
+            law: text(&r["law"]),
+            mapped: texts(&r["mapped"]),
+        })
+        .collect();
+    let checks = entries(&v["checks"]);
+    // A check that could not run is one entry without a property (`checks_value`).
+    let checks = match checks.as_slice() {
+        [c] if c["property"].is_null() => Err(text(&c["fault"])),
+        cs => Ok(cs.iter().map(check_result_of).collect()),
+    };
+    UpdateReport {
+        updated: alang_store::Updated {
+            moved,
+            todo,
+            refines,
+            effects_inferred,
+            warnings,
+        },
+        checks,
+    }
+}
+
+/// A check result as the tools' replies give it, as far as `check_line` prints it.
+fn check_result_of(c: &Value) -> CheckResult {
+    use alang_check::{Evidence, Proof, ProofStatus, Status, Warning};
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let texts = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(text)
+            .collect()
+    };
+    let num = |v: &Value| v.as_u64().map(|n| n as u32);
+    const STATUSES: [Status; 7] = [
+        Status::Passed,
+        Status::Failed,
+        Status::BudgetExceeded,
+        Status::Unimplemented,
+        Status::TypeMismatch,
+        Status::Effectful,
+        Status::Unchecked,
+    ];
+    const PROOFS: [ProofStatus; 7] = [
+        ProofStatus::Proved,
+        ProofStatus::Refuted,
+        ProofStatus::Unknown,
+        ProofStatus::Timeout,
+        ProofStatus::NotAttempted,
+        ProofStatus::NoSolver,
+        ProofStatus::Vacuous,
+    ];
+    let proof = |p: &Value| {
+        let callees = texts(&p["callees"]);
+        Proof {
+            status: PROOFS
+                .into_iter()
+                .find(|s| p["status"].as_str() == Some(s.as_str()))
+                .unwrap_or(ProofStatus::Unknown),
+            // A modular proof's method is `modular`, with any method other than smt in `by`.
+            method: if callees.is_empty() {
+                text(&p["method"])
+            } else {
+                text(&p["by"]).or_else(|| Some("smt".into()))
+            },
+            solver: text(&p["solver"]),
+            assumptions: texts(&p["assumptions"]),
+            reason: text(&p["reason"]),
+            callees,
+        }
+    };
+    CheckResult {
+        property: text(&c["property"]).unwrap_or_default(),
+        status: STATUSES
+            .into_iter()
+            .find(|s| c["status"].as_str() == Some(s.as_str()))
+            .unwrap_or(Status::Unchecked),
+        counterexample: c["counterexample"]
+            .is_array()
+            .then(|| texts(&c["counterexample"])),
+        fault: text(&c["fault"]),
+        seed: c["seed"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_default(),
+        trials: num(&c["trials"]).unwrap_or_default(),
+        discarded: num(&c["discarded"]),
+        warnings: c["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|w| Warning {
+                code: text(&w["code"]).unwrap_or_default(),
+                message: text(&w["message"]).unwrap_or_default(),
+            })
+            .collect(),
+        drifted: c["drifted"] == true,
+        evidence: c["evidence"]
+            .as_str()
+            .map(|e| Evidence::from_parts(e, num(&c["bound"]), c["complete"] == true)),
+        proof: c.get("proof").filter(|p| p.is_object()).map(proof),
+    }
 }
 
 /// `view`'s lines (C6 spec §5.2): a `; KIND NAME : TYPE  #HASH8` header (a data type or effect
@@ -601,5 +773,161 @@ mod tests {
                 "; expanded_error splice.io: it printed",
             ]
         );
+    }
+
+    /// `update`'s reply read back gives the lines the report itself gives, for every kind of
+    /// line and check result `update_lines` prints (`redefine --commit`, D2c B14).
+    #[test]
+    fn an_update_reply_reads_back_to_its_lines() {
+        use alang_check::{Evidence, Proof, ProofStatus, Status, Warning};
+        use alang_mcp::tools::update_json;
+        use alang_store::{Hash, Moved, Refinement, Span, Updated};
+        let at = |b: u8, idx| MemberRef {
+            hash: Hash([b; 32]),
+            idx,
+        };
+        let check = |property: &str, status, evidence, proof| CheckResult {
+            property: property.into(),
+            status,
+            counterexample: None,
+            fault: None,
+            seed: u64::MAX - 3,
+            trials: 40,
+            discarded: None,
+            warnings: vec![],
+            drifted: false,
+            evidence,
+            proof,
+        };
+        let proof = |status, method: Option<&str>, callees: &[&str], reason: Option<&str>| Proof {
+            status,
+            method: method.map(str::to_string),
+            solver: Some("z3 5.4.1".into()),
+            assumptions: vec!["h".into()],
+            reason: reason.map(str::to_string),
+            callees: callees.iter().map(|c| c.to_string()).collect(),
+        };
+        let mut failed = check(
+            "k/up",
+            Status::Failed,
+            Some(Evidence::Exhaustive {
+                bound: 3,
+                complete: false,
+            }),
+            None,
+        );
+        failed.counterexample = Some(vec!["1".into(), "(list 2)".into()]);
+        failed.fault = Some("eval.div_zero: division by zero".into());
+        failed.drifted = true;
+        failed.warnings = vec![Warning {
+            code: "check.few".into(),
+            message: "few trials".into(),
+        }];
+        let mut sampled = check("k/down", Status::Passed, Some(Evidence::Sampled), None);
+        sampled.discarded = Some(5);
+        let mut refuted = check(
+            "k/eq",
+            Status::Failed,
+            Some(Evidence::Sampled),
+            Some(proof(ProofStatus::Refuted, Some("smt"), &[], None)),
+        );
+        refuted.counterexample = Some(vec!["0".into()]);
+        let mut r = UpdateReport {
+            updated: Updated {
+                moved: vec![
+                    Moved {
+                        kind: Kind::Term,
+                        name: "k".into(),
+                        old: Some(at(0xab, 0)),
+                        new: at(0xcd, 2),
+                    },
+                    Moved {
+                        kind: Kind::Law,
+                        name: "l".into(),
+                        old: None,
+                        new: at(0x01, 0),
+                    },
+                ],
+                todo: vec![TodoItem {
+                    kind: Kind::Term,
+                    name: "use-k".into(),
+                    reason: "type.hole".into(),
+                    holes: vec![HoleInfo {
+                        label: "?1".into(),
+                        number: 1,
+                        name: None,
+                        paths: vec!["use-k/body".into()],
+                        spans: vec![Span {
+                            start: 1,
+                            end: 3,
+                            line: 1,
+                            column: 2,
+                        }],
+                        expected: "Int".into(),
+                        effects: "[io]".into(),
+                        locals: vec![("x".into(), "Int".into())],
+                        candidates: vec!["x".into()],
+                    }],
+                }],
+                refines: vec![Refinement {
+                    law: "geo.l".into(),
+                    mapped: vec!["a".into(), "b".into()],
+                }],
+                effects_inferred: vec!["k".into()],
+                warnings: vec![alang_syntax::Diagnostic::new(
+                    "effect.main_unhandled",
+                    "`main` performs Walk",
+                )],
+            },
+            checks: Ok(vec![
+                failed,
+                sampled,
+                refuted,
+                check("k/one", Status::Passed, Some(Evidence::Example), None),
+                check(
+                    "k/all",
+                    Status::Passed,
+                    Some(Evidence::Exhaustive {
+                        bound: 4,
+                        complete: true,
+                    }),
+                    None,
+                ),
+                check(
+                    "k/ind",
+                    Status::Passed,
+                    Some(Evidence::Proved),
+                    Some(proof(
+                        ProofStatus::Proved,
+                        Some("induction on xs"),
+                        &["g", "h"],
+                        Some("a note"),
+                    )),
+                ),
+                check(
+                    "k/smt",
+                    Status::Passed,
+                    Some(Evidence::Proved),
+                    Some(proof(ProofStatus::Proved, Some("smt"), &[], None)),
+                ),
+                check(
+                    "k/slow",
+                    Status::Passed,
+                    Some(Evidence::Sampled),
+                    Some(proof(ProofStatus::Timeout, None, &[], Some("2000 ms"))),
+                ),
+                check("k/todo", Status::Unimplemented, None, None),
+                check("k/fx", Status::Effectful, None, None),
+                check("k/ty", Status::TypeMismatch, None, None),
+                check("k/big", Status::BudgetExceeded, None, None),
+                check("k/no", Status::Unchecked, None, None),
+            ]),
+        };
+        let lines = update_lines(&r);
+        assert_eq!(lines.len(), 2 + 2 + 1 + 13 + 1, "{lines:#?}");
+        assert_eq!(update_lines(&update_report_of(&update_json(&r))), lines);
+        r.checks = Err("store.broken: boom".into());
+        let lines = update_lines(&r);
+        assert_eq!(update_lines(&update_report_of(&update_json(&r))), lines);
     }
 }

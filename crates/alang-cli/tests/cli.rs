@@ -2686,6 +2686,124 @@ fn debug_repl_forks_with_a_local_set() {
     status(&o, 0);
 }
 
+/// `g` calls `f` twice: `(g 10)` is 12, and 40 once `f` doubles.
+const REDEFINE_FG: &str =
+    "(def f (fn (x) (+ x 1)))\n(def g (fn (y) (let ((a (f y))) (let ((b (f a))) b))))";
+
+/// `s` with each short hash (8 lowercase hex digits, as `redefine` and `update` print them)
+/// written `H`.
+fn hashes_masked(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+    let (mut out, mut i) = (String::new(), 0);
+    while i < b.len() {
+        let word_start = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        let run = b[i..].iter().take_while(|&&c| hex(c)).count();
+        if word_start && run == 8 && b.get(i + 8).is_none_or(|c| !c.is_ascii_alphanumeric()) {
+            out.push('H');
+            i += 8;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Writes `text` to `name` in `dir`, returning its path.
+fn write_in(dir: &tempfile::TempDir, name: &str, text: &str) -> String {
+    let path = dir.path().join(name);
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// `redefine f FILE` at a pause: new calls run the new code at once, and the breakpoint on
+/// `f` moves into it (D2c B14).
+#[test]
+fn debug_repl_redefines_at_a_pause() {
+    let (dir, db) = debug_codebase("debug-redefine", REDEFINE_FG);
+    let new = write_in(&dir, "new.al", "(def f (fn (x) (* x 2)))");
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(g 10)"],
+        format!("b f\nredefine f {new}\nc\nc\nc\n"),
+    );
+    assert_eq!(
+        hashes_masked(&stdout(&o)),
+        "in expr: (g 10)\n\
+         breakpoint 1 at f\n\
+         redefined f: #H -> #H\n  breakpoint 1 moved\n\
+         in f: (* x 2) (breakpoint 1)\n\
+         in f: (* x 2) (breakpoint 1)\n\
+         => 40\n"
+    );
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+}
+
+/// After the program ended (its snapshot keeps the session), `redefine` applies at the next
+/// rewind; redefining back to the stored code removes the redirect.
+#[test]
+fn debug_repl_redefines_after_the_end_and_back() {
+    let (dir, db) = debug_codebase("debug-redefine-end", REDEFINE_FG);
+    let new = write_in(&dir, "new.al", "(def f (fn (x) (* x 2)))");
+    let old = write_in(&dir, "old.al", "(def f (fn (x) (+ x 1)))");
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(g 10)"],
+        format!("snapshot\nc\nredefine f {new}\nrewind s1\nc\nredefine f {old}\nrewind s1\nc\nq\n"),
+    );
+    assert_eq!(
+        hashes_masked(&stdout(&o)),
+        "in expr: (g 10)\n\
+         snapshot s1 (step 0, 1 task)\n\
+         => 12\n\
+         snapshots: s1 (rewind NAME to go back)\n\
+         redefined f: #H -> #H\n  (applies at the next rewind)\n\
+         rewound to s1\n\
+         in expr: (g 10)\n\
+         => 40\n\
+         snapshots: s1 (rewind NAME to go back)\n\
+         redefined f: back to #H\n  (applies at the next rewind)\n\
+         rewound to s1\n\
+         in expr: (g 10)\n\
+         => 12\n\
+         snapshots: s1 (rewind NAME to go back)\n"
+    );
+    assert_eq!(stderr(&o), "");
+    status(&o, 0);
+}
+
+/// `redefine f FILE --commit` prints the update as `alang update` does and keeps the
+/// session; a missing file and a definition of another type are command errors.
+#[test]
+fn debug_repl_redefines_and_commits() {
+    let (dir, db) = debug_codebase("debug-redefine-commit", REDEFINE_FG);
+    let new = write_in(&dir, "new.al", "(def f (fn (x) (* x 2)))");
+    let bad = write_in(&dir, "bad.al", "(def f (fn (x) \"two\"))");
+    let missing = dir.path().join("missing.al");
+    let o = alang_with_stdin_within(
+        &["debug", "--codebase", &db, "(g 10)"],
+        format!(
+            "redefine f {}\nredefine f {bad}\nredefine f {new} --commit\nc\n",
+            missing.display()
+        ),
+    );
+    let out = hashes_masked(&stdout(&o));
+    assert!(
+        out.starts_with("in expr: (g 10)\nredefined f: #H -> #H\nmoved term f H -> H\n"),
+        "{out}"
+    );
+    assert!(out.ends_with("\n=> 40\n"), "{out}");
+    assert_eq!(
+        codes(&o),
+        ["cli.read", "debug.redefine_type"],
+        "{}",
+        stderr(&o)
+    );
+    status(&o, 0);
+    let o = alang(&["eval", "--codebase", &db, "(g 10)"]);
+    assert_eq!(stdout(&o), "40 : Int\n", "{}", stderr(&o));
+}
+
 /// The exit status is the last run's: a rewind or a fork replaces a final fault's 1.
 #[test]
 fn debug_repl_status_is_the_last_runs() {

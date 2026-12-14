@@ -146,8 +146,11 @@ watches, `w EXPR [I]` / `w@K EXPR [I]` / `w -ID` watch the Ref or Array EXPR giv
 frames and locals, `p EXPR` / `p@K EXPR` evaluate in frame 0 / K, `snapshot [NAME]` /
 `snapshots` / `rewind NAME` / `drop NAME` take, list, return to and drop snapshots of the
 paused session (a program that ends with snapshots keeps the REPL open), `fork NAME [LOCAL
-EXPR]…` goes on in a new session from a snapshot with those locals set, `q` quit (as does end
-of input). `--break PATH [--when EXPR]` (repeatable) sets breakpoints before the run starts.
+EXPR]…` goes on in a new session from a snapshot with those locals set, `redefine NAME FILE
+[--commit]` runs FILE's def form (relative to the cwd) for every new call of NAME in this
+session only, at once at a pause, else from the next rewind (`--commit` also updates the
+codebase, printing what `update` prints, and keeps the session), `q` quit (as does end of
+input). `--break PATH [--when EXPR]` (repeatable) sets breakpoints before the run starts.
 Errors are diagnostics on stderr and the REPL goes on. The program's output is printed before
 each stop (ending in a newline); its stderr shares stderr with the diagnostics. `debug` exits
 with 0, or 1 if the last run faulted (a rewind or fork replaces it), the session could not

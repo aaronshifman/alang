@@ -196,7 +196,8 @@ fn a_data_type_is_refused() {
     assert_eq!(e[0].code, "debug.redefine_kind", "{e:#?}");
 }
 
-/// A std target: redirected for this session; every name sharing its hash listed (A16, A21).
+/// A std target: redirected for this session, through every name sharing its hash, and every
+/// such name listed (A16, A21).
 #[test]
 fn a_std_definition_can_be_redefined() {
     let f = fx(STD_ALIAS_DEFS);
@@ -212,6 +213,12 @@ fn a_std_definition_can_be_redefined() {
         names.contains(&STD_NAME) && names.contains(&"my-alias"),
         "{names:?}"
     );
+    // The user's name for the same member runs the new code too.
+    let v = f.ok(
+        "debug_eval",
+        json!({"session": id, "frame": 0, "expr": "(my-alias (- 0 5))"}),
+    );
+    assert_eq!(v["value"], STD_EXPECTED, "{v}");
     assert_eq!(f.step(id, "continue")["value"], STD_EXPECTED);
     // Session-only: a new session runs the stored code.
     let other = f.start(STD_EXPR);

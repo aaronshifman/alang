@@ -76,18 +76,18 @@ Libraries: `libs` lists them; `lib_install`/`lib_upgrade`/`lib_remove` manage th
 Workflow:
   1. `define` new data types and definitions (one or more forms; they may refer to each other).
      Specs first: (spec sort : (-> (List Int) (List Int)) (prop sorted (fn (xs) (sorted? (sort xs))))); (requires NAME (fn (args) cond)) in a spec: callers must ensure it; props are checked only where it holds
-     states sort's type and properties before sort exists; (law name (fn (x ...) BOOL)) relates several defs; (refines name F M [via ABS] [when INV]) states that F agrees with the model M (via maps F's representation where types differ, when filters inputs; define/update report `refines`, the mapped positions).
+     states sort's type and properties before sort exists; (law name (fn (x ...) BOOL)) relates several defs; (refines name F M [via ABS] [when INV]) states that F agrees with the model M (via maps F's representation where types differ, when filters inputs).
      Properties run on generated inputs (type variables at Int; Floats include #nan #inf -0.0 subnormals and huge values, so guard float laws, e.g. (if (is-finite x) BODY true)) and may not do io, use st where a generated input can hold a Ref/Array, or share a top-level Ref (spec.effectful_property: test the pure core, build state inside); options after a data head, (data (Map k v) (opaque) (generate-via map-from-list) (canonical-via map-to-list) CTOR ...), name pure functions in its namespace (or its `internal` ones): an `(opaque)` type's constructors are usable only there (elsewhere `resolve.opaque_ctor`, whose hint lists its API); its generated inputs come from its `(generate-via f)` (Map and Set inputs are valid; an opaque input without one is check.ungeneratable), and `eq`/`compare`/`hash`/`show` see its `(canonical-via g)` view (maps with the same bindings are equal and print as `(map-from-list …)`); define/update report `checks`, failures shrink to a counterexample and go to `todo`. Each result's `evidence`: example (no inputs) < sampled < exhaustive (to size `bound`; `complete`: every input there is) < proved (`prove:true`; needs z3; Int/Bool/Char/data, known fn args, may use assume-total, modular via callees' proved props; top-level opaque inputs via generate-via; no eq/compare/hash/show at types holding canonical-via ones).
      Locked properties (view shows lock) state a human's intent: you cannot change or remove them, only add new ones; a helper change marks them drifted for the human.
   2. `eval` expressions against them, e.g. (length (Cons 1 (Nil))) or (ev (IsZero (Lit 0))); `typeof` checks without running.
-     eval's limits: 10000000 steps and 5 s by default, at most 1000000000 and 60 s (`max_steps`, `timeout_ms`), a heap of about 50000000 words, and 1 MiB of captured output. Source over 1 MiB is refused (`mcp.too_large`).
+     `max_steps`/`timeout_ms` raise eval's budgets (see eval). Source over 1 MiB is refused (`mcp.too_large`).
   3. `update` a name with a new form (a spec: `update {name: TARGET, source: (spec TARGET ...)}`). Dependents are re-checked; those that break go to `todo`, those whose effect rows grow move too. Holes: ? or ?name = unwritten code; todo/view show its type and fills; `fill` fills it; eval.hole if run.
   4. `build` a program's entry point, a definition of type (-> Unit Unit) such as (def main (fn () (println "hello"))), into a native executable.
-  5. Debug: `debug_start {expr}` (or {replay: {property}}: re-run its failed check) pauses at the first expression; `debug_step` mode step/next/finish/continue; `debug_break {path, when?}` (any node path, server-wide; `debug_breaks`, `debug_unbreak`); `debug_frames` (tasks' frames and locals; locals and returned values raw, debug_eval and a run's final value canonical-via, as eval),
-     `debug_eval {frame, expr}` (pure: io, async and unhandled declared effects refused, `debug.eval_effect`; exn, div, st on own refs fine; type variables take what the locals' values show); `debug_watch {expr, index?}` (pause after a write changes a held Ref, Array or element; `debug_unwatch`); `debug_end`; `debug_snapshot`/`debug_rewind`/`debug_fork`/`debug_redefine` rewind, branch or patch a paused session (see their descriptions). Faults (eval too) give their location and a backtrace. Any codebase change makes open sessions stale (`debug.stale`).
-  Explore with `ls`, `view`, `find` (by type or name, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (pass `seed` to re-run; `exhaustive: true` re-checks passes on every input by size until time runs out: use it on properties you rely on; `unchecked` = out of time or blocked by `todo`).
-Notes: `note_add` attaches documentation to a definition or type (not a spec or law): rationale, invariants, gotchas, notes to future agents. Notes are hidden (`view` and `ls` show only a count), so writing them costs other readers nothing. Read them with `notes`. A note is stale once the name or anything it depends on has been updated since; re-check it, then `note_edit` it.
-Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Calls are processed one at a time, except eval, check and debug runs, which run off the queue: each sees the codebase as of its arrival at the server, and other calls don't wait for it. Pipelined requests may reach the server in any order, so wait for a reply before sending a call that depends on it. Each error is structured:
+  5. Debug: `debug_start {expr}` (or {replay: {property}}: re-run its failed check) pauses at the first expression; `debug_step` mode step/next/finish/continue; `debug_break {path, when?}` (any node path, server-wide; `debug_breaks`, `debug_unbreak`); `debug_frames` (tasks' frames and locals, raw; debug_eval and a run's final value print canonical-via, as eval),
+     `debug_eval {frame, expr}` (pure); `debug_watch {expr, index?}` (pause when a held Ref or Array changes; `debug_unwatch`); `debug_end`; `debug_snapshot`/`debug_rewind`/`debug_fork`/`debug_redefine` rewind, branch or patch a paused session (see their descriptions). Faults (eval too) give their location and a backtrace. Any codebase change makes open sessions stale (`debug.stale`).
+  Explore with `ls`, `view`, `find` (by type or name, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (`exhaustive: true` on properties you rely on).
+Notes: `note_add` attaches notes (rationale, invariants, gotchas) to a definition or type (hidden; `notes` reads them; stale once it or a dependency changes, then `note_edit`).
+Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
   Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, task.*, net.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree; a reader error (unbalanced parens, a bad literal) has "line" and "column" (from 1, column in chars) and "offset" (bytes from 0) into the source text instead. A failed call changes nothing."#;
 
@@ -694,6 +694,17 @@ mod tests {
             assert!(INSTRUCTIONS.contains(want), "{want} missing");
         }
         assert!(!INSTRUCTIONS.contains("arbitrary, invalid tree"));
+    }
+
+    /// A1 Task 0: the trim left headroom for A1's own lines (H-1).
+    #[test]
+    fn the_trim_left_headroom() {
+        let chars = INSTRUCTIONS.chars().count();
+        assert!(
+            chars <= 20_100,
+            "INSTRUCTIONS is {chars} chars; A1 Task 0 trims to about 20,000"
+        );
+        assert_eq!(INSTRUCTIONS.lines().count(), 65);
     }
 
     #[test]

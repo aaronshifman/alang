@@ -321,23 +321,39 @@ async fn schemas_still_come_from_the_parameter_types() {
     assert_eq!(todo.input_schema["type"], "object");
 }
 
-#[test]
-fn the_instructions_state_the_limits_and_the_call_order() {
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limits_and_the_call_order_are_stated() {
     for s in [
-        "10000000 steps",
-        "5 s",
-        "heap",
+        "`max_steps`/`timeout_ms`",
         "1 MiB",
+        "`mcp.too_large`",
         "at eval time and at build time",
-        "off the queue",
-        "as of its arrival",
         "`seed` (an integer)",
         "clock: \"real\"",
-        "at most 1000000000 and 60 s",
         "`splice.io`",
         "`expanded`",
     ] {
         assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+    // A1 Task 0: eval's limits and the call order live in the tool descriptions.
+    let f = fx().await;
+    let tools = f.client.list_all_tools().await.unwrap();
+    let eval = tools
+        .iter()
+        .find(|t| t.name == "eval")
+        .and_then(|t| t.description.as_deref())
+        .unwrap_or("");
+    for s in [
+        "default 10000000",
+        "default 5000",
+        "at most 1000000000",
+        "at most 60000",
+        "heap",
+        "1 MiB of captured output",
+        "off the queue",
+        "as of its arrival",
+    ] {
+        assert!(eval.contains(s), "eval: {s}");
     }
 }
 

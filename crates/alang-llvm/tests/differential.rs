@@ -1307,3 +1307,44 @@ fn cycles_fault_the_same_in_both_backends() {
         assert_eq!(err.lines().next(), Some(want.as_str()), "{expr}: {err}");
     }
 }
+
+/// Paths deeper than the runtime's linear scan: a chain of 40 Refs shared three times side by
+/// side is no cycle (each leave must take its Ref off the path), and a ring of 40 Refs is one.
+#[test]
+fn deep_paths_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let defs = "(data RL (RN) (RC Int (Ref RL)))\n\
+        (def mkr (fn (n acc) (if (<= n 0) acc (mkr (- n 1) (RC n (ref acc))))))\n\
+        (def ring (fn (n) (let ((r (ref (RN))) (xs (mkr n (RC 0 r)))) (do (ref-set! xs r) r))))";
+    let c = codebase(&format!(
+        "{defs}\n(def main (fn () (let ((c (mkr 40 (RN))) (a (array-new 3 c)) (r (ring 40))) \
+         (do (println (show a)) (println (show (eq a (array-new 3 (mkr 40 (RN)))))) \
+         (println (show (hash a))) (println (show r)) (ref-set! (RN) r)))))"
+    ));
+    let interp = eval(&c, "(main unit)", &Config::default()).unwrap_or_else(|d| panic!("{d:#?}"));
+    assert_eq!(interp.outcome, EvalOutcome::Value("unit".into()));
+    assert!(
+        interp.stdout.contains("(RC 0 <cycle>)"),
+        "{}",
+        interp.stdout
+    );
+    assert_eq!(native_bounded(&c, true), (interp.stdout, String::new(), 0));
+    for (expr, op) in [
+        ("(eq (ring 40) (ring 40))", "eq"),
+        ("(hash (ring 40))", "hash"),
+    ] {
+        let c = codebase(&format!(
+            "{defs}\n(def main (fn () (let ((x {expr})) unit)))"
+        ));
+        let (_, err, status) = native_bounded(&c, false);
+        assert_eq!(status, 101, "{expr}: {err}");
+        assert!(
+            err.starts_with(&format!(
+                "error[eval.cyclic_value]: `{op}` reached a cyclic value"
+            )),
+            "{expr}: {err}"
+        );
+    }
+}

@@ -60,6 +60,12 @@ fn a_failed_array_growth_keeps_the_array() {
     rt_test("grow", &[], &[]);
 }
 
+/// A1: the cycle check's path stays exact past its linear scan (hash set inserts and deletes).
+#[test]
+fn a_walks_path_matches_a_model() {
+    rt_test("path", &[], &[]);
+}
+
 #[test]
 fn the_runtime_is_thread_safe() {
     rt_test("threads", &[], &[]);

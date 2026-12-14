@@ -5315,23 +5315,65 @@ static void held_release(Held *h) {
 /* The Ref and Array objects a walk is inside, innermost last (A1 §2.5, H-3): entered on the way
  * down and left once their contents are done, so meeting one again is a cycle, while the same
  * object twice side by side is not. Only Ref/Array values touch it, and a walk leaves them in
- * the order it entered them, so leaving pops. Membership is a linear scan: O(d) per entry, d the
- * Ref/Array nesting depth. */
-typedef struct { W *v; size_t n, cap; } OnPath;
-static int path_enter(int32_t fid, OnPath *p, W w) {
-    for (size_t i = 0; i < p->n; i++)
-        if (p->v[i] == w) return 0;
+ * the order it entered them, so leaving pops. Membership is a scan of the stack while it is at
+ * most PATH_SCAN deep, then a lookup in `set` (open addressing, linear probing, 0 for empty: a
+ * Ref or Array is never the null pointer), so a long chain of Refs costs O(1) per entry. */
+typedef struct { W *v; size_t n, cap; W *set; size_t mask; } OnPath;
+#define PATH_SCAN 16
+static size_t path_hash(W w) {
+    uint64_t h = (uint64_t)w * 0x9E3779B97F4A7C15ULL;
+    return (size_t)(h ^ (h >> 29));
+}
+static void set_put(W *set, size_t mask, W w) {
+    size_t i = path_hash(w) & mask;
+    while (set[i]) i = (i + 1) & mask;
+    set[i] = w;
+}
+/* Removes w, the entry inserted last (a walk leaves in reverse order of entering, and a rehash
+ * inserts in stack order): no probe has passed its slot since, so emptying it breaks no chain. */
+static void set_del(W *set, size_t mask, W w) {
+    size_t i = path_hash(w) & mask;
+    while (set[i] != w) i = (i + 1) & mask;
+    set[i] = 0;
+}
+/* Makes `set` hold the stack, with `size` (a power of two) slots. */
+static void path_rehash(int32_t fid, OnPath *p, size_t size) {
+    free(p->set);
+    p->set = calloc(size, sizeof(W));
+    if (!p->set) OOM(fid);
+    p->mask = size - 1;
+    for (size_t i = 0; i < p->n; i++) set_put(p->set, p->mask, p->v[i]);
+}
+/* Enters w; 0 when it is already on the path (a cycle). Not inlined: it would crowd the walks'
+ * loops, which every value goes through (A1 perf check). */
+__attribute__((noinline)) static int path_enter(int32_t fid, OnPath *p, W w) {
+    if (p->set) {
+        for (size_t i = path_hash(w) & p->mask; p->set[i]; i = (i + 1) & p->mask)
+            if (p->set[i] == w) return 0;
+    } else {
+        for (size_t i = 0; i < p->n; i++)
+            if (p->v[i] == w) return 0;
+    }
     if (p->n == p->cap) {
-        p->cap = p->cap ? p->cap * 2 : 16;
+        p->cap = p->cap ? p->cap * 2 : PATH_SCAN;
         p->v = realloc(p->v, p->cap * sizeof(W));
         if (!p->v) OOM(fid);
     }
     p->v[p->n++] = w;
+    if (p->set) {
+        if (p->n * 2 > p->mask + 1) path_rehash(fid, p, (p->mask + 1) * 2); /* at most half full */
+        else set_put(p->set, p->mask, w);
+    } else if (p->n > PATH_SCAN) path_rehash(fid, p, 4 * PATH_SCAN);
     return 1;
 }
 static void path_leave(OnPath *p) {
     if (!p->n) INTERNAL(-1, "path stack underflow");
-    p->n--;
+    W w = p->v[--p->n];
+    if (p->set) set_del(p->set, p->mask, w);
+}
+static void path_free(OnPath *p) {
+    free(p->v);
+    free(p->set);
 }
 /* `op` met a Ref or Array inside itself. */
 __attribute__((noreturn)) static void cyclic(int32_t fid, const char *op) {
@@ -5345,8 +5387,8 @@ typedef struct { Thr *t; size_t base; int called; Held held; OnPath l, r; } CmpG
 static void cmp_unwind(CmpGuard *g) {
     (g->called ? thr() : g->t)->csp = g->base;
     held_release(&g->held);
-    free(g->l.v);
-    free(g->r.v);
+    path_free(&g->l);
+    path_free(&g->r);
 }
 /* `op` (eq or compare) names the builtin in a cycle's fault. */
 static int compare_words(int32_t fid, W a0, W b0, const char *op) {
@@ -5441,7 +5483,7 @@ static void fnv_word(uint64_t *fnv, uint64_t x) {
 }
 /* rt_p_hash's stack, held canonical values and path, freed however it ends. */
 typedef struct { W *st; Held held; OnPath p; } HashGuard;
-static void hash_unwind(HashGuard *g) { free(g->st); held_release(&g->held); free(g->p.v); }
+static void hash_unwind(HashGuard *g) { free(g->st); held_release(&g->held); path_free(&g->p); }
 /* On rt_p_hash's stack: take the innermost Ref or Array off the path. Never a word: its low bits
  * 100 are not an Int's (xx1), a pointer's (000) or an immediate's (x10). 0, also never a word,
  * releases a canonical value. */
@@ -5724,9 +5766,11 @@ static void show_str(Buf *b, Str *s) {
 typedef struct { W w; const char *text; } SItem;
 /* rt_p_show's stack, output, held canonical values and path, freed however it ends. */
 typedef struct { SItem *st; Buf *out; Held held; OnPath p; } ShowGuard;
-static const char SHOW_RELEASE[] = ""; /* an SItem's text: release the canonical value on top of the held stack */
-static const char SHOW_LEAVE[] = "\0leave"; /* an SItem's text: take the innermost Ref or Array off the path */
-static void show_unwind(ShowGuard *g) { free(g->st); free(g->out->b); held_release(&g->held); free(g->p.v); }
+/* A marker is an SItem whose text is empty (no text printed is); its w says which: SHOW_RELEASE
+ * releases the canonical value on top of the held stack, SHOW_LEAVE takes the innermost Ref or
+ * Array off the path. */
+enum { SHOW_RELEASE, SHOW_LEAVE };
+static void show_unwind(ShowGuard *g) { free(g->st); free(g->out->b); held_release(&g->held); path_free(&g->p); }
 W rt_p_show(int32_t fid, W w0) {
     Buf out = {.fid = fid};
     ShowGuard g __attribute__((cleanup(show_unwind))) = { NULL, &out, {0}, {0} };
@@ -5737,9 +5781,9 @@ W rt_p_show(int32_t fid, W w0) {
     while (sp) {
         SItem it = g.st[--sp];
         if (it.text) {
-            if (it.text == SHOW_RELEASE) held_pop(&g.held, 1);
-            else if (it.text == SHOW_LEAVE) path_leave(&g.p);
-            else puts_(&out, it.text);
+            if (*it.text) puts_(&out, it.text);
+            else if (it.w == SHOW_RELEASE) held_pop(&g.held, 1);
+            else path_leave(&g.p); /* SHOW_LEAVE */
             continue;
         }
         W w = it.w;
@@ -5755,7 +5799,7 @@ W rt_p_show(int32_t fid, W w0) {
                 puts_(&out, " ");
                 SPUSH(0, ")");
             }
-            SPUSH(0, SHOW_RELEASE); /* once c is shown */
+            SPUSH(SHOW_RELEASE, ""); /* once c is shown */
             SPUSH(c, NULL);
             continue;
         }
@@ -5821,7 +5865,7 @@ W rt_p_show(int32_t fid, W w0) {
         case T_ARRAY:
         case T_REF:
             if (!path_enter(fid, &g.p, w)) { puts_(&out, "<cycle>"); continue; }
-            SPUSH(0, SHOW_LEAVE); /* below the `)`: once the contents are shown */
+            SPUSH(SHOW_LEAVE, ""); /* below the `)`: once the contents are shown */
             if (h->tag == T_ARRAY) { puts_(&out, "(array"); items = AS(Arr, w)->buf; n = AS(Arr, w)->len; }
             else { puts_(&out, "(ref"); items = &AS(RefO, w)->v; n = 1; }
             break;

@@ -187,6 +187,11 @@ pub fn update_report_of(v: &Value) -> UpdateReport {
         if m["effects_inferred"] == true {
             effects_inferred.push(text(&m["name"]));
         }
+        // `update_json` writes every member it moved: an unparsable one is a format drift.
+        debug_assert!(
+            member(&m["new"]).is_some() && (m["old"].is_null() || member(&m["old"]).is_some()),
+            "an unparsable `moved` entry: {m}"
+        );
         moved.extend(member(&m["new"]).map(|new| alang_store::Moved {
             kind: kind(&m["kind"]),
             name: text(&m["name"]),

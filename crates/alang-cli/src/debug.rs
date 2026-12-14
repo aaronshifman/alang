@@ -734,8 +734,10 @@ fn diverged_line(name: &str, r: &Value) -> Option<String> {
 /// to #OLD` when the redirect is removed. Then, indented, `also names: …` for the other names
 /// sharing the old code, `breakpoint N moved` / `breakpoint N orphaned here: WHY`, and
 /// `(applies at the next rewind)` when the paused run did not take it. A commit's update is
-/// printed as `alang update` prints it, and a refused commit's errors are written to `err`.
-fn redefined(r: &Value, out: &mut dyn Write, err: &mut dyn Write) {
+/// printed as `alang update` prints it, and a refused commit's errors are written to `err`,
+/// except a stale session's (`debug.stale`: the codebase changed meanwhile), which are given
+/// back for the REPL to end on, as any call's `debug.stale`.
+fn redefined(r: &Value, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), Vec<Diagnostic>> {
     let name = r["name"].as_str().unwrap_or_default();
     let new = r["hash"].as_str().unwrap_or_default();
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
@@ -806,8 +808,12 @@ fn redefined(r: &Value, out: &mut dyn Write, err: &mut dyn Write) {
             })
         })
         .collect();
+    if refused.iter().any(|d| d.code == "debug.stale") {
+        return Err(refused);
+    }
     write_diagnostics(&for_cli(refused), err);
     let _ = err.flush();
+    Ok(())
 }
 
 /// A REPL on a session, and on each fork it switches to.
@@ -954,7 +960,7 @@ impl Repl {
                     &self.call("debug_redefine", input)?,
                     out,
                     &mut std::io::stderr(),
-                );
+                )?;
             }
             Cmd::Quit => return Ok(true),
             Cmd::Step(mode) => {
@@ -1525,7 +1531,10 @@ mod tests {
     fn redefines_render() {
         let both = |r: Value| {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            redefined(&r, &mut out, &mut err);
+            // A stale refusal's errors are the caller's to print.
+            if let Err(ds) = redefined(&r, &mut out, &mut err) {
+                write_diagnostics(&ds, &mut err);
+            }
             (
                 String::from_utf8(out).unwrap(),
                 String::from_utf8(err).unwrap(),
@@ -1577,13 +1586,27 @@ mod tests {
         let r = json!({ "name": "f", "hash": "#cdcdcdcd", "names": ["f"], "type": "Int",
             "redirects": [{ "name": "f", "from": "#abababab", "to": "#cdcdcdcd" }],
             "live": true, "commit_refused": [
-                { "code": "debug.stale", "message": "changed", "hint": "see `debug_redefine`" },
+                { "code": "store.read_only", "message": "read-only", "hint": "see `debug_redefine`" },
             ] });
         let (out, err) = both(r);
         assert_eq!(out, "redefined f: #abababab -> #cdcdcdcd\n");
         let d: Diagnostic = serde_json::from_str(err.trim()).unwrap();
-        assert_eq!(d.code, "debug.stale");
+        assert_eq!(d.code, "store.read_only");
         assert_eq!(d.hint.as_deref(), Some("see `redefine NAME FILE`"));
+        // A stale session's refusal is given back, unwritten: the REPL ends on it (`gone`).
+        let r = json!({ "name": "f", "hash": "#cdcdcdcd", "names": ["f"], "type": "Int",
+            "redirects": [], "live": true, "commit_refused": [
+                { "code": "debug.stale", "message": "changed", "hint": "h" },
+            ] });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let ds = redefined(&r, &mut out, &mut err).unwrap_err();
+        assert!(err.is_empty());
+        let cmd = Cmd::Redefine {
+            name: "f",
+            file: "f.al",
+            commit: true,
+        };
+        assert!(gone(&cmd, false, &ds));
     }
 
     fn text(f: impl FnOnce(&mut Vec<u8>)) -> String {

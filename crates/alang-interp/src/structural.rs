@@ -2,6 +2,7 @@
 //! explicit stacks: no Rust recursion, and every node visited costs one budget step.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use alang_lower::Program;
 use alang_syntax::Sexpr;
@@ -95,11 +96,39 @@ fn holding<'p, W: Walk<'p>, T>(
     r.and_then(|t| released.map(|()| t))
 }
 
+/// The Ref and Array objects a walk is inside, by heap slot (A1 §2.5, H-3): entered on the way
+/// down and left once their contents are done, so meeting one again is a cycle, while the same
+/// object twice side by side is not. Only Ref/Array values touch it: the set is made on the
+/// first one.
+#[derive(Default)]
+struct OnPath(Option<HashSet<usize>>);
+
+impl OnPath {
+    /// Enters `w` (a Ref or Array); false when it is already on the path (a cycle).
+    fn enter(&mut self, w: Word) -> bool {
+        let slot = Heap::slot(w).unwrap_or(usize::MAX);
+        self.0.get_or_insert_with(HashSet::new).insert(slot)
+    }
+    fn leave(&mut self, w: Word) {
+        if let (Some(s), Some(slot)) = (&mut self.0, Heap::slot(w)) {
+            s.remove(&slot);
+        }
+    }
+}
+
+/// `op` met a Ref or Array inside itself.
+fn cyclic(op: &'static str) -> Fault {
+    Fault::new(
+        "eval.cyclic_value",
+        format!("`{op}` reached a cyclic value: a Ref or Array that contains itself"),
+    )
+}
+
 /// Whether two values are equal by their representation (never through canonical functions).
 pub fn eq(h: &Heap, prog: &Program, a: Word, b: Word, budget: &mut Budget) -> Result<bool, Fault> {
     // On canonical floats total_cmp is Equal exactly when the bits are equal, so this is `eq` by
     // `to_bits` on floats, every NaN one value.
-    Ok(compare(h, prog, a, b, budget)? == Ordering::Equal)
+    Ok(compare_in(&mut Raw { h, prog, budget }, a, b, "eq")? == Ordering::Equal)
 }
 
 /// Whether `eq` can compare `w`: it holds no function, continuation or other value `eq`
@@ -130,17 +159,19 @@ pub fn compare(
     b: Word,
     budget: &mut Budget,
 ) -> Result<Ordering, Fault> {
-    compare_in(&mut Raw { h, prog, budget }, a, b)
+    compare_in(&mut Raw { h, prog, budget }, a, b, "compare")
 }
 
 /// `compare`, a canonical constructor replaced by its canonical value before the other cases
-/// (the left side's first, A6). Equal words are equal without a canonical call (A10).
+/// (the left side's first, A6). Equal words are equal without a canonical call (A10), and
+/// without a cycle check (A1 Q5). `op` (`eq` or `compare`) names the builtin in a cycle's fault.
 pub(crate) fn compare_in<'p>(
     walk: &mut impl Walk<'p>,
     a: Word,
     b: Word,
+    op: &'static str,
 ) -> Result<Ordering, Fault> {
-    holding(walk, |walk, held| compare_walk(walk, a, b, held))
+    holding(walk, |walk, held| compare_walk(walk, a, b, held, op))
 }
 
 fn compare_walk<'p>(
@@ -148,6 +179,7 @@ fn compare_walk<'p>(
     a: Word,
     b: Word,
     held: &mut Held,
+    op: &'static str,
 ) -> Result<Ordering, Fault> {
     enum Item {
         Pair(Word, Word),
@@ -155,12 +187,20 @@ fn compare_walk<'p>(
         Len(usize, usize),
         /// A canonical pair compared equal: release it.
         Release,
+        /// A pair of Refs or Arrays whose contents compared equal: off the paths (no step).
+        Leave(Word, Word),
     }
+    let (mut left, mut right) = (OnPath::default(), OnPath::default());
     let mut stack = vec![Item::Pair(a, b)];
     while let Some(item) = stack.pop() {
         let (a, b) = match item {
             Item::Release => {
                 release_last(walk, held, 2)?;
+                continue;
+            }
+            Item::Leave(a, b) => {
+                left.leave(a);
+                right.leave(b);
                 continue;
             }
             Item::Len(x, y) => {
@@ -216,6 +256,10 @@ fn compare_walk<'p>(
                             canon_float(*x).total_cmp(&canon_float(*y))
                         }
                         (Some(Obj::Array(x)), Some(Obj::Array(y))) => {
+                            if !left.enter(a) || !right.enter(b) {
+                                return Err(cyclic(op));
+                            }
+                            stack.push(Item::Leave(a, b));
                             stack.push(Item::Len(x.len(), y.len()));
                             for (p, q) in x.iter().zip(y).rev() {
                                 stack.push(Item::Pair(*p, *q));
@@ -223,6 +267,10 @@ fn compare_walk<'p>(
                             Ordering::Equal
                         }
                         (Some(Obj::Ref(x)), Some(Obj::Ref(y))) => {
+                            if !left.enter(a) || !right.enter(b) {
+                                return Err(cyclic(op));
+                            }
+                            stack.push(Item::Leave(a, b));
                             stack.push(Item::Pair(*x, *y));
                             Ordering::Equal
                         }
@@ -262,6 +310,8 @@ fn hash_walk<'p>(walk: &mut impl Walk<'p>, w: Word, held: &mut Held) -> Result<i
         Val(Word),
         /// A canonical value hashed: release it.
         Release,
+        /// A Ref or Array hashed: off the path (no step).
+        Leave(Word),
     }
     struct Fnv(u64);
     impl Fnv {
@@ -276,12 +326,17 @@ fn hash_walk<'p>(walk: &mut impl Walk<'p>, w: Word, held: &mut Held) -> Result<i
         }
     }
     let mut f = Fnv(0xcbf29ce484222325);
+    let mut path = OnPath::default();
     let mut stack = vec![Item::Val(w)];
     while let Some(item) = stack.pop() {
         let w = match item {
             Item::Val(w) => w,
             Item::Release => {
                 release_last(walk, held, 1)?;
+                continue;
+            }
+            Item::Leave(w) => {
+                path.leave(w);
                 continue;
             }
         };
@@ -335,12 +390,20 @@ fn hash_walk<'p>(walk: &mut impl Walk<'p>, w: Word, held: &mut Held) -> Result<i
                     f.word(canon_float(*x).to_bits());
                 }
                 Some(Obj::Array(xs)) => {
+                    if !path.enter(w) {
+                        return Err(cyclic("hash"));
+                    }
                     f.word(8);
                     f.word(xs.len() as u64);
+                    stack.push(Item::Leave(w));
                     stack.extend(xs.iter().rev().map(|x| Item::Val(*x)));
                 }
                 Some(Obj::Ref(x)) => {
+                    if !path.enter(w) {
+                        return Err(cyclic("hash"));
+                    }
                     f.word(9);
+                    stack.push(Item::Leave(w));
                     stack.push(Item::Val(*x));
                 }
                 Some(Obj::Code(t)) => {
@@ -415,6 +478,8 @@ fn show_walk<'p>(
         Text(&'p str),
         /// A canonical value printed: release it.
         Release,
+        /// A Ref or Array printed: off the path (no step).
+        Leave(Word),
     }
     /// Pushes ` item` for each item, then `close`, so they print in order.
     fn open<'p>(stack: &mut Vec<Item<'p>>, items: &[Word], close: &'static str) {
@@ -432,6 +497,7 @@ fn show_walk<'p>(
             .ok_or_else(|| Fault::internal(format!("unknown constructor {id}")))
     };
     let mut out = String::new();
+    let mut path = OnPath::default();
     let mut stack = vec![Item::Val(w)];
     while let Some(item) = stack.pop() {
         if cut(&mut out, max_bytes) {
@@ -440,6 +506,10 @@ fn show_walk<'p>(
         let w = match item {
             Item::Release => {
                 release_last(walk, held, 1)?;
+                continue;
+            }
+            Item::Leave(w) => {
+                path.leave(w);
                 continue;
             }
             Item::Text(t) => {
@@ -490,12 +560,15 @@ fn show_walk<'p>(
                 Some(Obj::Str(s)) => out.push_str(&Sexpr::Str(s.clone()).to_string()),
                 Some(Obj::Bytes(bs)) => out.push_str(&alang_syntax::bytes_text(bs)),
                 Some(Obj::Float(x)) => out.push_str(&float_text(*x)),
+                Some(Obj::Array(_) | Obj::Ref(_)) if !path.enter(w) => out.push_str("<cycle>"),
                 Some(Obj::Array(xs)) => {
                     out.push_str("(array");
+                    stack.push(Item::Leave(w));
                     open(&mut stack, xs, ")");
                 }
                 Some(Obj::Ref(x)) => {
                     out.push_str("(ref");
+                    stack.push(Item::Leave(w));
                     open(&mut stack, &[*x], ")");
                 }
                 // A continuation is a function value too, as natively (runtime.c `<function>`).
@@ -841,17 +914,119 @@ mod tests {
     #[test]
     fn walks_charge_the_budget() {
         let mut h = Heap::new();
-        let r = h.alloc(Obj::Ref(Word::UNIT));
-        if let Some(Obj::Ref(x)) = h.get_mut(r) {
-            *x = r; // a cycle through a Ref
-        }
+        let xs: Vec<i64> = (0..10_000).collect();
+        let l = list(&mut h, &xs);
         let mut small = Budget::new(&Config {
             max_steps: 1000,
             ..Config::default()
         });
         assert_eq!(
-            show(&h, &prog(), r, &mut small).unwrap_err().code,
+            show(&h, &prog(), l, &mut small).unwrap_err().code,
             "eval.budget_exceeded"
+        );
+    }
+
+    /// A Ref holding a constructor that holds the Ref: r → (Cons 1 r).
+    fn cyclic_ref(h: &mut Heap) -> Word {
+        let r = h.alloc(Obj::Ref(Word::UNIT));
+        let c = h.alloc(Obj::Ctor {
+            tag: 1,
+            fields: vec![Word::int(1), r],
+        });
+        if let Some(Obj::Ref(x)) = h.get_mut(r) {
+            *x = c;
+        }
+        r
+    }
+
+    #[test]
+    fn show_prints_a_cycle_once() {
+        let mut h = Heap::new();
+        let r = cyclic_ref(&mut h);
+        assert_eq!(
+            show(&h, &prog(), r, &mut budget()).unwrap(),
+            "(ref (Cons 1 <cycle>))"
+        );
+        let a = h.alloc(Obj::Array(vec![Word::UNIT]));
+        if let Some(Obj::Array(xs)) = h.get_mut(a) {
+            xs[0] = a;
+        }
+        assert_eq!(
+            show(&h, &prog(), a, &mut budget()).unwrap(),
+            "(array <cycle>)"
+        );
+    }
+
+    #[test]
+    fn shared_is_not_cyclic() {
+        let mut h = Heap::new();
+        let inner = h.alloc(Obj::Array(vec![Word::int(7)]));
+        let outer = h.alloc(Obj::Array(vec![inner, inner]));
+        assert_eq!(
+            show(&h, &prog(), outer, &mut budget()).unwrap(),
+            "(array (array 7) (array 7))"
+        );
+        let other = h.alloc(Obj::Array(vec![inner, inner]));
+        assert!(eq(&h, &prog(), outer, other, &mut budget()).unwrap());
+        hash(&h, &prog(), outer, &mut budget()).unwrap();
+    }
+
+    #[test]
+    fn eq_compare_and_hash_fault_on_a_cycle() {
+        let mut h = Heap::new();
+        let (a, b) = (cyclic_ref(&mut h), cyclic_ref(&mut h));
+        let e = eq(&h, &prog(), a, b, &mut budget()).unwrap_err();
+        assert_eq!(e.code, "eval.cyclic_value");
+        assert_eq!(
+            e.message,
+            "`eq` reached a cyclic value: a Ref or Array that contains itself"
+        );
+        let e = compare(&h, &prog(), a, b, &mut budget()).unwrap_err();
+        assert_eq!(
+            e.message,
+            "`compare` reached a cyclic value: a Ref or Array that contains itself"
+        );
+        let e = hash(&h, &prog(), a, &mut budget()).unwrap_err();
+        assert_eq!(e.code, "eval.cyclic_value");
+        assert_eq!(
+            e.message,
+            "`hash` reached a cyclic value: a Ref or Array that contains itself"
+        );
+        // The same value: equal by identity, no fault (Q5).
+        assert!(eq(&h, &prog(), a, a, &mut budget()).unwrap());
+    }
+
+    /// Leave markers charge nothing: a walk over Refs and Arrays costs what it did.
+    #[test]
+    fn leave_markers_are_free() {
+        let mut h = Heap::new();
+        let inner = h.alloc(Obj::Array(vec![Word::int(7)]));
+        let r = h.alloc(Obj::Ref(inner));
+        let other_inner = h.alloc(Obj::Array(vec![Word::int(7)]));
+        let other = h.alloc(Obj::Ref(other_inner));
+        let steps = |f: &dyn Fn(&mut Budget)| {
+            let mut b = budget();
+            f(&mut b);
+            b.saved().0
+        };
+        // eq: pair(r) + pair(inner) + pair(7) + len = 4.
+        assert_eq!(
+            steps(&|b| assert!(eq(&h, &prog(), r, other, b).unwrap())),
+            4
+        );
+        // hash: r, inner, 7 = 3.
+        assert_eq!(
+            steps(&|b| {
+                hash(&h, &prog(), r, b).unwrap();
+            }),
+            3
+        );
+        // show: r, " ", inner, " ", 7, ")", ")" = 7.
+        assert_eq!(
+            steps(&|b| {
+                show(&h, &prog(), r, b).unwrap();
+            }),
+            7
         );
     }
 }

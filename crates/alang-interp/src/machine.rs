@@ -2067,11 +2067,11 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Not => Word::bool(!self.bool(a[0])?),
             // Through canonical functions (L1 A6); the raw arms below are the fast path.
-            Eq if !self.prog.canon.is_empty() => {
-                Word::bool(structural::compare_in(self, a[0], a[1])? == std::cmp::Ordering::Equal)
-            }
+            Eq if !self.prog.canon.is_empty() => Word::bool(
+                structural::compare_in(self, a[0], a[1], "eq")? == std::cmp::Ordering::Equal,
+            ),
             Compare if !self.prog.canon.is_empty() => {
-                Word::int(match structural::compare_in(self, a[0], a[1])? {
+                Word::int(match structural::compare_in(self, a[0], a[1], "compare")? {
                     std::cmp::Ordering::Less => -1,
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,

@@ -93,3 +93,57 @@ fn a_fault_re_raised_by_await_keeps_the_childs_trace() {
     let hint = d.hint.unwrap();
     assert!(hint.starts_with("backtrace:\n  in boom: (/ x 0)"), "{hint}");
 }
+
+/// A Cell whose Ref holds the Cell: `(cyc)` returns that Ref.
+const CELL: &str = "(data Cell (Cell (Ref (Option Cell))))\n\
+    (def cyc (fn () (let ((r (ref (None)))) (do (ref-set! (Some (Cell r)) r) r))))";
+
+#[test]
+fn cyclic_values_show_and_fault() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define(CELL).unwrap();
+    let cfg = Config {
+        timeout: Duration::from_secs(300),
+        ..Config::default()
+    };
+    let v = eval(&cb, "(show (cyc))", &cfg).unwrap();
+    assert_eq!(
+        v.outcome,
+        EvalOutcome::Value("\"(ref (Some (Cell <cycle>)))\"".into())
+    );
+    for (expr, op) in [
+        ("(eq (cyc) (cyc))", "eq"),
+        ("(compare (cyc) (cyc))", "compare"),
+        ("(hash (cyc))", "hash"),
+    ] {
+        let d = fault(CELL, expr);
+        assert_eq!(d.code, "eval.cyclic_value", "{expr}");
+        assert_eq!(
+            d.message,
+            format!("`{op}` reached a cyclic value: a Ref or Array that contains itself")
+        );
+    }
+    // The same cyclic value is `eq` to itself: the identity shortcut comes first (Q5).
+    let v = eval(&cb, "(let ((c (cyc))) (eq c c))", &cfg).unwrap();
+    assert_eq!(v.outcome, EvalOutcome::Value("true".into()));
+}
+
+#[test]
+fn a_cyclic_array_shows_its_cycle() {
+    let mut cb = Codebase::open_in_memory().unwrap();
+    cb.define("(data T (Leaf) (Node (Array T)))").unwrap();
+    let cfg = Config {
+        timeout: Duration::from_secs(300),
+        ..Config::default()
+    };
+    let v = eval(
+        &cb,
+        "(let ((a (array-new 1 (Leaf)))) (do (array-set! 0 (Node a) a) (show a)))",
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        v.outcome,
+        EvalOutcome::Value("\"(array (Node <cycle>))\"".into())
+    );
+}

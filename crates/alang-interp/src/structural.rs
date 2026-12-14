@@ -106,12 +106,12 @@ struct OnPath(Option<HashSet<usize>>);
 impl OnPath {
     /// Enters `w` (a Ref or Array); false when it is already on the path (a cycle).
     fn enter(&mut self, w: Word) -> bool {
-        let slot = Heap::slot(w).unwrap_or(usize::MAX);
+        let slot = Heap::slot(w).expect("a Ref or Array is always a pointer");
         self.0.get_or_insert_with(HashSet::new).insert(slot)
     }
     fn leave(&mut self, w: Word) {
-        if let (Some(s), Some(slot)) = (&mut self.0, Heap::slot(w)) {
-            s.remove(&slot);
+        if let Some(s) = &mut self.0 {
+            s.remove(&Heap::slot(w).expect("a Ref or Array is always a pointer"));
         }
     }
 }
@@ -560,13 +560,20 @@ fn show_walk<'p>(
                 Some(Obj::Str(s)) => out.push_str(&Sexpr::Str(s.clone()).to_string()),
                 Some(Obj::Bytes(bs)) => out.push_str(&alang_syntax::bytes_text(bs)),
                 Some(Obj::Float(x)) => out.push_str(&float_text(*x)),
-                Some(Obj::Array(_) | Obj::Ref(_)) if !path.enter(w) => out.push_str("<cycle>"),
                 Some(Obj::Array(xs)) => {
+                    if !path.enter(w) {
+                        out.push_str("<cycle>");
+                        continue;
+                    }
                     out.push_str("(array");
                     stack.push(Item::Leave(w));
                     open(&mut stack, xs, ")");
                 }
                 Some(Obj::Ref(x)) => {
+                    if !path.enter(w) {
+                        out.push_str("<cycle>");
+                        continue;
+                    }
                     out.push_str("(ref");
                     stack.push(Item::Leave(w));
                     open(&mut stack, &[*x], ")");
@@ -993,6 +1000,32 @@ mod tests {
             "`hash` reached a cyclic value: a Ref or Array that contains itself"
         );
         // The same value: equal by identity, no fault (Q5).
+        assert!(eq(&h, &prog(), a, a, &mut budget()).unwrap());
+    }
+
+    #[test]
+    fn eq_compare_and_hash_fault_on_an_array_cycle() {
+        let mut h = Heap::new();
+        let cyclic_array = |h: &mut Heap| {
+            let a = h.alloc(Obj::Array(vec![Word::int(1), Word::UNIT]));
+            if let Some(Obj::Array(xs)) = h.get_mut(a) {
+                xs[1] = a;
+            }
+            a
+        };
+        let (a, b) = (cyclic_array(&mut h), cyclic_array(&mut h));
+        let message = |op: &str| {
+            format!("`{op}` reached a cyclic value: a Ref or Array that contains itself")
+        };
+        let e = eq(&h, &prog(), a, b, &mut budget()).unwrap_err();
+        assert_eq!((e.code, e.message), ("eval.cyclic_value", message("eq")));
+        let e = compare(&h, &prog(), a, b, &mut budget()).unwrap_err();
+        assert_eq!(
+            (e.code, e.message),
+            ("eval.cyclic_value", message("compare"))
+        );
+        let e = hash(&h, &prog(), a, &mut budget()).unwrap_err();
+        assert_eq!((e.code, e.message), ("eval.cyclic_value", message("hash")));
         assert!(eq(&h, &prog(), a, a, &mut budget()).unwrap());
     }
 

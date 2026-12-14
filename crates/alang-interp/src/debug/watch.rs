@@ -49,7 +49,8 @@ fn changed(h: &Heap, prog: &Program, old: Word, new: Word) -> Option<Change> {
         // `compare` refuses what it cannot compare as an internal fault (`new` may hold what
         // `old` did not); any such fault is treated as having no `eq`, a fallback.
         Err(f) if f.code == "internal" => Some(Change::NoEq),
-        // Anything else is the budget running out.
+        // Anything else is the budget running out or a cyclic value (`eval.cyclic_value`):
+        // either way the values can't be compared within the show budget.
         Err(_) => Some(Change::TooLarge),
     }
 }

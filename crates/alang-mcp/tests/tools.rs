@@ -2297,3 +2297,35 @@ fn a_million_iterations_fit_the_default_budget() {
     );
     assert_eq!(r["value"], json!("1000000"));
 }
+
+/// R3.7: too many arguments to a known head says so.
+#[test]
+fn over_application_reports_the_arity() {
+    let f = fx();
+    f.ok("define", json!({"source": "(def add2 (fn (x y) (+ x y)))"}));
+    let ds = f
+        .call("typeof", json!({"expr": "(+ 1 2 3 4)"}))
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.arity");
+    assert_eq!(ds[0].message, "`+` takes 2 arguments, got 4");
+    let ds = f
+        .call("typeof", json!({"expr": "(add2 1 2 3)"}))
+        .unwrap_err();
+    assert_eq!(
+        (ds[0].code.as_str(), ds[0].message.as_str()),
+        ("type.arity", "`add2` takes 2 arguments, got 3")
+    );
+    // Constructors keep their own code (Q3).
+    assert_eq!(
+        f.err("typeof", json!({"expr": "(Ok 1 2)"})),
+        "type.ctor_arity"
+    );
+    // A local function value is not a known head: unchanged.
+    assert_eq!(
+        f.err(
+            "typeof",
+            json!({"expr": "(let ((g (fn (x) (+ x 1)))) (g 1 2))"})
+        ),
+        "type.not_a_function"
+    );
+}

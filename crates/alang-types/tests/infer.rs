@@ -115,7 +115,7 @@ fn inference_errors_have_codes_and_paths() {
         ("(if 1 2 3)", "type.mismatch", "expr/cond"),
         ("(if true 1 \"s\")", "type.mismatch", "expr/else"),
         ("(1 2)", "type.not_a_function", "expr/arg[0]"),
-        ("(+ 1 2 3)", "type.not_a_function", "expr/arg[2]"),
+        ("(+ 1 2 3)", "type.arity", "expr/arg[2]"),
         ("y", "resolve.unknown_var", "expr"),
         ("(Cons 1)", "type.ctor_arity", "expr"),
         ("(Conss 1 (Nil))", "resolve.unknown_ctor", "expr"),

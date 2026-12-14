@@ -995,12 +995,41 @@ impl<'e> Checker<'e> {
             }
             _ => None,
         };
+        // A known head (a definition, builtin or effect operation named directly): too many
+        // arguments to it is `type.arity`, not "not a function" (A1 R3.7).
+        let known = match (&core, f) {
+            (Core::Global { .. } | Core::Builtin { .. } | Core::Op { .. }, Expr::Var(name)) => {
+                Some(name.clone())
+            }
+            _ => None,
+        };
         let unit = [Expr::Lit(Lit::Unit)];
         let zero_args = args.is_empty();
         let args: &[Expr] = if zero_args { &unit } else { args };
         for (i, a) in args.iter().enumerate() {
             let apath = if zero_args { path.clone() } else { path.arg(i) };
-            let (param, row, res) = self.split_fun(&fty, &apath)?;
+            let (param, row, res) = match self.split_fun(&fty, &apath) {
+                Ok(x) => x,
+                Err(d)
+                    if d.code == "type.not_a_function"
+                        && i > 0
+                        && let Some(name) = &known =>
+                {
+                    return Err(Diagnostic::new(
+                        "type.arity",
+                        format!(
+                            "`{name}` takes {i} argument{}, got {}",
+                            if i == 1 { "" } else { "s" },
+                            args.len()
+                        ),
+                    )
+                    .at_path(&apath)
+                    .expected(i.to_string())
+                    .actual(args.len().to_string())
+                    .hint("pass only the arguments its type takes; apply the result separately for more"));
+                }
+                Err(d) => return Err(d),
+            };
             let ac = match self.synth(a, Some(&param), &apath) {
                 Ok((c, _)) => c,
                 Err(d) => return Err(self.explain_closed_rows(f, d)),

@@ -240,10 +240,12 @@ pub struct Edits {
     /// `base` plus every redefinition lowered, and every stand-in a relink needed,
     /// append-only, never relinked.
     pristine: Arc<Program>,
-    /// What the session runs: `base` itself while every chain holds only its original member,
-    /// otherwise `pristine` relinked (B5), even with no redirect active: a superseded version
-    /// still routes to the latest.
+    /// What the session runs: `base` itself while nothing is routed (every chain holds only
+    /// its original member, and no alias is routed), otherwise `pristine` relinked by `routes`
+    /// (B5), even with no redirect active: a superseded version still routes to the latest.
     prog: Arc<Program>,
+    /// The routes `prog` was linked with: the chains' and the aliases' (`routes`).
+    routes: Vec<Route>,
     /// `prog`'s source maps, the redefined members' included.
     maps: Arc<Maps>,
     /// Per original member, its versions, oldest first (B5).
@@ -264,6 +266,7 @@ impl Edits {
             base: prog.clone(),
             pristine: prog.clone(),
             prog,
+            routes: Vec::new(),
             maps,
             chains: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -343,34 +346,24 @@ impl Edits {
             value_fn: Some(value_fn),
         });
         let mut stand_ins = self.stand_ins.clone();
-        let routes = routes(&chains, &mut ext, &mut stand_ins)?;
+        let routes = routes(&chains, &self.aliases, &mut ext, &mut stand_ins)?;
         let defs: Vec<(Key, &Redefinition)> = if r.same_as_stored {
             vec![]
         } else {
             vec![(r.new, &*r)]
         };
         let maps = Arc::new(self.maps.extended(cb, &ext, &defs));
-        // Every redefinition so far was the stored code: nothing appended is reachable.
-        let untouched = chains
-            .values()
-            .all(|c| c.iter().all(|v| v.member == c[0].member));
-        debug_assert_eq!(untouched, routes.is_empty());
-        let prog = if untouched {
-            self.base.clone()
-        } else {
-            let p = link(&ext, &routes);
-            p.validate().map_err(|m| {
-                vec![Diagnostic::new(
-                    "internal",
-                    format!("invalid relinked Low IR: {m}"),
-                )]
-            })?;
-            Arc::new(p)
-        };
+        let prog = linked(&self.base, &ext, &routes).map_err(|m| {
+            vec![Diagnostic::new(
+                "internal",
+                format!("invalid relinked Low IR: {m}"),
+            )]
+        })?;
         Ok(Edits {
             base: self.base.clone(),
             pristine: Arc::new(ext),
             prog,
+            routes,
             maps,
             chains,
             aliases: self.aliases.clone(),
@@ -476,22 +469,56 @@ impl Edits {
     }
 
     /// These edits, with the store member `from` (bound by a commit) continuing `to`'s
-    /// original (B12).
+    /// original (B12), and the program relinked so that `from`'s calls run what the session
+    /// runs for that original (`routes`).
     pub fn with_alias(&self, from: (Hash, u32), to: (Hash, u32)) -> Edits {
+        self.with_aliases(&[(from, to)])
+    }
+
+    /// `with_alias` for each `(from, to)` in turn, relinking once.
+    pub fn with_aliases(&self, pairs: &[(Key, Key)]) -> Edits {
         let mut e = self.clone();
-        e.aliases.insert(from, self.original(to));
-        e
+        for &(from, to) in pairs {
+            let o = e.original(to);
+            e.aliases.insert(from, o);
+        }
+        e.relinked()
     }
 
     /// These edits, with every alias of `other` they lack (B12): a commit's aliases, recorded
     /// on a session's earlier edits, carried over to edits made without them (a redefine
-    /// prepared before the commit landed). An alias these edits already have is kept.
+    /// prepared before the commit landed), and the program relinked for them. An alias these
+    /// edits already have is kept.
     pub fn with_aliases_from(&self, other: &Edits) -> Edits {
         let mut e = self.clone();
         for (from, to) in &other.aliases {
             e.aliases.entry(*from).or_insert(*to);
         }
-        e
+        e.relinked()
+    }
+
+    /// These edits with `prog` linked again for their aliases. Nothing is lowered: an alias's
+    /// member enters `pristine` only when a later redefinition lowers it, and at a commit no
+    /// alias's member is there yet (the commit made it), so the routes need no new stand-in
+    /// and only `members` changes. The program is kept as it is when the routes are.
+    fn relinked(mut self) -> Edits {
+        let mut p = Program::clone(&self.pristine);
+        let routes = routes(&self.chains, &self.aliases, &mut p, &mut self.stand_ins)
+            .expect("the chains were linked before");
+        if routes == self.routes {
+            return self;
+        }
+        let grew = p.funs.len() != self.pristine.funs.len()
+            || p.globals.len() != self.pristine.globals.len();
+        debug_assert!(!grew, "an alias needed a stand-in");
+        if grew {
+            // Were an alias's member lowered already and called differently: `pristine` is
+            // append-only, so it would simply grow by the stand-in.
+            self.pristine = Arc::new(p);
+        }
+        self.prog = linked(&self.base, &self.pristine, &routes).expect("a relink validates");
+        self.routes = routes;
+        self
     }
 
     /// What the session runs.
@@ -510,9 +537,35 @@ impl Edits {
     }
 }
 
-/// The routes `chains` make in `p` (B5): every version of a chain except its latest routes to
-/// the latest. A version called differently from the latest routes to a stand-in, appended to
-/// `p` unless `stand_ins` has it.
+/// What a session runs for `pristine` and its `routes`: `base` itself when nothing is routed
+/// (nothing appended is reachable then), else `pristine` linked and validated.
+fn linked(
+    base: &Arc<Program>,
+    pristine: &Program,
+    routes: &[Route],
+) -> Result<Arc<Program>, String> {
+    if routes.is_empty() {
+        return Ok(base.clone());
+    }
+    let p = link(pristine, routes);
+    p.validate()?;
+    Ok(Arc::new(p))
+}
+
+/// The routes `chains` and `aliases` make in `p` (B5): every version of a chain except its
+/// latest routes to the latest. A version called differently from the latest routes to a
+/// stand-in, appended to `p` unless `stand_ins` has it.
+///
+/// Then each alias (B12), a store member a commit bound, routes to what the session runs for
+/// its original: the original's chain's latest version, or else the original itself when `p`
+/// lowered it. So code lowered later that names the committed member (a redefinition checked
+/// alone calls the committed siblings and dependents, and an eval names them) runs the
+/// session's code, not the committed code. An alias a chain already routes, or that is that
+/// target itself, adds nothing; nor does one whose original `p` never lowered: the committed
+/// member's own calls are routed in turn. A committed member is its original's code with its
+/// references moved, so it is called as the original is; were an unchained original called
+/// differently, a stand-in would need a value function, which only a chain's version has, so
+/// such an alias is left unrouted.
 ///
 /// One member can sit in two chains: a redefinition alpha-equal to another chain's member
 /// shares its hash, and so can two chains' superseded versions. Linking is a single pass,
@@ -522,10 +575,20 @@ impl Edits {
 /// overwrite an earlier one.
 fn routes(
     chains: &BTreeMap<Key, Vec<Version>>,
+    aliases: &BTreeMap<Key, Key>,
     p: &mut Program,
     stand_ins: &mut BTreeMap<(Option<usize>, FunId), Lowered>,
 ) -> Result<Vec<Route>, Vec<Diagnostic>> {
     let mut out = Vec::new();
+    let mut stand_in_for = |p: &mut Program, from: Lowered, value_fn: FunId| {
+        let key = match from {
+            Lowered::Fun { arity, .. } => (Some(arity), value_fn),
+            Lowered::Caf(_) => (None, value_fn),
+        };
+        *stand_ins
+            .entry(key)
+            .or_insert_with(|| stand_in(p, from, value_fn))
+    };
     for chain in chains.values() {
         let Some(last) = chain.last() else { continue };
         let (Some(to), Some(value_fn)) = (p.members.get(&last.member).copied(), last.value_fn)
@@ -542,24 +605,35 @@ fn routes(
             }
             seen.push(v.member);
             let to = match p.members.get(&v.member).copied() {
-                Some(from) if !compatible(from, to) => {
-                    let key = match from {
-                        Lowered::Fun { arity, .. } => (Some(arity), value_fn),
-                        Lowered::Caf(_) => (None, value_fn),
-                    };
-                    match stand_ins.get(&key) {
-                        Some(s) => *s,
-                        None => {
-                            let s = stand_in(p, from, value_fn);
-                            stand_ins.insert(key, s);
-                            s
-                        }
-                    }
-                }
+                Some(from) if !compatible(from, to) => stand_in_for(p, from, value_fn),
                 _ => to,
             };
             out.push(Route { from: v.member, to });
         }
+    }
+    let chained: Vec<Key> = out.iter().map(|r| r.from).collect();
+    for (&a, &o) in aliases {
+        if chained.contains(&a) {
+            continue;
+        }
+        let (member, value_fn) = match chains.get(&o).and_then(|c| c.last()) {
+            Some(last) => (last.member, last.value_fn),
+            None => (o, None),
+        };
+        if a == member {
+            continue;
+        }
+        let Some(to) = p.members.get(&member).copied() else {
+            continue;
+        };
+        let to = match (p.members.get(&a).copied(), value_fn) {
+            (Some(from), Some(value_fn)) if !compatible(from, to) => {
+                stand_in_for(p, from, value_fn)
+            }
+            (Some(from), None) if !compatible(from, to) => continue,
+            _ => to,
+        };
+        out.push(Route { from: a, to });
     }
     Ok(out)
 }
@@ -858,6 +932,44 @@ mod tests {
         // An alias already present wins over the other edits'.
         let own = e3.with_alias(committed, g);
         assert_eq!(own.with_aliases_from(&aliased).original(committed), g);
+    }
+
+    /// A committed member continues its original's latest code (B12): `members` names that
+    /// code for it, so code lowered later that names it runs the session's code. Recording
+    /// the alias adds no function.
+    #[test]
+    fn an_alias_is_routed_to_the_latest_code() {
+        let (cb, edits) = edits_for(
+            "(def ev (fn (n) (if (< n 1) true (od (- n 1)))))\n\
+             (def od (fn (n) (if (< n 1) false (ev (- n 1)))))",
+            "(ev 4)",
+        );
+        let cx = cb.eval_context().unwrap();
+        let (ev, od) = (
+            cx.resolver().term("ev").unwrap(),
+            cx.resolver().term("od").unwrap(),
+        );
+        let e2 = redefine(
+            &cb,
+            &edits,
+            "od",
+            "(def od (fn (n) (if (< n 1) true (ev (- n 1)))))",
+        );
+        let latest = e2.latest(od).expect("od is redirected");
+        // A member of the committed group, standing for `od` (any member the program lacks).
+        let committed = (Hash::of(b"committed od"), 1);
+        let aliased = e2.with_alias(committed, od);
+        let p = aliased.program();
+        assert_eq!(p.members[&committed], p.members[&latest]);
+        assert_eq!(p.funs, e2.program().funs);
+        assert!(!aliased.pristine.members.contains_key(&committed));
+        // An unchained original lowered in the program: its own code.
+        let other = (Hash::of(b"committed ev"), 0);
+        let both = aliased.with_aliases_from(&e2.with_alias(other, ev));
+        assert_eq!(both.program().members[&other], both.program().members[&ev]);
+        // An alias that a chain already routes, or that is the latest itself, changes nothing.
+        let same = e2.with_alias(latest, od);
+        assert!(Arc::ptr_eq(same.program(), e2.program()));
     }
 
     /// A superseded version routes to the latest too: code still running it that recurses

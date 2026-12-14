@@ -774,3 +774,100 @@ fn a_condition_types_after_a_commit() {
     assert!(hit["breakpoint"].get("errors").is_none(), "{hit}");
     assert_eq!(f.step(a, "continue")["value"], "42");
 }
+
+/// After a commit in a recursive group, a second redefine of the committed member is checked
+/// alone, so it calls the committed sibling; that sibling continues the session's original
+/// (B12), so the call still reaches the session's code, which recurses into the latest code
+/// (A15): `(use 4)` is `true` with the second definition.
+#[test]
+fn a_redefine_after_a_group_commit_calls_the_session_s_sibling() {
+    let f = fx(EVOD);
+    let a = f.start("(use 4)");
+    f.ok("debug_snapshot", json!({"session": a, "name": "s"}));
+    let r = commit(
+        &f,
+        a,
+        "ev",
+        "(def ev (fn (n) (if (< n 1) false (od (- n 1)))))",
+    );
+    assert!(r["commit"].is_object(), "{r}");
+    redefine(
+        &f,
+        a,
+        "ev",
+        "(def ev (fn (n) (if (< n 1) true (od (- n 1)))))",
+    )
+    .unwrap();
+    f.ok("debug_rewind", json!({"session": a, "snapshot": "s"}));
+    let v = f.step(a, "continue");
+    assert_eq!(v["value"], "true", "{v}");
+}
+
+/// The same without a commit: the chain alone gives `true` (the control for the test above).
+#[test]
+fn a_second_redefine_in_a_group_without_a_commit() {
+    let f = fx(EVOD);
+    let a = f.start("(use 4)");
+    f.ok("debug_snapshot", json!({"session": a, "name": "s"}));
+    redefine(
+        &f,
+        a,
+        "ev",
+        "(def ev (fn (n) (if (< n 1) false (od (- n 1)))))",
+    )
+    .unwrap();
+    redefine(
+        &f,
+        a,
+        "ev",
+        "(def ev (fn (n) (if (< n 1) true (od (- n 1)))))",
+    )
+    .unwrap();
+    f.ok("debug_rewind", json!({"session": a, "snapshot": "s"}));
+    assert_eq!(f.step(a, "continue")["value"], "true");
+}
+
+/// A sibling redefined in the session only, then a group member committed: the committed
+/// group holds the stored sibling, but a `debug_eval` naming it runs the session's (B12).
+/// In the session `(od 0)` is `true`; the stored `od` gives `false`.
+#[test]
+fn an_eval_naming_a_committed_sibling_runs_the_session_s_code() {
+    let f = fx(EVOD);
+    let a = f.start("(use 4)");
+    redefine(
+        &f,
+        a,
+        "od",
+        "(def od (fn (n) (if (< n 1) true (ev (- n 1)))))",
+    )
+    .unwrap();
+    let r = commit(
+        &f,
+        a,
+        "ev",
+        "(def ev (fn (n) (if (< n 2) true (od (- n 1)))))",
+    );
+    assert!(r["commit"].is_object(), "{r}");
+    let v = f.ok(
+        "debug_eval",
+        json!({"session": a, "task": 0, "frame": 0, "expr": "(od 0)"}),
+    );
+    assert_eq!(v["value"], "true", "{v}");
+}
+
+/// A dependent the commit moved continues the session's original (B12): redefining it by its
+/// name continues that chain, and an eval naming it, and the run, both run the new code.
+#[test]
+fn a_redefined_dependent_of_a_commit_runs_everywhere() {
+    let f = fx("(def f (fn (x) (+ x 1)))\n(def g (fn (y) (f y)))");
+    let a = f.start("(g 10)");
+    let r = commit(&f, a, "f", "(def f (fn (x) (* x 2)))");
+    assert!(r["commit"].is_object(), "{r}");
+    redefine(&f, a, "g", "(def g (fn (y) (+ 1000 (f y))))").unwrap();
+    let v = f.ok(
+        "debug_eval",
+        json!({"session": a, "task": 0, "frame": 0, "expr": "(g 1)"}),
+    );
+    assert_eq!(v["value"], "1002", "{v}");
+    assert_eq!(f.step(a, "continue")["value"], "1020");
+}

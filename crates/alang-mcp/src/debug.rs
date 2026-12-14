@@ -2105,11 +2105,7 @@ fn commit_redefinition(st: &mut State, id: u64, c: Commit) -> Result<Value, Vec<
         .collect();
     if let Some(o) = st.debug.open.get(&id) {
         let mut m = lock(&o.edits);
-        let mut edits = Edits::clone(&m.edits);
-        for &(new, old) in &moved {
-            edits = edits.with_alias(new, old);
-        }
-        m.edits = Arc::new(edits);
+        m.edits = Arc::new(m.edits.with_aliases(&moved));
         // The session's next step gets breakpoints for the aliases.
         m.version += 1;
         // An idle cell's session is held by no one (only the worker marks a cell busy). A busy

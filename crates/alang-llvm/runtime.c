@@ -356,9 +356,10 @@ __attribute__((noreturn)) void rt_unreachable(int32_t fid) {
 /* ---- allocation and reference counting ------------------------------------------------ */
 /* ---- threads -------------------------------------------------------------------------- */
 /* An item on compare_words' stack; `len` is its kind: CMP_PAIR compares a and b, CMP_LENGTHS
- * compares two arrays' lengths la and lb once their common elements compared equal, and
- * CMP_RELEASE releases the two canonical values on top of the walk's held stack (L1 A6). */
-enum { CMP_PAIR, CMP_LENGTHS, CMP_RELEASE };
+ * compares two arrays' lengths la and lb once their common elements compared equal,
+ * CMP_RELEASE releases the two canonical values on top of the walk's held stack (L1 A6), and
+ * CMP_LEAVE takes a pair of Refs or Arrays whose contents compared equal off the paths (A1). */
+enum { CMP_PAIR, CMP_LENGTHS, CMP_RELEASE, CMP_LEAVE };
 typedef struct { W a, b; int64_t la, lb; int len; } CItem;
 typedef struct Worker Worker;
 typedef struct Thr {
@@ -5311,24 +5312,58 @@ static void held_release(Held *h) {
     free(h->v);
 }
 
+/* The Ref and Array objects a walk is inside, innermost last (A1 §2.5, H-3): entered on the way
+ * down and left once their contents are done, so meeting one again is a cycle, while the same
+ * object twice side by side is not. Only Ref/Array values touch it, and a walk leaves them in
+ * the order it entered them, so leaving pops. Membership is a linear scan: O(d) per entry, d the
+ * Ref/Array nesting depth. */
+typedef struct { W *v; size_t n, cap; } OnPath;
+static int path_enter(int32_t fid, OnPath *p, W w) {
+    for (size_t i = 0; i < p->n; i++)
+        if (p->v[i] == w) return 0;
+    if (p->n == p->cap) {
+        p->cap = p->cap ? p->cap * 2 : 16;
+        p->v = realloc(p->v, p->cap * sizeof(W));
+        if (!p->v) OOM(fid);
+    }
+    p->v[p->n++] = w;
+    return 1;
+}
+static void path_leave(OnPath *p) {
+    if (!p->n) INTERNAL(-1, "path stack underflow");
+    p->n--;
+}
+/* `op` met a Ref or Array inside itself. */
+__attribute__((noreturn)) static void cyclic(int32_t fid, const char *op) {
+    rt_fault(fid, "eval.cyclic_value", "`%s` reached a cyclic value: a Ref or Array that contains itself", op);
+    __builtin_unreachable();
+}
+
 /* compare_words' state for its cleanup: the stack's base is restored however it ends. Once it
  * has called alang code, the thread is fetched again (A14). */
-typedef struct { Thr *t; size_t base; int called; Held held; } CmpGuard;
+typedef struct { Thr *t; size_t base; int called; Held held; OnPath l, r; } CmpGuard;
 static void cmp_unwind(CmpGuard *g) {
     (g->called ? thr() : g->t)->csp = g->base;
     held_release(&g->held);
+    free(g->l.v);
+    free(g->r.v);
 }
-static int compare_words(int32_t fid, W a0, W b0) {
+/* `op` (eq or compare) names the builtin in a cycle's fault. */
+static int compare_words(int32_t fid, W a0, W b0, const char *op) {
     Thr *t = thr();
-    CmpGuard g __attribute__((cleanup(cmp_unwind))) = { t, t->csp, 0, {0} };
+    CmpGuard g __attribute__((cleanup(cmp_unwind))) = { t, t->csp, 0, {0}, {0}, {0} };
     size_t base = g.base;
     int canon = alang_canon_count != 0;
     cpush(t, fid, (CItem){a0, b0, 0, 0, CMP_PAIR});
     while (t->csp > base) {
         CItem it = t->cst[--t->csp];
         int o;
-        if (it.len == CMP_RELEASE) { held_pop(&g.held, 2); continue; }
-        if (it.len == CMP_LENGTHS) { o = SIGN(it.la, it.lb); if (o) { t->csp = base; return o; } continue; }
+        if (it.len != CMP_PAIR) { /* a pair costs one test */
+            if (it.len == CMP_LENGTHS) { o = SIGN(it.la, it.lb); if (o) { t->csp = base; return o; } continue; }
+            if (it.len == CMP_RELEASE) held_pop(&g.held, 2);
+            else { path_leave(&g.l); path_leave(&g.r); } /* CMP_LEAVE */
+            continue;
+        }
         W a = it.a, b = it.b;
         if (a == b) continue;
         uint32_t ta, tb; W *fa, *fb; int64_t na, nb;
@@ -5371,13 +5406,20 @@ static int compare_words(int32_t fid, W a0, W b0) {
             case T_FLOAT: o = SIGN(total_key(AS(Flt, a)->x), total_key(AS(Flt, b)->x)); break;
             case T_ARRAY: {
                 Arr *x = AS(Arr, a), *y = AS(Arr, b);
+                if (!path_enter(fid, &g.l, a) || !path_enter(fid, &g.r, b)) cyclic(fid, op);
+                cpush(t, fid, (CItem){0, 0, 0, 0, CMP_LEAVE}); /* once the contents are compared */
                 cpush(t, fid, (CItem){0, 0, x->len, y->len, CMP_LENGTHS});
                 int64_t m = x->len < y->len ? x->len : y->len;
                 for (int64_t i = m - 1; i >= 0; i--) cpush(t, fid, (CItem){x->buf[i], y->buf[i], 0, 0, CMP_PAIR});
                 o = 0;
                 break;
             }
-            case T_REF: cpush(t, fid, (CItem){AS(RefO, a)->v, AS(RefO, b)->v, 0, 0, CMP_PAIR}); o = 0; break;
+            case T_REF:
+                if (!path_enter(fid, &g.l, a) || !path_enter(fid, &g.r, b)) cyclic(fid, op);
+                cpush(t, fid, (CItem){0, 0, 0, 0, CMP_LEAVE});
+                cpush(t, fid, (CItem){AS(RefO, a)->v, AS(RefO, b)->v, 0, 0, CMP_PAIR});
+                o = 0;
+                break;
             default: INTERNAL(fid, "compare reached values it cannot compare");
             }
         } else INTERNAL(fid, "compare reached values it cannot compare");
@@ -5385,8 +5427,8 @@ static int compare_words(int32_t fid, W a0, W b0) {
     }
     return 0;
 }
-W rt_p_eq(int32_t fid, W a, W b) { return mk_bool(compare_words(fid, a, b) == 0); }
-W rt_p_compare(int32_t fid, W a, W b) { return mk_int(compare_words(fid, a, b)); }
+W rt_p_eq(int32_t fid, W a, W b) { return mk_bool(compare_words(fid, a, b, "eq") == 0); }
+W rt_p_compare(int32_t fid, W a, W b) { return mk_int(compare_words(fid, a, b, "compare")); }
 
 static void fnv_bytes(uint64_t *fnv, const void *p, size_t n) {
     const unsigned char *b = p;
@@ -5397,12 +5439,16 @@ static void fnv_word(uint64_t *fnv, uint64_t x) {
     for (int i = 0; i < 8; i++) b[i] = (unsigned char)(x >> (8 * i));
     fnv_bytes(fnv, b, 8);
 }
-/* rt_p_hash's stack and held canonical values, freed however it ends. */
-typedef struct { W *st; Held held; } HashGuard;
-static void hash_unwind(HashGuard *g) { free(g->st); held_release(&g->held); }
+/* rt_p_hash's stack, held canonical values and path, freed however it ends. */
+typedef struct { W *st; Held held; OnPath p; } HashGuard;
+static void hash_unwind(HashGuard *g) { free(g->st); held_release(&g->held); free(g->p.v); }
+/* On rt_p_hash's stack: take the innermost Ref or Array off the path. Never a word: its low bits
+ * 100 are not an Int's (xx1), a pointer's (000) or an immediate's (x10). 0, also never a word,
+ * releases a canonical value. */
+#define HASH_LEAVE ((W)4)
 W rt_p_hash(int32_t fid, W w0) {
     uint64_t fnv = 0xcbf29ce484222325ULL;
-    HashGuard g __attribute__((cleanup(hash_unwind))) = { NULL, {0} };
+    HashGuard g __attribute__((cleanup(hash_unwind))) = { NULL, {0}, {0} };
     size_t sp = 0, cap = 0;
     int canon = alang_canon_count != 0;
 #define HPUSH(x) do { if (sp == cap) { cap = cap ? cap * 2 : 256; g.st = realloc(g.st, cap * sizeof(W)); if (!g.st) OOM(fid); } g.st[sp++] = (x); } while (0)
@@ -5421,6 +5467,7 @@ W rt_p_hash(int32_t fid, W w0) {
         }
         if (IS_INT(w)) { fnv_word(&fnv, 1); fnv_word(&fnv, (uint64_t)int_of(w)); continue; }
         if (!IS_PTR(w)) {
+            if (w == HASH_LEAVE) { path_leave(&g.p); continue; } /* canon_of passed it: not a K_CTOR */
             switch (imm_kind(w)) {
             case K_CHAR: fnv_word(&fnv, 2); fnv_word(&fnv, imm_payload(w)); break;
             case K_BOOL: fnv_word(&fnv, 3); fnv_word(&fnv, imm_payload(w)); break;
@@ -5434,8 +5481,21 @@ W rt_p_hash(int32_t fid, W w0) {
         case T_STR: fnv_word(&fnv, 6); fnv_word(&fnv, (uint64_t)AS(Str, w)->len); fnv_bytes(&fnv, AS(Str, w)->b, (size_t)AS(Str, w)->len); break;
         case T_BYTES: fnv_word(&fnv, 11); fnv_word(&fnv, (uint64_t)AS(Byt, w)->len); fnv_bytes(&fnv, AS(Byt, w)->b, (size_t)AS(Byt, w)->len); break; /* not String's 6 */
         case T_FLOAT: fnv_word(&fnv, 7); fnv_word(&fnv, canon_bits(AS(Flt, w)->x)); break;
-        case T_ARRAY: { Arr *a = AS(Arr, w); fnv_word(&fnv, 8); fnv_word(&fnv, (uint64_t)a->len); for (int64_t i = a->len - 1; i >= 0; i--) HPUSH(a->buf[i]); break; }
-        case T_REF: fnv_word(&fnv, 9); HPUSH(AS(RefO, w)->v); break;
+        case T_ARRAY: {
+            Arr *a = AS(Arr, w);
+            if (!path_enter(fid, &g.p, w)) cyclic(fid, "hash");
+            fnv_word(&fnv, 8);
+            fnv_word(&fnv, (uint64_t)a->len);
+            HPUSH(HASH_LEAVE); /* once the elements are hashed */
+            for (int64_t i = a->len - 1; i >= 0; i--) HPUSH(a->buf[i]);
+            break;
+        }
+        case T_REF:
+            if (!path_enter(fid, &g.p, w)) cyclic(fid, "hash");
+            fnv_word(&fnv, 9);
+            HPUSH(HASH_LEAVE);
+            HPUSH(AS(RefO, w)->v);
+            break;
         case T_CLOSURE:
         case T_TASK:
         case T_SCOPE:
@@ -5662,21 +5722,26 @@ static void show_str(Buf *b, Str *s) {
     puts_(b, "\"");
 }
 typedef struct { W w; const char *text; } SItem;
-/* rt_p_show's stack, output and held canonical values, freed however it ends. */
-typedef struct { SItem *st; Buf *out; Held held; } ShowGuard;
+/* rt_p_show's stack, output, held canonical values and path, freed however it ends. */
+typedef struct { SItem *st; Buf *out; Held held; OnPath p; } ShowGuard;
 static const char SHOW_RELEASE[] = ""; /* an SItem's text: release the canonical value on top of the held stack */
-static void show_unwind(ShowGuard *g) { free(g->st); free(g->out->b); held_release(&g->held); }
+static const char SHOW_LEAVE[] = "\0leave"; /* an SItem's text: take the innermost Ref or Array off the path */
+static void show_unwind(ShowGuard *g) { free(g->st); free(g->out->b); held_release(&g->held); free(g->p.v); }
 W rt_p_show(int32_t fid, W w0) {
     Buf out = {.fid = fid};
-    ShowGuard g __attribute__((cleanup(show_unwind))) = { NULL, &out, {0} };
+    ShowGuard g __attribute__((cleanup(show_unwind))) = { NULL, &out, {0}, {0} };
     size_t sp = 0, cap = 0;
     int canon = alang_canon_count != 0;
 #define SPUSH(x, t) do { if (sp == cap) { cap = cap ? cap * 2 : 256; g.st = realloc(g.st, cap * sizeof(SItem)); if (!g.st) OOM(fid); } g.st[sp++] = (SItem){(x), (t)}; } while (0)
     SPUSH(w0, NULL);
     while (sp) {
         SItem it = g.st[--sp];
-        if (it.text == SHOW_RELEASE) { held_pop(&g.held, 1); continue; }
-        if (it.text) { puts_(&out, it.text); continue; }
+        if (it.text) {
+            if (it.text == SHOW_RELEASE) held_pop(&g.held, 1);
+            else if (it.text == SHOW_LEAVE) path_leave(&g.p);
+            else puts_(&out, it.text);
+            continue;
+        }
         W w = it.w;
         uint32_t tag;
         CanonFn cf;
@@ -5753,8 +5818,13 @@ W rt_p_show(int32_t fid, W w0) {
             continue;
         }
         case T_CONT: puts_(&out, "<function>"); continue;
-        case T_ARRAY: puts_(&out, "(array"); items = AS(Arr, w)->buf; n = AS(Arr, w)->len; break;
-        case T_REF: puts_(&out, "(ref"); items = &AS(RefO, w)->v; n = 1; break;
+        case T_ARRAY:
+        case T_REF:
+            if (!path_enter(fid, &g.p, w)) { puts_(&out, "<cycle>"); continue; }
+            SPUSH(0, SHOW_LEAVE); /* below the `)`: once the contents are shown */
+            if (h->tag == T_ARRAY) { puts_(&out, "(array"); items = AS(Arr, w)->buf; n = AS(Arr, w)->len; }
+            else { puts_(&out, "(ref"); items = &AS(RefO, w)->v; n = 1; }
+            break;
         default: puts_(&out, "("); puts_(&out, alang_ctor_names[h->tag]); items = AS(Ctor, w)->f; n = h->arity;
         }
         SPUSH(0, ")");

@@ -10,7 +10,7 @@ static void *work(void *arg) {
         W o2 = rt_alloc_ctor(0, 1, 2);
         rt_init_field(o2, 0, mk_int(i));
         rt_init_field(o2, 1, mk_str(0, "abc", 3));
-        if (compare_words(0, o, o2) != 0) abort();
+        if (compare_words(0, o, o2, "compare") != 0) abort();
         if (rt_p_hash(0, o) != rt_p_hash(0, o2)) abort();
         rt_dec(o);
         rt_dec(o2);

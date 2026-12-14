@@ -1197,3 +1197,113 @@ fn bytes_are_sendable_heap_values() {
         "(Some #x\"00ff\")\n(Box #x\"00ff\")\n#x\"00ff\"\ntrue\n"
     );
 }
+
+/// `(cyc)`: a Ref holding a Cell that holds the Ref. `(acyc)`: an Array holding a Node that holds
+/// the Array.
+const CYCLE_DEFS: &str = "(data Cell (Cell (Ref (Option Cell))))\n\
+    (def cyc (fn () (let ((r (ref (None)))) (do (ref-set! (Some (Cell r)) r) r))))\n\
+    (data T (Leaf) (Node (Array T)))\n\
+    (def acyc (fn () (let ((a (array-new 1 (Leaf)))) (do (array-set! 0 (Node a) a) a))))";
+
+/// `native`, failing after 120 s (a walk that misses a cycle runs forever), with the leak check
+/// when `leaks`. A cycle left behind by a fault is a leak under reference counting.
+fn native_bounded(c: &Codebase, leaks: bool) -> (String, String, i32) {
+    let d = tempfile::Builder::new()
+        .prefix("alang-diff-")
+        .tempdir()
+        .unwrap();
+    let out = d.path().join("prog");
+    build(c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+    let mut cmd = Command::new(&out);
+    if leaks {
+        cmd.env("ALANG_CHECK_LEAKS", "1");
+    }
+    let mut child = cmd
+        .current_dir(interp_dir())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(120) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the program ran for over 120 s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let o = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+        o.status.code().unwrap_or(-1),
+    )
+}
+
+#[test]
+fn cycles_show_the_same_in_both_backends() {
+    if !have_clang() {
+        return;
+    }
+    // The cycles are broken before main returns, so the leak check still holds.
+    let c = codebase(&format!(
+        "{CYCLE_DEFS}\n(def main (fn () (let ((r (cyc)) (a (acyc)) (x (array-new 1 0))) \
+         (do (println (show r)) (println (show a)) (println (show (array-new 2 x))) \
+         (println (show (eq r r))) (println (show (compare a a))) \
+         (ref-set! (None) r) (array-set! 0 (Leaf) a)))))"
+    ));
+    let want = "(ref (Some (Cell <cycle>)))\n(array (Node <cycle>))\n(array (array 0) (array 0))\ntrue\n0\n";
+    let interp = eval(&c, "(main unit)", &Config::default()).unwrap_or_else(|d| panic!("{d:#?}"));
+    assert_eq!(
+        (interp.stdout.as_str(), interp.outcome),
+        (want, EvalOutcome::Value("unit".into()))
+    );
+    assert_eq!(
+        native_bounded(&c, true),
+        (want.to_string(), String::new(), 0)
+    );
+}
+
+/// `eq`, `compare` and `hash` fault on a cycle on either side, natively with the interpreter's
+/// code and message.
+#[test]
+fn cycles_fault_the_same_in_both_backends() {
+    if !have_clang() {
+        return;
+    }
+    let config = Config {
+        timeout: std::time::Duration::from_secs(300),
+        ..Config::default()
+    };
+    for (expr, op) in [
+        ("(eq (cyc) (cyc))", "eq"),
+        ("(compare (cyc) (cyc))", "compare"),
+        ("(hash (cyc))", "hash"),
+        ("(hash (acyc))", "hash"),
+        (
+            "(eq (array-new 1 (Node (array-new 1 (Leaf)))) (acyc))",
+            "eq",
+        ),
+        (
+            "(compare (acyc) (array-new 1 (Node (array-new 1 (Leaf)))))",
+            "compare",
+        ),
+    ] {
+        let c = codebase(&format!(
+            "{CYCLE_DEFS}\n(def main (fn () (let ((x {expr})) unit)))"
+        ));
+        let ds = eval(&c, "(main unit)", &config).unwrap_err();
+        assert_eq!(ds[0].code, "eval.cyclic_value", "interpreter: {expr}");
+        let message = format!("`{op}` reached a cyclic value: a Ref or Array that contains itself");
+        assert!(
+            ds[0].message.starts_with(&message),
+            "interpreter: {:?}",
+            ds[0].message
+        );
+        let (_, err, status) = native_bounded(&c, false);
+        assert_eq!(status, 101, "{expr}: {err}");
+        let want = format!("error[eval.cyclic_value]: {message} (in `main`)");
+        assert_eq!(err.lines().next(), Some(want.as_str()), "{expr}: {err}");
+    }
+}

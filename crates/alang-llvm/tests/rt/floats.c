@@ -14,16 +14,16 @@ int main(void) {
     uint64_t others[] = {0xFFF8000000000000ULL, 0x7FF0000000000001ULL, 0xFFF800000000BEEFULL, 0x7FFFFFFFFFFFFFFFULL};
     for (size_t i = 0; i < sizeof others / sizeof *others; i++) {
         W o = bits_float(others[i]);
-        CHECK(compare_words(0, o, nan) == 0);
-        CHECK(compare_words(0, inf, o) == -1);
-        CHECK(compare_words(0, o, inf) == 1);
+        CHECK(compare_words(0, o, nan, "compare") == 0);
+        CHECK(compare_words(0, inf, o, "compare") == -1);
+        CHECK(compare_words(0, o, inf, "compare") == 1);
         CHECK(rt_p_hash(0, o) == rt_p_hash(0, nan));
         W s = rt_p_show(0, o);
         CHECK(AS(Str, s)->len == 4 && !memcmp(AS(Str, s)->b, "#nan", 4));
         rt_dec(s);
         rt_dec(o);
     }
-    CHECK(compare_words(0, nz, z) == -1);
+    CHECK(compare_words(0, nz, z, "compare") == -1);
     CHECK(rt_p_hash(0, nz) != rt_p_hash(0, z));
     rt_dec(nan); rt_dec(inf); rt_dec(z); rt_dec(nz);
     if (live_total() != 0) { fprintf(stderr, "live %lld\n", (long long)live_total()); return 1; }

@@ -164,6 +164,45 @@ fn update_marks_an_inferred_row_and_warns_about_main() {
     assert!(w["hint"].as_str().unwrap().contains("(handle"), "{r}");
 }
 
+/// R3.2: an update that changes a definition's type says so on its moved entry.
+#[test]
+fn update_reports_a_type_change() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({"source": "(def len (fn (x) 0))\n(def user (fn () (len 1)))"}),
+    );
+    let r = f.ok(
+        "update",
+        json!({"name": "len", "source": "(def len (fn (x) \"zero\"))"}),
+    );
+    let m = r["moved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "len")
+        .unwrap()
+        .clone();
+    assert_eq!(m["old_type"], json!("(forall (a) (-> a Int))"), "{m}");
+    assert_eq!(m["new_type"], json!("(forall (a) (-> a String))"), "{m}");
+    // Same type: no fields.
+    let r = f.ok(
+        "update",
+        json!({"name": "len", "source": "(def len (fn (y) \"none\"))"}),
+    );
+    let m = r["moved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "len")
+        .unwrap()
+        .clone();
+    assert!(
+        m.get("old_type").is_none() && m.get("new_type").is_none(),
+        "{m}"
+    );
+}
+
 #[test]
 fn update_reports_moves_and_todo() {
     let f = fx();

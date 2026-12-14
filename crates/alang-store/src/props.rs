@@ -1371,6 +1371,8 @@ pub(crate) fn bind_prop(
         name: p.name.clone(),
         old,
         new,
+        old_type: None,
+        new_type: None,
     }))
 }
 

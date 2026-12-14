@@ -174,6 +174,10 @@ pub struct Moved {
     pub name: String,
     pub old: Option<MemberRef>,
     pub new: MemberRef,
+    /// For a definition whose own type changed: its type before and after (A1 R3.2); `None`
+    /// otherwise.
+    pub old_type: Option<String>,
+    pub new_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -763,6 +767,8 @@ pub(crate) fn bind_watched(
             name: name.clone(),
             old,
             new,
+            old_type: None,
+            new_type: None,
         });
     }
     watch.after(conn)?;
@@ -2816,7 +2822,46 @@ impl Codebase {
     pub fn update(&mut self, name: &str, source: &str) -> Res<Updated> {
         let mut out = self.update_capped(name, source, None)?;
         self.attach_hole_infos(&mut out.todo);
+        self.attach_type_changes(&mut out.moved);
         Ok(out)
+    }
+
+    /// Sets `old_type`/`new_type` on each moved term whose own type text changed (A1 R3.2). The
+    /// update has committed: a type that can't be computed leaves both `None`.
+    fn attach_type_changes(&self, moved: &mut [Moved]) {
+        if !moved
+            .iter()
+            .any(|m| m.kind == Kind::Term && m.old.is_some())
+        {
+            return;
+        }
+        let Ok(view) = load_view(&self.conn, &[]) else {
+            return;
+        };
+        for m in moved.iter_mut() {
+            let (Kind::Term, Some(o)) = (m.kind, m.old) else {
+                continue;
+            };
+            if let (Ok(old), Ok(new)) = (
+                self.member_type_text(&view, o),
+                self.member_type_text(&view, m.new),
+            ) && old != new
+            {
+                m.old_type = Some(old);
+                m.new_type = Some(new);
+            }
+        }
+    }
+
+    /// The type text of the term member `m`, from its stored group, as `view` shows a spec's.
+    fn member_type_text(&self, view: &View, m: MemberRef) -> Result<String, Diagnostic> {
+        let defs = load_term_group(&self.conn, m.hash)?;
+        let d = defs
+            .get(m.idx as usize)
+            .ok_or_else(|| internal("member index out of range"))?;
+        Ok(type_text(
+            &def_scheme(d, m.hash, view.ty_names())?.to_surface(),
+        ))
     }
 
     /// The hole reports of the current terms `names` that hold holes, as `todo` gives them (TH1),

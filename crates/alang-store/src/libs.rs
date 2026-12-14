@@ -926,6 +926,8 @@ impl Codebase {
                             name: n.clone(),
                             old: Some(*om),
                             new: *nm,
+                            old_type: None,
+                            new_type: None,
                         });
                     }
                 }

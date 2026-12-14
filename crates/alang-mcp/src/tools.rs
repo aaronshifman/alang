@@ -558,12 +558,17 @@ fn items_json(items: &[Item]) -> Value {
 }
 
 fn moved_json(m: &Moved) -> Value {
-    json!({
+    let mut v = json!({
         "kind": m.kind.as_str(),
         "name": m.name,
         "old": m.old.as_ref().map(member_ref),
         "new": member_ref(&m.new),
-    })
+    });
+    if let (Some(o), Some(n)) = (&m.old_type, &m.new_type) {
+        v["old_type"] = json!(o);
+        v["new_type"] = json!(n);
+    }
+    v
 }
 
 /// A todo entry, with `holes` when it is a `type.hole` entry (TH1).

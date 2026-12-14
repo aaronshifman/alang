@@ -197,6 +197,8 @@ pub fn update_report_of(v: &Value) -> UpdateReport {
             name: text(&m["name"]),
             old: member(&m["old"]),
             new,
+            old_type: m["old_type"].as_str().map(str::to_string),
+            new_type: m["new_type"].as_str().map(str::to_string),
         }));
     }
     let hole = |h: &Value| HoleInfo {
@@ -530,12 +532,16 @@ mod tests {
                         name: "k".into(),
                         old: Some(at(0xab)),
                         new: at(0xcd),
+                        old_type: None,
+                        new_type: None,
                     },
                     Moved {
                         kind: Kind::Law,
                         name: "l".into(),
                         old: None,
                         new: at(0x01),
+                        old_type: None,
+                        new_type: None,
                     },
                 ],
                 todo: vec![TodoItem {
@@ -845,12 +851,16 @@ mod tests {
                         name: "k".into(),
                         old: Some(at(0xab, 0)),
                         new: at(0xcd, 2),
+                        old_type: None,
+                        new_type: None,
                     },
                     Moved {
                         kind: Kind::Law,
                         name: "l".into(),
                         old: None,
                         new: at(0x01, 0),
+                        old_type: None,
+                        new_type: None,
                     },
                 ],
                 todo: vec![TodoItem {

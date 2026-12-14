@@ -905,3 +905,23 @@ fn a_condition_naming_a_committed_sibling_runs_the_session_s_code() {
     assert_eq!(hit["breakpoint"]["id"], b["id"], "{hit}");
     assert!(hit["breakpoint"].get("errors").is_none(), "{hit}");
 }
+
+/// A moved breakpoint's `when` is typed in the new code (B11), and `debug_breaks {session}`
+/// says how there (`"typing"` under `"session"`): `y` is the parameter's type `a` in the
+/// stored code (typed per hit), an `Int` in the new code (typed once).
+#[test]
+fn a_moved_breakpoint_shows_its_typing_in_the_new_code() {
+    let f = fx("(def p (fn (x) (let ((y x)) y)))\n(def run (fn (k) (p k)))");
+    let b = f.ok(
+        "debug_break",
+        json!({"path": "p/body/fn-body/let-body", "when": "(> y 1)"}),
+    );
+    assert_eq!(b["typing"], "per_hit", "{b}");
+    let a = f.start("(run 5)");
+    redefine(&f, a, "p", "(def p (fn (x) (let ((y 5)) x)))").unwrap();
+    let l = f.ok("debug_breaks", json!({"session": a}));
+    let b = &l["breakpoints"][0];
+    assert_eq!(b["typing"], "per_hit", "{l}");
+    assert_eq!(b["session"]["typing"], "once", "{l}");
+    assert!(b["session"]["moved_to"].is_string(), "{l}");
+}

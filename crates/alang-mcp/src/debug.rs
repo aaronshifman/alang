@@ -1110,8 +1110,13 @@ pub fn breaks(st: &mut State, p: DebugBreaksParams) -> Reply {
     {
         for (b, t) in st.breaks.list().zip(&mut list) {
             match retargets.iter().find(|r| r.id() == b.id) {
-                Some(Retarget::Moved { to, .. }) => {
+                Some(Retarget::Moved { to, per_hit, .. }) => {
                     t["session"] = json!({ "moved_to": member_text(*to) });
+                    // Its `when` typed in the code it moved to, as `typing` says for the
+                    // stored code.
+                    if b.when.is_some() {
+                        t["session"]["typing"] = json!(if *per_hit { "per_hit" } else { "once" });
+                    }
                 }
                 Some(Retarget::Orphaned { why, .. }) => {
                     t["session"] = json!({ "orphaned": why });

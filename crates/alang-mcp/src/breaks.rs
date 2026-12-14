@@ -212,9 +212,14 @@ impl Breaks {
                 continue;
             }
             match retarget(cb, cx, edits, b, to) {
-                Ok(spec) => {
+                Ok((spec, per_hit)) => {
                     specs.push(spec);
-                    retargets.push(Retarget::Moved { id: b.id, from, to });
+                    retargets.push(Retarget::Moved {
+                        id: b.id,
+                        from,
+                        to,
+                        per_hit,
+                    });
                 }
                 Err(_) if latest.is_none() => specs.push(b.spec()),
                 Err(why) => retargets.push(Retarget::Orphaned {
@@ -233,11 +238,13 @@ impl Breaks {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Retarget {
     /// It stops in member `to` in this session: the redefinition's code, or what the session
-    /// runs for a committed member (B12).
+    /// runs for a committed member (B12). `per_hit`: its `when`, typed there, is typed at
+    /// each hit (as [`Break::per_hit`] says for the stored code); false without a `when`.
     Moved {
         id: u32,
         from: (Hash, u32),
         to: (Hash, u32),
+        per_hit: bool,
     },
     /// Its path (or `when`) does not work in the new code: it never stops in this session.
     Orphaned {
@@ -263,15 +270,15 @@ impl Retarget {
     }
 }
 
-/// `b`'s spec in member `to` of a session with edits `edits` (`Breaks::session_specs`), else
-/// why it is orphaned there.
+/// `b`'s spec in member `to` of a session with edits `edits` (`Breaks::session_specs`), and
+/// whether its `when` is typed per hit there, else why it is orphaned there.
 fn retarget(
     cb: &Codebase,
     cx: &EvalContext,
     edits: &Edits,
     b: &Break,
     to: (Hash, u32),
-) -> Result<BreakSpec, String> {
+) -> Result<(BreakSpec, bool), String> {
     let gone = |why: &str| format!("`{}` was redefined in this session: {why}", b.name);
     let map = edits.source_map(to).map_err(|why| gone(&why))?;
     // The path is spelt with the name the map uses: the redefined name, or the stored
@@ -279,17 +286,19 @@ fn retarget(
     let name = map.name();
     let path = format!("{name}{}", b.rest);
     let target = debug_break_in(map, to, name, &path).map_err(|ds| gone(first(&ds)))?;
-    if let Some(w) = &b.when {
-        typing_at(cb, cx, edits.member_at(to), &target, w)
-            .map_err(|ds| gone(&format!("its `when` no longer types there: {}", first(&ds))))?;
-    }
-    Ok(BreakSpec {
+    let per_hit = match &b.when {
+        Some(w) => typing_at(cb, cx, edits.member_at(to), &target, w)
+            .map_err(|ds| gone(&format!("its `when` no longer types there: {}", first(&ds))))?,
+        None => false,
+    };
+    let spec = BreakSpec {
         id: b.id,
         member: to,
         at: target.at,
         node: target.node,
         when: b.when.clone(),
-    })
+    };
+    Ok((spec, per_hit))
 }
 
 /// `Breaks::refresh` for one breakpoint; whether it changed.
@@ -427,7 +436,8 @@ mod tests {
             Retarget::Moved {
                 id: 1,
                 from: old,
-                to
+                to,
+                per_hit: false
             }
         );
         match &retargets[1] {
@@ -469,7 +479,8 @@ mod tests {
             [Retarget::Moved {
                 id: 2,
                 from: h,
-                to: h
+                to: h,
+                per_hit: false
             }]
         );
     }

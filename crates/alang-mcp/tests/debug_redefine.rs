@@ -1,6 +1,7 @@
-//! Edit-and-continue over MCP (D2c Task 6): `debug_redefine`, called through `tools::dispatch`
-//! on the worker as the server does, and the session's edits reaching rewinds, forks and
-//! `debug_eval`. Every call is bounded by `WAIT`; std is installed once for the whole binary.
+//! Edit-and-continue over MCP (D2c Tasks 6, 7): `debug_redefine`, called through
+//! `tools::dispatch` on the worker as the server does, and the session's edits reaching
+//! rewinds, forks, `debug_eval` and its breakpoints. Every call is bounded by `WAIT`; std is
+//! installed once for the whole binary.
 #![allow(clippy::result_large_err)]
 
 use std::path::{Path, PathBuf};
@@ -431,4 +432,112 @@ fn the_template_copy_has_std() {
     let f = fx("");
     let v = f.ok("eval", json!({"expr": "(lib.std.int.max 2 3)"}));
     assert_eq!(v["value"], "3", "{v}");
+}
+
+/// An `if` whose `else` branch the first redefinition below keeps and the second drops.
+const IF_FG: &str = "(def f (fn (x) (if (< x 0) 0 (+ x 1))))\n(def g (fn (y) (f y)))";
+
+/// A breakpoint whose path still exists moves into the new code in this session; another
+/// session keeps it on the old code (A17, A21). `debug_breaks {session}` shows each
+/// session's view and its redirects (A22 e, f).
+#[test]
+fn a_breakpoint_moves_in_this_session_only() {
+    let f = fx(IF_FG);
+    let b = f.ok("debug_break", json!({"path": "f/body/fn-body/else"}));
+    let bid = b["id"].as_u64().unwrap();
+    let (a, other) = (f.start("(g 10)"), f.start("(g 10)"));
+    let r = redefine(&f, a, "f", "(def f (fn (x) (if (< x 0) 1 (* x 2))))").unwrap();
+    assert_eq!(r["breakpoints"]["moved"], json!([bid]), "{r}");
+    assert_eq!(r["breakpoints"]["orphaned"], json!([]), "{r}");
+    let listed = f.ok("debug_breaks", json!({"session": a}));
+    assert_eq!(
+        listed["breakpoints"][0]["session"]["moved_to"], r["hash"],
+        "{listed}"
+    );
+    assert_eq!(listed["redirects"], r["redirects"], "{listed}");
+    assert_eq!(listed["redirects"].as_array().unwrap().len(), 1);
+    let plain = f.ok("debug_breaks", json!({"session": other}));
+    assert!(plain["breakpoints"][0].get("session").is_none(), "{plain}");
+    // A session without redirects lists none.
+    assert!(plain.get("redirects").is_none(), "{plain}");
+    // Without `session`, the registry alone.
+    assert!(f.ok("debug_breaks", json!({})).get("redirects").is_none());
+    let hit = f.step(a, "continue");
+    assert_eq!(hit["breakpoint"]["id"], bid, "{hit}");
+    assert_eq!(f.step(a, "continue")["value"], "20");
+    let hit2 = f.step(other, "continue");
+    assert_eq!(hit2["breakpoint"]["id"], bid, "{hit2}");
+    assert_eq!(f.step(other, "continue")["value"], "11");
+}
+
+/// A path the new code lacks: orphaned in this session, still hit elsewhere (A17). Once the
+/// session has ended, `debug_breaks {session}` has no view of it: `watches_error` says why.
+#[test]
+fn a_missing_path_orphans_in_this_session_only() {
+    let f = fx(IF_FG);
+    let bid = f.ok("debug_break", json!({"path": "f/body/fn-body/else"}))["id"]
+        .as_u64()
+        .unwrap();
+    let (a, other) = (f.start("(g 10)"), f.start("(g 10)"));
+    let r = redefine(&f, a, "f", "(def f (fn (x) (* x 2)))").unwrap();
+    assert_eq!(r["breakpoints"]["moved"], json!([]), "{r}");
+    assert_eq!(r["breakpoints"]["orphaned"][0]["id"], bid, "{r}");
+    assert!(r["breakpoints"]["orphaned"][0]["why"].is_string(), "{r}");
+    let listed = f.ok("debug_breaks", json!({"session": a}));
+    assert!(
+        listed["breakpoints"][0]["session"]["orphaned"].is_string(),
+        "{listed}"
+    );
+    // The registry's own entry is not orphaned.
+    assert!(
+        listed["breakpoints"][0].get("orphaned").is_none(),
+        "{listed}"
+    );
+    assert_eq!(f.step(a, "continue")["value"], "20");
+    assert_eq!(f.step(other, "continue")["breakpoint"]["id"], bid);
+    let gone = f.ok("debug_breaks", json!({"session": a}));
+    assert_eq!(gone["watches_error"]["code"], "debug.ended", "{gone}");
+    assert!(gone.get("redirects").is_none(), "{gone}");
+    assert!(gone["breakpoints"][0].get("session").is_none(), "{gone}");
+}
+
+/// Breakpoint paths resolve in the stored code (B11): a path only this session's new code has
+/// is refused by `debug_break` (`debug.no_path`). A breakpoint set after the redefine on a path
+/// both have stops in the new code here, as one set before it would.
+#[test]
+fn a_breakpoint_set_after_a_redefine_applies_to_the_new_code() {
+    let f = fx("(def f (fn (x) (+ x 1)))\n(def g (fn (y) (f y)))");
+    let a = f.start("(g 10)");
+    redefine(&f, a, "f", "(def f (fn (x) (let ((k 3)) (* x k))))").unwrap();
+    let e = f.err(
+        "debug_break",
+        json!({"path": "f/body/fn-body/let-body", "when": "(> k 2)"}),
+    );
+    assert_eq!(e.code, "debug.no_path", "{e:?}");
+    let bid = f.ok("debug_break", json!({"path": "f", "when": "(> x 2)"}))["id"].clone();
+    let hit = f.step(a, "continue");
+    assert_eq!(hit["breakpoint"]["id"], bid, "{hit}");
+    assert_eq!(f.step(a, "continue")["value"], "30");
+}
+
+/// A fork starts with the breakpoints retargeted for the edits it inherits (B11, A18): the
+/// moved breakpoint stops in the new code there, from its first step.
+#[test]
+fn a_fork_starts_with_retargeted_breakpoints() {
+    let f = fx(IF_FG);
+    let bid = f.ok("debug_break", json!({"path": "f/body/fn-body/else"}))["id"].clone();
+    let id = f.start("(g 10)");
+    redefine(&f, id, "f", "(def f (fn (x) (if (< x 0) 1 (* x 2))))").unwrap();
+    f.ok("debug_snapshot", json!({"session": id, "name": "a"}));
+    let fid = f.ok("debug_fork", json!({"session": id, "snapshot": "a"}))["session"]
+        .as_u64()
+        .unwrap();
+    let listed = f.ok("debug_breaks", json!({"session": fid}));
+    assert!(
+        listed["breakpoints"][0]["session"]["moved_to"].is_string(),
+        "{listed}"
+    );
+    let hit = f.step(fid, "continue");
+    assert_eq!(hit["breakpoint"]["id"], bid, "{hit}");
+    assert_eq!(f.step(fid, "continue")["value"], "20");
 }

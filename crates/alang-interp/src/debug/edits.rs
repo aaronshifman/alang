@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use alang_lower::{Block, Fun, FunId, Global, GlobalId, Lowered, Op, Program, Source, Stmt, Term};
 use alang_store::{
-    Codebase, EvalContext, HCore, HData, HDef, Hash, ProbeAt, Redefinition, TermRef,
+    Codebase, EvalContext, HCore, HData, HDef, Hash, ProbeAt, Redefinition, SourceMap, TermRef,
 };
 use alang_syntax::Diagnostic;
 
@@ -396,6 +396,26 @@ impl Edits {
                 })
             })
             .collect()
+    }
+
+    /// The member new calls of the original member `original` run, when that isn't `original`
+    /// itself: its chain's latest version (B5). A breakpoint on `original` resolves there in
+    /// this session (B11).
+    pub fn latest(&self, original: (Hash, u32)) -> Option<(Hash, u32)> {
+        let last = self.chains.get(&original)?.last()?;
+        (last.member != original).then_some(last.member)
+    }
+
+    /// The source map frames of `member` are located with in `program()`: a redefinition's,
+    /// or the stored member's (new code alpha-equal to a stored member the maps had already is
+    /// mapped as that member). Else why there is none.
+    pub fn source_map(&self, member: (Hash, u32)) -> Result<&SourceMap, String> {
+        self.maps.of_member(Some(member)).ok_or_else(|| {
+            self.maps
+                .failure(Some(member))
+                .unwrap_or("the session's program has no source map for it")
+                .to_string()
+        })
     }
 
     /// The latest redefinition whose new member is `member`, if any: after a redefine back to

@@ -26,10 +26,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alang_interp::debug::{
-    BreakHit, Change, Condition, DebugError, Edits, FrameSite, IDLE, IoKind, IoLog, IoOp, Location,
-    Maps, Mode, RedirectInfo, Relinked, Report, Resume, Rewound, Session, SetRequest, SetValue,
-    Snapshots, Start, Stop, TaskFrames, TypeRequest, WatchInfo, compile_condition, compile_set,
-    compile_watch,
+    BreakHit, BreakSpec, Change, Condition, DebugError, Edits, FrameSite, IDLE, IoKind, IoLog,
+    IoOp, Location, Maps, Mode, RedirectInfo, Relinked, Report, Resume, Rewound, Session,
+    SetRequest, SetValue, Snapshots, Start, Stop, TaskFrames, TypeRequest, WatchInfo,
+    compile_condition, compile_set, compile_watch,
 };
 use alang_interp::{
     Budget, CapturedIo, Config, FsPolicy, Halt, Link, Phase, prepare, prepare_extension,
@@ -39,7 +39,7 @@ use alang_syntax::{Diagnostic, Expr, parse_eval};
 use alang_types::{Opacity, Shape};
 use serde_json::{Value, json};
 
-use crate::breaks::Break;
+use crate::breaks::{Break, Retarget};
 use crate::tools::{
     self, ClockParam, DebugBreakParams, DebugBreaksParams, DebugEvalParams, DebugForkParams,
     DebugRedefineParams, DebugSessionParams, DebugSnapshotParams, DebugSnapshotRefParams,
@@ -865,25 +865,31 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     let id = p.session;
     st.breaks.refresh(&st.cb, st.generation);
     let version = st.breaks.version();
-    let (cell, current, config, edits) = match st.debug.get(id, st.generation) {
+    let (cell, current, config, edits, edits_version) = match st.debug.get(id, st.generation) {
         Ok(o) => {
             st.redact = Some(o.env_read.clone());
-            let current = o.breaks_seen == version && o.edits_seen == lock(&o.edits).version;
-            (o.cell.clone(), current, o.config.clone(), o.edits())
+            let m = lock(&o.edits);
+            let current = o.breaks_seen == version && o.edits_seen == m.version;
+            let edits = m.edits.clone();
+            (o.cell.clone(), current, o.config.clone(), edits, m.version)
         }
         Err(ds) => return Answer::Now(Err(ds)),
     };
     let Some(running) = Running::claim(&cell) else {
         return Answer::Now(Err(busy()));
     };
-    // Claimed: no one else holds the session, so this does not wait on a run.
+    // Claimed: no one else holds the session (nor redefines it, so its edits stay those read
+    // above), so this does not wait on a run.
     if !current {
-        let specs = st.breaks.specs();
+        let specs = match session_specs(st, &edits) {
+            Ok((specs, _)) => specs,
+            Err(ds) => return Answer::Now(Err(ds)),
+        };
         if with_session(&cell, |s| s.set_breaks(specs)).is_ok()
             && let Some(o) = st.debug.open.get_mut(&id)
         {
             o.breaks_seen = version;
-            o.edits_seen = lock(&o.edits).version;
+            o.edits_seen = edits_version;
         }
         // A session that has ended says so when it steps.
     }
@@ -918,6 +924,21 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
             reply(&snaps.unwrap_or_default())
         }))
     }))
+}
+
+/// The breakpoints a session with edits `edits` gets, and which of them its edits retarget
+/// (D2c B11): the server's, as [`crate::breaks::Breaks::session_specs`] gives them. Call it
+/// after `Breaks::refresh`.
+fn session_specs(
+    st: &State,
+    edits: &Edits,
+) -> Result<(Vec<BreakSpec>, Vec<Retarget>), Vec<Diagnostic>> {
+    // Only a redirected member's breakpoints are retargeted.
+    if edits.redirects().is_empty() {
+        return Ok((st.breaks.specs(), Vec::new()));
+    }
+    let cx = st.cb.eval_context().map_err(one)?;
+    Ok(st.breaks.session_specs(&st.cb, &cx, edits))
 }
 
 /// A pooled step's typer of breakpoint conditions (B5): each request is typed on the worker
@@ -1009,7 +1030,9 @@ pub fn unbreak(st: &mut State, p: DebugUnbreakParams) -> Reply {
 
 /// The server's breakpoints, by id; with `session`, that session's watches too, or, when they
 /// can't be listed (the session is busy, ended or stale), `watches_error`: the breakpoints are
-/// listed anyway.
+/// listed anyway. With `session`, each breakpoint the session's edits retarget says how
+/// (`"session"`), and the session's redirects, if any, are listed (D2c B11), from its edits'
+/// mirror, even while it is busy; not for a session that has ended or gone stale.
 pub fn breaks(st: &mut State, p: DebugBreaksParams) -> Reply {
     let watches = p.session.map(|id| {
         let cell = st.debug.idle_cell(id, st.generation, &mut st.redact)?;
@@ -1017,8 +1040,36 @@ pub fn breaks(st: &mut State, p: DebugBreaksParams) -> Reply {
         st.debug.settle(id, r)
     });
     st.breaks.refresh(&st.cb, st.generation);
-    let list: Vec<Value> = st.breaks.list().map(break_json).collect();
+    let mut list: Vec<Value> = st.breaks.list().map(break_json).collect();
+    // The session's view (D2c B11, A22 e, f), from its edits' mirror: readable while it is
+    // busy. A session that can't be used (ended, stale) has none: `watches_error` says why.
+    let edits = p
+        .session
+        .and_then(|id| st.debug.open.get(&id).filter(|o| !o.freed).map(Open::edits));
+    let mut redirects = None;
+    // (Retargeting fails only when the codebase can't be read; the list is given anyway.)
+    if let Some(edits) = edits
+        && let Ok((_, retargets)) = session_specs(st, &edits)
+    {
+        for (b, t) in st.breaks.list().zip(&mut list) {
+            match retargets.iter().find(|r| r.id() == b.id) {
+                Some(Retarget::Moved { to, .. }) => {
+                    t["session"] = json!({ "moved_to": member_text(*to) });
+                }
+                Some(Retarget::Orphaned { why, .. }) => {
+                    t["session"] = json!({ "orphaned": why });
+                }
+                None => {}
+            }
+        }
+        if !edits.redirects().is_empty() {
+            redirects = Some(redirects_json(&edits));
+        }
+    }
     let mut v = json!({ "breakpoints": list });
+    if let Some(r) = redirects {
+        v["redirects"] = r;
+    }
     match watches {
         Some(Ok(ws)) => v["watches"] = ws.iter().map(watch_json).collect(),
         Some(Err(ds)) => {
@@ -1576,14 +1627,19 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
         env_read: Some(env_read.clone()),
         ..config
     };
-    // The server's breakpoints, as the image now is (D2a B9, A10).
+    // The server's breakpoints, as the image now is (D2a B9, A10), retargeted for the edits
+    // the fork inherits (D2c B11): its mirror starts at the version it has seen.
     st.breaks.refresh(&st.cb, st.generation);
+    let breaks = match session_specs(st, &edits) {
+        Ok((specs, _)) => specs,
+        Err(ds) => return Answer::Now(Err(ds)),
+    };
     let resume = Resume {
         config: config.clone(),
         interrupt: cell.interrupt.clone(),
         slots: Some(st.pool.slots().clone()),
         idle: IDLE,
-        breaks: st.breaks.specs(),
+        breaks,
     };
     let log: Arc<Mutex<IoLog>> = Arc::default();
     st.debug.make_room();
@@ -1840,7 +1896,7 @@ pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer 
     }
     let id = p.session;
     let prepared = redefine_prepare(st, &p);
-    let (cell, shared, edits, r, snaps) = match prepared {
+    let (cell, shared, edits, r, snaps, specs) = match prepared {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
@@ -1848,8 +1904,9 @@ pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer 
     let Some(running) = Running::claim(&cell) else {
         return Answer::Now(Err(busy()));
     };
-    // The server's breakpoints, which `redefine_prepare` refreshed (D2a B9).
-    let (specs, version) = (st.breaks.specs(), st.breaks.version());
+    // The server's breakpoints, which `redefine_prepare` refreshed (D2a B9) and retargeted for
+    // the new edits (D2c B11).
+    let version = st.breaks.version();
     let sent = edits.clone();
     Answer::Later(Box::new(move || {
         // Whether the session got the breakpoints, and the mirror's version once it took the
@@ -1895,21 +1952,25 @@ struct Redefined {
     type_text: String,
     /// The source is the stored code again: the member's redirect is removed.
     removed: bool,
+    /// What the new edits did to the redefined member's breakpoints in this session (B11).
+    breakpoints: Vec<Retarget>,
 }
 
 /// A prepared `debug_redefine`: the session's cell and edits mirror, its edits with the
-/// redefinition, what the reply says of it, and the session's snapshots' names (for
-/// `debug.ended`).
+/// redefinition, what the reply says of it, the session's snapshots' names (for
+/// `debug.ended`) and the breakpoints it gets with the new edits.
 type RedefineRun = (
     Arc<Cell>,
     Arc<Mutex<Mirror>>,
     Arc<Edits>,
     Redefined,
     Vec<String>,
+    Vec<BreakSpec>,
 );
 
 /// `debug_redefine` on the worker: the open, idle session `p.session`, the new source checked
-/// at the old type, and the session's edits with it lowered (B13 steps 1–4).
+/// at the old type, the session's edits with it lowered, and the session's breakpoints
+/// retargeted for them (B13 steps 1–4, B11).
 fn redefine_prepare(
     st: &mut State,
     p: &DebugRedefineParams,
@@ -1928,6 +1989,7 @@ fn redefine_prepare(
         cb,
         cache,
         debug,
+        breaks,
         generation,
         redact,
         ..
@@ -1936,16 +1998,30 @@ fn redefine_prepare(
     let o = debug.open.get(&p.session).expect("idle_cell found it");
     let cx = cb.eval_context().map_err(one)?;
     let r = cb.debug_redefinition(&cx, &p.name, &p.source)?;
-    let redefined = Redefined {
+    let old = o.edits();
+    // The chain the redefinition continues (B13 step 3).
+    let original = old.original(r.old);
+    let mut redefined = Redefined {
         name: r.name.clone(),
         member: if r.same_as_stored { r.old } else { r.new },
         names: r.names.clone(),
         type_text: r.type_text.clone(),
         removed: r.same_as_stored,
+        breakpoints: Vec::new(),
     };
-    let edits = o.edits().redefine(cb, &cx, r, &o.config, cache)?;
+    let edits = old.redefine(cb, &cx, r, &o.config, cache)?;
+    let (specs, mut retargets) = breaks.session_specs(cb, &cx, &edits);
+    retargets.retain(|t| t.from() == original);
+    redefined.breakpoints = retargets;
     let snaps = o.snapshots.names();
-    Ok((cell, o.edits.clone(), Arc::new(edits), redefined, snaps))
+    Ok((
+        cell,
+        o.edits.clone(),
+        Arc::new(edits),
+        redefined,
+        snaps,
+        specs,
+    ))
 }
 
 /// A member as `debug_redefine` prints it: `#` and its group's short hash, then `:INDEX` for
@@ -1957,17 +2033,23 @@ fn member_text((h, i): (Hash, u32)) -> String {
     }
 }
 
-/// `debug_redefine`'s reply (A22 a): the redefinition, the session's redirects after it, and
-/// whether the paused run took it at once (with its stop's location). `ended`: the session's
-/// program has ended, or the session was ended meanwhile, so nothing is live there.
-fn redefined_json(r: &Redefined, edits: &Edits, relinked: Relinked, ended: bool) -> Value {
-    let redirects: Vec<Value> = edits
+/// A session's active redirects, as `debug_redefine` and `debug_breaks {session}` list them
+/// (A22 f).
+fn redirects_json(edits: &Edits) -> Value {
+    edits
         .redirects()
         .iter()
         .map(|RedirectInfo { name, from, to }| {
             json!({ "name": name, "from": member_text(*from), "to": member_text(*to) })
         })
-        .collect();
+        .collect()
+}
+
+/// `debug_redefine`'s reply (A22 a): the redefinition, the session's redirects after it, and
+/// whether the paused run took it at once (with its stop's location). `ended`: the session's
+/// program has ended, or the session was ended meanwhile, so nothing is live there.
+fn redefined_json(r: &Redefined, edits: &Edits, relinked: Relinked, ended: bool) -> Value {
+    let redirects = redirects_json(edits);
     let mut v = json!({
         "name": r.name,
         "hash": member_text(r.member),
@@ -1976,6 +2058,18 @@ fn redefined_json(r: &Redefined, edits: &Edits, relinked: Relinked, ended: bool)
         "redirects": redirects,
         "live": relinked.live && !ended,
     });
+    if !r.breakpoints.is_empty() {
+        let (mut moved, mut orphaned) = (Vec::new(), Vec::new());
+        for t in &r.breakpoints {
+            match t {
+                Retarget::Moved { id, .. } => moved.push(json!(id)),
+                Retarget::Orphaned { id, why, .. } => {
+                    orphaned.push(json!({ "id": id, "why": why }))
+                }
+            }
+        }
+        v["breakpoints"] = json!({ "moved": moved, "orphaned": orphaned });
+    }
     if r.removed {
         v["removed"] = json!(true);
     }

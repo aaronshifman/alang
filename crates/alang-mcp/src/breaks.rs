@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use alang_interp::debug::BreakSpec;
-use alang_store::{BreakTarget, Codebase, EvalContext, ProbeAt};
+use alang_interp::debug::{BreakSpec, Edits};
+use alang_store::{BreakTarget, Codebase, EvalContext, Hash, ProbeAt, debug_break_in};
 use alang_syntax::Diagnostic;
 
 /// The server's breakpoints (B9).
@@ -69,7 +69,17 @@ fn typing(
     when: &str,
 ) -> Result<bool, Vec<Diagnostic>> {
     let (h, i) = target.member;
-    let at = ProbeAt::Member(h, i);
+    typing_at(cb, cx, ProbeAt::Member(h, i), target, when)
+}
+
+/// `typing`, in the code `at` (D2c B11: a session's redefinition, or a stored member).
+fn typing_at(
+    cb: &Codebase,
+    cx: &EvalContext,
+    at: ProbeAt,
+    target: &BreakTarget,
+    when: &str,
+) -> Result<bool, Vec<Diagnostic>> {
     match cb.debug_probe(cx, at, target.node, when) {
         Ok(p) if p.type_text == "Bool" => Ok(false),
         Ok(p) => Err(vec![
@@ -171,6 +181,104 @@ impl Breaks {
     pub fn list(&self) -> impl Iterator<Item = &Break> {
         self.list.values()
     }
+
+    /// What a session with edits `edits` gets (D2c B11, A17), and which breakpoints its edits
+    /// retarget. A breakpoint on a member the session redefined (its original, through a
+    /// commit's alias) has its path resolved again in the member new calls run now, as the
+    /// session's maps locate it: in the redefinition, or, for new code alpha-equal to a stored
+    /// member, in that member. Its `when` is typed there, as `add` types it. It moves there
+    /// when both work, and is left out (orphaned in this session) otherwise. Every other
+    /// breakpoint is as [`Breaks::specs`] gives it.
+    pub fn session_specs(
+        &self,
+        cb: &Codebase,
+        cx: &EvalContext,
+        edits: &Edits,
+    ) -> (Vec<BreakSpec>, Vec<Retarget>) {
+        let (mut specs, mut retargets) = (Vec::new(), Vec::new());
+        for b in self.list.values().filter(|b| b.orphaned.is_none()) {
+            let from = edits.original(b.target.member);
+            let Some(to) = edits.latest(from) else {
+                specs.push(b.spec());
+                continue;
+            };
+            match retarget(cb, cx, edits, b, to) {
+                Ok(spec) => {
+                    specs.push(spec);
+                    retargets.push(Retarget::Moved { id: b.id, from, to });
+                }
+                Err(why) => retargets.push(Retarget::Orphaned {
+                    id: b.id,
+                    from,
+                    why,
+                }),
+            }
+        }
+        (specs, retargets)
+    }
+}
+
+/// What a session's edits did to one breakpoint (D2c B11). `from` is the original member the
+/// session redefined.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Retarget {
+    /// It stops in member `to`, the redefinition's code, in this session.
+    Moved {
+        id: u32,
+        from: (Hash, u32),
+        to: (Hash, u32),
+    },
+    /// Its path (or `when`) does not work in the new code: it never stops in this session.
+    Orphaned {
+        id: u32,
+        from: (Hash, u32),
+        why: String,
+    },
+}
+
+impl Retarget {
+    /// The breakpoint's id.
+    pub fn id(&self) -> u32 {
+        match self {
+            Retarget::Moved { id, .. } | Retarget::Orphaned { id, .. } => *id,
+        }
+    }
+
+    /// The original member the session redefined.
+    pub fn from(&self) -> (Hash, u32) {
+        match self {
+            Retarget::Moved { from, .. } | Retarget::Orphaned { from, .. } => *from,
+        }
+    }
+}
+
+/// `b`'s spec in member `to` of a session with edits `edits` (`Breaks::session_specs`), else
+/// why it is orphaned there.
+fn retarget(
+    cb: &Codebase,
+    cx: &EvalContext,
+    edits: &Edits,
+    b: &Break,
+    to: (Hash, u32),
+) -> Result<BreakSpec, String> {
+    let gone = |why: &str| format!("`{}` was redefined in this session: {why}", b.name);
+    let map = edits.source_map(to).map_err(|why| gone(&why))?;
+    // The path is spelt with the name the map uses: the redefined name, or the stored
+    // member's (the breakpoint may have been set through another name of its member).
+    let name = map.name();
+    let path = format!("{name}{}", b.rest);
+    let target = debug_break_in(map, to, name, &path).map_err(|ds| gone(first(&ds)))?;
+    if let Some(w) = &b.when {
+        typing_at(cb, cx, edits.member_at(to), &target, w)
+            .map_err(|ds| gone(&format!("its `when` no longer types there: {}", first(&ds))))?;
+    }
+    Ok(BreakSpec {
+        id: b.id,
+        member: to,
+        at: target.at,
+        node: target.node,
+        when: b.when.clone(),
+    })
 }
 
 /// `Breaks::refresh` for one breakpoint; whether it changed.
@@ -248,6 +356,79 @@ mod tests {
         let mut cb = Codebase::open_in_memory().unwrap();
         cb.define(defs).unwrap();
         cb
+    }
+
+    /// A session's edits over `expr`, as it starts them, with `name` redefined as `src`.
+    fn redefined(cb: &Codebase, expr: &str, name: &str, src: &str) -> Edits {
+        use alang_interp::debug::Maps;
+        use alang_interp::{Budget, CapturedIo, Config, Expansions, Phase, prepare};
+        use std::sync::Arc;
+        let cx = cb.eval_context().unwrap();
+        let (d, e) = alang_syntax::parse_eval(expr).unwrap();
+        let e = cx.resolve_expr(&d, &e).unwrap();
+        let def = cx.convert(&cx.check_expr(&e).unwrap()).unwrap();
+        let config = Config::default();
+        let prog = prepare(
+            cb,
+            &cx,
+            &def,
+            Phase::Eval,
+            &config,
+            &mut Budget::new(&config),
+            &mut CapturedIo::default(),
+            &mut Expansions::default(),
+        )
+        .unwrap();
+        let maps = Maps::build(cb, &prog, Some((expr, &def)));
+        let edits = Edits::new(Arc::new(prog), Arc::new(maps));
+        let r = cb.debug_redefinition(&cx, name, src).unwrap();
+        edits
+            .redefine(cb, &cx, r, &config, &mut Expansions::default())
+            .unwrap()
+    }
+
+    /// One chain (D2c B11): the breakpoint whose path the new code keeps moves there, with its
+    /// `when` typed there; the one whose path it lacks is orphaned in the session; another
+    /// definition's is unchanged.
+    #[test]
+    fn session_specs_move_one_and_orphan_another() {
+        let cb = codebase("(def f (fn (x) (if (< x 0) 0 (+ x 1))))\n(def g (fn (y) (f y)))");
+        let mut bs = Breaks::default();
+        bs.add(&cb, "f/body/fn-body", Some("(> x 1)".into()))
+            .unwrap();
+        bs.add(&cb, "f/body/fn-body/else", None).unwrap();
+        bs.add(&cb, "g", None).unwrap();
+        let cx = cb.eval_context().unwrap();
+        let old = cx.resolver().term("f").unwrap();
+        let g = cx.resolver().term("g").unwrap();
+        let edits = redefined(&cb, "(g 1)", "f", "(def f (fn (x) (let ((k 2)) (* x k))))");
+        let to = edits.latest(old).expect("f is redirected");
+        assert_ne!(to, old);
+        // No edits: the specs are the registry's.
+        let none = Edits::new(edits.base().clone(), edits.maps().clone());
+        assert_eq!(bs.session_specs(&cb, &cx, &none), (bs.specs(), vec![]));
+        let (specs, retargets) = bs.session_specs(&cb, &cx, &edits);
+        let got: Vec<(u32, (Hash, u32))> = specs.iter().map(|s| (s.id, s.member)).collect();
+        assert_eq!(got, [(1, to), (3, g)]);
+        assert_eq!(specs[0].when.as_deref(), Some("(> x 1)"));
+        assert_eq!(
+            retargets[0],
+            Retarget::Moved {
+                id: 1,
+                from: old,
+                to
+            }
+        );
+        match &retargets[1] {
+            Retarget::Orphaned { id: 2, from, why } => {
+                assert_eq!(*from, old);
+                assert!(why.contains("redefined in this session"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(retargets.len(), 2);
+        // The registry itself is untouched.
+        assert_eq!(bs.specs().len(), 3);
     }
 
     #[test]

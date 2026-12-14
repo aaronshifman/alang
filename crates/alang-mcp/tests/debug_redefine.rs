@@ -3,7 +3,7 @@
 //! `debug_eval`. Every call is bounded by `WAIT`; std is installed once for the whole binary.
 #![allow(clippy::result_large_err)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -16,16 +16,20 @@ use serde_json::{Value, json};
 const WAIT: Duration = Duration::from_secs(120);
 
 /// An image with std, made once for the whole binary: each fixture copies it (debug-test
-/// hygiene: std installed once per test binary).
-fn template() -> &'static std::path::Path {
-    static T: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
-    &T.get_or_init(|| {
+/// hygiene: std installed once per test binary). Statics never drop, so it is one file at a
+/// fixed path under the target's temporary directory, which each run replaces: it is built
+/// in a temporary directory there (removed once built) and renamed into place, which is
+/// atomic, so a concurrent run of this binary only ever copies a whole image.
+fn template() -> &'static Path {
+    static T: OnceLock<PathBuf> = OnceLock::new();
+    T.get_or_init(|| {
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let dir = tempfile::Builder::new()
             .prefix("alang-d2c-tpl-")
-            .tempdir()
+            .tempdir_in(tmp)
             .unwrap();
-        let p = dir.path().join("code.db");
-        let mut cb = alang_store::Codebase::open(&p).unwrap();
+        let built = dir.path().join("code.db");
+        let mut cb = alang_store::Codebase::open(&built).unwrap();
         cb.install(
             &alang_mcp::stdlib::std_bundle(),
             None,
@@ -33,9 +37,11 @@ fn template() -> &'static std::path::Path {
         )
         .unwrap();
         drop(cb);
-        (dir, p)
+        // Closed: SQLite's rollback journal leaves no side file.
+        let p = tmp.join("alang-d2c-redefine-template.db");
+        std::fs::rename(&built, &p).unwrap();
+        p
     })
-    .1
 }
 
 /// A codebase in a temporary directory, removed when dropped.
@@ -44,22 +50,14 @@ struct Fx {
     _dir: tempfile::TempDir,
 }
 
-/// A copy of the template image (with any SQLite side file left beside it), with `defs`
-/// defined.
+/// A copy of the template image, with `defs` defined.
 fn fx(defs: &str) -> Fx {
     let dir = tempfile::Builder::new()
         .prefix("alang-mcp-redefine-")
         .tempdir()
         .unwrap();
     let p = dir.path().join("code.db");
-    for ext in ["", "-wal", "-shm", "-journal"] {
-        let (mut from, mut to) = (template().as_os_str().to_owned(), p.as_os_str().to_owned());
-        from.push(ext);
-        to.push(ext);
-        if std::path::Path::new(&from).exists() {
-            std::fs::copy(&from, &to).unwrap();
-        }
-    }
+    std::fs::copy(template(), &p).unwrap();
     let w = Worker::open(p).unwrap();
     let f = Fx { w, _dir: dir };
     if !defs.is_empty() {
@@ -163,6 +161,21 @@ fn redefine_takes_effect_for_new_calls() {
     assert_eq!(f.step(id, "continue")["value"], "40");
 }
 
+/// A frame already running when the redefine comes finishes in the old code; the next call
+/// runs the new code (A21).
+#[test]
+fn a_running_frame_finishes_the_old_code() {
+    let f = fx(FG);
+    let id = f.start("(g 10)");
+    // In the first call of f: (f 10).
+    step_into(&f, id, "f", "x");
+    let r = redefine(&f, id, "f", "(def f (fn (x) (* x 2)))").unwrap();
+    assert_eq!(r["live"], true, "{r}");
+    assert_eq!(r["location"]["name"], "f", "{r}");
+    // The old code gives (f 10) = 11, the new one (f 11) = 22.
+    assert_eq!(f.step(id, "continue")["value"], "22");
+}
+
 /// Different type refused; the session is unchanged (A21).
 #[test]
 fn a_different_type_is_refused() {
@@ -234,6 +247,8 @@ fn rewind_and_fork_keep_the_redirects() {
     assert_eq!(f.step(id, "continue")["value"], "12");
     let r = redefine(&f, id, "f", "(def f (fn (x) (* x 2)))").unwrap();
     assert_eq!(r["live"], false, "{r}");
+    // The program had ended: the session lives on only for its snapshots.
+    assert_eq!(r["ended"], true, "{r}");
     assert!(r.get("location").is_none(), "{r}");
     let fork = f.ok("debug_fork", json!({"session": id, "snapshot": "a"}));
     let fid = fork["session"].as_u64().unwrap();
@@ -349,6 +364,15 @@ fn a_condition_still_types_after_a_redefine() {
     assert_eq!(f.step(id, "continue")["value"], "42");
 }
 
+/// Requests its halt when dropped.
+struct HaltOnDrop(Halt);
+
+impl Drop for HaltOnDrop {
+    fn drop(&mut self) {
+        self.0.request();
+    }
+}
+
 /// A busy session refuses; an unknown session as `get` says.
 #[test]
 fn busy_and_unknown_sessions_are_refused() {
@@ -363,6 +387,8 @@ fn busy_and_unknown_sessions_are_refused() {
     );
     let id = r["session"].as_u64().unwrap();
     let h = Halt::new();
+    // A failed assertion below still pauses the spinning step.
+    let _stop = HaltOnDrop(h.clone());
     let (w, halt) = (f.w.clone(), h.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

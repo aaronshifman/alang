@@ -223,12 +223,11 @@ struct Open {
     log: Arc<Mutex<IoLog>>,
     /// `Session::diverged`, as of the session's last rewind: readable while the session runs.
     diverged: Arc<AtomicBool>,
-    /// The session's edits (D2c B6), as of its last redefine: readable while the session runs,
-    /// for typing in its frames and for its forks (A18).
-    edits: Arc<Edits>,
-    /// Bumped on each redefine: `edits` changed.
-    edits_version: u64,
-    /// The `edits_version` the session last got breakpoints for (D2c B11): a step re-sends
+    /// The session's edits (D2c B6), as of its last redefine, which stores them as the
+    /// session takes them: readable while the session runs, for typing in its frames and for
+    /// its forks (A18).
+    edits: Arc<Mutex<Mirror>>,
+    /// The `Mirror::version` the session last got breakpoints for (D2c B11): a step re-sends
     /// them when it has changed.
     edits_seen: u64,
     /// The codebase changed since it started, and its program and snapshots were freed then
@@ -236,7 +235,24 @@ struct Open {
     freed: bool,
 }
 
+/// A session's edits, as the registry mirrors them (`Open::edits`).
+struct Mirror {
+    edits: Arc<Edits>,
+    /// Bumped on each redefine the session takes.
+    version: u64,
+}
+
+/// A new session's mirror of `edits`.
+fn mirror(edits: Arc<Edits>) -> Arc<Mutex<Mirror>> {
+    Arc::new(Mutex::new(Mirror { edits, version: 0 }))
+}
+
 impl Open {
+    /// The session's edits as of its last redefine.
+    fn edits(&self) -> Arc<Edits> {
+        lock(&self.edits).edits.clone()
+    }
+
     /// Idle for [`IDLE`]: its thread has ended on its own. A busy session is not idle.
     fn idle(&self) -> bool {
         !self.cell.is_busy() && self.used.elapsed() >= IDLE
@@ -800,8 +816,7 @@ pub fn start(st: &mut State, p: DebugStartParams, halt: &Halt) -> Answer {
         snapshots: Snapshots::new(),
         log,
         diverged: Arc::new(AtomicBool::new(false)),
-        edits,
-        edits_version: 0,
+        edits: mirror(edits),
         edits_seen: 0,
         freed: false,
     });
@@ -853,8 +868,8 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
     let (cell, current, config, edits) = match st.debug.get(id, st.generation) {
         Ok(o) => {
             st.redact = Some(o.env_read.clone());
-            let current = o.breaks_seen == version && o.edits_seen == o.edits_version;
-            (o.cell.clone(), current, o.config.clone(), o.edits.clone())
+            let current = o.breaks_seen == version && o.edits_seen == lock(&o.edits).version;
+            (o.cell.clone(), current, o.config.clone(), o.edits())
         }
         Err(ds) => return Answer::Now(Err(ds)),
     };
@@ -868,7 +883,7 @@ pub fn step(st: &mut State, p: DebugStepParams, halt: &Halt) -> Answer {
             && let Some(o) = st.debug.open.get_mut(&id)
         {
             o.breaks_seen = version;
-            o.edits_seen = o.edits_version;
+            o.edits_seen = lock(&o.edits).version;
         }
         // A session that has ended says so when it steps.
     }
@@ -1180,7 +1195,7 @@ fn eval_prepare(
     let cell = debug.idle_cell(p.session, *generation, redact)?;
     let o = debug.open.get(&p.session).expect("idle_cell found it");
     // Held here, so the probe can borrow from it.
-    let edits = o.edits.clone();
+    let edits = o.edits();
     let r = with_session(&cell, |s| {
         let site = s.frame_site(p.task, p.frame)?;
         let at = probe_at(&edits, site, &o.entry)
@@ -1280,7 +1295,7 @@ fn watch_prepare(
     let cell = debug.idle_cell(p.session, *generation, redact)?;
     let o = debug.open.get(&p.session).expect("idle_cell found it");
     // Held here, so the probe can borrow from it.
-    let edits = o.edits.clone();
+    let edits = o.edits();
     let r = with_session(&cell, |s| {
         let site = s.frame_site(p.task, p.frame)?;
         let at = probe_at(&edits, site, &o.entry)
@@ -1543,7 +1558,7 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
                     o.env_read.load(SeqCst),
                     io,
                     // The parent's edits as they are now (D2c A18).
-                    o.edits.clone(),
+                    o.edits(),
                 )
             }
             Err(ds) => {
@@ -1586,8 +1601,7 @@ pub fn fork(st: &mut State, p: DebugForkParams, halt: &Halt) -> Answer {
         snapshots: Snapshots::new(),
         log: log.clone(),
         diverged: Arc::new(AtomicBool::new(diverged)),
-        edits: edits.clone(),
-        edits_version: 0,
+        edits: mirror(edits.clone()),
         edits_seen: 0,
         freed: false,
     });
@@ -1817,15 +1831,16 @@ fn polymorphic_hint(poly: &Polymorphic, printed: &[(String, String)], shapes: &H
 /// edits; off it, the session gets the server's breakpoints and runs the new edits
 /// (`Session::redefine`), as a rewind runs: a paused run continues on the relinked program,
 /// paused where it was; a run at a fault stop, a final fault or ended only keeps the edits
-/// (`"live": false`). Back on the worker, the registry's mirror of the edits is updated and
-/// the reply made. It runs no program, so a cancellation does not stop it.
+/// (`"live": false`). The registry's mirror of the edits is updated as the session takes
+/// them, before the cell is idle again; the reply is made back on the worker. It runs no
+/// program, so a cancellation does not stop it.
 pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer {
     if let Err(d) = st.pool.admit() {
         return Answer::Now(Err(one(d)));
     }
     let id = p.session;
     let prepared = redefine_prepare(st, &p);
-    let (cell, edits, r, snaps) = match prepared {
+    let (cell, shared, edits, r, snaps) = match prepared {
         Ok(x) => x,
         Err(ds) => return Answer::Now(Err(ds)),
     };
@@ -1837,31 +1852,31 @@ pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer 
     let (specs, version) = (st.breaks.specs(), st.breaks.version());
     let sent = edits.clone();
     Answer::Later(Box::new(move || {
-        // Whether the session got the breakpoints, and whether it took the edits (it does even
-        // when its new run's thread fails to start).
+        // Whether the session got the breakpoints, and the mirror's version once it took the
+        // edits (it does even when its new run's thread fails to start).
         let ((relinked, breaks, took), done, ended) = running.run(Vec::new(), |s| match s {
             Some(s) => {
                 // An ended run keeps them for its next rewind (`set_breaks`).
                 let breaks = s.set_breaks(specs).is_ok();
-                (s.redefine(sent), breaks, true)
+                let relinked = s.redefine(sent);
+                // Stored while the cell is busy, as a rewind stores `diverged`: a call on the
+                // session after this one sees these edits.
+                let mut m = lock(&shared);
+                m.edits = s.edits();
+                m.version += 1;
+                (relinked, breaks, Some(m.version))
             }
-            None => (Err(DebugError::Ended), false, false),
+            None => (Err(DebugError::Ended), false, None),
         });
         Done::OnWorker(Box::new(move |st| {
-            if took && let Some(o) = st.debug.open.get_mut(&id) {
-                o.edits = edits.clone();
-                o.edits_version += 1;
-                if breaks {
-                    o.breaks_seen = version;
-                    o.edits_seen = o.edits_version;
-                }
+            if let (true, Some(seen)) = (breaks, took)
+                && let Some(o) = st.debug.open.get_mut(&id)
+            {
+                o.breaks_seen = version;
+                o.edits_seen = seen;
             }
             let relinked = relinked.map_err(|e| session_error(id, done, &snaps, e))?;
-            let mut v = redefined_json(&r, &edits, relinked);
-            if ended {
-                v["ended"] = json!(true);
-            }
-            Ok(v)
+            Ok(redefined_json(&r, &edits, relinked, done || ended))
         }))
     }))
 }
@@ -1882,9 +1897,16 @@ struct Redefined {
     removed: bool,
 }
 
-/// A prepared `debug_redefine`: the session's cell, its edits with the redefinition, what the
-/// reply says of it, and the session's snapshots' names (for `debug.ended`).
-type RedefineRun = (Arc<Cell>, Arc<Edits>, Redefined, Vec<String>);
+/// A prepared `debug_redefine`: the session's cell and edits mirror, its edits with the
+/// redefinition, what the reply says of it, and the session's snapshots' names (for
+/// `debug.ended`).
+type RedefineRun = (
+    Arc<Cell>,
+    Arc<Mutex<Mirror>>,
+    Arc<Edits>,
+    Redefined,
+    Vec<String>,
+);
 
 /// `debug_redefine` on the worker: the open, idle session `p.session`, the new source checked
 /// at the old type, and the session's edits with it lowered (B13 steps 1–4).
@@ -1921,22 +1943,24 @@ fn redefine_prepare(
         type_text: r.type_text.clone(),
         removed: r.same_as_stored,
     };
-    let edits = o.edits.redefine(cb, &cx, r, &o.config, cache)?;
-    Ok((cell, Arc::new(edits), redefined, o.snapshots.names()))
+    let edits = o.edits().redefine(cb, &cx, r, &o.config, cache)?;
+    let snaps = o.snapshots.names();
+    Ok((cell, o.edits.clone(), Arc::new(edits), redefined, snaps))
 }
 
-/// A member as `debug_redefine` prints it: `#` and its group's short hash, then `.INDEX` for
-/// a member of a recursive group other than its first.
+/// A member as `debug_redefine` prints it: `#` and its group's short hash, then `:INDEX` for
+/// a member of a recursive group other than its first (as tools print a member `HASH:N`).
 fn member_text((h, i): (Hash, u32)) -> String {
     match i {
         0 => format!("#{}", h.short()),
-        i => format!("#{}.{i}", h.short()),
+        i => format!("#{}:{i}", h.short()),
     }
 }
 
 /// `debug_redefine`'s reply (A22 a): the redefinition, the session's redirects after it, and
-/// whether the paused run took it at once (with its stop's location).
-fn redefined_json(r: &Redefined, edits: &Edits, relinked: Relinked) -> Value {
+/// whether the paused run took it at once (with its stop's location). `ended`: the session's
+/// program has ended, or the session was ended meanwhile, so nothing is live there.
+fn redefined_json(r: &Redefined, edits: &Edits, relinked: Relinked, ended: bool) -> Value {
     let redirects: Vec<Value> = edits
         .redirects()
         .iter()
@@ -1950,12 +1974,14 @@ fn redefined_json(r: &Redefined, edits: &Edits, relinked: Relinked) -> Value {
         "names": r.names,
         "type": r.type_text,
         "redirects": redirects,
-        "live": relinked.live,
+        "live": relinked.live && !ended,
     });
     if r.removed {
         v["removed"] = json!(true);
     }
-    if let Some(report) = relinked.report {
+    if ended {
+        v["ended"] = json!(true);
+    } else if let Some(report) = relinked.report {
         let stop = report_json(report, false);
         if !stop["location"].is_null() {
             v["location"] = stop["location"].clone();
@@ -2168,8 +2194,7 @@ mod tests {
             snapshots: Snapshots::new(),
             log: Arc::default(),
             diverged: Arc::new(AtomicBool::new(false)),
-            edits: no_edits(),
-            edits_version: 0,
+            edits: mirror(no_edits()),
             edits_seen: 0,
             freed: false,
         };

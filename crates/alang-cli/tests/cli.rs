@@ -4187,3 +4187,104 @@ fn stale_code_warns_on_eval_and_refuses_build() {
     assert_ne!(o.status.code(), Some(0));
     assert!(stderr(&o).contains("build.stale"), "{}", stderr(&o));
 }
+
+/// `--dry-run --json` prints what the MCP tool replies with `dry_run: true`, and keeps nothing
+/// (W1a §1, C6). Both run on one image: neither changes it.
+#[test]
+fn dry_run_json_equals_the_mcp_result_and_keeps_nothing() {
+    use serde_json::{Value, json};
+    let tmp = temp_dir("dry-run");
+    let dir = tmp.path();
+    let db = dir.join("c.db").to_string_lossy().into_owned();
+    let file = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let all = file(
+        "a.al",
+        "(def k 1)\n(def use-k (fn () (+ k 1)))\n(def f : (-> Int Int) (fn (x) (+ x ?)))",
+    );
+    status(&alang(&["define", "--codebase", &db, &all]), 0);
+    let (new, k, x) = (
+        file("new.al", "(def fresh (+ k 2))"),
+        file("k.al", "(def k \"s\")"),
+        file("x.al", "x"),
+    );
+    let ls = || stdout(&alang(&["ls", "--json", "--codebase", &db]));
+    let before = ls();
+    let runs: Vec<(Vec<&str>, &str, Value)> = vec![
+        (
+            vec!["define", &new],
+            "define",
+            json!({"source": "(def fresh (+ k 2))", "dry_run": true}),
+        ),
+        (
+            vec!["update", "k", &k],
+            "update",
+            json!({"name": "k", "source": "(def k \"s\")", "dry_run": true}),
+        ),
+        (
+            vec!["fill", "f", "1", &x],
+            "fill",
+            json!({"name": "f", "hole": "1", "source": "x", "dry_run": true}),
+        ),
+    ];
+    let mut cli = Vec::new();
+    for (args, _, _) in &runs {
+        let mut a = vec![args[0], "--dry-run", "--json", "--codebase", &db];
+        a.extend(&args[1..]);
+        let o = alang(&a);
+        status(&o, 0);
+        let v: Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+        assert_eq!(v["dry_run"], true, "{args:?}: {v}");
+        cli.push(v);
+    }
+    assert_eq!(ls(), before);
+    let w = alang_mcp::Worker::open(PathBuf::from(&db)).unwrap();
+    for ((args, tool, input), from_cli) in runs.into_iter().zip(cli) {
+        let tool = tool.to_string();
+        let reply = w.call_blocking(move |st| alang_mcp::tools::dispatch(st, &tool, input));
+        assert_eq!(reply.unwrap(), from_cli, "{args:?}");
+    }
+    drop(w);
+    assert_eq!(ls(), before);
+    // The text form ends with the dry-run line.
+    let o = alang(&["update", "--dry-run", "--codebase", &db, "k", &k]);
+    status(&o, 0);
+    assert_eq!(stdout(&o).lines().last(), Some("dry run: nothing changed"));
+    // A failing dry run is the real call's diagnostic.
+    let bad = file("bad.al", "(def k (+ 1 \"s\"))");
+    let d = alang(&["update", "--dry-run", "--codebase", &db, "k", &bad]);
+    let r = alang(&["update", "--codebase", &db, "k", &bad]);
+    status(&d, 1);
+    assert_eq!(stderr(&d), stderr(&r));
+}
+
+/// `--dry-run` goes with define, update, fill and `lib upgrade` only, and a dry run never
+/// creates a codebase.
+#[test]
+fn dry_run_flag_placement_and_no_new_codebase() {
+    let o = alang(&["view", "--dry-run", "--codebase", "x.db", "k"]);
+    status(&o, 2);
+    assert!(
+        stderr(&o).contains("only `define`, `update`, `fill` and `lib upgrade` take `--dry-run`"),
+        "{}",
+        stderr(&o)
+    );
+    let tmp = temp_dir("dry-new");
+    let db = tmp.path().join("c.db");
+    let o = alang_with_stdin(
+        &[
+            "define",
+            "--dry-run",
+            "--codebase",
+            db.to_str().unwrap(),
+            "-",
+        ],
+        "(def k 1)",
+    );
+    status(&o, 1);
+    assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
+    assert!(!db.exists());
+}

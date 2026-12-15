@@ -4,9 +4,9 @@
 //! alang guide
 //! alang migrate <old-file> <new-file>
 //! alang serve  --codebase <file> [--allow-net] [--allow-fs]
-//! alang define --codebase <file> <source-file|-> [--json [--full-hashes]]
-//! alang update --codebase <file> <name> <source-file|-> [--json [--full-hashes]]
-//! alang fill   --codebase <file> <name> <hole> <source-file|-> [--json [--full-hashes]]
+//! alang define --codebase <file> <source-file|-> [--dry-run] [--json [--full-hashes]]
+//! alang update --codebase <file> <name> <source-file|-> [--dry-run] [--json [--full-hashes]]
+//! alang fill   --codebase <file> <name> <hole> <source-file|-> [--dry-run] [--json [--full-hashes]]
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
 //!              [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
@@ -67,9 +67,9 @@ const USAGE: &str = "usage:
   alang guide
   alang migrate <old-file> <new-file>
   alang serve  --codebase <file> [--allow-net] [--allow-fs]
-  alang define --codebase <file> <source-file|-> [--json [--full-hashes]]
-  alang update --codebase <file> <name> <source-file|-> [--json [--full-hashes]]
-  alang fill   --codebase <file> <name> <hole> <source-file|-> [--json [--full-hashes]]
+  alang define --codebase <file> <source-file|-> [--dry-run] [--json [--full-hashes]]
+  alang update --codebase <file> <name> <source-file|-> [--dry-run] [--json [--full-hashes]]
+  alang fill   --codebase <file> <name> <hole> <source-file|-> [--dry-run] [--json [--full-hashes]]
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
                [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
@@ -168,7 +168,10 @@ one prints `passed (proved)`; any other keeps its evidence and adds `; proof: ST
 
 `update` replaces one name (a spec by its target's name), as the MCP tool does. `fill` replaces
 one typed hole (`?` or `?name`) of a definition, <hole> being its number or name as `view`
-shows it, and prints what `update` prints. `view`, `ls`, `find` and `typeof` are the MCP tools;
+shows it, and prints what `update` prints.
+`--dry-run` on `define`, `update` and `fill` does all their work, checks included, prints
+the same (with \"dry_run\": true under `--json`, else a last line `dry run: nothing changed`)
+and keeps nothing; it needs an existing codebase. `view`, `ls`, `find` and `typeof` are the MCP tools;
 `--json` prints the tool's result as one JSON line, with hashes as
 the tool gives them (the shortest unambiguous prefix, 8+ hex digits); `--full-hashes` prints
 64-hex ones.
@@ -220,7 +223,7 @@ struct Args {
     prove: bool,
     /// `--as <mount>` (`lib install`).
     mount_as: Option<String>,
-    /// `--dry-run` was given (`lib upgrade` only reports).
+    /// `--dry-run` was given (`define`, `update`, `fill` and `lib upgrade` keep nothing).
     dry_run: bool,
     /// `--force` was given (`lib remove` puts users in todo).
     force: bool,
@@ -490,10 +493,15 @@ fn report_command<R: 'static>(
     Ok(ExitCode::SUCCESS)
 }
 
-fn define(codebase: PathBuf, file: &str, out: Out) -> Result<ExitCode, ExitCode> {
-    // Read before opening: `open` creates the codebase, so an unreadable file leaves none.
+fn define(codebase: PathBuf, file: &str, out: Out, dry_run: bool) -> Result<ExitCode, ExitCode> {
+    // Read before opening: `open` creates the codebase, so an unreadable file leaves none. A
+    // dry run keeps nothing, so it never creates one either.
     let source = read_text(file)?;
-    let w = open(codebase)?;
+    let w = if dry_run {
+        open_existing(codebase)?
+    } else {
+        open(codebase)?
+    };
     report_command(
         w,
         out,
@@ -502,7 +510,7 @@ fn define(codebase: PathBuf, file: &str, out: Out) -> Result<ExitCode, ExitCode>
                 st,
                 DefineParams {
                     source,
-                    dry_run: false,
+                    dry_run,
                     full_hashes: None,
                 },
             )
@@ -512,7 +520,13 @@ fn define(codebase: PathBuf, file: &str, out: Out) -> Result<ExitCode, ExitCode>
     )
 }
 
-fn update(codebase: PathBuf, name: String, file: &str, out: Out) -> Result<ExitCode, ExitCode> {
+fn update(
+    codebase: PathBuf,
+    name: String,
+    file: &str,
+    out: Out,
+    dry_run: bool,
+) -> Result<ExitCode, ExitCode> {
     // Opened before the text is read, so a missing codebase never waits on stdin.
     let w = open_existing(codebase)?;
     let source = read_text(file)?;
@@ -525,7 +539,7 @@ fn update(codebase: PathBuf, name: String, file: &str, out: Out) -> Result<ExitC
                 UpdateParams {
                     name,
                     source,
-                    dry_run: false,
+                    dry_run,
                     full_hashes: None,
                 },
             )
@@ -542,6 +556,7 @@ fn fill(
     hole: String,
     file: &str,
     out: Out,
+    dry_run: bool,
 ) -> Result<ExitCode, ExitCode> {
     // Opened before the text is read, as in `update`.
     let w = open_existing(codebase)?;
@@ -556,7 +571,7 @@ fn fill(
                     name,
                     hole,
                     source,
-                    dry_run: false,
+                    dry_run,
                     full_hashes: None,
                 },
             )
@@ -1468,16 +1483,16 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
     if a.prove && a.adequacy {
         return Err(usage("`--prove` does not apply to `--adequacy`"));
     }
-    if (a.mount_as.is_some()
-        || a.dry_run
-        || a.force
-        || a.keep
-        || a.name.is_some()
-        || a.version.is_some())
+    if (a.mount_as.is_some() || a.force || a.keep || a.name.is_some() || a.version.is_some())
         && cmd.as_str() != "lib"
     {
         return Err(usage(
-            "only `lib` takes `--as`, `--dry-run`, `--force`, `--keep`, `--name` and `--version`",
+            "only `lib` takes `--as`, `--force`, `--keep`, `--name` and `--version`",
+        ));
+    }
+    if a.dry_run && !matches!(cmd.as_str(), "define" | "update" | "fill" | "lib") {
+        return Err(usage(
+            "only `define`, `update`, `fill` and `lib upgrade` take `--dry-run`",
         ));
     }
     if (a.replay.is_some()
@@ -1569,7 +1584,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         "define" => {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
-            define(codebase, &a.positional[0], a.output())
+            define(codebase, &a.positional[0], a.output(), a.dry_run)
         }
         "update" => {
             no_extra(&a, 2)?;
@@ -1579,6 +1594,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                 a.positional[0].clone(),
                 &a.positional[1],
                 a.output(),
+                a.dry_run,
             )
         }
         "fill" => {
@@ -1590,6 +1606,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                 a.positional[1].clone(),
                 &a.positional[2],
                 a.output(),
+                a.dry_run,
             )
         }
         "eval" => {

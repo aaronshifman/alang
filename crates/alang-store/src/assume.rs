@@ -251,20 +251,32 @@ pub(crate) fn store_assumption(tx: &Connection, name: &str) -> DbResult<(MemberR
 impl Codebase {
     /// Every assumption, sorted by name, with whether it is stale and its lock state.
     pub fn assumptions(&self) -> Result<Vec<Assumption>, Diagnostic> {
-        let mut out = Vec::new();
-        for (name, m) in names(&self.conn, Kind::Assumption)? {
-            let at = target(&self.conn, m)?;
-            let stale = get_name(&self.conn, Kind::Term, &name)? != Some(at)
-                || in_todo(&self.conn, Kind::Assumption, &name)?;
-            let lock = self.lock_state(Kind::Assumption, &name)?;
-            out.push(Assumption {
-                name,
-                at,
-                stale,
-                lock,
-            });
+        names(&self.conn, Kind::Assumption)?
+            .into_iter()
+            .map(|(name, m)| self.assumption_at(name, m))
+            .collect()
+    }
+
+    /// The assumption about the definition `name`, if there is one (as `assumptions` gives it).
+    pub fn assumption(&self, name: &str) -> Result<Option<Assumption>, Diagnostic> {
+        match get_name(&self.conn, Kind::Assumption, name)? {
+            Some(m) => Ok(Some(self.assumption_at(name.to_string(), m)?)),
+            None => Ok(None),
         }
-        Ok(out)
+    }
+
+    /// The assumption `name`, bound to member `m`.
+    fn assumption_at(&self, name: String, m: MemberRef) -> Result<Assumption, Diagnostic> {
+        let at = target(&self.conn, m)?;
+        let stale = get_name(&self.conn, Kind::Term, &name)? != Some(at)
+            || in_todo(&self.conn, Kind::Assumption, &name)?;
+        let lock = self.lock_state(Kind::Assumption, &name)?;
+        Ok(Assumption {
+            name,
+            at,
+            stale,
+            lock,
+        })
     }
 
     /// `update` of `(assume-total name)`: re-affirms an existing assumption.

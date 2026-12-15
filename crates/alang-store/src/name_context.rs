@@ -5,7 +5,9 @@ use rusqlite::params;
 
 use crate::assume::Assumption;
 use crate::codebase::{Codebase, Item};
-use crate::db::{Kind, MemberRef, dependencies, get_name, group, internal, member_at};
+use crate::db::{
+    Kind, MemberRef, dependencies, get_name, group, internal, member_at, todo_entry_reason,
+};
 use crate::locks::LockState;
 use crate::props::{LAW_TAG, REFINES_TAG};
 use crate::view::{load_view, unnamed};
@@ -85,10 +87,7 @@ impl Codebase {
                 let lock = self.lock_state(Kind::Spec, &p.name)?;
                 spec_rows.push((p.name, lock));
             }
-            assumption = self
-                .assumptions()?
-                .into_iter()
-                .find(|a| a.name == item.name);
+            assumption = self.assumption(&item.name)?;
         }
         let lock = if current && item.kind.is_lockable() {
             self.lock_state(item.kind, &item.name)?
@@ -96,17 +95,7 @@ impl Codebase {
             None
         };
         let todo = if current {
-            self.conn
-                .query_row(
-                    "SELECT reason FROM todo WHERE kind = ?1 AND name = ?2",
-                    params![item.kind.as_str(), item.name],
-                    |r| r.get::<_, String>(0),
-                )
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    e => Err(internal(e)),
-                })?
+            todo_entry_reason(&self.conn, item.kind, &item.name)?
         } else {
             None
         };

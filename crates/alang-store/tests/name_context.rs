@@ -170,3 +170,29 @@ fn dependents_are_all_listed_sorted_with_unnamed_ones_by_display_name() {
         .collect();
     assert_eq!(dependent_names(&x.dependents), listed);
 }
+
+#[test]
+fn a_dependent_bound_to_two_names_is_listed_under_each() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(def base 1)\n(def b (+ base 2))\n(def a (+ base 2))")
+        .unwrap();
+    assert_eq!(
+        c.view("a").unwrap().item.hash,
+        c.view("b").unwrap().item.hash,
+        "one member, two names"
+    );
+    let x = c.name_context("base").unwrap();
+    assert_eq!(dependent_names(&x.dependents), ["a", "b"]);
+    let listed: Vec<(Kind, String)> = c
+        .dependents("base")
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.kind, i.name))
+        .collect();
+    let got: Vec<(Kind, String)> = x
+        .dependents
+        .iter()
+        .map(|d| (d.kind, d.name.clone()))
+        .collect();
+    assert_eq!(got, listed);
+}

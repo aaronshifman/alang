@@ -1086,6 +1086,8 @@ pub(crate) fn update_report_keeping(
     keep: Option<u64>,
 ) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
+    // `keep` comes only from `debug_redefine`'s commit, which never sends a dry run.
+    debug_assert!(keep.is_none() || !p.dry_run);
     if p.dry_run {
         let (updated, checks) = dry(
             st,
@@ -2607,7 +2609,8 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
     let answer =
         catch_unwind(AssertUnwindSafe(|| call(st, tool, &input, &halt))).unwrap_or_else(|p| {
             // The expansion cache may be half-updated. A dry run touches neither it nor debug
-            // sessions, and its savepoint is rolled back even on a panic (W1a-A 7).
+            // sessions, and its savepoint is rolled back even on a panic (W1a-A 7). Untested: no
+            // tool can be made to panic mid-define without a test hook.
             if !dry {
                 st.changed();
             }
@@ -2668,7 +2671,8 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
 
 /// Whether `input` asks `tool` (`define`, `update` or `fill`) for a dry run (W1a).
 fn is_dry_run(tool: &str, input: &Value) -> bool {
-    matches!(tool, "define" | "update" | "fill") && input.get("dry_run") == Some(&json!(true))
+    matches!(tool, "define" | "update" | "fill")
+        && input.get("dry_run").and_then(Value::as_bool) == Some(true)
 }
 
 /// `route`, with pooled work and its last step run before it returns: for tests, the CLI and

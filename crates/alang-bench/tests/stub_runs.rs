@@ -21,11 +21,16 @@ struct Out {
 /// Runs `alang-bench run` with the stub, task dir `root/tasks`, stub dir `root/stub`, and
 /// output `root/out`, bounded at 120 s.
 fn bench(root: &Path, claude: &str, extra: &[&str]) -> Out {
+    bench_from(root, None, claude, common::alang(), extra)
+}
+
+/// As `bench`, run from `cwd` (relative tool paths resolve against it) with `alang`.
+fn bench_from(root: &Path, cwd: Option<&Path>, claude: &str, alang: &Path, extra: &[&str]) -> Out {
     let (so, se) = (root.join("bench.out"), root.join("bench.err"));
     let mut cmd = Command::new(common::bench());
     cmd.arg("run")
         .args(["--claude", claude, "--alang"])
-        .arg(common::alang())
+        .arg(alang)
         .arg("--tasks-dir")
         .arg(root.join("tasks"))
         .arg("--out")
@@ -36,6 +41,9 @@ fn bench(root: &Path, claude: &str, extra: &[&str]) -> Out {
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&so).unwrap())
         .stderr(std::fs::File::create(&se).unwrap());
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
     let (ended, _) = run_capped(&mut cmd, Duration::from_secs(120), &mut || None).unwrap();
     let status = match ended {
         Ended::Exited(s) => s.code(),
@@ -223,4 +231,37 @@ fn dry_run_prints_the_claude_command_and_runs_nothing() {
     assert!(out.stdout.contains("mcp__alang"), "{}", out.stdout);
     assert!(out.stdout.contains("Define double."), "{}", out.stdout);
     assert!(!root.path().join("out").exists());
+}
+
+#[test]
+fn turn_cap_counts_calls_made_before_the_agent_exits() {
+    // No sleeps: all calls land between two polls, so only the after-exit recount sees them.
+    let steps: Vec<Value> = (0..5).map(|_| json!({"tool": "ls", "args": {}})).collect();
+    let root = setup("(eq 1 1)", json!({"steps": steps}));
+    let r = one(root.path(), &["--turns", "2"]);
+    assert!(!r.completed);
+    assert_eq!(r.cause.as_deref(), Some("turn_cap"), "{r:?}");
+}
+
+#[test]
+fn relative_tool_paths_work_from_the_run_dir() {
+    let root = setup(
+        "(eq (double 2) 4)",
+        json!({"steps": define_double_then_eval()}),
+    );
+    let bin_dir = common::alang().parent().unwrap();
+    let stub = Path::new(common::stub());
+    assert_eq!(stub.parent().unwrap(), bin_dir);
+    let claude = format!("./{}", stub.file_name().unwrap().to_str().unwrap());
+    let out = bench_from(
+        root.path(),
+        Some(bin_dir),
+        &claude,
+        Path::new("./alang"),
+        &[],
+    );
+    assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
+    let r: RunResult = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert!(r.completed, "{r:?}");
+    assert_eq!(r.metrics.tool_calls, 2, "{r:?}");
 }

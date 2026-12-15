@@ -25,7 +25,7 @@ pub fn mcp_config(alang: &Path, image: &Path) -> Value {
 }
 
 pub fn command_line(claude: &Path, prompt: &str, model: &str, config: &Path) -> Vec<String> {
-    [
+    vec![
         claude.to_string_lossy().into_owned(),
         "-p".into(),
         format!("{PREAMBLE}{prompt}"),
@@ -34,6 +34,9 @@ pub fn command_line(claude: &Path, prompt: &str, model: &str, config: &Path) -> 
         "--mcp-config".into(),
         config.to_string_lossy().into_owned(),
         "--strict-mcp-config".into(),
+        "--setting-sources".into(),
+        "project".into(),
+        "--no-session-persistence".into(),
         "--tools".into(),
         String::new(),
         "--allowedTools".into(),
@@ -41,7 +44,11 @@ pub fn command_line(claude: &Path, prompt: &str, model: &str, config: &Path) -> 
         "--output-format".into(),
         "json".into(),
     ]
-    .to_vec()
+}
+
+/// Variables that would make the agent look nested inside a Claude session.
+pub fn is_claude_env(name: &str) -> bool {
+    name == "CLAUDECODE" || name.starts_with("CLAUDE_CODE_")
 }
 
 pub struct AgentRun {
@@ -63,6 +70,11 @@ pub fn run_agent(
         .split_first()
         .ok_or_else(|| std::io::Error::other("empty command line"))?;
     let mut cmd = Command::new(prog);
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(is_claude_env) {
+            cmd.env_remove(&k);
+        }
+    }
     cmd.args(rest)
         .current_dir(run_dir)
         .env("ALANG_BENCH_TASK", task_id)
@@ -117,6 +129,9 @@ mod tests {
                 "--mcp-config",
                 "/r/mcp.json",
                 "--strict-mcp-config",
+                "--setting-sources",
+                "project",
+                "--no-session-persistence",
                 "--tools",
                 "",
                 "--allowedTools",
@@ -137,6 +152,26 @@ mod tests {
                 "args": ["serve", "--codebase", "/r/code.db"],
             }}})
         );
+    }
+
+    #[test]
+    fn claude_env_is_filtered() {
+        for n in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SSE_PORT",
+        ] {
+            assert!(is_claude_env(n), "{n}");
+        }
+        for n in [
+            "CLAUDE",
+            "CLAUDECODE_X",
+            "ANTHROPIC_API_KEY",
+            "PATH",
+            "CLAUDE_CONFIG_DIR",
+        ] {
+            assert!(!is_claude_env(n), "{n}");
+        }
     }
 
     #[test]

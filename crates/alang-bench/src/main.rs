@@ -15,13 +15,11 @@ fn main() {
             std::process::exit(2);
         }
         Ok(Command::Help) => print!("{HELP}"),
-        Ok(Command::Run(a)) => match alang_bench::run::run_all(&a) {
-            Ok(results) => {
-                // One JSON line per run until Task 6 writes reports.
-                for r in results {
-                    println!("{}", serde_json::to_string(&r).unwrap());
-                }
-            }
+        // One JSON line per run, as each finishes, until Task 6 writes reports.
+        Ok(Command::Run(a)) => match alang_bench::run::run_all(&a, &mut |r| {
+            println!("{}", serde_json::to_string(r).unwrap());
+        }) {
+            Ok(_) => {}
             Err(e) => {
                 eprintln!("alang-bench: {e}");
                 std::process::exit(1);

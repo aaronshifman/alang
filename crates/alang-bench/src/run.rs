@@ -5,26 +5,43 @@ use crate::args::RunArgs;
 use crate::image::{Base, apply, base_image, clear_log, fresh_image, locate_alang, run_checks};
 use crate::proc::Ended;
 use crate::report::RunResult;
-use crate::score::{Metrics, score};
+use crate::score::{Metrics, count_lines, score};
 use crate::task::{Task, load_all};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub fn run_all(a: &RunArgs) -> Result<Vec<RunResult>, String> {
+/// A tool path usable from any cwd: one with a path separator is made absolute (canonical
+/// when it exists); a bare name is left for PATH lookup.
+pub fn tool_path(p: &Path) -> PathBuf {
+    if p.components().count() <= 1 && !p.is_absolute() {
+        return p.to_path_buf();
+    }
+    std::fs::canonicalize(p)
+        .or_else(|_| std::path::absolute(p))
+        .unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Runs every task `a.runs` times, calling `each` as each run finishes. Only failures that
+/// affect the whole invocation (loading tasks, locating alang, the base image) are `Err`; a
+/// run's own failure is its result's `cause`.
+pub fn run_all(a: &RunArgs, each: &mut dyn FnMut(&RunResult)) -> Result<Vec<RunResult>, String> {
     let tasks = load_all(&a.tasks_dir, &a.tasks)?;
+    let claude = tool_path(&a.claude);
     if a.dry_run {
         for t in &tasks {
-            let argv = command_line(&a.claude, &t.prompt, &a.model, Path::new("<run>/mcp.json"));
+            let argv = command_line(&claude, &t.prompt, &a.model, Path::new("<run>/mcp.json"));
             println!("{}: {}", t.id, shell_quote(&argv));
         }
         return Ok(Vec::new());
     }
-    let alang = locate_alang(a.alang.as_deref())?;
+    let alang = tool_path(&locate_alang(a.alang.as_deref())?);
     let base = base_image()?;
     let mut out = Vec::new();
     for t in &tasks {
         for run in 1..=a.runs {
-            out.push(run_one(a, &alang, &base, t, run)?);
+            let r = run_one(a, &claude, &alang, &base, t, run);
+            each(&r);
+            out.push(r);
         }
     }
     Ok(out)
@@ -44,24 +61,26 @@ fn failed(t: &Task, run: u32, cause: String) -> RunResult {
     }
 }
 
-fn run_one(
-    a: &RunArgs,
-    alang: &Path,
-    base: &Base,
-    t: &Task,
-    run: u32,
-) -> Result<RunResult, String> {
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let result = attempt(a, alang, base, t, run, dir.path());
+fn run_one(a: &RunArgs, claude: &Path, alang: &Path, base: &Base, t: &Task, run: u32) -> RunResult {
+    let dir = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(e) => return failed(t, run, format!("setup_failed: run dir: {e}")),
+    };
+    let result = attempt(a, claude, alang, base, t, run, dir.path())
+        .unwrap_or_else(|e| failed(t, run, format!("setup_failed: {e}")));
     if let Some(keep) = &a.keep {
         let dest = keep.join(format!("{}-{run}", t.id));
-        copy_dir(dir.path(), &dest).map_err(|e| format!("keep {}: {e}", dest.display()))?;
+        if let Err(e) = copy_dir(dir.path(), &dest) {
+            eprintln!("alang-bench: warning: keep {}: {e}", dest.display());
+        }
     }
     result
 }
 
+/// Err is a setup failure (the caller turns it into a `setup_failed` result).
 fn attempt(
     a: &RunArgs,
+    claude: &Path,
     alang: &Path,
     base: &Base,
     t: &Task,
@@ -72,13 +91,12 @@ fn attempt(
         copy_dir(files, dir).map_err(|e| format!("copy files/: {e}"))?;
     }
     let image = fresh_image(base, dir)?;
-    if let Err(e) = apply(alang, &image, dir, &t.setup) {
-        return Ok(failed(t, run, format!("setup_failed: {e}")));
-    }
+    apply(alang, &image, dir, &t.setup)?;
     clear_log(&image);
     let config = dir.join("mcp.json");
-    std::fs::write(&config, mcp_config(alang, &image).to_string()).map_err(|e| e.to_string())?;
-    let argv = command_line(&a.claude, &t.prompt, &a.model, &config);
+    std::fs::write(&config, mcp_config(alang, &image).to_string())
+        .map_err(|e| format!("write mcp.json: {e}"))?;
+    let argv = command_line(claude, &t.prompt, &a.model, &config);
     let limit = Duration::from_secs(a.timeout_secs);
     let agent = match run_agent(&argv, dir, &t.id, &image, a.turns, limit) {
         Ok(r) => r,
@@ -87,10 +105,13 @@ fn attempt(
     // Scored before the checkers run: their CLI evals must not count.
     let log = std::fs::read_to_string(alang_mcp::log::path(&image)).unwrap_or_default();
     let metrics = score(&log);
+    // Calls made between the last tick and the agent's exit still count toward the cap.
+    let over_cap = count_lines(&log) > a.turns;
     let checks = run_checks(alang, &image, dir, &t.checks);
     let cause = match &agent.ended {
         Ended::TimedOut => Some("time_cap".to_string()),
         Ended::Stopped(c) => Some(c.clone()),
+        Ended::Exited(_) if over_cap => Some("turn_cap".to_string()),
         Ended::Exited(s) if !s.success() => Some(format!(
             "claude_exit:{}",
             s.code().map_or("signal".to_string(), |c| c.to_string())
@@ -124,4 +145,21 @@ fn copy_dir(src: &Path, dest: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_paths() {
+        assert_eq!(tool_path(Path::new("claude")), Path::new("claude"));
+        let rel = tool_path(Path::new("./nope/alang"));
+        assert!(rel.is_absolute(), "{rel:?}");
+        assert!(rel.ends_with("nope/alang"));
+        assert_eq!(
+            tool_path(Path::new("/nonexistent")),
+            Path::new("/nonexistent")
+        );
+    }
 }

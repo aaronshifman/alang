@@ -18,14 +18,17 @@ fn send(stdin: &mut ChildStdin, msg: &Value) {
     stdin.flush().unwrap_or_else(|e| die(format!("flush: {e}")));
 }
 
-/// Reads lines until the reply with `id`, skipping notifications and other messages.
+/// Reads lines until the reply with `id` (a message with that id and a `result` or `error`),
+/// skipping notifications and requests from the server.
 fn reply(lines: &mut impl Iterator<Item = std::io::Result<String>>, id: u64) -> Value {
     for line in lines {
         let line = line.unwrap_or_else(|e| die(format!("read: {e}")));
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if msg.get("id") == Some(&json!(id)) {
+        if msg.get("id") == Some(&json!(id))
+            && (msg.get("result").is_some() || msg.get("error").is_some())
+        {
             return msg;
         }
     }
@@ -87,7 +90,10 @@ fn main() {
             "clientInfo": {"name": "bm1-stub", "version": "1"},
         }}),
     );
-    reply(&mut lines, 0);
+    let init = reply(&mut lines, 0);
+    if let Some(err) = init.get("error") {
+        die(format!("initialize failed: {err}"));
+    }
     send(
         &mut stdin,
         &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),

@@ -38,7 +38,8 @@ pub struct Meta {
     pub client: Option<Value>,
 }
 
-/// A fresh, process-unique session id: `s-` + 16 hex digits (pid, time, counter).
+/// A fresh session id, `s-PID-TIME-N` (pid and creation time in nanoseconds, in hex; N a per-process
+/// counter): unique within a process by the counter, and across processes by pid and time.
 pub fn new_session() -> String {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -46,8 +47,7 @@ pub fn new_session() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let mix = t ^ ((std::process::id() as u64) << 32) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    format!("s-{mix:016x}")
+    format!("s-{:x}-{t:x}-{n}", std::process::id())
 }
 
 /// One writer at a time: lines from concurrent runs never interleave (C5 plan, A8).

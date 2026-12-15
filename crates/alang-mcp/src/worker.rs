@@ -65,7 +65,8 @@ pub struct State {
     /// In memory only.
     pub failed_defines: std::collections::HashMap<String, String>,
     /// Who the call being routed comes from, for its log line. Set by the MCP server before
-    /// each routed call (BM1); the default (`null`s) elsewhere.
+    /// each routed call (BM1); `route` takes it, so it lasts one call and any other call logs
+    /// the default (`null`s).
     pub log_meta: crate::log::Meta,
 }
 

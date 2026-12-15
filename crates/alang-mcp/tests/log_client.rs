@@ -2,6 +2,7 @@
 //! (`session`) it came from (BM1 spec §5); a call through no MCP connection logs `null`s.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use alang_mcp::{AlangServer, Worker, tools};
 use rmcp::{
@@ -13,6 +14,9 @@ use serde_json::{Value, json};
 
 type Client = RunningService<RoleClient, ClientConfig>;
 
+/// The bound on any one connect or call (tests never wait unboundedly).
+const LIMIT: Duration = Duration::from_secs(30);
+
 /// An rmcp client named `name`/`version`, connected in-process to a server on `worker`.
 async fn connect(worker: Worker, name: &str, version: &str) -> Client {
     let (server_io, client_io) = tokio::io::duplex(1 << 16);
@@ -20,20 +24,23 @@ async fn connect(worker: Worker, name: &str, version: &str) -> Client {
         let s = AlangServer::new(worker).serve(server_io).await.unwrap();
         let _ = s.waiting().await;
     });
-    ClientConfig::new(
+    let config = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new(name, version),
-    )
-    .serve(client_io)
-    .await
-    .unwrap()
+    );
+    tokio::time::timeout(LIMIT, config.serve(client_io))
+        .await
+        .expect("connect timed out")
+        .unwrap()
 }
 
 async fn call(client: &Client, tool: &str, args: Value) {
     let args = args.as_object().unwrap().clone();
-    let r = client
-        .call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(args))
+    let request =
+        client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(args));
+    let r = tokio::time::timeout(LIMIT, request)
         .await
+        .unwrap_or_else(|_| panic!("{tool}: timed out"))
         .unwrap_or_else(|e| panic!("{tool}: {e:?}"));
     assert_ne!(r.is_error, Some(true), "{tool}: {r:?}");
 }
@@ -103,4 +110,26 @@ fn a_call_without_a_peer_logs_null_client_and_session() {
     assert_eq!(line["client"], Value::Null);
     assert!(line.get("session").is_some(), "{line}");
     assert_eq!(line["session"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_call_after_an_mcp_call_logs_nulls() {
+    let dir = tempdir();
+    let worker = Worker::open(image(&dir)).unwrap();
+    let client = connect(worker.clone(), "bm1-test", "9.9").await;
+    call(&client, "ls", json!({})).await;
+    let direct = tokio::task::spawn_blocking(move || {
+        worker.call_blocking(|st| tools::dispatch(st, "ls", json!({})))
+    });
+    tokio::time::timeout(LIMIT, direct)
+        .await
+        .expect("direct call timed out")
+        .unwrap()
+        .unwrap();
+    let lines = read_log(&image(&dir));
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["client"]["name"], "bm1-test");
+    assert!(lines[0]["session"].is_string());
+    assert_eq!(lines[1]["client"], Value::Null, "{}", lines[1]);
+    assert_eq!(lines[1]["session"], Value::Null, "{}", lines[1]);
 }

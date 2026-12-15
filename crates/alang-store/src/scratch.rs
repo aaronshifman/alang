@@ -11,7 +11,8 @@ use crate::hash::Hash;
 
 impl Codebase {
     /// Runs `f` inside a savepoint that is always rolled back, even if `f` panics: nothing `f`
-    /// does persists. Mutations inside it nest (they use savepoints). Never exposed over MCP.
+    /// does persists. Mutations inside it nest (they use savepoints). Over MCP only through
+    /// [`Codebase::dry_run`] (W1a).
     pub fn scratch<R>(&mut self, f: impl FnOnce(&mut Codebase) -> R) -> Result<R, Diagnostic> {
         let outermost = self.conn.is_autocommit();
         self.conn
@@ -34,6 +35,17 @@ impl Codebase {
             Ok(v) => undo.map(|()| v),
             Err(p) => resume_unwind(p),
         }
+    }
+
+    /// Runs `f` (a mutation, and whatever must see its result, such as its checks) inside a
+    /// savepoint that is always rolled back (W1a §1): `f`'s own result or errors, exactly as
+    /// the real call gives them, with nothing kept. `define`, `update` and `fill` take
+    /// `dry_run` through this.
+    pub fn dry_run<R>(
+        &mut self,
+        f: impl FnOnce(&mut Codebase) -> Result<R, Vec<Diagnostic>>,
+    ) -> Result<R, Vec<Diagnostic>> {
+        self.scratch(f).map_err(|d| vec![d])?
     }
 
     /// Runs `f` inside a savepoint that is kept when `f` returns `Ok` and rolled back when it

@@ -275,3 +275,42 @@ fn dry_run_is_documented() {
         assert!(s["properties"]["dry_run"]["description"].is_string(), "{s}");
     }
 }
+
+#[test]
+fn a_failing_dry_run_define_gets_the_real_hints() {
+    // A real failing define remembers its own binders before `route` adds the failed-define
+    // hints, and a dry run does not. That cannot change its own errors: a hint goes only on a
+    // `resolve.unknown_var` for X when a remembered name is X or ends in `.X`, and the
+    // resolver finds the batch's own binders by exactly those rules (several: ambiguous), so
+    // a batch's binders never make an unknown variable of its own. Each case is compared, hints
+    // included, after the real one before it was remembered.
+    let f = fx("");
+    let cases = [
+        // Bare `f` resolves to the batch's `a.f`: a type error, no hint.
+        "(def a.f 1)\n(def g (f))",
+        // Two batch binders end in `.f`: ambiguous, not unknown.
+        "(def a.f 1)\n(def b.f 2)\n(def k (+ f 1))",
+        // Unknown `m.f.f`; the real one remembers `m.f`.
+        "(def m.f 1)\n(def k2 (+ m.f.f 1))",
+        // Unknown `m.f`: both hinted from the `m.f` remembered above.
+        "(namespace n)\n(def f 1)\n(def k3 (+ m.f 1))",
+        // Rebinding the remembered `m.f` (a real one replaces its message) and an unknown name.
+        "(def m.f 2)\n(def k4 (+ zz 1))",
+    ];
+    for src in cases {
+        let d = f.call("define", dry(json!({ "source": src }))).unwrap_err();
+        let real = f.call("define", json!({ "source": src })).unwrap_err();
+        assert_eq!(d, real, "{src}");
+    }
+    let ds = f
+        .call("define", dry(json!({"source": cases[3]})))
+        .unwrap_err();
+    assert!(
+        ds[0]
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("`m.f` was in a define that failed"),
+        "{ds:?}"
+    );
+}

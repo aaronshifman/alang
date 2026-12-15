@@ -4259,6 +4259,7 @@ fn dry_run_json_equals_the_mcp_result_and_keeps_nothing() {
     let r = alang(&["update", "--codebase", &db, "k", &bad]);
     status(&d, 1);
     assert_eq!(stderr(&d), stderr(&r));
+    assert!(!stdout(&d).contains("dry run"), "{}", stdout(&d));
 }
 
 /// `--dry-run` goes with define, update, fill and `lib upgrade` only, and a dry run never
@@ -4280,6 +4281,20 @@ fn dry_run_flag_placement_and_no_new_codebase() {
             "--dry-run",
             "--codebase",
             db.to_str().unwrap(),
+            "-",
+        ],
+        "(def k 1)",
+    );
+    status(&o, 1);
+    assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
+    assert!(!db.exists());
+    let o = alang_with_stdin(
+        &[
+            "update",
+            "--dry-run",
+            "--codebase",
+            db.to_str().unwrap(),
+            "k",
             "-",
         ],
         "(def k 1)",

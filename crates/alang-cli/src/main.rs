@@ -171,7 +171,8 @@ one typed hole (`?` or `?name`) of a definition, <hole> being its number or name
 shows it, and prints what `update` prints.
 `--dry-run` on `define`, `update` and `fill` does all their work, checks included, prints
 the same (with \"dry_run\": true under `--json`, else a last line `dry run: nothing changed`)
-and keeps nothing; it needs an existing codebase. `view`, `ls`, `find` and `typeof` are the MCP tools;
+and keeps nothing; it needs an existing codebase. `view`, `ls`, `find` and `typeof` are the
+MCP tools;
 `--json` prints the tool's result as one JSON line, with hashes as
 the tool gives them (the shortest unambiguous prefix, 8+ hex digits); `--full-hashes` prints
 64-hex ones.
@@ -494,13 +495,15 @@ fn report_command<R: 'static>(
 }
 
 fn define(codebase: PathBuf, file: &str, out: Out, dry_run: bool) -> Result<ExitCode, ExitCode> {
-    // Read before opening: `open` creates the codebase, so an unreadable file leaves none. A
-    // dry run keeps nothing, so it never creates one either.
-    let source = read_text(file)?;
-    let w = if dry_run {
-        open_existing(codebase)?
+    // A dry run keeps nothing, so it never creates a codebase: it opens an existing one first,
+    // as `update` does, so a missing one never waits on stdin. Otherwise read before opening:
+    // `open` creates the codebase, so an unreadable file leaves none.
+    let (w, source) = if dry_run {
+        let w = open_existing(codebase)?;
+        (w, read_text(file)?)
     } else {
-        open(codebase)?
+        let source = read_text(file)?;
+        (open(codebase)?, source)
     };
     report_command(
         w,

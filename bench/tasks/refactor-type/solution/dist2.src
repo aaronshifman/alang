@@ -1,0 +1,7 @@
+(namespace pt)
+(def dist2 : (-> Point Point Int)
+  (fn (a b)
+    (match (Pair a b)
+      ((Pair (Point x1 y1 z1) (Point x2 y2 z2))
+       (let ((dx (- x1 x2)) (dy (- y1 y2)) (dz (- z1 z2)))
+         (+ (* dx dx) (+ (* dy dy) (* dz dz))))))))

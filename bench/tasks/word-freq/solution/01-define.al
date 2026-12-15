@@ -1,0 +1,13 @@
+(namespace wf)
+(use std.list)
+(use std.map)
+(use std.string)
+(use std.char)
+(def lower : (-> String String)
+  (fn (s) (from-chars (map to-lower (chars s)))))
+(def counts : (-> String (Map String Int))
+  (fn (text)
+    (fold (fn (m w)
+            (map-update (fn (n) (match n ((None) (Some 1)) ((Some k) (Some (+ k 1))))) w m))
+          map-empty
+          (map lower (words text)))))

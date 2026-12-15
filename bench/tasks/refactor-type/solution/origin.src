@@ -1,0 +1,2 @@
+(namespace pt)
+(def origin : Point (Point 0 0 0))

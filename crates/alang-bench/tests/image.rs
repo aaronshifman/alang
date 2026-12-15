@@ -99,3 +99,32 @@ fn fresh_image_skips_the_log_sidecar() {
     );
     assert!(names.iter().any(|n| n == "code.db"), "{names:?}");
 }
+
+#[test]
+fn args_steps_substitute_task_and_run_dirs() {
+    let run = tempfile::tempdir().unwrap();
+    let task = tempfile::tempdir().unwrap();
+    let img = fresh_image(base(), run.path()).unwrap();
+    // {task}: the dir holding the step's setup/ (here a hidden source); {dir}: the run dir.
+    std::fs::create_dir_all(task.path().join("setup")).unwrap();
+    std::fs::write(task.path().join("setup/one.src"), "(def one 1)\n").unwrap();
+    std::fs::write(run.path().join("two.al"), "(def two 2)\n").unwrap();
+    let step = |cmd: &str, arg: &str, file: &str| Step::Args {
+        cmd: cmd.into(),
+        args: vec![arg.into()],
+        path: task.path().join("setup").join(file),
+    };
+    apply(
+        common::alang(),
+        &img,
+        run.path(),
+        &[
+            step("define", "{task}/setup/one.src", "01-define.args"),
+            step("define", "{dir}/two.al", "02-define.args"),
+        ],
+    )
+    .unwrap();
+    let checks = vec!["(eq (+ one two) 3)".to_string()];
+    let out = run_checks(common::alang(), &img, run.path(), &checks);
+    assert_eq!(out.passed, 1, "{out:?}");
+}

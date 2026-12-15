@@ -1,0 +1,8 @@
+(eq (lib.std.map.map-get "the" (wf.counts "The cat saw the  dog")) (Some 2))
+(eq (lib.std.map.map-get "cat" (wf.counts "The cat saw the  dog")) (Some 1))
+(eq (lib.std.map.map-size (wf.counts "The cat saw the  dog")) 4)
+(eq (lib.std.map.map-get "The" (wf.counts "The cat saw the  dog")) (None))
+(eq (lib.std.map.map-size (wf.counts "")) 0)
+(eq (lib.std.map.map-size (wf.counts "   ")) 0)
+(eq (wf.counts " b A  a B a ")
+    (lib.std.map.map-from-list (Cons (Pair "a" 3) (Cons (Pair "b" 2) (Nil)))))

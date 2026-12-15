@@ -1,0 +1,2 @@
+(namespace pt)
+(data Point (Point Int Int Int))

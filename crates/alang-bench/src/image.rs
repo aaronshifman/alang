@@ -101,6 +101,9 @@ fn finish(
 }
 
 /// Runs each step against `image` with cwd `run_dir`; Err names the step and its stderr.
+/// In `.args` words, `{dir}` is the run dir and `{task}` the task dir, so a step can name a
+/// source file kept in the task (e.g. `shop.price {task}/setup/price.src`), out of the
+/// agent's sight.
 pub fn apply(alang: &Path, image: &Path, run_dir: &Path, steps: &[Step]) -> Result<(), String> {
     let dir = run_dir.to_string_lossy();
     for step in steps {
@@ -110,11 +113,21 @@ pub fn apply(alang: &Path, image: &Path, run_dir: &Path, steps: &[Step]) -> Resu
                 vec![path.to_string_lossy().into_owned()],
                 path.display().to_string(),
             ),
-            Step::Args { cmd, args, path } => (
-                cmd,
-                args.iter().map(|a| a.replace("{dir}", &dir)).collect(),
-                path.display().to_string(),
-            ),
+            Step::Args { cmd, args, path } => {
+                // the task dir: the step file sits in its setup/ or solution/
+                let task = path
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap_or(Path::new("."))
+                    .to_string_lossy();
+                (
+                    cmd,
+                    args.iter()
+                        .map(|a| a.replace("{dir}", &dir).replace("{task}", &task))
+                        .collect(),
+                    path.display().to_string(),
+                )
+            }
         };
         let mut cmd = Command::new(alang);
         cmd.arg(cmd_name)

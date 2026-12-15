@@ -1,0 +1,6 @@
+(eq pt.origin (pt.Point 0 0 0))
+(eq (pt.dist2 (pt.Point 1 2 3) (pt.Point 4 6 3)) 25)
+(eq (pt.dist2 (pt.Point 0 0 5) pt.origin) 25)
+(eq (pt.dist2 (pt.Point -1 -1 -1) (pt.Point 1 1 1)) 12)
+(eq (pt.translate (pt.Point 10 20 30) (pt.Point 1 2 3)) (pt.Point 11 22 33))
+(eq (pt.translate (pt.Point 0 0 -4) pt.origin) (pt.Point 0 0 -4))

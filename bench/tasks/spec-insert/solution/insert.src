@@ -1,0 +1,9 @@
+(namespace srt)
+(def insert : (-> Int (List Int) (List Int))
+  (fn (x xs)
+    (match xs
+      ((Nil) (Cons x (Nil)))
+      ((Cons h t)
+       (if (<= x h)
+           (Cons x xs)
+           (Cons h (insert x t)))))))

@@ -1,0 +1,7 @@
+(eq (srt.isort (Nil)) (Nil))
+(eq (srt.isort (Cons 3 (Cons 1 (Cons 2 (Nil))))) (Cons 1 (Cons 2 (Cons 3 (Nil)))))
+(eq (srt.isort (Cons 2 (Cons 1 (Cons 2 (Nil))))) (Cons 1 (Cons 2 (Cons 2 (Nil)))))
+(eq (srt.isort (Cons 5 (Cons 5 (Cons 5 (Nil))))) (Cons 5 (Cons 5 (Cons 5 (Nil)))))
+(eq (srt.isort (Cons 0 (Cons -3 (Cons 7 (Cons -3 (Cons 0 (Nil)))))))
+    (Cons -3 (Cons -3 (Cons 0 (Cons 0 (Cons 7 (Nil)))))))
+(eq (srt.insert 4 (Cons 1 (Cons 4 (Cons 9 (Nil))))) (Cons 1 (Cons 4 (Cons 4 (Cons 9 (Nil))))))

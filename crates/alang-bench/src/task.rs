@@ -90,7 +90,8 @@ pub fn load(dir: &Path) -> Result<Task, String> {
 }
 
 /// `NN-<cmd>.al` runs `alang <cmd> --codebase IMG <file>`; `NN-<cmd>.args` runs it with the
-/// file's whitespace-separated words. Files sort lexicographically by name, so zero-pad NN
+/// file's whitespace-separated words (`{dir}`: the run dir, `{task}`: the task dir; see
+/// `image::apply`). Files sort lexicographically by name, so zero-pad NN
 /// (01, 02, ... 10). Dotfiles and other extensions are ignored.
 pub fn steps(dir: &Path) -> Result<Vec<Step>, String> {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir)

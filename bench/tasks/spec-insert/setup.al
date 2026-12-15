@@ -1,0 +1,12 @@
+(namespace srt)
+(use std.list)
+(def insert : (-> Int (List Int) (List Int))
+  (fn (x xs)
+    (match xs
+      ((Nil) (Cons x (Nil)))
+      ((Cons h t)
+       (cond ((< x h) (Cons x xs))
+             ((eq x h) xs)
+             (else (Cons h (insert x t))))))))
+(def isort : (-> (List Int) (List Int))
+  (fn (xs) (fold (fn (acc x) (insert x acc)) (Nil) xs)))

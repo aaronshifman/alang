@@ -1,0 +1,8 @@
+(namespace shop)
+(def price : (-> String Int Int)
+  (fn (item qty)
+    (* qty
+       (cond ((eq item "apple") 3)
+             ((eq item "bread") 5)
+             ((eq item "milk") 4)
+             (else 0)))))

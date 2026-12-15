@@ -1,0 +1,5 @@
+(namespace shop)
+(use std.list)
+(def total : (-> (List (Pair String Int)) Int)
+  (fn (items)
+    (fold (fn (acc it) (match it ((Pair name qty) (+ acc (price name qty))))) 0 items)))

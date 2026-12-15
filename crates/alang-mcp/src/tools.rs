@@ -43,6 +43,12 @@ pub struct DefineParams {
     /// Optional leading `(namespace NS)` and `(use NS)` directives put the new names in `NS`
     /// and say where to look up names. Use `update` to change an existing name.
     pub source: String,
+    /// Do everything the call does (checks included) and reply the same, with
+    /// `"dry_run": true`, but keep nothing: no change to the codebase, and open debug sessions
+    /// stay usable. It holds the image's write lock until its checks finish, so another
+    /// writer may get SQLITE_BUSY meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_hashes: Option<bool>,
@@ -60,6 +66,12 @@ pub struct UpdateParams {
     /// say where else to look up names. Dependents are re-checked against it; those that no
     /// longer check, or whose type changes, go to the todo list.
     pub source: String,
+    /// Do everything the call does (checks included) and reply the same, with
+    /// `"dry_run": true`, but keep nothing: no change to the codebase, and open debug sessions
+    /// stay usable. It holds the image's write lock until its checks finish, so another
+    /// writer may get SQLITE_BUSY meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_hashes: Option<bool>,
@@ -76,6 +88,12 @@ pub struct FillParams {
     /// The expression to put in its place, written as in `view`'s source; it may hold holes
     /// itself.
     pub source: String,
+    /// Do everything the call does (checks included) and reply the same, with
+    /// `"dry_run": true`, but keep nothing: no change to the codebase, and open debug sessions
+    /// stay usable. It holds the image's write lock until its checks finish, so another
+    /// writer may get SQLITE_BUSY meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_hashes: Option<bool>,
@@ -814,6 +832,8 @@ pub type MutationChecks = Result<Vec<CheckResult>, String>;
 pub struct DefineReport {
     pub defined: alang_store::Defined,
     pub checks: MutationChecks,
+    /// A dry run's: nothing was kept (W1a).
+    pub dry_run: bool,
 }
 
 /// What `update` did, and the checks it triggered.
@@ -821,6 +841,8 @@ pub struct DefineReport {
 pub struct UpdateReport {
     pub updated: alang_store::Updated,
     pub checks: MutationChecks,
+    /// A dry run's: nothing was kept (W1a).
+    pub dry_run: bool,
 }
 
 /// The `checks` of a mutation's reply. A check that errors or panics must not fail the
@@ -846,17 +868,61 @@ pub fn checks_value(checks: &MutationChecks) -> Value {
     }])
 }
 
-/// Runs the properties a mutation left without a cached result, and returns the cached results
-/// of those `scope` touched. Never fails: a checker error or panic is the `Err` text.
-fn mutation_checks_report(st: &mut State, scope: Scope) -> MutationChecks {
+/// The checker settings of a mutation's checks: the default, with `State::check_time`'s
+/// override.
+fn mutation_check_config(st: &State) -> CheckConfig {
     let default = CheckConfig::default();
-    let cfg = CheckConfig {
+    CheckConfig {
         time: st.check_budget(default.time),
         ..default
-    };
+    }
+}
+
+/// Runs the properties a mutation left without a cached result, and returns the cached results
+/// of those `scope` touched. Never fails: a checker error or panic is the `Err` text.
+fn run_mutation_checks(cb: &mut Codebase, scope: &Scope, cfg: &CheckConfig) -> MutationChecks {
     caught(catch_unwind(AssertUnwindSafe(|| {
-        alang_check::check(&mut st.cb, &scope, &cfg)
+        alang_check::check(cb, scope, cfg)
     })))
+}
+
+/// `run_mutation_checks` on the worker's codebase.
+fn mutation_checks_report(st: &mut State, scope: Scope) -> MutationChecks {
+    let cfg = mutation_check_config(st);
+    run_mutation_checks(&mut st.cb, &scope, &cfg)
+}
+
+/// The names a define touched, for its checks.
+fn defined_scope(d: &alang_store::Defined) -> Scope {
+    Scope::touched(d.items.iter().map(|i| (i.kind, i.name.as_str())))
+}
+
+/// The names an update or a fill of `name` touched, for its checks.
+fn updated_scope(u: &alang_store::Updated, name: &str) -> Scope {
+    Scope::touched(
+        u.moved
+            .iter()
+            .map(|m| (m.kind, m.name.clone()))
+            .chain([(Kind::Term, name.to_string())]),
+    )
+}
+
+/// Runs `mutate` and then the checks it leaves pending inside a savepoint that is always
+/// rolled back (W1a §1, `Codebase::dry_run`): the real call's result and checks, or its
+/// errors, with nothing kept. It never calls `State::changed`, so the generation, the
+/// expansion cache and open debug sessions stay as they are, and it leaves `failed_defines`
+/// alone (A1 D-2 remembers only real calls).
+fn dry<R>(
+    st: &mut State,
+    mutate: impl FnOnce(&mut Codebase) -> Result<R, Vec<Diagnostic>>,
+    touched: impl FnOnce(&R) -> Scope,
+) -> Result<(R, MutationChecks), Vec<Diagnostic>> {
+    let cfg = mutation_check_config(st);
+    st.cb.dry_run(|cb| {
+        let r = mutate(cb)?;
+        let checks = run_mutation_checks(cb, &touched(&r), &cfg);
+        Ok((r, checks))
+    })
 }
 
 /// A checker run's outcome as `MutationChecks`: a diagnostic or a panic becomes the fault text.
@@ -871,6 +937,14 @@ fn caught(r: std::thread::Result<Result<Vec<CheckResult>, Diagnostic>>) -> Mutat
 /// Defines `p.source` and runs the checks it left pending.
 pub fn define_report(st: &mut State, p: DefineParams) -> Result<DefineReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
+    if p.dry_run {
+        let (defined, checks) = dry(st, |cb| cb.define(&p.source), defined_scope)?;
+        return Ok(DefineReport {
+            defined,
+            checks,
+            dry_run: true,
+        });
+    }
     let defined = match st.cb.define(&p.source) {
         Ok(d) => d,
         Err(ds) => {
@@ -882,9 +956,12 @@ pub fn define_report(st: &mut State, p: DefineParams) -> Result<DefineReport, Ve
         st.failed_defines.remove(&i.name);
     }
     st.changed();
-    let scope = Scope::touched(defined.items.iter().map(|i| (i.kind, i.name.as_str())));
-    let checks = mutation_checks_report(st, scope);
-    Ok(DefineReport { defined, checks })
+    let checks = mutation_checks_report(st, defined_scope(&defined));
+    Ok(DefineReport {
+        defined,
+        checks,
+        dry_run: false,
+    })
 }
 
 /// Remembers the `def` binders of a failed define batch with its first error (A1 D-2).
@@ -977,6 +1054,9 @@ pub fn define_json(r: &DefineReport) -> Value {
     if !d.refines.is_empty() {
         out["refines"] = refines_json(&d.refines);
     }
+    if r.dry_run {
+        out["dry_run"] = json!(true);
+    }
     out
 }
 
@@ -1006,6 +1086,18 @@ pub(crate) fn update_report_keeping(
     keep: Option<u64>,
 ) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
+    if p.dry_run {
+        let (updated, checks) = dry(
+            st,
+            |cb| cb.update(&p.name, &p.source),
+            |u| updated_scope(u, &p.name),
+        )?;
+        return Ok(UpdateReport {
+            updated,
+            checks,
+            dry_run: true,
+        });
+    }
     let updated = st.cb.update(&p.name, &p.source)?;
     st.failed_defines.remove(&p.name);
     Ok(updated_report(st, updated, p.name, keep))
@@ -1014,6 +1106,18 @@ pub(crate) fn update_report_keeping(
 /// Fills hole `p.hole` of `p.name` with `p.source` (TH1), then as `update_report`.
 pub fn fill_report(st: &mut State, p: FillParams) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
+    if p.dry_run {
+        let (updated, checks) = dry(
+            st,
+            |cb| cb.fill(&p.name, &p.hole, &p.source),
+            |u| updated_scope(u, &p.name),
+        )?;
+        return Ok(UpdateReport {
+            updated,
+            checks,
+            dry_run: true,
+        });
+    }
     let updated = st.cb.fill(&p.name, &p.hole, &p.source)?;
     st.failed_defines.remove(&p.name);
     Ok(updated_report(st, updated, p.name, None))
@@ -1028,15 +1132,12 @@ fn updated_report(
     keep: Option<u64>,
 ) -> UpdateReport {
     st.changed_keeping(keep);
-    let scope = Scope::touched(
-        updated
-            .moved
-            .iter()
-            .map(|m| (m.kind, m.name.clone()))
-            .chain([(Kind::Term, name)]),
-    );
-    let checks = mutation_checks_report(st, scope);
-    UpdateReport { updated, checks }
+    let checks = mutation_checks_report(st, updated_scope(&updated, &name));
+    UpdateReport {
+        updated,
+        checks,
+        dry_run: false,
+    }
 }
 
 /// The `update` tool's reply for a report.
@@ -1052,6 +1153,9 @@ pub fn update_json(r: &UpdateReport) -> Value {
     put_warnings(&mut out, &u.warnings);
     if !u.refines.is_empty() {
         out["refines"] = refines_json(&u.refines);
+    }
+    if r.dry_run {
+        out["dry_run"] = json!(true);
     }
     out
 }
@@ -2499,10 +2603,14 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
     // A handler that runs no code sets no flag: none is inherited from an earlier call.
     st.redact = None;
     let start = Instant::now();
+    let dry = is_dry_run(tool, &input);
     let answer =
         catch_unwind(AssertUnwindSafe(|| call(st, tool, &input, &halt))).unwrap_or_else(|p| {
-            // The expansion cache may be half-updated.
-            st.changed();
+            // The expansion cache may be half-updated. A dry run touches neither it nor debug
+            // sessions, and its savepoint is rolled back even on a panic (W1a-A 7).
+            if !dry {
+                st.changed();
+            }
             Answer::Now(Err(crashed(&*p)))
         });
     let call = Call {
@@ -2556,6 +2664,11 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
             })),
         }
     }))
+}
+
+/// Whether `input` asks `tool` (`define`, `update` or `fill`) for a dry run (W1a).
+fn is_dry_run(tool: &str, input: &Value) -> bool {
+    matches!(tool, "define" | "update" | "fill") && input.get("dry_run") == Some(&json!(true))
 }
 
 /// `route`, with pooled work and its last step run before it returns: for tests, the CLI and

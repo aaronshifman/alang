@@ -502,6 +502,7 @@ fn define(codebase: PathBuf, file: &str, out: Out) -> Result<ExitCode, ExitCode>
                 st,
                 DefineParams {
                     source,
+                    dry_run: false,
                     full_hashes: None,
                 },
             )
@@ -524,6 +525,7 @@ fn update(codebase: PathBuf, name: String, file: &str, out: Out) -> Result<ExitC
                 UpdateParams {
                     name,
                     source,
+                    dry_run: false,
                     full_hashes: None,
                 },
             )
@@ -554,6 +556,7 @@ fn fill(
                     name,
                     hole,
                     source,
+                    dry_run: false,
                     full_hashes: None,
                 },
             )

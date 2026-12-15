@@ -2108,6 +2108,8 @@ fn redefine_prepare(
             name: r.name.clone(),
             // As given: `update` resolves a relative name itself.
             source: p.source,
+            // A commit is never a dry run.
+            dry_run: false,
             // The reply is shortened as `debug_redefine`'s `full_hashes` asks.
             full_hashes: None,
         },

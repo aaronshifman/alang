@@ -7,6 +7,9 @@ use alang_mcp::tools::{
 use alang_store::{HoleInfo, Kind, MemberRef, TodoItem};
 use serde_json::Value;
 
+/// The last line `define`, `update` and `fill` print for a dry run (W1a).
+pub const DRY_RUN_LINE: &str = "dry run: nothing changed";
+
 /// The line `define`, `find` and `import` print for an item.
 pub fn item_line(i: &alang_store::Item) -> String {
     match i.kind {
@@ -116,7 +119,8 @@ pub fn todo_lines(t: &TodoItem) -> Vec<String> {
 }
 
 /// `define`'s lines: each item (a Term whose effect row was inferred marked, Q1), then the
-/// todo entries of names stored with holes or reaching one (TH1), the warnings and the checks.
+/// todo entries of names stored with holes or reaching one (TH1), the warnings and the checks;
+/// a dry run ends with `dry run: nothing changed`.
 pub fn define_lines(r: &DefineReport) -> Vec<String> {
     let d = &r.defined;
     let mut out: Vec<String> = d
@@ -127,13 +131,17 @@ pub fn define_lines(r: &DefineReport) -> Vec<String> {
     out.extend(d.todo.iter().flat_map(todo_lines));
     out.extend(warning_lines(&d.warnings));
     out.extend(mutation_check_lines(&r.checks));
+    if r.dry_run {
+        out.push(DRY_RUN_LINE.to_string());
+    }
     out
 }
 
 /// `update`'s lines (C6 spec §5.1): `moved KIND NAME OLD -> NEW` (`(new)` when there is no
 /// old hash; marked as `define` marks an item whose effect row was inferred), `todo KIND NAME:
 /// REASON` (with its holes, as `todo_lines`), the warnings, the check lines, and
-/// `refines LAW: mapped M1, M2`. `fill` prints these too.
+/// `refines LAW: mapped M1, M2`. `fill` prints these too; a dry run ends with
+/// `dry run: nothing changed`.
 pub fn update_lines(r: &UpdateReport) -> Vec<String> {
     let short = |m: &MemberRef| m.hash.short();
     let u = &r.updated;
@@ -153,6 +161,9 @@ pub fn update_lines(r: &UpdateReport) -> Vec<String> {
     out.extend(mutation_check_lines(&r.checks));
     for f in &u.refines {
         out.push(format!("refines {}: mapped {}", f.law, f.mapped.join(", ")));
+    }
+    if r.dry_run {
+        out.push(DRY_RUN_LINE.to_string());
     }
     out
 }
@@ -250,6 +261,7 @@ pub fn update_report_of(v: &Value) -> UpdateReport {
             warnings,
         },
         checks,
+        dry_run: v["dry_run"].as_bool().unwrap_or(false),
     }
 }
 
@@ -561,6 +573,7 @@ mod tests {
                 )],
             },
             checks: Err("store.broken: boom".into()),
+            dry_run: false,
         };
         assert_eq!(
             update_lines(&r),
@@ -937,6 +950,7 @@ mod tests {
                 check("k/big", Status::BudgetExceeded, None, None),
                 check("k/no", Status::Unchecked, None, None),
             ]),
+            dry_run: false,
         };
         let lines = update_lines(&r);
         assert_eq!(lines.len(), 2 + 2 + 1 + 13 + 1, "{lines:#?}");

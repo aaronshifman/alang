@@ -37,7 +37,11 @@ fn a_dry_run_define_leaves_a_new_name_unbound() {
     assert_eq!(dry.items[0].name, "fresh");
     assert_eq!(state(&c, &["one", "fresh"]), before);
     assert_eq!(c.view("fresh").unwrap_err().code, "store.not_found");
+    // Nor is its hash stored.
+    let hash = dry.items[0].hash.to_string();
+    assert_eq!(c.view(&hash).unwrap_err().code, "store.not_found");
     assert_eq!(c.define("(def fresh (+ one 1))").unwrap(), dry);
+    assert!(c.view(&hash).is_ok(), "the real define stores that hash");
 }
 
 #[test]

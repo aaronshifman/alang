@@ -801,3 +801,12 @@ async fn the_tool_descriptions_explain_data_options() {
         }
     }
 }
+
+#[test]
+fn the_instructions_mention_dry_run() {
+    assert!(
+        INSTRUCTIONS
+            .contains("`dry_run: true` (define/update/fill) replies the same and changes nothing")
+    );
+    assert_eq!(INSTRUCTIONS.lines().count(), 65);
+}

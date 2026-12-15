@@ -17,13 +17,24 @@ pub struct Metrics {
 }
 
 fn parsed(log_text: &str) -> Vec<Value> {
-    let mut lines: Vec<Value> = log_text
+    let mut order: Vec<Value> = Vec::new();
+    let mut lines: Vec<(usize, Value)> = Vec::new();
+    for v in log_text
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(Value::is_object)
-        .collect();
-    lines.sort_by_key(|v| v["seq"].as_u64().unwrap_or(0));
-    lines
+    {
+        let idx = match order.iter().position(|s| *s == v["session"]) {
+            Some(i) => i,
+            None => {
+                order.push(v["session"].clone());
+                order.len() - 1
+            }
+        };
+        lines.push((idx, v));
+    }
+    lines.sort_by_key(|(i, v)| (*i, v["seq"].as_u64().unwrap_or(0)));
+    lines.into_iter().map(|(_, v)| v).collect()
 }
 
 fn errors_of(v: &Value) -> &[Value] {
@@ -45,7 +56,7 @@ pub fn score(log_text: &str) -> Metrics {
         let errs = errors_of(v);
         if !errs.is_empty() {
             m.error_calls += 1;
-            m.reply_bytes += Value::Array(errs.to_vec()).to_string().len() as u64;
+            m.reply_bytes += v["errors"].to_string().len() as u64;
             for e in errs {
                 let code = e
                     .as_str()
@@ -70,6 +81,7 @@ pub fn score(log_text: &str) -> Metrics {
         });
         if let Some(next) = lines.get(i + 1)
             && !errs.is_empty()
+            && next["session"] == v["session"]
             && next["tool"] == v["tool"]
             && similar(&v["input"], &next["input"])
         {
@@ -92,7 +104,8 @@ pub fn similar(a: &Value, b: &Value) -> bool {
         return true;
     }
     let max = a.len().max(b.len());
-    1.0 - levenshtein(&a, &b) as f64 / max as f64 >= 0.9
+    // 1 - dist/max >= 0.9, in exact integer arithmetic
+    levenshtein(&a, &b) * 10 <= max
 }
 
 fn levenshtein(a: &[char], b: &[char]) -> usize {
@@ -203,6 +216,85 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(score(&log).retry_loops, 0);
+        let similar_pair = [
+            line(
+                1,
+                "eval",
+                json!({"expr":"(fo 1 2 3 4 5)"}),
+                Value::Null,
+                &["a.b"],
+            ),
+            line(
+                2,
+                "eval",
+                json!({"expr":"(fo 1 2 3 4 6)"}),
+                Value::Null,
+                &[],
+            ),
+        ]
+        .join("\n");
+        assert_eq!(score(&similar_pair).retry_loops, 1);
+    }
+
+    #[test]
+    fn sessions_do_not_mix() {
+        let l = |session: &str, seq: u64, errs: &[&str]| {
+            json!({"ts":0,"seq":seq,"tool":"eval","input":{"expr":"(fo 1 2 3 4 5)"},"result":null,
+                   "errors":errs,"duration_ms":1,"session":session,"client":null})
+            .to_string()
+        };
+        let log = [
+            l("s-1", 1, &["a.b"]),
+            l("s-2", 1, &[]),
+            l("s-1", 2, &[]),
+            l("s-2", 2, &[]),
+        ]
+        .join("\n");
+        assert_eq!(score(&log).retry_loops, 1); // only s-1: seq 1 error -> seq 2
+        let log = [
+            l("s-1", 1, &["a.b"]),
+            l("s-2", 1, &[]),
+            l("s-2", 2, &["a.b"]),
+        ]
+        .join("\n");
+        assert_eq!(score(&log).retry_loops, 0); // s-1's error is last in its session
+    }
+
+    #[test]
+    fn similar_boundary_and_truncation() {
+        let s = |x: &str| Value::String(x.to_string());
+        // len 10 with quotes: one edit = 0.9 (similar), two = 0.8 (not)
+        assert!(similar(&s("abcdefgh"), &s("abcdefgX")));
+        assert!(!similar(&s("abcdefgh"), &s("abcdefXY")));
+        // len 20: two edits = 0.9 (similar), three = 0.85 (not)
+        assert!(similar(&s("abcdefghijklmnopqr"), &s("abcdefghijklmnoXYr")));
+        assert!(!similar(&s("abcdefghijklmnopqr"), &s("abcdefghijklmnXYZr")));
+        // single insertion
+        assert!(similar(&s("abcdefghijklmnopqr"), &s("abcdefghijklmnopqrs")));
+        // truncated to 2000 chars (multi-byte): differences past it are ignored
+        let long = "é".repeat(2100);
+        let other = format!("{}{}", "é".repeat(1998), "x".repeat(102));
+        assert!(similar(&s(&long), &s(&other)));
+    }
+
+    #[test]
+    fn reply_bytes_sums_result_and_errors() {
+        let log = line(1, "eval", json!({}), json!({"value":"1"}), &["a.b"]);
+        let want = json!({"value":"1"}).to_string().len() + json!(["a.b"]).to_string().len();
+        assert_eq!(score(&log).reply_bytes, want as u64);
+    }
+
+    #[test]
+    fn clients_are_distinct_and_sorted_and_empty_log_is_zero() {
+        let l = |seq: u64, name: &str| {
+            json!({"seq":seq,"tool":"eval","input":{},"result":null,"errors":[],
+                   "session":"s","client":{"name":name,"version":"2"}})
+            .to_string()
+        };
+        let log = [l(1, "zed"), l(2, "abe"), l(3, "zed")].join("\n");
+        assert_eq!(score(&log).clients, vec!["abe 2", "zed 2"]);
+        let m = score("");
+        assert_eq!((m.tool_calls, m.errors_per_call), (0, 0.0));
     }
 
     #[test]

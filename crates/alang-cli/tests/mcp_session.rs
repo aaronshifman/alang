@@ -203,6 +203,7 @@ fn an_agent_session_over_stdio() {
         "debug_unwatch",
         "define",
         "dependencies",
+        "context",
         "dependents",
         "eval",
         "fill",

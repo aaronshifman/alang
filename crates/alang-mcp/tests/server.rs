@@ -810,3 +810,14 @@ fn the_instructions_mention_dry_run() {
     );
     assert_eq!(INSTRUCTIONS.lines().count(), 65);
 }
+
+#[test]
+fn the_instructions_mention_context() {
+    for s in [
+        "`context` (a name's type, dependencies, dependents with todo reasons, check and lock state; no source)",
+        "view, context, dependents, dependencies, history take a hash prefix",
+    ] {
+        assert!(INSTRUCTIONS.contains(s), "{s}");
+    }
+    assert_eq!(INSTRUCTIONS.lines().count(), 65);
+}

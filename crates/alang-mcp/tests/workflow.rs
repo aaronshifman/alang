@@ -314,3 +314,156 @@ fn a_failing_dry_run_define_gets_the_real_hints() {
         "{ds:?}"
     );
 }
+
+const CTX: &str = "(def twice (fn (n) (* 2 n)))
+(spec twice : (-> Int Int) (prop even (fn (n) (eq (% (twice n) 2) 0))))
+(law twice-add (fn (n) (eq (twice n) (+ n n))))
+(def spin (fn (n) (if (<= n 0) 0 (spin (- n 1)))))
+(def down (fn (n) (if (<= n 0) 0 (down (- n 1)))))
+(assume-total down)
+(data Shape (Circle Int) (Square Int))
+(def area (fn (s) (match s ((Circle r) (* r r)) ((Square w) (* w w)))))";
+
+fn item_names(list: &Value) -> Vec<String> {
+    list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn is_short_hex(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|s| (8..64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+#[test]
+fn context_of_a_definition() {
+    let f = fx(CTX);
+    f.w.call_blocking(|st| {
+        st.cb.lock("twice").map_err(|d| vec![d])?;
+        Ok(Value::Null)
+    })
+    .unwrap();
+    let c = f.ok("context", json!({"name": "twice"}));
+    assert_eq!(c["kind"], "term", "{c}");
+    assert_eq!(c["name"], "twice", "{c}");
+    assert_eq!(c["type"], "(-> Int Int)", "{c}");
+    assert!(is_short_hex(&c["hash"]), "{c}");
+    assert_eq!(
+        (c["notes"].clone(), c["holes"].clone()),
+        (json!(0), json!(0))
+    );
+    assert!(c.get("source").is_none() && c.get("todo").is_none(), "{c}");
+    let s = &c["specs"];
+    assert_eq!(s["status"], "checked", "{c}");
+    let p = &s["properties"]["items"][0];
+    assert_eq!(
+        (&p["name"], &p["status"], &p["lock"]),
+        (&json!("twice/even"), &json!("passed"), &json!("locked")),
+        "{c}"
+    );
+    assert_eq!(s["laws"]["items"], json!(["twice-add"]), "{c}");
+    assert_eq!(s["refines"]["items"], json!([]), "{c}");
+    // A spec row binds by name, so it is not a dependent; the law that calls `twice` is.
+    let deps = item_names(&c["dependents"]);
+    assert!(deps.contains(&"twice-add".to_string()), "{c}");
+    assert_eq!(c["dependents"]["items"][0]["kind"], "law", "{c}");
+    // Effect rows show; a claim shows.
+    let spin = f.ok("context", json!({"name": "spin"}));
+    assert_eq!(spin["type"], "(-> Int (! [div] Int))", "{spin}");
+    assert_eq!(spin["specs"]["status"], "none", "{spin}");
+    let down = f.ok("context", json!({"name": "down"}));
+    assert_eq!(
+        down["specs"]["assume_total"],
+        json!({"stale": false}),
+        "{down}"
+    );
+    assert_eq!(f.err("context", json!({"name": "nope"})), "store.not_found");
+}
+
+#[test]
+fn context_is_read_only() {
+    let f = fx(CTX);
+    let (before, generation, failed) = (f.image(), f.generation(), f.failed_defines());
+    for n in ["twice", "twice/even", "twice-add", "Shape", "down"] {
+        f.ok("context", json!({ "name": n }));
+    }
+    assert_eq!(f.image(), before);
+    assert_eq!(f.generation(), generation);
+    assert_eq!(f.failed_defines(), failed);
+}
+
+#[test]
+fn context_of_a_data_type() {
+    let f = fx(CTX);
+    let c = f.ok("context", json!({"name": "Shape"}));
+    assert_eq!(c["kind"], "data", "{c}");
+    assert_eq!(item_names(&c["dependents"]), ["area"], "{c}");
+    assert!(c.get("specs").is_none(), "{c}");
+}
+
+#[test]
+fn context_of_a_member_with_a_todo_dependent() {
+    let f = fx("(def f : (-> Int Int) (fn (x) (+ x ?)))\n(def g (fn (y) (f y)))");
+    let c = f.ok("context", json!({"name": "f"}));
+    assert_eq!(c["holes"], 1, "{c}");
+    assert!(c["todo"].as_str().unwrap().starts_with("type.hole"), "{c}");
+    let g = &c["dependents"]["items"][0];
+    assert_eq!(g["name"], "g", "{c}");
+    assert!(
+        g["todo"]
+            .as_str()
+            .unwrap()
+            .starts_with("type.hole_dependency"),
+        "{c}"
+    );
+    // An old member, by the hash prefix results showed, still has its todo dependent.
+    let f = fx("(def one 1)\n(def two (+ one 1))");
+    let old = f.ok("context", json!({"name": "one"}))["hash"].clone();
+    f.ok(
+        "update",
+        json!({"name": "one", "source": "(def one \"s\")"}),
+    );
+    let c = f.ok("context", json!({ "name": old }));
+    assert_eq!(c["hash"], old, "{c}");
+    let two = c["dependents"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "two")
+        .unwrap_or_else(|| panic!("{c}"))
+        .clone();
+    assert!(
+        two["todo"].as_str().unwrap().starts_with("type.mismatch"),
+        "{c}"
+    );
+}
+
+#[test]
+fn context_by_hash_prefix_and_full_hashes() {
+    let f = fx(CTX);
+    let c = f.ok("context", json!({"name": "area"}));
+    assert_eq!(f.ok("context", json!({"name": c["hash"].clone()})), c);
+    let full = f.ok("context", json!({"name": "area", "full_hashes": true}));
+    assert_eq!(full["hash"].as_str().map(str::len), Some(64), "{full}");
+    let dep = &full["dependencies"]["items"][0];
+    assert_eq!(dep["hash"].as_str().map(str::len), Some(64), "{full}");
+}
+
+#[test]
+fn context_lists_stop_at_50_with_more() {
+    let users: String = (0..60)
+        .map(|i| format!("(def u{i} (+ base {i}))\n"))
+        .collect();
+    let f = fx(&format!("(def base 1)\n{users}"));
+    let c = f.ok("context", json!({"name": "base"}));
+    assert_eq!(
+        c["dependents"]["items"].as_array().unwrap().len(),
+        50,
+        "{c}"
+    );
+    assert_eq!(c["dependents"]["more"], 10, "{c}");
+    assert!(c["dependencies"].get("more").is_none(), "{c}");
+}

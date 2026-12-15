@@ -1984,6 +1984,153 @@ pub fn dependencies(st: &mut State, p: NameParams) -> Reply {
     Ok(items_json(&st.cb.dependencies(&p.name).map_err(one)?))
 }
 
+/// The most entries each `context` list holds (W1a §2); the rest are counted in `more`.
+pub const CONTEXT_CAP: usize = 50;
+
+/// What `context` shows (W1a §2): the store's `NameContext`, and the cached results of the
+/// properties about the name: a definition's spec rows, or a spec row or law itself.
+#[derive(Debug, Clone)]
+pub struct ContextReport {
+    pub context: alang_store::NameContext,
+    pub checks: Vec<CheckResult>,
+}
+
+/// Whether `context` shows a `specs` part for `c`: a current definition, spec row or law.
+pub fn shows_specs(c: &alang_store::NameContext) -> bool {
+    c.current && matches!(c.item.kind, Kind::Term | Kind::Spec | Kind::Law)
+}
+
+/// A spec's (or a law's) status from its properties' cached results: `none` without any,
+/// `failing` if one failed (as `check`'s summary counts failures), `unchecked` if one has no
+/// verdict, else `checked`.
+pub fn spec_status(rs: &[CheckResult]) -> &'static str {
+    let failing = |s| {
+        matches!(
+            s,
+            Status::Failed | Status::BudgetExceeded | Status::TypeMismatch | Status::Effectful
+        )
+    };
+    if rs.is_empty() {
+        "none"
+    } else if rs.iter().any(|r| failing(r.status)) {
+        "failing"
+    } else if rs
+        .iter()
+        .any(|r| matches!(r.status, Status::Unchecked | Status::Unimplemented))
+    {
+        "unchecked"
+    } else {
+        "checked"
+    }
+}
+
+/// `context`'s report for `p.name`. Read-only: it reads cached results and runs, expands and
+/// remembers nothing, so the generation, the expansion cache and `failed_defines` stay as
+/// they were.
+pub fn context_report(st: &mut State, p: NameParams) -> Result<ContextReport, Vec<Diagnostic>> {
+    let context = st.cb.name_context(&p.name).map_err(one)?;
+    let name = context.item.name.as_str();
+    let checks = if !shows_specs(&context) {
+        Vec::new()
+    } else if context.item.kind == Kind::Term {
+        if context.spec_rows.is_empty() {
+            Vec::new()
+        } else {
+            let mut rs = alang_check::cached(&st.cb, name).map_err(one)?;
+            // Only the spec's rows: a handler's conformance rows are not its spec.
+            rs.retain(|r| context.spec_rows.iter().any(|(n, _)| *n == r.property));
+            rs
+        }
+    } else if st.cb.effect_law_names().map_err(one)?.contains(name) {
+        // An effect law never runs on its own (V8 §3), as in `view`.
+        Vec::new()
+    } else {
+        alang_check::cached(&st.cb, name).map_err(one)?
+    };
+    Ok(ContextReport { context, checks })
+}
+
+/// At most `CONTEXT_CAP` of `entries` as `{"items": [...]}`, with `"more": N` when N were left
+/// out (W1a-A 1).
+fn capped(entries: Vec<Value>) -> Value {
+    let more = entries.len().saturating_sub(CONTEXT_CAP);
+    let mut v = json!({ "items": entries.into_iter().take(CONTEXT_CAP).collect::<Vec<_>>() });
+    if more > 0 {
+        v["more"] = json!(more);
+    }
+    v
+}
+
+/// The `context` tool's reply for a report. A `(refines …)` law that names two definitions
+/// is listed under `refines` in both their contexts, as it refers to both.
+pub fn context_json(r: &ContextReport) -> Value {
+    let c = &r.context;
+    let mut out = item_json(&c.item);
+    out["notes"] = json!(c.notes);
+    out["holes"] = json!(c.holes);
+    if let Some(t) = &c.todo {
+        out["todo"] = json!(t);
+    }
+    out["dependencies"] = capped(c.dependencies.iter().map(item_json).collect());
+    out["dependents"] = capped(
+        c.dependents
+            .iter()
+            .map(|d| {
+                let mut v = json!({ "kind": d.kind.as_str(), "name": d.name });
+                if let Some(t) = &d.todo {
+                    v["todo"] = json!(t);
+                }
+                v
+            })
+            .collect(),
+    );
+    if shows_specs(c) {
+        let lock_of = |p: &str| {
+            c.spec_rows
+                .iter()
+                .find(|(n, _)| n == p)
+                .and_then(|(_, l)| *l)
+        };
+        let props = r
+            .checks
+            .iter()
+            .map(|x| {
+                let mut v = json!({ "name": x.property, "status": x.status.as_str() });
+                if let Some(p) = &x.proof {
+                    v["proof"] = json!(p.status.as_str());
+                }
+                if let Some(l) = lock_of(&x.property) {
+                    v["lock"] = json!(l.as_str());
+                }
+                v
+            })
+            .collect();
+        let names = |ns: &[String]| capped(ns.iter().map(|n| json!(n)).collect());
+        let mut specs = json!({
+            "status": spec_status(&r.checks),
+            "properties": capped(props),
+            "laws": names(&c.laws),
+            "refines": names(&c.refines),
+        });
+        if let Some(a) = &c.assumption {
+            specs["assume_total"] = json!({ "stale": a.stale });
+            if let Some(l) = a.lock {
+                specs["assume_total"]["lock"] = json!(l.as_str());
+            }
+        }
+        out["specs"] = specs;
+    }
+    if let Some(l) = c.lock {
+        out["lock"] = json!(l.as_str());
+    }
+    out
+}
+
+/// The `context` tool: `context_report` rendered by `context_json`.
+pub fn context(st: &mut State, p: NameParams) -> Reply {
+    Ok(context_json(&context_report(st, p)?))
+}
+
 /// What `find` matched.
 #[derive(Debug, Clone)]
 pub struct FindReport {
@@ -2429,6 +2576,7 @@ pub const TOOLS: &[&str] = &[
     "view",
     "dependents",
     "dependencies",
+    "context",
     "find",
     "ls",
     "history",
@@ -2778,6 +2926,7 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
         "view" => run(st, tool, &input, view),
         "dependents" => run(st, tool, &input, dependents),
         "dependencies" => run(st, tool, &input, dependencies),
+        "context" => run(st, tool, &input, context),
         "find" => run(st, tool, &input, find),
         "ls" => run(st, tool, &input, ls),
         "history" => run(st, tool, &input, history),

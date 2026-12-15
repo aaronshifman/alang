@@ -69,7 +69,7 @@ Handlers: (effect (State s) (get : (-> s)) (put : (-> s Unit))) declares operati
 Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define, eval or typeof source with (namespace geo)
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
-  is private to geo. Tools that take a name (view, update, rename, dependents, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float) (`notes` also takes a unique short name); view, dependents, dependencies, history take a hash prefix as results show it: 8+ hex, 64 with `full_hashes: true`.
+  is private to geo. Tools that take a name (view, update, rename, dependents, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float) (`notes` also takes a unique short name); view, context, dependents, dependencies, history take a hash prefix as results show it: 8+ hex, 64 with `full_hashes: true`.
 Libraries: `libs` lists them; `lib_install`/`lib_upgrade`/`lib_remove` manage them (bundle `builtin` = the std this server embeds; every new image has it). Names under lib.NAME are read-only (`lib.read_only`); lib.NAME.lib.… are hidden from short names. After `lib_upgrade` or a reinstall, fix `todo` (`lib.upgraded`, `lib.installed`, `lib.removed`).
   std (lib.std): list option result string char int map set array path fs (effect Fs: with-real-fs, with-memory-fs) json random queue heap float bytes fmt regex hashmap hashtrie task net http. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get, json-parse, regex-find, hm-put…; argument order, builtins and std alike: an operation on a value takes that value last; functions and configuration come first; math and comparison operators and symmetric combiners keep their natural order: (take n xs) (map-put k v m) (split sep s) (send v ch) (spawn f s) (substring start end s), but (- a b) (string-append a b) (append xs ys); an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
 
@@ -85,7 +85,7 @@ Workflow:
   4. `build` a program's entry point, a definition of type (-> Unit Unit) such as (def main (fn () (println "hello"))), into a native executable.
   5. Debug: `debug_start {expr}` (or {replay: {property}}: re-run its failed check) pauses at the first expression; `debug_step` mode step/next/finish/continue; `debug_break {path, when?}` (any node path, server-wide; `debug_breaks`, `debug_unbreak`); `debug_frames` (tasks' frames and locals); locals and `finish`'s `returned` print raw, debug_eval and a run's final value canonical-via, as eval;
      `debug_eval {frame, expr}` (pure); `debug_watch {expr, index?}` (pause when a held Ref or Array changes; `debug_unwatch`); `debug_end`; `debug_snapshot`/`debug_rewind`/`debug_fork`/`debug_redefine` rewind, branch or patch a paused session (see their descriptions). Faults (eval too) give their location and a backtrace. Any codebase change makes open sessions stale (`debug.stale`).
-  Explore with `ls`, `view`, `find` (by type or name, or note text with docs: true), `dependents`, `dependencies`, `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (`exhaustive: true` on properties you rely on).
+  Explore with `ls`, `view`, `find` (by type or name, or note text with docs: true), `dependents`, `dependencies`, `context` (a name's type, dependencies, dependents with todo reasons, check and lock state; no source), `history`; `rename` renames, `rename_namespace` moves a namespace; `check` runs uncached checks (`exhaustive: true` on properties you rely on).
 Notes: `note_add` attaches notes (rationale, invariants, gotchas) to a definition or type (hidden; `notes` reads them; stale once the name or a dependency changes, then `note_edit`).
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
@@ -281,6 +281,14 @@ impl AlangServer {
     )]
     async fn dependencies(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         self.run("dependencies", args).await
+    }
+
+    #[tool(
+        description = concat!("Summarise one data type, effect, definition, spec row or law without its source: its kind, hash, type (a definition's with its effect row), todo reason, note and hole counts, the members it refers to directly (with types) and those that refer to it (each with its todo reason), and for a definition its spec's status (`none`, `unchecked`, `checked`, `failing`) with each property's status, proof status and lock, the laws and `(refines …)` laws that use it, and its `(assume-total NAME)` claim (a spec row or law: its own result). It runs and changes nothing. `name` is a current name or a hash prefix as results show it. Each list holds at most 50 entries, then \"more\": N. Result: {\"kind\", \"name\", \"hash\", \"index\"?, \"type\", \"notes\", \"holes\", \"todo\"?, \"dependencies\": {\"items\": [{\"kind\", \"name\", \"hash\", \"index\"?, \"type\"}], \"more\"?}, \"dependents\": {\"items\": [{\"kind\", \"name\", \"todo\"?}], \"more\"?}, \"specs\"?: {\"status\", \"properties\": {\"items\": [{\"name\", \"status\", \"proof\"?, \"lock\"?}], \"more\"?}, \"laws\": {\"items\": [NAME], \"more\"?}, \"refines\": {\"items\": [NAME], \"more\"?}, \"assume_total\"?: {\"stale\", \"lock\"?}}, \"lock\"? (a spec row's or law's own)}.", one_at_a_time!()),
+        input_schema = schema::<tools::NameParams>()
+    )]
+    async fn context(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("context", args).await
     }
 
     #[tool(

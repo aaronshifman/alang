@@ -1,4 +1,5 @@
-use std::process::{Command, ExitStatus};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 pub enum Ended {
@@ -15,10 +16,23 @@ pub fn run_capped(
     tick: &mut dyn FnMut() -> Option<String>,
 ) -> std::io::Result<(Ended, Duration)> {
     let start = Instant::now();
+    // Its own process group, so a cap kills whatever the child spawned too.
+    cmd.process_group(0);
     let mut child = cmd.spawn()?;
+    let kill = |child: &mut Child| {
+        // SAFETY: plain syscall; the group id is the child's pid, which we have not reaped.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok((Ended::Exited(status), start.elapsed()));
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((Ended::Exited(status), start.elapsed())),
+            Ok(None) => {}
+            Err(e) => {
+                kill(&mut child);
+                return Err(e);
+            }
         }
         let end = if start.elapsed() >= limit {
             Some(Ended::TimedOut)
@@ -26,8 +40,7 @@ pub fn run_capped(
             tick().map(Ended::Stopped)
         };
         if let Some(end) = end {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill(&mut child);
             return Ok((end, start.elapsed()));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -61,6 +74,32 @@ mod tests {
         .unwrap();
         assert!(matches!(e, Ended::TimedOut));
         assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn cap_kills_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidf = dir.path().join("pid");
+        let script = format!("sleep 30 & echo $! > {}; sleep 30", pidf.display());
+        let (e, _) =
+            run_capped(&mut sh(&script), Duration::from_millis(500), &mut || None).unwrap();
+        assert!(matches!(e, Ended::TimedOut));
+        let pid = std::fs::read_to_string(&pidf).unwrap().trim().to_string();
+        // The grandchild may need a moment to be reaped by init after SIGKILL.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                break;
+            }
+            assert!(Instant::now() < deadline, "grandchild {pid} survived");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

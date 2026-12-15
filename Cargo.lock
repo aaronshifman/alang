@@ -20,6 +20,7 @@ version = "0.1.0"
 dependencies = [
  "alang-mcp",
  "alang-store",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

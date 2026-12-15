@@ -5,8 +5,15 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    File { cmd: String, path: PathBuf },
-    Args { cmd: String, args: Vec<String> },
+    File {
+        cmd: String,
+        path: PathBuf,
+    },
+    Args {
+        cmd: String,
+        args: Vec<String>,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +132,7 @@ pub fn steps(dir: &Path) -> Result<Vec<Step>, String> {
             out.push(Step::File { cmd, path: p });
         } else {
             let args = read(&p)?.split_whitespace().map(String::from).collect();
-            out.push(Step::Args { cmd, args });
+            out.push(Step::Args { cmd, args, path: p });
         }
     }
     Ok(out)
@@ -304,7 +311,8 @@ mod tests {
                 },
                 Step::Args {
                     cmd: "lib".into(),
-                    args: vec!["add".into(), "{dir}/foo".into(), "bar".into()]
+                    args: vec!["add".into(), "{dir}/foo".into(), "bar".into()],
+                    path: d.join("solution/02-lib.args"),
                 },
             ]
         );

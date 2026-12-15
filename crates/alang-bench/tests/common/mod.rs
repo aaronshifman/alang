@@ -2,8 +2,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The `alang` binary next to this package's own binaries, built on first use (an integration
-/// test only gets `CARGO_BIN_EXE_*` for its own package's bins).
+/// The `alang` binary next to this package's own binaries (an integration test only gets
+/// `CARGO_BIN_EXE_*` for its own package's bins). Built once per test binary, always, so a
+/// stale `alang` is never used (a no-op when it is fresh).
 pub fn alang() -> &'static Path {
     static P: OnceLock<PathBuf> = OnceLock::new();
     P.get_or_init(|| {
@@ -11,14 +12,12 @@ pub fn alang() -> &'static Path {
             .parent()
             .unwrap();
         let exe = dir.join(if cfg!(windows) { "alang.exe" } else { "alang" });
-        if !exe.exists() {
-            let mut c = std::process::Command::new(env!("CARGO"));
-            c.args(["build", "-p", "alang-cli", "--bin", "alang"]);
-            if dir.file_name().is_some_and(|n| n == "release") {
-                c.arg("--release");
-            }
-            assert!(c.status().unwrap().success(), "building alang failed");
+        let mut c = std::process::Command::new(env!("CARGO"));
+        c.args(["build", "-p", "alang-cli", "--bin", "alang"]);
+        if dir.file_name().is_some_and(|n| n == "release") {
+            c.arg("--release");
         }
+        assert!(c.status().unwrap().success(), "building alang failed");
         assert!(exe.exists(), "{} missing", exe.display());
         exe
     })

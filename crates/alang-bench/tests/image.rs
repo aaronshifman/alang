@@ -58,21 +58,44 @@ fn bad_step_names_its_file() {
 }
 
 #[test]
-fn clear_log_removes_the_setup_log() {
+fn bad_args_step_names_its_file() {
     let run = tempfile::tempdir().unwrap();
     let img = fresh_image(base(), run.path()).unwrap();
-    let src = run.path().join("setup.al");
-    std::fs::write(&src, "(def one 1)\n").unwrap();
-    apply(
+    let e = apply(
         common::alang(),
         &img,
         run.path(),
-        &[Step::File {
-            cmd: "define".into(),
-            path: src,
+        &[Step::Args {
+            cmd: "nosuchcmd".into(),
+            args: vec!["x".into()],
+            path: run.path().join("02-nosuchcmd.args"),
         }],
     )
-    .unwrap();
+    .unwrap_err();
+    assert!(e.contains("02-nosuchcmd.args"), "{e}");
+    assert!(e.chars().count() < 400, "{e}");
+}
+
+#[test]
+fn clear_log_removes_a_log() {
+    let run = tempfile::tempdir().unwrap();
+    let img = fresh_image(base(), run.path()).unwrap();
+    let log = alang_mcp::log::path(&img);
+    std::fs::write(&log, "{}\n").unwrap();
     clear_log(&img);
-    assert!(!alang_mcp::log::path(&img).exists());
+    assert!(!log.exists());
+}
+
+#[test]
+fn fresh_image_skips_the_log_sidecar() {
+    let src = tempfile::tempdir().unwrap();
+    let img = fresh_image(base(), src.path()).unwrap();
+    // A log beside the base must not travel: fake one by copying from a run dir as the base.
+    std::fs::write(alang_mcp::log::path(&img), "{}\n").unwrap();
+    let names = alang_bench::image::sidecars(&img).unwrap();
+    assert!(
+        names.iter().all(|n| !n.ends_with(".interactions.jsonl")),
+        "{names:?}"
+    );
+    assert!(names.iter().any(|n| n == "code.db"), "{names:?}");
 }

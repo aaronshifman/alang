@@ -51,24 +51,34 @@ pub fn base_image() -> Result<Base, String> {
     Ok(Base { _dir: dir, file })
 }
 
-/// Copies the base image (and any sidecar file sharing its name prefix) to `run_dir/code.db`.
-pub fn fresh_image(base: &Base, run_dir: &Path) -> Result<PathBuf, String> {
-    let name = base
-        .file
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let src_dir = base.file.parent().unwrap();
-    let entries = std::fs::read_dir(src_dir).map_err(|e| e.to_string())?;
-    for e in entries {
-        let e = e.map_err(|e| e.to_string())?;
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with(&name) {
-            std::fs::copy(e.path(), run_dir.join(&n)).map_err(|e| format!("copy {n}: {e}"))?;
+/// The files that make up the image at `image`: it and any sidecar sharing its name prefix,
+/// except its interaction log.
+pub fn sidecars(image: &Path) -> Result<Vec<String>, String> {
+    let name = image.file_name().unwrap().to_string_lossy().into_owned();
+    let log = alang_mcp::log::path(image);
+    let log = log.file_name().unwrap().to_string_lossy();
+    let mut out = vec![];
+    for e in std::fs::read_dir(image.parent().unwrap()).map_err(|e| e.to_string())? {
+        let n = e
+            .map_err(|e| e.to_string())?
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        if n.starts_with(&name) && n != log {
+            out.push(n);
         }
     }
-    Ok(run_dir.join(name))
+    out.sort();
+    Ok(out)
+}
+
+/// Copies the base image (and its sidecars, not its log) to `run_dir/code.db`.
+pub fn fresh_image(base: &Base, run_dir: &Path) -> Result<PathBuf, String> {
+    let src_dir = base.file.parent().unwrap();
+    for n in sidecars(&base.file)? {
+        std::fs::copy(src_dir.join(&n), run_dir.join(&n)).map_err(|e| format!("copy {n}: {e}"))?;
+    }
+    Ok(run_dir.join(base.file.file_name().unwrap()))
 }
 
 fn finish(
@@ -100,10 +110,10 @@ pub fn apply(alang: &Path, image: &Path, run_dir: &Path, steps: &[Step]) -> Resu
                 vec![path.to_string_lossy().into_owned()],
                 path.display().to_string(),
             ),
-            Step::Args { cmd, args } => (
+            Step::Args { cmd, args, path } => (
                 cmd,
                 args.iter().map(|a| a.replace("{dir}", &dir)).collect(),
-                format!("{cmd} {}", args.join(" ")),
+                path.display().to_string(),
             ),
         };
         let mut cmd = Command::new(alang);
@@ -119,9 +129,8 @@ pub fn apply(alang: &Path, image: &Path, run_dir: &Path, steps: &[Step]) -> Resu
             Some(s) if s.success() => {}
             Some(_) => {
                 return Err(format!(
-                    "setup step {label} failed: {}{}",
-                    err.trim(),
-                    out.trim()
+                    "setup step {label} failed: {}",
+                    summary(&err, &out)
                 ));
             }
             None => return Err(format!("setup step {label} timed out after 120 s")),
@@ -180,4 +189,13 @@ pub fn run_checks(alang: &Path, image: &Path, run_dir: &Path, checks: &[String])
         out.failures.push(format!("{form} => {why}"));
     }
     out
+}
+
+/// stderr and stdout, trimmed, joined with " | ", capped at 300 chars.
+fn summary(err: &str, out: &str) -> String {
+    let parts: Vec<&str> = [err.trim(), out.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    parts.join(" | ").chars().take(300).collect()
 }

@@ -29,6 +29,27 @@ fn bounded(v: &Value) -> Value {
     }
 }
 
+/// Who is calling (BM1 spec §5): the MCP client's `clientInfo` and a per-connection id.
+/// Both are `None` (logged `null`) for a call that came through no MCP connection.
+#[derive(Clone, Debug, Default)]
+pub struct Meta {
+    pub session: Option<String>,
+    /// `{"name", "version"}` from the initialize request's `clientInfo`.
+    pub client: Option<Value>,
+}
+
+/// A fresh, process-unique session id: `s-` + 16 hex digits (pid, time, counter).
+pub fn new_session() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mix = t ^ ((std::process::id() as u64) << 32) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!("s-{mix:016x}")
+}
+
 /// One writer at a time: lines from concurrent runs never interleave (C5 plan, A8).
 static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -36,7 +57,9 @@ static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// `seq` is the call's arrival number (C5 plan, A8): lines are in completion order. Logging
 /// failures are ignored (the agent's request must not fail because the log could not be
 /// written). `redacted`: the call's run read an env var, so its result is logged as
-/// `{"redacted": "env-var"}` (F1 spec §6); the reply itself is not changed.
+/// `{"redacted": "env-var"}` (F1 spec §6); the reply itself is not changed. `meta` names the
+/// caller: the line's `session` and `client`, `null` for a call through no MCP connection (BM1).
+#[allow(clippy::too_many_arguments)]
 pub fn record(
     log: &Path,
     seq: u64,
@@ -45,6 +68,7 @@ pub fn record(
     reply: &Reply,
     millis: u128,
     redacted: bool,
+    meta: &Meta,
 ) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -63,6 +87,8 @@ pub fn record(
         "result": result,
         "errors": errors,
         "duration_ms": millis as u64,
+        "session": meta.session,
+        "client": meta.client,
     });
     let mut text = line.to_string();
     text.push('\n');

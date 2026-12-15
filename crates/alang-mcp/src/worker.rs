@@ -64,6 +64,9 @@ pub struct State {
     /// Names of `def`s in define batches that failed, with the batch's first error (A1 D-2).
     /// In memory only.
     pub failed_defines: std::collections::HashMap<String, String>,
+    /// Who the call being routed comes from, for its log line. Set by the MCP server before
+    /// each routed call (BM1); the default (`null`s) elsewhere.
+    pub log_meta: crate::log::Meta,
 }
 
 /// The environment variable that sets [`State::check_time`], in milliseconds.
@@ -376,6 +379,7 @@ impl Worker {
                             fs,
                             redact: None,
                             failed_defines: Default::default(),
+                            log_meta: Default::default(),
                         }
                     }
                     Err(d) => {

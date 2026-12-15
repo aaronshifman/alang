@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use alang_interp::Halt;
 use rmcp::{
@@ -20,8 +20,8 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
-use crate::tools;
 use crate::worker::{Reply, Worker};
+use crate::{log, tools};
 
 /// The server's introduction to alang, sent to the agent at initialisation. Every example in it
 /// is defined or evaluated by `tests/server.rs`.
@@ -109,6 +109,10 @@ macro_rules! off_the_queue {
 pub struct AlangServer {
     worker: Worker,
     tool_router: ToolRouter<Self>,
+    /// This connection's id in the interaction log (BM1).
+    session: Arc<str>,
+    /// The client's `clientInfo`, captured from the first call's peer info (BM1).
+    client: Arc<OnceLock<Value>>,
 }
 
 /// Wraps a tool's reply as `{"ok", "errors"}` text, marked as an error when there are errors.
@@ -149,6 +153,8 @@ impl AlangServer {
         AlangServer {
             worker,
             tool_router: Self::tool_router(),
+            session: log::new_session().into(),
+            client: Default::default(),
         }
     }
 
@@ -187,9 +193,16 @@ impl AlangServer {
     ) -> Result<CallToolResult, McpError> {
         let tool = tool.to_string();
         let input = Value::Object(args);
+        let meta = log::Meta {
+            session: Some(self.session.to_string()),
+            client: self.client.get().cloned(),
+        };
         Ok(reply(
             self.worker
-                .request(move |st| tools::route(st, &tool, input, halt))
+                .request(move |st| {
+                    st.log_meta = meta;
+                    tools::route(st, &tool, input, halt)
+                })
                 .await,
         ))
     }
@@ -573,6 +586,11 @@ impl ServerHandler for AlangServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if let Some(p) = context.peer.peer_info() {
+            let _ = self.client.get_or_init(
+                || json!({"name": p.client_info.name, "version": p.client_info.version}),
+            );
+        }
         if self.tool_router.has_route(&request.name) {
             let tcc = ToolCallContext::new(self, request, context);
             return self.tool_router.call(tcc).await;

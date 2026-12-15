@@ -2464,6 +2464,8 @@ struct Call {
     /// The run's `env_read` flag (F1 spec §6), read when the call is logged: its reply is
     /// final by then.
     redact: Option<Arc<AtomicBool>>,
+    /// The caller, as `State::log_meta` named it when the call arrived (BM1).
+    meta: crate::log::Meta,
 }
 
 impl Call {
@@ -2479,6 +2481,7 @@ impl Call {
             self.redact
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::Relaxed)),
+            &self.meta,
         );
     }
 }
@@ -2509,6 +2512,7 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
         input,
         start,
         redact: st.redact.take(),
+        meta: st.log_meta.clone(),
     };
     // A reply made on the worker (at once, or a pooled call's last step) gets short hashes
     // (H-4). A reply sent straight from the pool (`Done::Reply`: an eval's value, a debug

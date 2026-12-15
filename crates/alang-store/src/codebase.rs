@@ -4085,7 +4085,11 @@ impl Codebase {
     }
 
     /// Items for every member in `ms`, sorted by name.
-    fn items_sorted(&self, view: &View, ms: Vec<MemberRef>) -> Result<Vec<Item>, Diagnostic> {
+    pub(crate) fn items_sorted(
+        &self,
+        view: &View,
+        ms: Vec<MemberRef>,
+    ) -> Result<Vec<Item>, Diagnostic> {
         let mut out = Vec::new();
         for m in ms {
             out.extend(self.items_of(view, m)?);
@@ -4095,8 +4099,12 @@ impl Codebase {
     }
 
     pub fn view(&self, name: &str) -> Result<Viewed, Diagnostic> {
+        self.view_in(&load_view(&self.conn, &[])?, name)
+    }
+
+    /// `view` with the environment already loaded.
+    pub(crate) fn view_in(&self, view: &View, name: &str) -> Result<Viewed, Diagnostic> {
         let (kind, m, current) = self.lookup(name)?;
-        let view = load_view(&self.conn, &[])?;
         // A member found by display name or hash is shown under a current name bound to it, if
         // it has one, and otherwise under its display name with the source it was stored with.
         let current = match current {
@@ -4135,7 +4143,7 @@ impl Codebase {
             Some(n) if kind == Kind::Term => spec_display(&self.conn, &scope, n)?,
             _ => None,
         };
-        let item = self.item_with_notes(&view, m, kind, current, notes.map_or(0, |s| s.count))?;
+        let item = self.item_with_notes(view, m, kind, current, notes.map_or(0, |s| s.count))?;
         Ok(Viewed {
             item,
             source,

@@ -52,6 +52,9 @@ pub fn load(dir: &Path) -> Result<Task, String> {
     let prompt = read(&dir.join("prompt.md"))?;
     let checks =
         split_forms(&read(&dir.join("check.al"))?).map_err(|e| format!("check.al: {e}"))?;
+    if dir.join("setup").is_dir() && dir.join("setup.al").is_file() {
+        return Err(format!("{}: both setup/ and setup.al exist", dir.display()));
+    }
     let setup = if dir.join("setup").is_dir() {
         steps(&dir.join("setup"))?
     } else if dir.join("setup.al").is_file() {
@@ -80,7 +83,8 @@ pub fn load(dir: &Path) -> Result<Task, String> {
 }
 
 /// `NN-<cmd>.al` runs `alang <cmd> --codebase IMG <file>`; `NN-<cmd>.args` runs it with the
-/// file's whitespace-separated words. Files sort by name.
+/// file's whitespace-separated words. Files sort lexicographically by name, so zero-pad NN
+/// (01, 02, ... 10). Dotfiles and other extensions are ignored.
 pub fn steps(dir: &Path) -> Result<Vec<Step>, String> {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
@@ -96,23 +100,32 @@ pub fn steps(dir: &Path) -> Result<Vec<Step>, String> {
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        let (stem, ext) = name
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some((stem, ext)) = name
             .rsplit_once('.')
-            .ok_or_else(|| format!("{}: step needs .al or .args", p.display()))?;
+            .filter(|(_, e)| matches!(*e, "al" | "args"))
+        else {
+            continue;
+        };
         let cmd = stem
             .split_once('-')
-            .map(|(_, c)| c)
-            .filter(|c| !c.is_empty());
-        let cmd = cmd
-            .ok_or_else(|| format!("{}: step name must be NN-<cmd>", p.display()))?
-            .to_string();
-        match ext {
-            "al" => out.push(Step::File { cmd, path: p }),
-            "args" => {
-                let args = read(&p)?.split_whitespace().map(String::from).collect();
-                out.push(Step::Args { cmd, args });
-            }
-            _ => return Err(format!("{}: step needs .al or .args", p.display())),
+            .filter(|(n, c)| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !c.is_empty()
+            })
+            .map(|(_, c)| c.to_string())
+            .ok_or_else(|| {
+                format!(
+                    "{}: step name must be NN-<cmd> with NN ASCII digits",
+                    p.display()
+                )
+            })?;
+        if ext == "al" {
+            out.push(Step::File { cmd, path: p });
+        } else {
+            let args = read(&p)?.split_whitespace().map(String::from).collect();
+            out.push(Step::Args { cmd, args });
         }
     }
     Ok(out)
@@ -153,6 +166,13 @@ pub fn split_forms(src: &str) -> Result<Vec<String>, String> {
                             }
                             continue;
                         }
+                        b'#' if b.get(i + 1) == Some(&b'\\') => {
+                            // char literal #\c: the next char is verbatim
+                            i += 2;
+                            while i + 1 < b.len() && (b[i + 1] & 0xC0) == 0x80 {
+                                i += 1;
+                            }
+                        }
                         b'(' => depth += 1,
                         b')' => {
                             depth -= 1;
@@ -187,6 +207,54 @@ mod tests {
             split_forms(s).unwrap(),
             vec!["(eq 1 1)", "(eq \"a)\" \"a)\")", "(f (g ;x\n 1))"]
         );
+    }
+
+    #[test]
+    fn char_literals_do_not_count() {
+        let s = "(f #\\( #\\) #\\\" #\\;)(g)";
+        assert_eq!(
+            split_forms(s).unwrap(),
+            vec!["(f #\\( #\\) #\\\" #\\;)", "(g)"]
+        );
+        assert!(
+            split_forms("(f \"abc)")
+                .unwrap_err()
+                .contains("unterminated string")
+        );
+    }
+
+    #[test]
+    fn step_files_rules() {
+        let t = tempfile::TempDir::new().unwrap();
+        let d = t.path();
+        for f in [
+            ".DS_Store",
+            "01-define.al.swp",
+            "x~",
+            ".01-define.al",
+            "02-lib.args",
+        ] {
+            fs::write(d.join(f), "a b").unwrap();
+        }
+        fs::write(d.join("01-define.al"), "(x)").unwrap();
+        let s = steps(d).unwrap();
+        assert_eq!(s.len(), 2);
+        fs::write(d.join("ab-define.al"), "").unwrap();
+        assert!(steps(d).unwrap_err().contains("NN-<cmd>"));
+        fs::remove_file(d.join("ab-define.al")).unwrap();
+        fs::write(d.join("03define.al"), "").unwrap();
+        assert!(steps(d).is_err());
+    }
+
+    #[test]
+    fn setup_dir_and_file_conflict() {
+        let t = tempfile::TempDir::new().unwrap();
+        let d = t.path().join("t");
+        w(&d, "prompt.md", "p");
+        w(&d, "check.al", "(a)");
+        w(&d, "setup/01-define.al", "(x)");
+        w(&d, "setup.al", "(x)");
+        assert!(load(&d).unwrap_err().contains("both setup/"));
     }
 
     #[test]

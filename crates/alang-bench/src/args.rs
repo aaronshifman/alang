@@ -72,7 +72,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     .split(',')
                     .filter(|s| !s.is_empty())
                     .map(String::from)
-                    .collect()
+                    .collect();
+                if r.tasks.is_empty() {
+                    return Err("--tasks needs at least one task id".into());
+                }
             }
             "--claude" => r.claude = value(&mut it, a)?.into(),
             "--alang" => r.alang = Some(value(&mut it, a)?.into()),
@@ -159,6 +162,8 @@ mod tests {
         assert!(p(&["--runs", "abc"]).is_err());
         assert!(p(&["--runs"]).is_err());
         assert!(p(&["stray"]).is_err());
+        assert!(p(&["--tasks", ""]).is_err());
+        assert!(p(&["--tasks", ","]).is_err());
     }
 
     #[test]

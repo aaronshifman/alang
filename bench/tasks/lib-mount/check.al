@@ -3,3 +3,5 @@
 (eq (app.total-label (Cons 1205 (Cons 95 (Nil)))) "$13.00")
 (eq (app.total-label (Cons 123456789 (Nil))) "$1,234,567.89")
 (eq (app.total-label (Cons 100 (Cons -250 (Nil)))) "-$1.50")
+; a name only the real bundle has (the prompt does not mention it)
+(eq (lib.money.format (lib.money.add (lib.money.Cents 150) (lib.money.Cents -200))) "-$0.50")

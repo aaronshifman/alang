@@ -4,26 +4,13 @@
 mod common;
 
 use alang_bench::image::{Base, apply, base_image, fresh_image, run_checks};
+use alang_bench::run::copy_dir;
 use alang_bench::task::{Task, load_all};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 fn tasks_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/tasks")
-}
-
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let dest = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_dir(&e.path(), &dest)?;
-        } else {
-            std::fs::copy(e.path(), dest)?;
-        }
-    }
-    Ok(())
 }
 
 /// A run dir with a fresh image, the task's files/ and its setup applied.

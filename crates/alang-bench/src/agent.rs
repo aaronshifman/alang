@@ -24,6 +24,9 @@ pub fn mcp_config(alang: &Path, image: &Path) -> Value {
     }}})
 }
 
+/// `--mcp-config`, `--tools` and `--allowedTools` are variadic in `claude`: each must be
+/// followed by another flag (never by a positional), and the prompt must stay right after
+/// `-p`, or claude would read it as one more value of the flag before it.
 pub fn command_line(claude: &Path, prompt: &str, model: &str, config: &Path) -> Vec<String> {
     vec![
         claude.to_string_lossy().into_owned(),
@@ -46,9 +49,14 @@ pub fn command_line(claude: &Path, prompt: &str, model: &str, config: &Path) -> 
     ]
 }
 
-/// Variables that would make the agent look nested inside a Claude session.
+/// Variables that would make the agent look nested inside a Claude session. Only these
+/// markers: other CLAUDE_CODE_* variables carry auth and provider settings
+/// (CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_USE_BEDROCK, ...) and must reach the agent.
 pub fn is_claude_env(name: &str) -> bool {
-    name == "CLAUDECODE" || name.starts_with("CLAUDE_CODE_")
+    matches!(
+        name,
+        "CLAUDECODE" | "CLAUDE_CODE_ENTRYPOINT" | "CLAUDE_CODE_SSE_PORT"
+    )
 }
 
 pub struct AgentRun {
@@ -169,6 +177,10 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "PATH",
             "CLAUDE_CONFIG_DIR",
+            // auth and provider settings must reach the agent
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
         ] {
             assert!(!is_claude_env(n), "{n}");
         }

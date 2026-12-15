@@ -19,6 +19,7 @@ pub fn run_capped(
     // Its own process group, so a cap kills whatever the child spawned too.
     cmd.process_group(0);
     let mut child = cmd.spawn()?;
+    let pgid = child.id() as i32;
     let kill = |child: &mut Child| {
         // SAFETY: plain syscall; the group id is the child's pid, which we have not reaped.
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
@@ -27,7 +28,14 @@ pub fn run_capped(
     };
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok((Ended::Exited(status), start.elapsed())),
+            Ok(Some(status)) => {
+                // Best effort: whatever the child left running in its group (e.g. an
+                // `alang serve`) must not outlive it. The group id stays the child's pid
+                // while any member is alive; ESRCH (none left) is fine.
+                // SAFETY: plain syscall.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                return Ok((Ended::Exited(status), start.elapsed()));
+            }
             Ok(None) => {}
             Err(e) => {
                 kill(&mut child);
@@ -98,6 +106,27 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline, "grandchild {pid} survived");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn exit_kills_leftover_group_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidf = dir.path().join("pid");
+        let script = format!("sleep 30 & echo $! > {}; exit 0", pidf.display());
+        let (e, _) = run_capped(&mut sh(&script), Duration::from_secs(30), &mut || None).unwrap();
+        assert!(matches!(e, Ended::Exited(_)));
+        let pid = std::fs::read_to_string(&pidf).unwrap().trim().to_string();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+        {
+            assert!(Instant::now() < deadline, "background {pid} survived");
             std::thread::sleep(Duration::from_millis(50));
         }
     }

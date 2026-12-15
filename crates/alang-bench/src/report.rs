@@ -23,6 +23,7 @@ pub struct RunResult {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Summary {
+    /// Scored runs: every run except harness failures.
     pub runs: u32,
     pub completed: u32,
     pub completed_rate: f64,
@@ -33,6 +34,17 @@ pub struct Summary {
     pub median_wall_ms: f64,
     /// Top 5 by count, then name.
     pub top_error_codes: Vec<(String, u64)>,
+    /// Runs the harness failed (`setup_failed`, `spawn_failed`): not in `runs`, the rate or
+    /// the medians. Absent in older reports.
+    #[serde(default)]
+    pub harness_failures: u32,
+}
+
+/// The harness, not the agent, failed this run.
+pub fn is_harness_failure(r: &RunResult) -> bool {
+    r.cause
+        .as_deref()
+        .is_some_and(|c| c.starts_with("setup_failed") || c.starts_with("spawn_failed"))
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -67,8 +79,11 @@ pub fn median(xs: &mut [f64]) -> f64 {
     }
 }
 
-pub fn summarize(runs: &[RunResult]) -> Summary {
-    let med = |f: &dyn Fn(&RunResult) -> f64| median(&mut runs.iter().map(f).collect::<Vec<_>>());
+pub fn summarize(all: &[RunResult]) -> Summary {
+    let runs: Vec<&RunResult> = all.iter().filter(|r| !is_harness_failure(r)).collect();
+    let runs = &runs[..];
+    let med =
+        |f: &dyn Fn(&RunResult) -> f64| median(&mut runs.iter().map(|r| f(r)).collect::<Vec<_>>());
     let completed = runs.iter().filter(|r| r.completed).count() as u32;
     let mut codes: BTreeMap<String, u64> = BTreeMap::new();
     for r in runs {
@@ -93,6 +108,7 @@ pub fn summarize(runs: &[RunResult]) -> Summary {
         median_reply_bytes: med(&|r| r.metrics.reply_bytes as f64),
         median_wall_ms: med(&|r| r.wall_ms as f64),
         top_error_codes: top,
+        harness_failures: (all.len() - runs.len()) as u32,
     }
 }
 
@@ -129,9 +145,10 @@ fn row(name: &str, s: &Summary) -> String {
         .map(|(c, n)| format!("{c}×{n}"))
         .collect();
     format!(
-        "| {name} | {}/{} | {} | {:.2} | {} | {:.1} | {:.1} | {} |\n",
+        "| {name} | {}/{} | {} | {} | {:.2} | {} | {:.1} | {:.1} | {} |\n",
         s.completed,
         s.runs,
+        s.harness_failures,
         s.median_tool_calls,
         s.median_errors_per_call,
         s.median_retry_loops,
@@ -146,12 +163,13 @@ pub fn markdown(r: &Report) -> String {
         "# alang BM1 — {}, {} ({} runs/task, turn cap {}, time cap {}s)\n\n",
         r.model, r.date, r.runs_per_task, r.turns, r.timeout_secs
     );
-    m.push_str("| task | completed | calls | errors/call | retry loops | reply KB | wall s | top errors |\n");
-    m.push_str("|---|---|---|---|---|---|---|---|\n");
+    m.push_str("| task | completed | harness failures | calls | errors/call | retry loops | reply KB | wall s | top errors |\n");
+    m.push_str("|---|---|---|---|---|---|---|---|---|\n");
     for t in &r.tasks {
         m.push_str(&row(&t.task, &t.summary));
     }
     m.push_str(&row("**overall**", &r.overall));
+    m.push_str("\nHarness failures (setup_failed, spawn_failed) are left out of completed and the medians.\n");
     m
 }
 
@@ -235,8 +253,9 @@ pub fn write(r: &Report, out: &Path) -> Result<(PathBuf, PathBuf), String> {
     unreachable!()
 }
 
-fn metrics(s: &Summary) -> [(&'static str, f64); 6] {
+fn metrics(s: &Summary) -> [(&'static str, f64); 7] {
     [
+        ("harness_failures", f64::from(s.harness_failures)),
         ("completed_rate", s.completed_rate),
         ("median_tool_calls", s.median_tool_calls),
         ("median_errors_per_call", s.median_errors_per_call),
@@ -350,6 +369,46 @@ mod tests {
     }
 
     #[test]
+    fn harness_failures_are_apart() {
+        let mut setup = rr("t", false, 0, 50, &[]);
+        setup.cause = Some("setup_failed: step x".into());
+        let mut spawn = rr("t", false, 0, 50, &[]);
+        spawn.cause = Some("spawn_failed: no claude".into());
+        let runs = [
+            rr("t", true, 4, 1000, &[]),
+            rr("t", false, 8, 3000, &[]),
+            setup,
+            spawn,
+        ];
+        let s = summarize(&runs);
+        assert_eq!((s.runs, s.completed, s.harness_failures), (2, 1, 2));
+        assert_eq!(s.completed_rate, 0.5);
+        assert_eq!(s.median_tool_calls, 6.0);
+        assert_eq!(s.median_wall_ms, 2000.0);
+        let all_bad = summarize(&runs[2..]);
+        assert_eq!((all_bad.runs, all_bad.harness_failures), (0, 2));
+        assert_eq!(all_bad.completed_rate, 0.0);
+        // older reports have no harness_failures
+        let mut v = serde_json::to_value(&s).unwrap();
+        v.as_object_mut().unwrap().remove("harness_failures");
+        let old: Summary = serde_json::from_value(v).unwrap();
+        assert_eq!(old.harness_failures, 0);
+        let r = build("m", &RunArgs::default(), "2026-12-15", runs.to_vec());
+        let md = markdown(&r);
+        assert!(md.contains("| t | 1/2 | 2 |"), "{md}");
+        let clean = build("m", &RunArgs::default(), "2026-12-15", runs[..2].to_vec());
+        let c = compare(&clean, &r);
+        assert!(
+            c.contains("overall.harness_failures: 0.00 -> 2.00 (+2.00)"),
+            "{c}"
+        );
+        assert!(
+            c.contains("overall.completed_rate: 0.50 -> 0.50 (+0.00)"),
+            "{c}"
+        );
+    }
+
+    #[test]
     fn dates() {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(19723), (2024, 1, 1));
@@ -394,8 +453,8 @@ mod tests {
             md.starts_with("# alang BM1 — m, 2026-12-15 (3 runs/task, turn cap 60, time cap 900s)"),
             "{md}"
         );
-        assert!(md.contains("| t | 1/2 |"), "{md}");
-        assert!(md.contains("| **overall** | 1/2 |"), "{md}");
+        assert!(md.contains("| t | 1/2 | 0 |"), "{md}");
+        assert!(md.contains("| **overall** | 1/2 | 0 |"), "{md}");
     }
 
     #[test]

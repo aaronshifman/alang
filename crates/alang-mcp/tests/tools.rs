@@ -2374,6 +2374,23 @@ fn over_application_reports_the_arity() {
         ),
         "type.not_a_function"
     );
+    // An effect operation at the head is a known head too (Q3).
+    f.ok(
+        "define",
+        json!({"source": "(effect Ask (ask : (-> Int Int)))"}),
+    );
+    let ds = f
+        .call(
+            "typeof",
+            json!({"expr": "(handle (ask 1 2) (ask (n k) (k n)))"}),
+        )
+        .unwrap_err();
+    assert_eq!(ds[0].code, "type.arity", "{ds:#?}");
+    assert!(
+        ds[0].message.ends_with("takes 1 argument, got 2"),
+        "{}",
+        ds[0].message
+    );
 }
 
 /// D-2: a name from a failed define batch explains itself, until it is defined.

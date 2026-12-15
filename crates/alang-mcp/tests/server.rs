@@ -324,7 +324,7 @@ async fn schemas_still_come_from_the_parameter_types() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_limits_and_the_call_order_are_stated() {
     for s in [
-        "`max_steps`/`timeout_ms`",
+        "`timeout_ms` raises eval's time budget",
         "1 MiB",
         "`mcp.too_large`",
         "at eval time and at build time",

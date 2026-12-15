@@ -61,6 +61,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         };
     }
     let mut r = RunArgs::default();
+    // `run` is the default command and may be spelled out.
+    let args = args.strip_prefix(&["run".to_string()]).unwrap_or(args);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -164,6 +166,16 @@ mod tests {
         assert!(p(&["stray"]).is_err());
         assert!(p(&["--tasks", ""]).is_err());
         assert!(p(&["--tasks", ","]).is_err());
+    }
+
+    #[test]
+    fn run_may_be_spelled_out() {
+        assert_eq!(p(&["run"]), Ok(Command::Run(RunArgs::default())));
+        let Ok(Command::Run(r)) = p(&["run", "--runs", "2"]) else {
+            panic!()
+        };
+        assert_eq!(r.runs, 2);
+        assert!(p(&["--runs", "2", "run"]).is_err());
     }
 
     #[test]

@@ -1,0 +1,226 @@
+//! End-to-end `alang-bench run` with the stub agent in place of `claude`.
+
+mod common;
+
+use alang_bench::proc::{Ended, run_capped};
+use alang_bench::report::RunResult;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use tempfile::TempDir;
+
+const DOUBLE: &str = "(def double (fn (x) (* 2 x)))";
+
+struct Out {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `alang-bench run` with the stub, task dir `root/tasks`, stub dir `root/stub`, and
+/// output `root/out`, bounded at 120 s.
+fn bench(root: &Path, claude: &str, extra: &[&str]) -> Out {
+    let (so, se) = (root.join("bench.out"), root.join("bench.err"));
+    let mut cmd = Command::new(common::bench());
+    cmd.arg("run")
+        .args(["--claude", claude, "--alang"])
+        .arg(common::alang())
+        .arg("--tasks-dir")
+        .arg(root.join("tasks"))
+        .arg("--out")
+        .arg(root.join("out"))
+        .args(["--runs", "1", "--model", "stub"])
+        .args(extra)
+        .env("BM1_STUB_DIR", root.join("stub"))
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&so).unwrap())
+        .stderr(std::fs::File::create(&se).unwrap());
+    let (ended, _) = run_capped(&mut cmd, Duration::from_secs(120), &mut || None).unwrap();
+    let status = match ended {
+        Ended::Exited(s) => s.code(),
+        _ => panic!("alang-bench did not finish within 120 s"),
+    };
+    Out {
+        status,
+        stdout: std::fs::read_to_string(so).unwrap(),
+        stderr: std::fs::read_to_string(se).unwrap(),
+    }
+}
+
+/// A root with task `ok` (checking `check`) and a stub script for it.
+fn setup(check: &str, script: Value) -> TempDir {
+    let root = tempfile::tempdir().unwrap();
+    common::write_task(
+        &root.path().join("tasks"),
+        "ok",
+        "Define double.",
+        check,
+        None,
+    );
+    std::fs::create_dir_all(root.path().join("stub")).unwrap();
+    std::fs::write(root.path().join("stub/ok.json"), script.to_string()).unwrap();
+    root
+}
+
+fn results(root: &Path, extra: &[&str]) -> Vec<RunResult> {
+    let out = bench(root, common::stub(), extra);
+    assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
+    out.stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect()
+}
+
+fn one(root: &Path, extra: &[&str]) -> RunResult {
+    let mut rs = results(root, extra);
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    rs.pop().unwrap()
+}
+
+fn define_double_then_eval() -> Value {
+    json!([
+        {"tool": "define", "args": {"source": DOUBLE}},
+        {"tool": "eval", "args": {"expr": "(double 2)"}},
+    ])
+}
+
+#[test]
+fn completed_when_checks_pass() {
+    let root = setup(
+        "(eq (double 2) 4)",
+        json!({"steps": define_double_then_eval()}),
+    );
+    let r = one(root.path(), &[]);
+    assert!(r.completed, "{r:?}");
+    assert_eq!(r.cause, None);
+    assert_eq!((r.task.as_str(), r.run), ("ok", 1));
+    assert_eq!((r.checks_passed, r.checks_total), (1, 1));
+    assert_eq!(r.metrics.tool_calls, 2, "{r:?}");
+    assert_eq!(r.metrics.error_calls, 0, "{r:?}");
+    assert_eq!(r.metrics.clients, vec!["bm1-stub 1"]);
+}
+
+#[test]
+fn failing_checker_is_not_completed() {
+    let root = setup(
+        "(eq (double 2) 5)",
+        json!({"steps": define_double_then_eval()}),
+    );
+    let r = one(root.path(), &[]);
+    assert!(!r.completed);
+    assert_eq!(r.cause.as_deref(), Some("checks_failed"));
+    assert!(!r.check_failures.is_empty(), "{r:?}");
+}
+
+#[test]
+fn retry_loop_is_counted() {
+    let bad = json!({"tool": "eval", "args": {"expr": "(dobule 2)"}});
+    let mut steps = vec![bad.clone(), bad];
+    steps.extend(
+        define_double_then_eval()
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned(),
+    );
+    let root = setup("(eq (double 2) 4)", json!({"steps": steps}));
+    let r = one(root.path(), &[]);
+    assert!(r.completed, "{r:?}");
+    assert_eq!(r.metrics.retry_loops, 1, "{r:?}");
+    assert_eq!(r.metrics.error_calls, 2, "{r:?}");
+    assert!(
+        r.metrics
+            .error_codes
+            .keys()
+            .any(|k| k.starts_with("resolve.")),
+        "{:?}",
+        r.metrics.error_codes
+    );
+}
+
+#[test]
+fn turn_cap_stops_the_agent() {
+    let mut steps = vec![];
+    for _ in 0..5 {
+        steps.push(json!({"tool": "ls", "args": {}}));
+        steps.push(json!({"sleep_ms": 200}));
+    }
+    let root = setup("(eq 1 1)", json!({"steps": steps}));
+    let r = one(root.path(), &["--turns", "2"]);
+    assert!(!r.completed);
+    assert_eq!(r.cause.as_deref(), Some("turn_cap"), "{r:?}");
+}
+
+#[test]
+fn time_cap_stops_the_agent() {
+    let root = setup("(eq 1 1)", json!({"steps": [{"sleep_ms": 30000}]}));
+    let r = one(root.path(), &["--timeout", "1"]);
+    assert!(!r.completed);
+    assert_eq!(r.cause.as_deref(), Some("time_cap"), "{r:?}");
+    assert!(r.wall_ms < 20_000, "{r:?}");
+}
+
+#[test]
+fn nonzero_claude_exit_is_reported() {
+    let root = setup(
+        "(eq (double 2) 4)",
+        json!({"steps": define_double_then_eval(), "exit_code": 3}),
+    );
+    let r = one(root.path(), &[]);
+    assert!(!r.completed);
+    assert_eq!(r.checks_passed, 1);
+    assert_eq!(r.cause.as_deref(), Some("claude_exit:3"), "{r:?}");
+}
+
+#[test]
+fn keep_copies_the_run_dir() {
+    let root = setup(
+        "(eq (double 2) 4)",
+        json!({"steps": define_double_then_eval()}),
+    );
+    let keep = root.path().join("keep");
+    let r = one(root.path(), &["--keep", keep.to_str().unwrap()]);
+    assert!(r.completed, "{r:?}");
+    let run = keep.join("ok-1");
+    for f in ["code.db", "mcp.json", "claude.json", "claude.stderr"] {
+        assert!(run.join(f).exists(), "{f} missing from the kept run dir");
+    }
+    let log = std::fs::read_to_string(run.join("code.db.interactions.jsonl")).unwrap();
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    for l in &lines {
+        assert_eq!(l["client"]["name"], "bm1-stub", "{l}");
+        assert!(l["session"].is_string(), "{l}");
+    }
+    let claude: Value =
+        serde_json::from_str(&std::fs::read_to_string(run.join("claude.json")).unwrap()).unwrap();
+    assert_eq!(claude["result"], "stub done");
+}
+
+#[test]
+fn dry_run_prints_the_claude_command_and_runs_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    common::write_task(
+        &root.path().join("tasks"),
+        "ok",
+        "Define double.",
+        "(eq 1 1)",
+        None,
+    );
+    // No stub dir exists; the claude binary does not either.
+    let out = bench(root.path(), "/nonexistent", &["--dry-run"]);
+    assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
+    assert!(
+        out.stdout.starts_with("ok: /nonexistent -p "),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("--strict-mcp-config"), "{}", out.stdout);
+    assert!(out.stdout.contains("mcp__alang"), "{}", out.stdout);
+    assert!(out.stdout.contains("Define double."), "{}", out.stdout);
+    assert!(!root.path().join("out").exists());
+}

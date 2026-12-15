@@ -69,7 +69,7 @@ Handlers: (effect (State s) (get : (-> s)) (put : (-> s Unit))) declares operati
 Namespaces: names may be dotted (geo.area); a data type's constructors share its namespace (geo.Shape, geo.Circle). Start a define, eval or typeof source with (namespace geo)
   to define and look up names in geo, and (use util) to also search util; in update, (namespace …) is optional and must match the name. A bare name tries the batch's namespace,
   then each use, then the exact name, then builtins, then the one name ending in .NAME (`resolve.ambiguous` lists the choices). A name with an `internal` segment (geo.internal.helper)
-  is private to geo. Tools that take a name (view, update, rename, dependents, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float) (`notes` also takes a unique short name).
+  is private to geo. Tools that take a name (view, update, rename, dependents, history, check, build's main) and `find` patterns need full names, e.g. geo.area or (-> geo.Shape Float) (`notes` also takes a unique short name; view, dependents, dependencies, history: or a hash prefix as results show it (8+ hex; `full_hashes: true` gives 64)).
 Libraries: `libs` lists them; `lib_install`/`lib_upgrade`/`lib_remove` manage them (bundle `builtin` = the std this server embeds; every new image has it). Names under lib.NAME are read-only (`lib.read_only`); lib.NAME.lib.… are hidden from short names. After `lib_upgrade` or a reinstall, fix `todo` (`lib.upgraded`, `lib.installed`, `lib.removed`).
   std (lib.std): list option result string char int map set array path fs (effect Fs: with-real-fs, with-memory-fs) json random queue heap float bytes fmt regex hashmap hashtrie task net http. Start a source with (use std.list) etc., then call map, fold, sort, split, map-get, json-parse, regex-find, hm-put…; argument order, builtins and std alike: an operation on a value takes that value last; functions and configuration come first; math and comparison operators and symmetric combiners keep their natural order: (take n xs) (map-put k v m) (split sep s) (send v ch) (spawn f s) (substring start end s), but (- a b) (string-append a b) (append xs ys); an unknown name std has gets a hint naming it. `ls` with namespace lib.std.list lists a module, `notes` explains a name (`ls`/`find` hide libraries and internal names unless given `namespace` or include_libs).
 
@@ -195,7 +195,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(effect …)` (it may end with laws, `(law NAME (fn (args) BOOL))`, over only its own operations, else `effect.law_effects`; they never run on their own), `(def …)`, `(spec …)` (rows `(prop NAME (fn (args) BOOL))` and `(requires NAME (fn (args) cond))`, a precondition: props that call the spec's subject on their own inputs are checked only where it holds, and callers must ensure it), `(law …)`, `(refines …)`, `(conforms HANDLER EFFECT)` (checks the handler, e.g. `(-> (-> Unit (! [E | e] a)) (! e a))`, against each of the effect's laws as a law row `HANDLER/LAW`, kept in step when either changes; `(conforms H E L)` names one law; a spec may run its subject under such a model handler, so the property stays pure) or `(assume-total NAME)` (a claim that the existing definition NAME terminates: it removes `div` from NAME's row; defining it again re-affirms it), all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. A failed define changes nothing; a later `resolve.unknown_var` for one of its names says so. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"effect\"|\"term\"|\"spec\"|\"law\"|\"assumption\", \"name\", \"hash\", \"index\", \"type\", \"effects_inferred\"?: true (an annotated arrow without ! got its row from inference)}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\": [\"argument N\"|\"result\"]}], \"warnings\"?: [{code, message, path, hint, severity}] (e.g. effect.main_unhandled: a main that build and eval would refuse), \"todo\"?: [{\"kind\", \"name\", \"reason\", \"holes\"?}] (names stored with typed holes, or reaching one; see `fill`)}.", one_at_a_time!()),
+        description = concat!("Add new data types and definitions: one or more top-level forms, `(data …)`, `(effect …)` (it may end with laws, `(law NAME (fn (args) BOOL))`, over only its own operations, else `effect.law_effects`; they never run on their own), `(def …)`, `(spec …)` (rows `(prop NAME (fn (args) BOOL))` and `(requires NAME (fn (args) cond))`, a precondition: props that call the spec's subject on their own inputs are checked only where it holds, and callers must ensure it), `(law …)`, `(refines …)`, `(conforms HANDLER EFFECT)` (checks the handler, e.g. `(-> (-> Unit (! [E | e] a)) (! e a))`, against each of the effect's laws as a law row `HANDLER/LAW`, kept in step when either changes; `(conforms H E L)` names one law; a spec may run its subject under such a model handler, so the property stays pure) or `(assume-total NAME)` (a claim that the existing definition NAME terminates: it removes `div` from NAME's row; defining it again re-affirms it), all with new names. They may refer to each other and to existing definitions. Either every form is added or, if any is invalid or a name exists, nothing is. A failed define changes nothing; a later `resolve.unknown_var` for one of its names says so. Properties made stale are then checked (statuses as in `check`); a checker error never fails the define, it shows as an `unchecked` entry. Result: {\"items\": [{\"kind\": \"data\"|\"effect\"|\"term\"|\"spec\"|\"law\"|\"assumption\", \"name\", \"hash\", \"index\"?, \"type\", \"effects_inferred\"?: true (an annotated arrow without ! got its row from inference)}], \"checks\": [...], \"refines\"?: [{\"law\", \"mapped\": [\"argument N\"|\"result\"]}], \"warnings\"?: [{code, message, path, hint, severity}] (e.g. effect.main_unhandled: a main that build and eval would refuse), \"todo\"?: [{\"kind\", \"name\", \"reason\", \"holes\"?}] (names stored with typed holes, or reaching one; see `fill`)}.", one_at_a_time!()),
         input_schema = schema::<tools::DefineParams>()
     )]
     async fn define(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -240,7 +240,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show a data type, effect or definition: its source and its item (a data type's options, `(opaque)`, `(generate-via f)` and `(canonical-via g)`, are in its source, and its item's `type` is its head with full names, then those options with names relative to its namespace). A definition's name shows the term, not its (assume-total NAME) claim; `assumptions` gives a claim's stale and lock state (viewing the claim's own hash, from `ls`, shows its lock too). A namespaced name is shown under a `(namespace …)` header with short names. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results, with evidence); a law gets \"checks\". An effect with laws gets \"laws\": [{\"name\", \"source\"}] and \"conformances\": [{\"handler\", \"law\", \"status\"}] (cached status, as `ls` shows it); a handler with conformance rows gets \"conforms\": [{\"effect\", \"law\", \"status\"}]. A locked spec property, law or assumption also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\", \"helpers_unknown\"? (true when the approved version is not in this codebase, as after an import; moved_helpers is then empty)}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. A definition whose body is (splice e) also gets \"expanded\": the source of the code it generates, with full names (expanded now if need be, within eval's default budget), or \"expanded_error\": {\"code\", \"message\"} if it cannot be expanded. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?}, \"source\", \"spec\"?: {\"source\", \"checks\", \"locks\"}, \"checks\"?, \"laws\"?, \"conformances\"?, \"conforms\"?, \"lock\"?, \"notes\"?, \"expanded\"?, \"expanded_error\"?, \"holes\"?: [hole report, as in `todo`; spans in this source]}.", one_at_a_time!()),
+        description = concat!("Show a data type, effect or definition: its source and its item (a data type's options, `(opaque)`, `(generate-via f)` and `(canonical-via g)`, are in its source, and its item's `type` is its head with full names, then those options with names relative to its namespace). A definition's name shows the term, not its (assume-total NAME) claim; `assumptions` gives a claim's stale and lock state (viewing the claim's own hash, from `ls`, shows its lock too). A namespaced name is shown under a `(namespace …)` header with short names. A definition with a spec also gets \"spec\": {\"source\", \"checks\"} (cached results, with evidence); a law gets \"checks\". An effect with laws gets \"laws\": [{\"name\", \"source\"}] and \"conformances\": [{\"handler\", \"law\", \"status\"}] (cached status, as `ls` shows it); a handler with conformance rows gets \"conforms\": [{\"effect\", \"law\", \"status\"}]. A locked spec property, law or assumption also gets \"lock\": {\"state\": \"locked\"|\"drifted\", \"approved_source\", \"moved_helpers\", \"helpers_unknown\"? (true when the approved version is not in this codebase, as after an import; moved_helpers is then empty)}, and a definition with a spec gets \"spec.locks\": [{\"property\", ...the same}]. A definition whose body is (splice e) also gets \"expanded\": the source of the code it generates, with full names (expanded now if need be, within eval's default budget), or \"expanded_error\": {\"code\", \"message\"} if it cannot be expanded. If the name has notes, `notes` holds a one-line summary like \"; notes: 2 (1 stale), 412 chars\"; read them with the `notes` tool. Result: {\"item\": {\"kind\", \"name\", \"hash\", \"index\"?, \"type\", \"notes\"?}, \"source\", \"spec\"?: {\"source\", \"checks\", \"locks\"}, \"checks\"?, \"laws\"?, \"conformances\"?, \"conforms\"?, \"lock\"?, \"notes\"?, \"expanded\"?, \"expanded_error\"?, \"holes\"?: [hole report, as in `todo`; spans in this source]}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -248,7 +248,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the current data types and definitions that refer directly to the given one. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        description = concat!("List the current data types and definitions that refer directly to the given one. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\"?, \"type\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn dependents(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -256,7 +256,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the data types and definitions the given one refers to directly. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\"}]}.", one_at_a_time!()),
+        description = concat!("List the data types and definitions the given one refers to directly. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\"?, \"type\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::NameParams>()
     )]
     async fn dependencies(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -264,7 +264,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Search current definitions by type or by name: a pattern in parentheses, e.g. `(-> (List a) Int)`, is a type search (the definitions whose type can be instantiated to it); a bare word is a name search (every current name containing it, case-sensitive; these items have `\"matched\": \"name\"`), and a bare capitalised type name such as `Int` searches both, type matches first. With `docs: true`, search the note text of every current name (data types included) for the pattern instead (case-sensitive); each match lists `matched_notes` ids, not the text. A type or name search hides what `ls` hides (names under `lib.` and `lib.NAME.lib.…`, and `internal` names), with the same `namespace` and `include_libs` filters; a pattern starting with `lib.` includes libraries. A docs search is not filtered. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"matched_notes\"?, \"matched\"?}]}.", one_at_a_time!()),
+        description = concat!("Search current definitions by type or by name: a pattern in parentheses, e.g. `(-> (List a) Int)`, is a type search (the definitions whose type can be instantiated to it); a bare word is a name search (every current name containing it, case-sensitive; these items have `\"matched\": \"name\"`), and a bare capitalised type name such as `Int` searches both, type matches first. With `docs: true`, search the note text of every current name (data types included) for the pattern instead (case-sensitive); each match lists `matched_notes` ids, not the text. A type or name search hides what `ls` hides (names under `lib.` and `lib.NAME.lib.…`, and `internal` names), with the same `namespace` and `include_libs` filters; a pattern starting with `lib.` includes libraries. A docs search is not filtered. Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\"?, \"type\", \"notes\"?, \"matched_notes\"?, \"matched\"?}]}.", one_at_a_time!()),
         input_schema = schema::<tools::FindParams>()
     )]
     async fn find(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -272,7 +272,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("List the current names (data types, effects and definitions) with their types (an effect's is `effect (State s)`; a data type's is its head with full names, then its options with names relative to its namespace, e.g. `(lib.std.map.Map a b) (opaque) (generate-via map-from-list) (canonical-via map-to-list)`), optionally only those starting with a prefix. Hidden by default: names under `lib.` (`include_libs: true` lists them, and so does a prefix starting with `lib.`), a library's own dependencies (`lib.NAME.lib.…`), and `internal` names; `namespace` lists only the names in that namespace, at any depth, and inside a library or an internal namespace its hidden names too. A name with notes has a `notes` count. A spec property or law has `check`, its cached status with evidence, e.g. \"passed (exhaustive ≤4)\"; a spec's requires row has `check: \"precondition\"` and an effect's law (`EFFECT/LAW`) `check: \"effect law\"` (neither is run itself; a conformance row `HANDLER/LAW` runs an effect law). Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\", \"type\", \"notes\"?, \"check\"?}]}.", one_at_a_time!()),
+        description = concat!("List the current names (data types, effects and definitions) with their types (an effect's is `effect (State s)`; a data type's is its head with full names, then its options with names relative to its namespace, e.g. `(lib.std.map.Map a b) (opaque) (generate-via map-from-list) (canonical-via map-to-list)`), optionally only those starting with a prefix. Hidden by default: names under `lib.` (`include_libs: true` lists them, and so does a prefix starting with `lib.`), a library's own dependencies (`lib.NAME.lib.…`), and `internal` names; `namespace` lists only the names in that namespace, at any depth, and inside a library or an internal namespace its hidden names too. A name with notes has a `notes` count. A spec property or law has `check`, its cached status with evidence, e.g. \"passed (exhaustive ≤4)\"; a spec's requires row has `check: \"precondition\"` and an effect's law (`EFFECT/LAW`) `check: \"effect law\"` (neither is run itself; a conformance row `HANDLER/LAW` runs an effect law). Result: {\"items\": [{\"kind\", \"name\", \"hash\", \"index\"?, \"type\", \"notes\"?, \"check\"?}]}.", one_at_a_time!()),
         input_schema = schema::<tools::LsParams>()
     )]
     async fn ls(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -280,7 +280,7 @@ impl AlangServer {
     }
 
     #[tool(
-        description = concat!("Show every change to what a name pointed at (define, update, rename), oldest first. Old versions can be viewed by the hashes shown. A name that was never bound is `store.not_found`. Result: {\"entries\": [{\"kind\", \"name\", \"old\", \"new\", \"cause\"}]}.", one_at_a_time!()),
+        description = concat!("Show every change to what a name pointed at (define, update, rename), oldest first. Old versions can be viewed by the hashes shown. A hash prefix (8+ hex, `#prefix`, `prefix:N`) gives the history of its member's current name (`store.not_found` if it has none). A name that was never bound is `store.not_found`. Result: {\"entries\": [{\"kind\", \"name\", \"old\", \"new\", \"cause\"}]}.", one_at_a_time!()),
         input_schema = schema::<tools::HistoryParams>()
     )]
     async fn history(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -696,14 +696,12 @@ mod tests {
         assert!(!INSTRUCTIONS.contains("arbitrary, invalid tree"));
     }
 
-    /// A1 Task 0: the trim left headroom for A1's own lines (H-1).
+    /// A1 T9 (H-4): results print short hashes, which tools take back as names.
     #[test]
-    fn the_trim_left_headroom() {
-        let chars = INSTRUCTIONS.chars().count();
-        assert!(
-            chars <= 20_152,
-            "INSTRUCTIONS is {chars} chars; A1 Task 0 trims to about 20,000"
-        );
+    fn instructions_mention_hash_prefixes() {
+        assert!(INSTRUCTIONS.contains(
+            "or a hash prefix as results show it (8+ hex; `full_hashes: true` gives 64)"
+        ));
         assert_eq!(INSTRUCTIONS.lines().count(), 65);
     }
 

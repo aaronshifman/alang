@@ -455,6 +455,13 @@ fn a_commit_keeps_this_session_and_stales_the_others() {
     let moved = r["commit"]["moved"].as_array().unwrap();
     let committed = moved.iter().find(|m| m["name"] == "f").expect("f moved");
     assert!(same_member(&committed["new"], &r["hash"]), "{r}");
+    // The commit's members are short, as `update` replies (A1 T9), and the new code's `hash`
+    // is the committed member's short hash.
+    assert!(committed["new"].as_str().unwrap().len() < 64, "{r}");
+    assert_eq!(
+        r["hash"],
+        json!(format!("#{}", committed["new"].as_str().unwrap()))
+    );
     assert_eq!(f.step(a, "continue")["value"], "40");
     f.ok("debug_rewind", json!({"session": a, "snapshot": "s"}));
     assert_eq!(f.step(a, "continue")["value"], "40");

@@ -167,16 +167,25 @@ pub(crate) fn member_name(conn: &Connection, kind: Kind, m: MemberRef) -> DbResu
     if let Some(n) = crate::prelude::prelude_name(m) {
         return Ok(n.to_string());
     }
-    let mounts = mounts(conn)?;
-    let rank = name_rank(&mounts);
-    if let Some((n, _)) = crate::db::names_pointing_to(conn, kind, &m.hash)?
-        .into_iter()
-        .filter(|(_, r)| *r == m)
-        .min_by_key(|(n, _)| rank(n))
-    {
+    if let Some(n) = current_name(conn, kind, m)? {
         return Ok(n);
     }
     unnamed(conn, m)
+}
+
+/// The current name `load_view` gives member `m` (the first by rank), if any is bound to it.
+pub(crate) fn current_name(
+    conn: &Connection,
+    kind: Kind,
+    m: MemberRef,
+) -> DbResult<Option<String>> {
+    let mounts = mounts(conn)?;
+    let rank = name_rank(&mounts);
+    Ok(crate::db::names_pointing_to(conn, kind, &m.hash)?
+        .into_iter()
+        .filter(|(_, r)| *r == m)
+        .min_by_key(|(n, _)| rank(n))
+        .map(|(n, _)| n))
 }
 
 /// Builds the view of the current namespace, minus `exclude` (names about to be redefined, whose

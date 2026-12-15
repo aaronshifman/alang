@@ -810,7 +810,10 @@ fn old_versions_can_be_looked_up_by_display_name_or_hash() {
     );
     let d = c.view("f#").unwrap_err();
     assert_eq!(d.code, "store.ambiguous");
-    assert!(d.message.contains(&old_f.hash.short()), "{d:?}");
+    // Each candidate is listed by its short hash, as results print it (A1 T9).
+    let old_short = c.short_hash(&old_f.hash).unwrap();
+    assert!(d.message.contains(&format!("{old_short} (f#")), "{d:?}");
+    assert!(!d.message.contains(&full), "no full hash: {d:?}");
     assert_eq!(
         code(c.view(&format!("{full}:5")).map_err(|d| vec![d])),
         "store.not_found"
@@ -1080,4 +1083,31 @@ fn hashes_print_short_and_resolve_from_prefixes() {
     let name = format!("(def {spelled} 7)");
     cb.define(&name).unwrap();
     assert_eq!(cb.view(&spelled).unwrap().source, name);
+}
+
+/// `history` takes a hash prefix as `view` does: the history of its member's current name; a
+/// member with no current name has none (A1 T9).
+#[test]
+fn history_takes_a_hash_prefix() {
+    let mut c = cb();
+    c.define("(def f 1)").unwrap();
+    let old = c.view("f").unwrap().item.hash;
+    c.update("f", "(def f 2)").unwrap();
+    let new = c.view("f").unwrap().item.hash;
+    let short = c.short_hash(&new).unwrap();
+    for q in [
+        short.clone(),
+        format!("#{short}"),
+        format!("{short}:0"),
+        new.to_string(),
+    ] {
+        let h = c.history(&q).unwrap();
+        assert_eq!(h, c.history("f").unwrap(), "{q}");
+        assert_eq!(h.len(), 2, "{q}");
+    }
+    // The old version has no current name: nothing to show.
+    let old_short = c.short_hash(&old).unwrap();
+    assert_eq!(c.history(&old_short).unwrap_err().code, "store.not_found");
+    // A name never bound has no entries (the `history` tool says `store.not_found`).
+    assert!(c.history("nope").unwrap().is_empty());
 }

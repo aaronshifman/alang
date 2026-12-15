@@ -4,9 +4,9 @@
 //! alang guide
 //! alang migrate <old-file> <new-file>
 //! alang serve  --codebase <file> [--allow-net] [--allow-fs]
-//! alang define --codebase <file> <source-file|-> [--json]
-//! alang update --codebase <file> <name> <source-file|-> [--json]
-//! alang fill   --codebase <file> <name> <hole> <source-file|-> [--json]
+//! alang define --codebase <file> <source-file|-> [--json [--full-hashes]]
+//! alang update --codebase <file> <name> <source-file|-> [--json [--full-hashes]]
+//! alang fill   --codebase <file> <name> <hole> <source-file|-> [--json [--full-hashes]]
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
 //!              [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
@@ -21,10 +21,10 @@
 //! alang note   add  --codebase <file> <name> <text-file|->
 //! alang note   edit --codebase <file> <name> <id> <text-file|->
 //! alang note   rm   --codebase <file> <name> <id>
-//! alang view   --codebase <file> <name> [--json]
-//! alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json]
-//! alang typeof --codebase <file> '<expr>' [--json]
-//! alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json] <pattern>
+//! alang view   --codebase <file> <name> [--json [--full-hashes]]
+//! alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json [--full-hashes]]
+//! alang typeof --codebase <file> '<expr>' [--json [--full-hashes]]
+//! alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json [--full-hashes]] <pattern>
 //! alang build  --codebase <file> --main <name> -o <out>
 //! alang export --codebase <file> <dir>
 //! alang import --codebase <file> <dir>
@@ -67,9 +67,9 @@ const USAGE: &str = "usage:
   alang guide
   alang migrate <old-file> <new-file>
   alang serve  --codebase <file> [--allow-net] [--allow-fs]
-  alang define --codebase <file> <source-file|-> [--json]
-  alang update --codebase <file> <name> <source-file|-> [--json]
-  alang fill   --codebase <file> <name> <hole> <source-file|-> [--json]
+  alang define --codebase <file> <source-file|-> [--json [--full-hashes]]
+  alang update --codebase <file> <name> <source-file|-> [--json [--full-hashes]]
+  alang fill   --codebase <file> <name> <hole> <source-file|-> [--json [--full-hashes]]
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
                [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
@@ -84,10 +84,10 @@ const USAGE: &str = "usage:
   alang note   add  --codebase <file> <name> <text-file|->
   alang note   edit --codebase <file> <name> <id> <text-file|->
   alang note   rm   --codebase <file> <name> <id>
-  alang view   --codebase <file> <name> [--json]
-  alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json]
-  alang typeof --codebase <file> '<expr>' [--json]
-  alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json] <pattern>
+  alang view   --codebase <file> <name> [--json [--full-hashes]]
+  alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json [--full-hashes]]
+  alang typeof --codebase <file> '<expr>' [--json [--full-hashes]]
+  alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json [--full-hashes]] <pattern>
   alang build  --codebase <file> --main <name> -o <out>
   alang export --codebase <file> <dir>
   alang import --codebase <file> <dir>
@@ -169,7 +169,9 @@ one prints `passed (proved)`; any other keeps its evidence and adds `; proof: ST
 `update` replaces one name (a spec by its target's name), as the MCP tool does. `fill` replaces
 one typed hole (`?` or `?name`) of a definition, <hole> being its number or name as `view`
 shows it, and prints what `update` prints. `view`, `ls`, `find` and `typeof` are the MCP tools;
-`--json` prints the tool's result as one JSON line.
+`--json` prints the tool's result as one JSON line, with hashes as
+the tool gives them (the shortest unambiguous prefix, 8+ hex digits); `--full-hashes` prints
+64-hex ones.
 `find` with a bare word matches names (substring), with a parenthesised pattern types; a bare
 capitalised type name does both. A prefix or pattern starting with `lib.` includes libraries;
 `--include-libs` includes them always.
@@ -247,6 +249,8 @@ struct Args {
     /// `--json` was given (`define`, `update`, `fill`, `view`, `ls`, `find` and `typeof` print the MCP
     /// tool's reply).
     json: bool,
+    /// `--full-hashes` was given (with `--json`: 64-hex hashes, not the shortest prefixes).
+    full_hashes: bool,
     /// `--namespace <ns>` (`ls` and `find` look only in `ns`).
     namespace: Option<String>,
     /// `--include-libs` was given (`ls` and `find` also look in installed libraries).
@@ -254,6 +258,27 @@ struct Args {
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
+}
+
+impl Args {
+    /// How a report command prints, from `--json` and `--full-hashes`.
+    fn output(&self) -> Out {
+        match (self.json, self.full_hashes) {
+            (false, _) => Out::Lines,
+            (true, false) => Out::Json,
+            (true, true) => Out::FullJson,
+        }
+    }
+}
+
+/// How a report command prints: text lines, or the MCP tool's reply as one JSON line, its
+/// hashes the shortest unambiguous prefixes (as the tool replies) or, with `--full-hashes`,
+/// 64-hex (A1 T9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Out {
+    Lines,
+    Json,
+    FullJson,
 }
 
 fn usage(msg: &str) -> ExitCode {
@@ -288,6 +313,7 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--allow-net" if flags => a.allow_net = true,
             "--allow-fs" if flags => a.allow_fs = true,
             "--json" if flags => a.json = true,
+            "--full-hashes" if flags => a.full_hashes = true,
             "--namespace" if flags => a.namespace = Some(value(arg)?),
             "--include-libs" if flags => a.include_libs = true,
             "-o" if flags => a.out = Some(value(arg)?.into()),
@@ -436,46 +462,72 @@ fn on_worker<T: Send + 'static>(
 }
 
 /// A command that prints a report: runs `f` on the worker, then prints the report's JSON as
-/// one line under `--json`, or else its text lines.
-fn report_command<R: Send + 'static>(
+/// one line under `--json` (its hashes shortened there, as the MCP tool's are, unless
+/// `--full-hashes`), or else its text lines.
+fn report_command<R: 'static>(
     w: Worker,
-    json: bool,
+    out: Out,
     f: impl FnOnce(&mut State) -> Result<R, Vec<Diagnostic>> + Send + 'static,
     to_json: fn(&R) -> Value,
     to_lines: fn(&R) -> Vec<String>,
 ) -> Result<ExitCode, ExitCode> {
-    let r = on_worker(&w, f)?;
-    if json {
-        println!("{}", to_json(&r));
-    } else {
-        for l in to_lines(&r) {
-            println!("{l}");
-        }
+    let printed = on_worker(&w, move |st| {
+        let r = f(st)?;
+        Ok(match out {
+            Out::Lines => to_lines(&r),
+            Out::Json | Out::FullJson => {
+                let mut v = to_json(&r);
+                if out == Out::Json {
+                    tools::shorten_hashes(&st.cb, &mut v);
+                }
+                vec![v.to_string()]
+            }
+        })
+    })?;
+    for l in printed {
+        println!("{l}");
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn define(codebase: PathBuf, file: &str, json: bool) -> Result<ExitCode, ExitCode> {
+fn define(codebase: PathBuf, file: &str, out: Out) -> Result<ExitCode, ExitCode> {
     // Read before opening: `open` creates the codebase, so an unreadable file leaves none.
     let source = read_text(file)?;
     let w = open(codebase)?;
     report_command(
         w,
-        json,
-        move |st| tools::define_report(st, DefineParams { source }),
+        out,
+        move |st| {
+            tools::define_report(
+                st,
+                DefineParams {
+                    source,
+                    full_hashes: None,
+                },
+            )
+        },
         tools::define_json,
         render::define_lines,
     )
 }
 
-fn update(codebase: PathBuf, name: String, file: &str, json: bool) -> Result<ExitCode, ExitCode> {
+fn update(codebase: PathBuf, name: String, file: &str, out: Out) -> Result<ExitCode, ExitCode> {
     // Opened before the text is read, so a missing codebase never waits on stdin.
     let w = open_existing(codebase)?;
     let source = read_text(file)?;
     report_command(
         w,
-        json,
-        move |st| tools::update_report(st, UpdateParams { name, source }),
+        out,
+        move |st| {
+            tools::update_report(
+                st,
+                UpdateParams {
+                    name,
+                    source,
+                    full_hashes: None,
+                },
+            )
+        },
         tools::update_json,
         render::update_lines,
     )
@@ -487,15 +539,25 @@ fn fill(
     name: String,
     hole: String,
     file: &str,
-    json: bool,
+    out: Out,
 ) -> Result<ExitCode, ExitCode> {
     // Opened before the text is read, as in `update`.
     let w = open_existing(codebase)?;
     let source = read_text(file)?;
     report_command(
         w,
-        json,
-        move |st| tools::fill_report(st, FillParams { name, hole, source }),
+        out,
+        move |st| {
+            tools::fill_report(
+                st,
+                FillParams {
+                    name,
+                    hole,
+                    source,
+                    full_hashes: None,
+                },
+            )
+        },
         tools::update_json,
         render::update_lines,
     )
@@ -865,11 +927,19 @@ fn note(codebase: PathBuf, sub: &str, args: &[String]) -> Result<ExitCode, ExitC
     Ok(ExitCode::SUCCESS)
 }
 
-fn view(codebase: PathBuf, name: String, json: bool) -> Result<ExitCode, ExitCode> {
+fn view(codebase: PathBuf, name: String, out: Out) -> Result<ExitCode, ExitCode> {
     report_command(
         open_existing(codebase)?,
-        json,
-        move |st| tools::view_report(st, NameParams { name }),
+        out,
+        move |st| {
+            tools::view_report(
+                st,
+                NameParams {
+                    name,
+                    full_hashes: None,
+                },
+            )
+        },
         tools::view_json,
         render::view_lines,
     )
@@ -880,24 +950,25 @@ fn ls(codebase: PathBuf, prefix: Option<String>, a: &Args) -> Result<ExitCode, E
         prefix,
         namespace: a.namespace.clone(),
         include_libs: a.include_libs,
+        full_hashes: None,
     };
     report_command(
         open_existing(codebase)?,
-        a.json,
+        a.output(),
         move |st| tools::ls_report(st, p),
         tools::ls_json,
         render::ls_lines,
     )
 }
 
-fn typeof_(codebase: PathBuf, expr: String, json: bool) -> Result<ExitCode, ExitCode> {
+fn typeof_(codebase: PathBuf, expr: String, out: Out) -> Result<ExitCode, ExitCode> {
     report_command(
         open_existing(codebase)?,
-        json,
+        out,
         move |st| {
             let t = tools::type_of_report(st, TypeofParams { expr })?;
             // Plain output carries the stale notes on stderr; `--json` has them in `notes`.
-            if !json {
+            if out == Out::Lines {
                 print_diagnostics(&t.notes);
             }
             Ok(t)
@@ -913,10 +984,11 @@ fn find(codebase: PathBuf, pattern: String, a: &Args) -> Result<ExitCode, ExitCo
         docs: a.docs,
         namespace: a.namespace.clone(),
         include_libs: a.include_libs,
+        full_hashes: None,
     };
     report_command(
         open_existing(codebase)?,
-        a.json,
+        a.output(),
         move |st| tools::find_report(st, p),
         tools::find_json,
         render::find_lines,
@@ -1428,6 +1500,9 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             rest.join(", ")
         )));
     }
+    if a.full_hashes && !a.json {
+        return Err(usage("`--full-hashes` goes with `--json`"));
+    }
     if (a.namespace.is_some() || a.include_libs) && !matches!(cmd.as_str(), "ls" | "find") {
         return Err(usage(
             "only `ls` and `find` take `--namespace` and `--include-libs`",
@@ -1483,12 +1558,17 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         "define" => {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
-            define(codebase, &a.positional[0], a.json)
+            define(codebase, &a.positional[0], a.output())
         }
         "update" => {
             no_extra(&a, 2)?;
             only_codebase(&a)?;
-            update(codebase, a.positional[0].clone(), &a.positional[1], a.json)
+            update(
+                codebase,
+                a.positional[0].clone(),
+                &a.positional[1],
+                a.output(),
+            )
         }
         "fill" => {
             no_extra(&a, 3)?;
@@ -1498,7 +1578,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                 a.positional[0].clone(),
                 a.positional[1].clone(),
                 &a.positional[2],
-                a.json,
+                a.output(),
             )
         }
         "eval" => {
@@ -1607,7 +1687,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         "view" => {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
-            view(codebase, a.positional[0].clone(), a.json)
+            view(codebase, a.positional[0].clone(), a.output())
         }
         "ls" => {
             if a.positional.len() > 1 {
@@ -1619,7 +1699,7 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         "typeof" => {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
-            typeof_(codebase, a.positional[0].clone(), a.json)
+            typeof_(codebase, a.positional[0].clone(), a.output())
         }
         "find" => {
             no_extra(&a, 1)?;

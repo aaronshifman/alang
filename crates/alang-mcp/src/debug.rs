@@ -1123,7 +1123,7 @@ pub fn breaks(st: &mut State, p: DebugBreaksParams) -> Reply {
         for (b, t) in st.breaks.list().zip(&mut list) {
             match retargets.iter().find(|r| r.id() == b.id) {
                 Some(Retarget::Moved { to, per_hit, .. }) => {
-                    t["session"] = json!({ "moved_to": member_text(*to) });
+                    t["session"] = json!({ "moved_to": member_text(&st.cb, *to) });
                     // Its `when` typed in the code it moved to, as `typing` says for the
                     // stored code.
                     if b.when.is_some() {
@@ -1137,7 +1137,7 @@ pub fn breaks(st: &mut State, p: DebugBreaksParams) -> Reply {
             }
         }
         if edits.has_redirects() {
-            redirects = Some(redirects_json(&edits));
+            redirects = Some(redirects_json(&st.cb, &edits));
         }
     }
     let mut v = json!({ "breakpoints": list });
@@ -2023,7 +2023,7 @@ pub fn redefine(st: &mut State, p: DebugRedefineParams, _halt: &Halt) -> Answer 
                 o.edits_seen = seen;
             }
             let relinked = relinked.map_err(|e| session_error(id, done, &snaps, e))?;
-            let mut v = redefined_json(&r, &edits, relinked, done || ended);
+            let mut v = redefined_json(&st.cb, &r, &edits, relinked, done || ended);
             if let Some(c) = commit {
                 match commit_redefinition(st, id, c) {
                     Ok(u) => v["commit"] = u,
@@ -2108,6 +2108,8 @@ fn redefine_prepare(
             name: r.name.clone(),
             // As given: `update` resolves a relative name itself.
             source: p.source,
+            // The reply is shortened as `debug_redefine`'s `full_hashes` asks.
+            full_hashes: None,
         },
         generation: *generation,
     });
@@ -2199,23 +2201,26 @@ fn commit_redefinition(st: &mut State, id: u64, c: Commit) -> Result<Value, Vec<
     Ok(tools::update_json(&report))
 }
 
-/// A member as `debug_redefine` prints it: `#` and its group's short hash, then `:INDEX` for
-/// a member of a recursive group other than its first (as tools print a member `HASH:N`).
-fn member_text((h, i): (Hash, u32)) -> String {
+/// A member as `debug_redefine` prints it: `#` and its group's shortest unambiguous hash
+/// prefix (`Codebase::short_hash`, as tools print hashes, A1 T9), then `:INDEX` for a member of
+/// a recursive group other than its first (as tools print a member `HASH:N`). A session's new
+/// code is not stored: its prefix is one no stored member shares.
+fn member_text(cb: &Codebase, (h, i): (Hash, u32)) -> String {
+    let short = cb.short_hash(&h).unwrap_or_else(|_| h.short());
     match i {
-        0 => format!("#{}", h.short()),
-        i => format!("#{}:{i}", h.short()),
+        0 => format!("#{short}"),
+        i => format!("#{short}:{i}"),
     }
 }
 
 /// A session's active redirects, as `debug_redefine` and `debug_breaks {session}` list them
 /// (A22 f).
-fn redirects_json(edits: &Edits) -> Value {
+fn redirects_json(cb: &Codebase, edits: &Edits) -> Value {
     edits
         .redirects()
         .iter()
         .map(|RedirectInfo { name, from, to }| {
-            json!({ "name": name, "from": member_text(*from), "to": member_text(*to) })
+            json!({ "name": name, "from": member_text(cb, *from), "to": member_text(cb, *to) })
         })
         .collect()
 }
@@ -2223,11 +2228,17 @@ fn redirects_json(edits: &Edits) -> Value {
 /// `debug_redefine`'s reply (A22 a): the redefinition, the session's redirects after it, and
 /// whether the paused run took it at once (with its stop's location). `ended`: the session's
 /// program has ended, or the session was ended meanwhile, so nothing is live there.
-fn redefined_json(r: &Redefined, edits: &Edits, relinked: Relinked, ended: bool) -> Value {
-    let redirects = redirects_json(edits);
+fn redefined_json(
+    cb: &Codebase,
+    r: &Redefined,
+    edits: &Edits,
+    relinked: Relinked,
+    ended: bool,
+) -> Value {
+    let redirects = redirects_json(cb, edits);
     let mut v = json!({
         "name": r.name,
-        "hash": member_text(r.member),
+        "hash": member_text(cb, r.member),
         "names": r.names,
         "type": r.type_text,
         "redirects": redirects,

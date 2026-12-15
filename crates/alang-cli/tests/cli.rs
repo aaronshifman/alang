@@ -3933,6 +3933,47 @@ fn json_output_equals_the_mcp_result() {
         assert_eq!(reply.unwrap(), from_cli, "{args:?}");
     }
     drop(w);
+    // `--full-hashes` prints what `full_hashes: true` replies: 64-hex hashes (A1 T9).
+    let o = alang(&["view", "--json", "--full-hashes", "--codebase", &db, "f"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let full: Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+    assert_eq!(
+        full["item"]["hash"].as_str().map(str::len),
+        Some(64),
+        "{full}"
+    );
+    let w = alang_mcp::Worker::open(PathBuf::from(&db)).unwrap();
+    let reply = w.call_blocking(|st| {
+        alang_mcp::tools::dispatch(st, "view", json!({ "name": "f", "full_hashes": true }))
+    });
+    assert_eq!(reply.unwrap(), full);
+    drop(w);
+}
+
+/// `--json` prints short hashes; `--full-hashes` goes with `--json` only (A1 T9).
+#[test]
+fn json_hashes_are_short_unless_full_hashes() {
+    let tmp = temp_dir("json-short");
+    let db = tmp.path().join("c.db").to_string_lossy().into_owned();
+    let o = alang_with_stdin(&["define", "--json", "--codebase", &db, "-"], "(def k 1)");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+    let short = v["items"][0]["hash"].as_str().unwrap().to_string();
+    assert!((8..64).contains(&short.len()), "{v}");
+    assert!(v["items"][0].get("index").is_none(), "{v}");
+    // The short hash is a name for `view`.
+    let o = alang(&["view", "--json", "--codebase", &db, &short]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+    assert_eq!(v["item"]["name"], "k", "{v}");
+    assert_eq!(v["item"]["hash"], short.as_str(), "{v}");
+    let o = alang(&["view", "--full-hashes", "--codebase", &db, "k"]);
+    status(&o, 2);
+    assert!(
+        stderr(&o).contains("`--full-hashes` goes with `--json`"),
+        "{}",
+        stderr(&o)
+    );
 }
 
 /// `fill --json` prints exactly what the MCP `fill` tool replies, each on its own image with

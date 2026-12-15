@@ -72,6 +72,12 @@ fn is_hex64(v: &Value) -> bool {
         .is_some_and(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// A hash as results show it (A1 T9): its shortest unambiguous prefix, 8+ hex digits.
+fn is_short_hex(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|s| (8..64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 #[test]
 fn define_returns_items_with_types() {
     let f = fx();
@@ -81,8 +87,9 @@ fn define_returns_items_with_types() {
     assert_eq!(items[0]["kind"], "data");
     assert_eq!(items[0]["name"], "List");
     assert_eq!(items[0]["type"], "(List a)");
-    assert_eq!(items[0]["index"], 0);
-    assert!(is_hex64(&items[0]["hash"]), "{}", items[0]["hash"]);
+    // Member 0 has no `index`; its hash is short (A1 T9).
+    assert!(items[0].get("index").is_none(), "{}", items[0]);
+    assert!(is_short_hex(&items[0]["hash"]), "{}", items[0]["hash"]);
     assert_eq!(items[1]["kind"], "term");
     assert_eq!(items[1]["name"], "length");
     assert_eq!(items[1]["type"], "(forall (a) (-> (List a) Int))");
@@ -220,7 +227,7 @@ fn update_reports_moves_and_todo() {
     assert_eq!(moved[0]["kind"], "term");
     assert_eq!(moved[0]["name"], "one");
     assert_eq!(moved[0]["old"], old_one);
-    assert!(is_hex64(&moved[0]["new"]));
+    assert!(is_short_hex(&moved[0]["new"]), "{r}");
     assert_ne!(moved[0]["new"], old_one);
     let todo = r["todo"].as_array().unwrap();
     assert_eq!(todo.len(), 1, "{r}");
@@ -578,7 +585,7 @@ fn queries() {
     assert_eq!(entries[0]["new"], old);
     assert_eq!(entries[0]["cause"], "define");
     assert_eq!(entries[1]["old"], old);
-    assert!(is_hex64(&entries[1]["new"]));
+    assert!(is_short_hex(&entries[1]["new"]), "{h}");
     assert_eq!(entries[1]["cause"], "update");
 }
 
@@ -2522,6 +2529,66 @@ fn stale_notes_are_capped() {
         "{:?}",
         notes[19]
     );
-    assert_eq!(notes[20].message, "1 more names in todo are reached");
+    assert_eq!(notes[20].message, "1 more name in todo is reached");
+    let more: Vec<alang_store::Stale> = stale.iter().chain(&stale[..1]).cloned().collect();
+    assert_eq!(
+        tools::stale_notes(&more, "ran")[20].message,
+        "2 more names in todo are reached"
+    );
     assert_eq!(tools::stale_notes(&stale[..20], "ran").len(), 20);
+}
+
+/// R3.17 / H-4: results carry short hashes, prefixes work as input, full_hashes restores 64-hex.
+#[test]
+fn hashes_are_short_unless_asked() {
+    let f = fx();
+    let r = f.ok("define", json!({"source": format!("{LIST}\n{LENGTH}")}));
+    let item = &r["items"][1];
+    let short = item["hash"].as_str().unwrap().to_string();
+    assert!((8..64).contains(&short.len()), "{item}");
+    assert!(item.get("index").is_none(), "{item}");
+    let full = f.ok("ls", json!({"full_hashes": true}));
+    let len_item = full["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "length")
+        .unwrap()
+        .clone();
+    assert!(is_hex64(&len_item["hash"]), "{len_item}");
+    assert!(len_item["hash"].as_str().unwrap().starts_with(&short));
+    // Prefix input, bare and with #, for view and history.
+    for q in [short.clone(), format!("#{short}")] {
+        let v = f.ok("view", json!({"name": q}));
+        assert_eq!(v["item"]["hash"], json!(short));
+        let h = f.ok("history", json!({"name": q}));
+        assert_eq!(h["entries"][0]["new"], json!(short), "{h}");
+    }
+    // update's moved: short old and new; history's too.
+    let r = f.ok(
+        "update",
+        json!({"name": "length", "source": "(def length (fn (xs) (match xs ((Nil) 0) ((Cons _ r) (+ (length r) 1)))))"}),
+    );
+    let m = r["moved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "length")
+        .unwrap()
+        .clone();
+    assert_eq!(m["old"], json!(short), "{m}");
+    assert!(m["new"].as_str().unwrap().len() < 64, "{m}");
+    let h = f.ok("history", json!({"name": "length"}));
+    assert_eq!(h["entries"][1]["new"], m["new"], "{h}");
+    // The old version has no current name: no history.
+    assert_eq!(f.err("history", json!({"name": short})), "store.not_found");
+    // A note's `at` is short too.
+    f.ok("note_add", json!({"name": "length", "text": "counts"}));
+    let ns = f.ok("notes", json!({"name": "length"}));
+    assert_eq!(ns["notes"][0]["at"], m["new"], "{ns}");
+    // Untouched: names under `old`/`new`.
+    f.ok("define", json!({"source": "(namespace geo)\n(def area 1)"}));
+    let r = f.ok("rename_namespace", json!({"old": "geo", "new": "shapes"}));
+    assert_eq!(r["moved"][0]["old"], "geo.area", "{r}");
+    assert_eq!(r["moved"][0]["new"], "shapes.area", "{r}");
 }

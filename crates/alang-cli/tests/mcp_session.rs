@@ -250,6 +250,15 @@ fn an_agent_session_over_stdio() {
     // 5. A type-changing update of `to-list`: its only dependent is `main` (its self-reference
     // is not a dependency), which no longer checks and goes to todo, keeping its old version.
     let main_before = s.ok("view", json!({ "name": "main" }))["item"]["hash"].clone();
+    // Over the wire too, results show short hashes, and a short hash is a name (A1 T9).
+    let short = main_before.as_str().unwrap();
+    assert!((8..64).contains(&short.len()), "{main_before}");
+    assert_eq!(
+        s.ok("view", json!({ "name": short }))["item"]["name"],
+        "main"
+    );
+    let full = s.ok("view", json!({ "name": "main", "full_hashes": true }))["item"]["hash"].clone();
+    assert!(full.as_str().unwrap().len() == 64 && full.as_str().unwrap().starts_with(short));
     let u = s.ok("update", json!({ "name": "to-list", "source": KEYS_ONLY }));
     assert_eq!(names(&u["moved"]), ["to-list"]);
     assert_eq!(names(&u["todo"]), ["main"]);

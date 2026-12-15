@@ -955,6 +955,10 @@ impl Repl {
                 let mut input = json!({ "session": session, "name": name, "source": source });
                 if commit {
                     input["commit"] = json!(true);
+                    // The commit's `update` reply is read back into a report
+                    // (`render::update_report_of`), which needs whole hashes; the lines
+                    // print `#xxxxxxxx` as `alang update` does.
+                    input["full_hashes"] = json!(true);
                 }
                 redefined(
                     &self.call("debug_redefine", input)?,

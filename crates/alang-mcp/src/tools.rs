@@ -21,8 +21,8 @@ use alang_interp::{
     Config, EvalOutcome, Evaluated, FsPolicy, Halt, NetPolicy, Prepared, expansion, prepare_eval,
 };
 use alang_store::{
-    Codebase, HCore, HoleInfo, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note, Stale,
-    TodoItem,
+    Codebase, HCore, Hash, HoleInfo, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note,
+    Stale, TodoItem,
 };
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::type_text;
@@ -43,6 +43,9 @@ pub struct DefineParams {
     /// Optional leading `(namespace NS)` and `(use NS)` directives put the new names in `NS`
     /// and say where to look up names. Use `update` to change an existing name.
     pub source: String,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -57,6 +60,9 @@ pub struct UpdateParams {
     /// say where else to look up names. Dependents are re-checked against it; those that no
     /// longer check, or whose type changes, go to the todo list.
     pub source: String,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -70,6 +76,9 @@ pub struct FillParams {
     /// The expression to put in its place, written as in `view`'s source; it may hold holes
     /// itself.
     pub source: String,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -120,9 +129,13 @@ pub struct TypeofParams {
 #[schemars(crate = "rmcp::schemars")]
 pub struct NameParams {
     /// The data type or definition to look up: a current full name (`length`, `geo.area`), the
-    /// display name of an old or unnamed version (`length#1a2b3c4d`, a hash prefix), a full
-    /// 64-digit hex hash (member 0 of its group), or `HASH:N` for member N of a group.
+    /// display name of an old or unnamed version (`length#1a2b3c4d`), or a hash prefix as
+    /// results show it (8+ hex, `#prefix`, a full 64-digit hash too: member 0 of its group;
+    /// `prefix:N` for member N of a recursive group).
     pub name: String,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -150,6 +163,9 @@ pub struct FindParams {
     /// `lib.NAME.lib.…`, stay hidden unless `namespace` is inside one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_libs: bool,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -167,14 +183,21 @@ pub struct LsParams {
     /// `lib.NAME.lib.…`, stay hidden unless `namespace` is inside one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_libs: bool,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct HistoryParams {
-    /// A name, current or former. Returns every change to what that name pointed at, oldest
-    /// first.
+    /// A name, current or former, or a hash prefix (8+ hex, `#prefix`, `prefix:N`): the
+    /// history of its member's current name. Returns every change to what that name pointed
+    /// at, oldest first.
     pub name: String,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -216,6 +239,9 @@ pub struct AssumptionsParams {}
 pub struct UnassumeParams {
     /// The definition whose `(assume-total NAME)` claim to remove, e.g. `geo.down`.
     pub name: String,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -223,6 +249,9 @@ pub struct UnassumeParams {
 pub struct NotesParams {
     /// A current data type or definition name, or a unique short name for one.
     pub name: String,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -288,6 +317,9 @@ pub struct LibUpgradeParams {
     /// Report what would change without changing anything.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -494,6 +526,9 @@ pub struct DebugRedefineParams {
     /// and the redefinition stays this session's only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<bool>,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
 }
 
 pub(crate) fn one(d: Diagnostic) -> Vec<Diagnostic> {
@@ -527,14 +562,17 @@ fn member_ref(m: &MemberRef) -> String {
     }
 }
 
+/// An item; `index` only for a member other than its group's first (A1 T9).
 fn item_json(i: &Item) -> Value {
     let mut v = json!({
         "kind": i.kind.as_str(),
         "name": i.name,
         "hash": i.hash.to_string(),
-        "index": i.idx,
         "type": i.type_text,
     });
+    if i.idx != 0 {
+        v["index"] = json!(i.idx);
+    }
     if i.notes > 0 {
         v["notes"] = json!(i.notes);
     }
@@ -1573,10 +1611,10 @@ pub fn stale_notes(stale: &[Stale], verb: &str) -> Vec<Diagnostic> {
         out.push(
             Diagnostic::new(
                 "eval.stale",
-                format!(
-                    "{} more names in todo are reached",
-                    stale.len() - MAX_STALE_NOTES
-                ),
+                match stale.len() - MAX_STALE_NOTES {
+                    1 => "1 more name in todo is reached".to_string(),
+                    n => format!("{n} more names in todo are reached"),
+                },
             )
             .hint(hint),
         );
@@ -2320,6 +2358,62 @@ pub const TOOLS: &[&str] = &[
     "libs",
 ];
 
+/// The keys whose string values are member references in tool results (A1 §2.7): an item's
+/// `hash`, `update`'s and `history`'s `old`/`new`, a note's `at`.
+const HASH_KEYS: &[&str] = &["hash", "old", "new", "at"];
+
+/// `HASH` or `HASH:N` with a full 64-hex HASH: the hash and the `:N` suffix.
+fn full_ref(s: &str) -> Option<(Hash, &str)> {
+    let (hex, rest) = s.split_at_checked(64)?;
+    let index = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    if !(rest.is_empty() || rest.strip_prefix(':').is_some_and(index)) {
+        return None;
+    }
+    Some((Hash::from_hex(hex)?, rest))
+}
+
+/// Rewrites every member reference in `v` (a string under one of `HASH_KEYS` that is a full
+/// hash, optionally `:N`) to its shortest unambiguous prefix, keeping `:N` (H-4). Other strings,
+/// such as a renamed namespace's `old` name, are not full hashes and are left alone; so is a
+/// hash that can't be shortened.
+pub fn shorten_hashes(cb: &Codebase, v: &mut Value) {
+    fn walk(cb: &Codebase, v: &mut Value, memo: &mut HashMap<Hash, String>) {
+        match v {
+            Value::Object(o) => {
+                for (k, x) in o.iter_mut() {
+                    if HASH_KEYS.contains(&k.as_str())
+                        && let Value::String(s) = x
+                        && let Some((h, rest)) = full_ref(s)
+                    {
+                        let short = memo
+                            .entry(h)
+                            .or_insert_with(|| cb.short_hash(&h).unwrap_or_else(|_| h.to_string()));
+                        *s = format!("{short}{rest}");
+                    } else {
+                        walk(cb, x, memo);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(cb, x, memo)),
+            _ => {}
+        }
+    }
+    walk(cb, v, &mut HashMap::new());
+}
+
+/// Whether a call asked for full hashes (`full_hashes: true`, accepted by every tool).
+fn wants_full(input: &Value) -> bool {
+    input.get("full_hashes").and_then(Value::as_bool) == Some(true)
+}
+
+/// A reply as the call asked for it: its member references short unless `full_hashes`.
+fn hashes_as_asked(cb: &Codebase, full: bool, mut reply: Reply) -> Reply {
+    if !full && let Ok(v) = &mut reply {
+        shorten_hashes(cb, v);
+    }
+    reply
+}
+
 /// `input` as `tool`'s parameters (`mcp.bad_params` if they don't parse).
 fn params<P: DeserializeOwned>(tool: &str, input: &Value) -> Result<P, Vec<Diagnostic>> {
     // A tool called with no arguments gets an empty object.
@@ -2415,8 +2509,12 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
         start,
         redact: st.redact.take(),
     };
+    // Replies made on the worker get short hashes (H-4); a pooled reply (an eval's value, a
+    // debug step) carries no member references.
+    let full = wants_full(&call.input);
     let work = match answer {
-        Answer::Now(mut reply) => {
+        Answer::Now(reply) => {
+            let mut reply = hashes_as_asked(&st.cb, full, reply);
             if let Err(ds) = &mut reply {
                 explain_failed(&st.failed_defines, ds);
             }
@@ -2436,12 +2534,13 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
                 Done::Reply(reply)
             }
             Done::OnWorker(last) => Done::OnWorker(Box::new(move |st| {
-                let mut reply = catch_unwind(AssertUnwindSafe(|| last(st))).unwrap_or_else(|p| {
+                let reply = catch_unwind(AssertUnwindSafe(|| last(st))).unwrap_or_else(|p| {
                     // A last step may write the image (a check's merge, C5b), and a panic may
                     // leave a cache half-updated.
                     st.changed();
                     Err(crashed(&*p))
                 });
+                let mut reply = hashes_as_asked(&st.cb, full, reply);
                 if let Err(ds) = &mut reply {
                     explain_failed(&st.failed_defines, ds);
                 }

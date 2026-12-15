@@ -49,7 +49,8 @@ use crate::resolve::{
 };
 use crate::suggest_name;
 use crate::view::{
-    View, def_scheme, load_data_group, load_term_group, load_view, member_name, unnamed,
+    View, current_name, def_scheme, load_data_group, load_term_group, load_view, member_name,
+    unnamed,
 };
 use crate::walk::{Site, map_form, map_top};
 
@@ -3925,12 +3926,18 @@ impl Codebase {
                 [] => Err(not_found(&self.conn, name)),
                 [(kind, m)] => Ok((*kind, *m, None)),
                 _ => {
+                    // Listed as the hash path lists them: each member's short hash (with its
+                    // index when not 0) and its name.
                     let candidates: Vec<String> = found
                         .iter()
-                        .map(|(_, m)| {
-                            format!("{display}#{} ({}:{})", m.hash.short(), m.hash, m.idx)
+                        .map(|(kind, m)| {
+                            let short = match m.idx {
+                                0 => self.short_hash(&m.hash)?,
+                                i => format!("{}:{i}", self.short_hash(&m.hash)?),
+                            };
+                            Ok(format!("{short} ({})", member_name(&self.conn, *kind, *m)?))
                         })
-                        .collect();
+                        .collect::<Result<_, Diagnostic>>()?;
                     Err(Diagnostic::new(
                         "store.ambiguous",
                         format!(
@@ -4266,8 +4273,29 @@ impl Codebase {
         dependencies(&self.conn, m)
     }
 
+    /// Every change to what `name` pointed at, oldest first. A name never bound that `lookup`
+    /// resolves (a hash prefix, a display name) gives the history of its member's current name;
+    /// `store.not_found` if the member has none (A1 T9). A name nothing resolves has none.
     pub fn history(&self, name: &str) -> Result<Vec<LogEntry>, Diagnostic> {
-        log(&self.conn, name)
+        let entries = log(&self.conn, name)?;
+        if !entries.is_empty() {
+            return Ok(entries);
+        }
+        match self.lookup(name) {
+            // Never bound: no entries (the `history` tool says `store.not_found`).
+            Err(d) if d.code == "store.not_found" => Ok(entries),
+            Err(d) => Err(d),
+            Ok((_, _, Some(_))) => Ok(entries),
+            Ok((kind, m, None)) => match current_name(&self.conn, kind, m)? {
+                Some(n) => log(&self.conn, &n),
+                None => Err(Diagnostic::new(
+                    "store.not_found",
+                    format!("`{name}` is an old version that no current name is bound to"),
+                )
+                .at_path(&AstPath::root(name))
+                .hint("`view` shows its source; `history` takes the name it had")),
+            },
+        }
     }
 
     /// Current definitions whose type can be instantiated to `pattern`, one item per matching

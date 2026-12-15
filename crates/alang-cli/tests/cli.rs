@@ -3531,7 +3531,7 @@ fn json_namespace_and_include_libs_are_refused_elsewhere() {
     status(&o, 2);
     assert!(
         stderr(&o).contains(
-            "only `define`, `update`, `fill`, `view`, `ls`, `find` and `typeof` take `--json`"
+            "only `define`, `update`, `fill`, `view`, `ls`, `find`, `typeof` and `context` take `--json`"
         ),
         "{}",
         stderr(&o)
@@ -3540,7 +3540,7 @@ fn json_namespace_and_include_libs_are_refused_elsewhere() {
     status(&o, 2);
     assert!(
         stderr(&o).contains(
-            "only `define`, `update`, `fill`, `view`, `ls`, `find` and `typeof` take `--json`"
+            "only `define`, `update`, `fill`, `view`, `ls`, `find`, `typeof` and `context` take `--json`"
         ),
         "{}",
         stderr(&o)
@@ -4302,4 +4302,85 @@ fn dry_run_flag_placement_and_no_new_codebase() {
     status(&o, 1);
     assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
     assert!(!db.exists());
+}
+
+/// `spec_codebase` plus `g`, a user of `f`, so `f` has a dependent and `g` a dependency.
+fn context_codebase(tag: &str) -> (tempfile::TempDir, String) {
+    let (dir, db) = spec_codebase(tag);
+    let g = dir.path().join("g.al");
+    std::fs::write(&g, "(def g (fn (x) (f x)))").unwrap();
+    let o = alang(&["define", "--codebase", &db, g.to_str().unwrap()]);
+    status(&o, 0);
+    (dir, db)
+}
+
+/// `context --json` prints exactly what the MCP tool replies (W1a §2, C6).
+#[test]
+fn context_json_equals_the_mcp_result() {
+    use serde_json::{Value, json};
+    let (_tmp, db) = context_codebase("context-json");
+    let runs: [(&[&str], Value); 5] = [
+        (&["f"], json!({ "name": "f" })),
+        (&["f/p"], json!({ "name": "f/p" })),
+        (&["g"], json!({ "name": "g" })),
+        (&["geo.area"], json!({ "name": "geo.area" })),
+        (
+            &["--full-hashes", "f"],
+            json!({ "name": "f", "full_hashes": true }),
+        ),
+    ];
+    let mut cli = Vec::new();
+    for (args, _) in &runs {
+        let mut a = vec!["context", "--json", "--codebase", &db];
+        a.extend(*args);
+        let o = alang(&a);
+        status(&o, 0);
+        let out = stdout(&o);
+        assert_eq!(out.lines().count(), 1, "{args:?}: {out}");
+        cli.push(serde_json::from_str::<Value>(out.trim()).unwrap());
+    }
+    assert_eq!(cli[0]["dependents"]["items"][0]["name"], "g", "{}", cli[0]);
+    assert_eq!(cli[4]["hash"].as_str().unwrap().len(), 64, "{}", cli[4]);
+    let w = alang_mcp::Worker::open(PathBuf::from(&db)).unwrap();
+    for ((args, input), from_cli) in runs.into_iter().zip(cli) {
+        let reply = w.call_blocking(move |st| alang_mcp::tools::dispatch(st, "context", input));
+        assert_eq!(reply.unwrap(), from_cli, "{args:?}");
+    }
+    drop(w);
+}
+
+/// `context` prints lines: the head, then dependencies, dependents and the spec; a missing
+/// name or codebase fails as `view` does.
+#[test]
+fn context_prints_lines() {
+    let (tmp, db) = context_codebase("context-lines");
+    let o = alang(&["context", "--codebase", &db, "f"]);
+    status(&o, 0);
+    let out = stdout(&o);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("term f : (forall (a) (-> a a))  #"),
+        "{out}"
+    );
+    assert!(lines.contains(&"used by term g"), "{out}");
+    assert!(lines.contains(&"spec: checked"), "{out}");
+    assert!(lines.contains(&"  f/p: passed"), "{out}");
+    let o = alang(&["context", "--codebase", &db, "g"]);
+    status(&o, 0);
+    let out = stdout(&o);
+    assert!(out.starts_with("term g : "), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l == "uses term f : (forall (a) (-> a a))"),
+        "{out}"
+    );
+    assert!(out.lines().any(|l| l == "spec: none"), "{out}");
+    let o = alang(&["context", "--codebase", &db, "nope"]);
+    status(&o, 1);
+    assert_eq!(codes(&o), ["store.not_found"], "{}", stderr(&o));
+    let missing = tmp.path().join("none.db").to_string_lossy().into_owned();
+    let o = alang(&["context", "--codebase", &missing, "f"]);
+    status(&o, 1);
+    assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
+    assert!(!tmp.path().join("none.db").exists());
 }

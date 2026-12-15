@@ -2,7 +2,8 @@
 
 use alang_check::CheckResult;
 use alang_mcp::tools::{
-    DefineReport, FindReport, LsReport, MutationChecks, UpdateReport, ViewReport,
+    CONTEXT_CAP, ContextReport, DefineReport, FindReport, LsReport, MutationChecks, UpdateReport,
+    ViewReport,
 };
 use alang_store::{HoleInfo, Kind, MemberRef, TodoItem};
 use serde_json::Value;
@@ -429,6 +430,93 @@ pub fn view_lines(r: &ViewReport) -> Vec<String> {
     }
     if let Some(n) = &r.view.notes {
         out.push(format!("{} (read them with `alang notes`)", n.marker()));
+    }
+    out
+}
+
+/// Pushes `lines`, at most `CONTEXT_CAP` of them, then `... and N more`, as the `context` tool
+/// caps its lists (W1a §2).
+fn push_capped(out: &mut Vec<String>, lines: impl ExactSizeIterator<Item = String>) {
+    let more = lines.len().saturating_sub(CONTEXT_CAP);
+    out.extend(lines.take(CONTEXT_CAP));
+    if more > 0 {
+        out.push(format!("... and {more} more"));
+    }
+}
+
+/// `context`'s lines (W1a §2): `KIND NAME : TYPE  #HASH`, `view`'s header without its `; `
+/// (a data type or effect: its head); `todo: REASON`, `notes: N (S stale)` and `holes: N` when
+/// there are any; `uses KIND NAME : TYPE` per dependency; `used by KIND NAME` per dependent
+/// (with `  (todo: REASON)`); then for a current definition, spec row or law `spec: STATUS`
+/// with `  PROP: STATUS` per property (with `, proof: P` and `  [LOCK]`), `law NAME`,
+/// `refines NAME` and `assume-total: current|stale` (with `, LOCK`); last `lock: STATE`, a
+/// spec row's or law's own. Each list stops at `CONTEXT_CAP` entries.
+pub fn context_lines(r: &ContextReport) -> Vec<String> {
+    let c = &r.context;
+    let head = |i: &alang_store::Item| match i.kind {
+        Kind::Data => format!("data {}", i.type_text),
+        // An effect's head already reads `effect NAME`.
+        Kind::Effect => i.type_text.clone(),
+        _ if i.type_text.is_empty() => format!("{} {}", i.kind.as_str(), i.name),
+        _ => format!("{} {} : {}", i.kind.as_str(), i.name, i.type_text),
+    };
+    let mut out = vec![format!("{}  #{}", head(&c.item), c.item.hash.short())];
+    if let Some(t) = &c.todo {
+        out.push(format!("todo: {t}"));
+    }
+    if c.notes > 0 {
+        out.push(format!("notes: {} ({} stale)", c.notes, c.stale_notes));
+    }
+    if c.holes > 0 {
+        out.push(format!("holes: {}", c.holes));
+    }
+    push_capped(
+        &mut out,
+        c.dependencies.iter().map(|i| format!("uses {}", head(i))),
+    );
+    push_capped(
+        &mut out,
+        c.dependents.iter().map(|d| {
+            let mut s = format!("used by {} {}", d.kind.as_str(), d.name);
+            if let Some(t) = &d.todo {
+                s.push_str(&format!("  (todo: {t})"));
+            }
+            s
+        }),
+    );
+    if alang_mcp::tools::shows_specs(c) {
+        out.push(format!(
+            "spec: {}",
+            alang_mcp::tools::spec_status(&r.checks)
+        ));
+        push_capped(
+            &mut out,
+            r.checks.iter().map(|x| {
+                let mut s = format!("  {}: {}", x.property, x.status.as_str());
+                if let Some(p) = &x.proof {
+                    s.push_str(&format!(", proof: {}", p.status.as_str()));
+                }
+                if let Some((_, Some(l))) = c.spec_rows.iter().find(|(n, _)| *n == x.property) {
+                    s.push_str(&format!("  [{}]", l.as_str()));
+                }
+                s
+            }),
+        );
+        push_capped(&mut out, c.laws.iter().map(|n| format!("law {n}")));
+        push_capped(&mut out, c.refines.iter().map(|n| format!("refines {n}")));
+        if let Some(a) = &c.assumption {
+            let mut s = format!(
+                "assume-total: {}",
+                if a.stale { "stale" } else { "current" }
+            );
+            if let Some(l) = a.lock {
+                s.push_str(&format!(", {}", l.as_str()));
+            }
+            out.push(s);
+        }
+    }
+    if let Some(l) = c.lock {
+        out.push(format!("lock: {}", l.as_str()));
     }
     out
 }
@@ -958,5 +1046,70 @@ mod tests {
         r.checks = Err("store.broken: boom".into());
         let lines = update_lines(&r);
         assert_eq!(update_lines(&update_report_of(&update_json(&r))), lines);
+    }
+
+    /// `context`'s lines: todo, counts, a dependent's todo, a capped list, a property's lock,
+    /// the claim, and the name's own lock (W1a §2).
+    #[test]
+    fn context_lines_cap_lists_and_show_locks() {
+        use alang_store::LockState::{Drifted, Locked};
+        use alang_store::{Assumption, Dependent, MemberRef, NameContext};
+        let at = MemberRef {
+            hash: alang_store::Hash([0x2b; 32]),
+            idx: 0,
+        };
+        let mut dependents: Vec<Dependent> = (0..CONTEXT_CAP + 2)
+            .map(|n| Dependent {
+                kind: Kind::Term,
+                name: format!("u{n:02}"),
+                at,
+                todo: None,
+            })
+            .collect();
+        dependents[0].todo = Some("type changed".into());
+        let r = ContextReport {
+            context: NameContext {
+                item: item(Kind::Term, "f", "(-> Int Int)", 2),
+                current: true,
+                todo: Some("hole".into()),
+                dependencies: vec![item(Kind::Data, "List", "(List a)", 0)],
+                dependents,
+                notes: 2,
+                stale_notes: 1,
+                holes: 1,
+                spec_rows: vec![("f/p".into(), Some(Locked)), ("f/q".into(), None)],
+                laws: vec!["f-law".into()],
+                refines: vec![],
+                assumption: Some(Assumption {
+                    name: "f".into(),
+                    at,
+                    stale: true,
+                    lock: Some(Drifted),
+                }),
+                lock: None,
+            },
+            checks: vec![failed("f/p"), failed("f/q")],
+        };
+        let lines = context_lines(&r);
+        let head = [
+            "term f : (-> Int Int)  #1a1a1a1a",
+            "todo: hole",
+            "notes: 2 (1 stale)",
+            "holes: 1",
+            "uses data (List a)",
+            "used by term u00  (todo: type changed)",
+        ];
+        assert_eq!(lines[..head.len()], head, "{lines:#?}");
+        let tail = [
+            "used by term u49",
+            "... and 2 more",
+            "spec: failing",
+            "  f/p: failed  [locked]",
+            "  f/q: failed",
+            "law f-law",
+            "assume-total: stale, drifted",
+        ];
+        assert_eq!(lines[lines.len() - tail.len()..], tail, "{lines:#?}");
+        assert_eq!(lines.len(), 5 + CONTEXT_CAP + 1 + 5, "{lines:#?}");
     }
 }

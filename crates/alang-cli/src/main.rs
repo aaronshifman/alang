@@ -22,6 +22,7 @@
 //! alang note   edit --codebase <file> <name> <id> <text-file|->
 //! alang note   rm   --codebase <file> <name> <id>
 //! alang view   --codebase <file> <name> [--json [--full-hashes]]
+//! alang context --codebase <file> <name> [--json [--full-hashes]]
 //! alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json [--full-hashes]]
 //! alang typeof --codebase <file> '<expr>' [--json [--full-hashes]]
 //! alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json [--full-hashes]] <pattern>
@@ -85,6 +86,7 @@ const USAGE: &str = "usage:
   alang note   edit --codebase <file> <name> <id> <text-file|->
   alang note   rm   --codebase <file> <name> <id>
   alang view   --codebase <file> <name> [--json [--full-hashes]]
+  alang context --codebase <file> <name> [--json [--full-hashes]]
   alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json [--full-hashes]]
   alang typeof --codebase <file> '<expr>' [--json [--full-hashes]]
   alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json [--full-hashes]] <pattern>
@@ -171,8 +173,9 @@ one typed hole (`?` or `?name`) of a definition, <hole> being its number or name
 shows it, and prints what `update` prints.
 `--dry-run` on `define`, `update` and `fill` does all their work, checks included, prints
 the same (with \"dry_run\": true under `--json`, else a last line `dry run: nothing changed`)
-and keeps nothing; it needs an existing codebase. `view`, `ls`, `find` and `typeof` are the
-MCP tools;
+and keeps nothing; it needs an existing codebase. `view`, `context`, `ls`, `find` and `typeof`
+are the MCP tools (`context`: one name's type, dependencies, dependents with todo reasons,
+note and hole counts, spec status and locks, without source);
 `--json` prints the tool's result as one JSON line, with hashes as
 the tool gives them (the shortest unambiguous prefix, 8+ hex digits); `--full-hashes` prints
 64-hex ones.
@@ -203,7 +206,9 @@ const USAGE_ERROR: u8 = 2;
 const FAULT: u8 = 101;
 
 /// The commands that take `--json`.
-const JSON_COMMANDS: &[&str] = &["define", "update", "fill", "view", "ls", "find", "typeof"];
+const JSON_COMMANDS: &[&str] = &[
+    "define", "update", "fill", "view", "ls", "find", "typeof", "context",
+];
 
 #[derive(Debug, Default)]
 struct Args {
@@ -250,8 +255,8 @@ struct Args {
     allow_net: bool,
     /// `--allow-fs` was given (`serve`'s eval and debug sessions use any path).
     allow_fs: bool,
-    /// `--json` was given (`define`, `update`, `fill`, `view`, `ls`, `find` and `typeof` print the MCP
-    /// tool's reply).
+    /// `--json` was given (`define`, `update`, `fill`, `view`, `ls`, `find`, `typeof` and
+    /// `context` print the MCP tool's reply).
     json: bool,
     /// `--full-hashes` was given (with `--json`: 64-hex hashes, not the shortest prefixes).
     full_hashes: bool,
@@ -963,6 +968,26 @@ fn view(codebase: PathBuf, name: String, out: Out) -> Result<ExitCode, ExitCode>
         },
         tools::view_json,
         render::view_lines,
+    )
+}
+
+/// `alang context`: one name's surroundings without its source, as the MCP tool gives them
+/// (W1a §2).
+fn context(codebase: PathBuf, name: String, out: Out) -> Result<ExitCode, ExitCode> {
+    report_command(
+        open_existing(codebase)?,
+        out,
+        move |st| {
+            tools::context_report(
+                st,
+                NameParams {
+                    name,
+                    full_hashes: None,
+                },
+            )
+        },
+        tools::context_json,
+        render::context_lines,
     )
 }
 
@@ -1719,6 +1744,11 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             no_extra(&a, 1)?;
             only_codebase(&a)?;
             view(codebase, a.positional[0].clone(), a.output())
+        }
+        "context" => {
+            no_extra(&a, 1)?;
+            only_codebase(&a)?;
+            context(codebase, a.positional[0].clone(), a.output())
         }
         "ls" => {
             if a.positional.len() > 1 {

@@ -1,0 +1,13 @@
+(namespace par)
+(use std.list)
+(def chunk-sum : (-> Int Int Int)
+  (fn (lo hi) (fold (fn (acc i) (+ acc (* i i))) 0 (range lo hi))))
+(def sum-squares : (-> Int Int Int)
+  (fn (n k)
+    (scope
+      (fn (s)
+        (let ((size (+ (/ n k) 1))
+              (hi (fn (j) (if (< (* (+ j 1) size) n) (* (+ j 1) size) n)))
+              (tasks (map (fn (j) (spawn (fn () (chunk-sum (* j size) (hi j))) s))
+                          (range 0 k))))
+          (fold (fn (acc t) (+ acc (await t))) 0 tasks))))))

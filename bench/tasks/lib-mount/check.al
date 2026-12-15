@@ -1,0 +1,5 @@
+(eq (lib.money.format (lib.money.Cents 5)) "$0.05")
+(eq (app.total-label (Nil)) "$0.00")
+(eq (app.total-label (Cons 1205 (Cons 95 (Nil)))) "$13.00")
+(eq (app.total-label (Cons 123456789 (Nil))) "$1,234,567.89")
+(eq (app.total-label (Cons 100 (Cons -250 (Nil)))) "-$1.50")

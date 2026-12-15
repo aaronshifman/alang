@@ -1,0 +1,6 @@
+(eq (gen.first-n-squares 5) (Cons 0 (Cons 1 (Cons 4 (Cons 9 (Cons 16 (Nil)))))))
+(eq (gen.first-n-squares 0) (Nil))
+(eq (gen.take-gen 3 gen.nats) (Cons 0 (Cons 1 (Cons 2 (Nil)))))
+(eq (gen.take-gen -1 gen.nats) (Nil))
+(eq (gen.take-gen 5 (fn () (do (gen.emit "a") (gen.emit "b")))) (Cons "a" (Cons "b" (Nil))))
+(eq (lib.std.list.length (gen.first-n-squares 200)) 200)

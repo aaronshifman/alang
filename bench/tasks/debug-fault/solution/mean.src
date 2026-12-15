@@ -1,0 +1,8 @@
+(namespace stats)
+(use std.list)
+(def mean-of-positives : (-> (List Int) Int)
+  (fn (xs)
+    (let ((ps (positives xs)))
+      (match ps
+        ((Nil) 0)
+        (_ (/ (fold + 0 ps) (length ps)))))))

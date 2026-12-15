@@ -1,0 +1,6 @@
+(eq (stats.report (Cons -1 (Cons -2 (Nil)))) "0 positive, mean 0")
+(eq (stats.report (Nil)) "0 positive, mean 0")
+(eq (stats.mean-of-positives (Cons 0 (Cons -7 (Nil)))) 0)
+(eq (stats.report (Cons 3 (Cons -5 (Cons 5 (Nil))))) "2 positive, mean 4")
+(eq (stats.mean-of-positives (Cons 1 (Cons 2 (Nil)))) 1)
+(eq (stats.mean-of-positives (Cons -9 (Cons 10 (Nil)))) 10)

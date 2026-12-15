@@ -97,7 +97,6 @@ fn every_task_is_solvable_and_not_presolved() {
 }
 
 #[test]
-#[ignore = "enabled once tasks 7-12 land (BM1 T8)"]
 fn there_are_about_twelve_tasks() {
     let n = load_all(&tasks_dir(), &[]).unwrap().len();
     assert!((10..=14).contains(&n), "{n} tasks");

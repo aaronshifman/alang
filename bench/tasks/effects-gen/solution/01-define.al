@@ -1,0 +1,13 @@
+(namespace gen)
+(use std.list)
+(effect (Gen a) (emit : (-> a Unit)))
+(def nats-from (fn (i) (do (emit i) (nats-from (+ i 1)))))
+(def nats (fn () (nats-from 0)))
+(def take-gen
+  (fn (n g)
+    ((handle (g)
+       (emit (x k) (fn (m) (if (<= m 0) (Nil) (Cons x ((k unit) (- m 1))))))
+       (return (u) (fn (m) (Nil))))
+     n)))
+(def first-n-squares : (-> Int (List Int))
+  (fn (n) (map (fn (x) (* x x)) (take-gen n nats))))

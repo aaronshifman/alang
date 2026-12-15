@@ -1,0 +1,1 @@
+(def format : (-> Cents String) (fn (c) (match c ((Cents v) (let ((neg (< v 0)) (a (if (< v 0) (- 0 v) v))) (string-append (if neg "-$" "$") (string-append (group (show (/ a 100))) (string-append "." (two (% a 100))))))))))

@@ -1,0 +1,15 @@
+(namespace calc)
+(use std.list)
+(data Op (Add) (Sub) (Mul) (Div))
+(def apply-op : (-> Op Int Int (Option Int))
+  (fn (op a b)
+    (match op
+      ((Add) (Some (+ a b)))
+      ((Sub) ?sub)
+      ((Mul) ?mul)
+      ((Div) ?div))))
+(def run : (-> Int (List (Pair Op Int)) (Option Int))
+  (fn (start steps)
+    (match steps
+      ((Nil) (Some start))
+      ((Cons (Pair op x) rest) ?step))))

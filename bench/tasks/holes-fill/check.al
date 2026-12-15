@@ -1,0 +1,7 @@
+(eq (calc.apply-op (calc.Sub) 2 5) (Some -3))
+(eq (calc.apply-op (calc.Mul) -4 6) (Some -24))
+(eq (calc.apply-op (calc.Div) -7 2) (Some -3))
+(eq (calc.apply-op (calc.Div) 7 0) (None))
+(eq (calc.run 5 (Nil)) (Some 5))
+(eq (calc.run 1 (Cons (Pair (calc.Add) 2) (Cons (Pair (calc.Mul) 10) (Cons (Pair (calc.Sub) 4) (Cons (Pair (calc.Div) 3) (Nil)))))) (Some 8))
+(eq (calc.run 9 (Cons (Pair (calc.Sub) 9) (Cons (Pair (calc.Div) 0) (Cons (Pair (calc.Add) 1) (Nil))))) (None))

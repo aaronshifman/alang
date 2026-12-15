@@ -1,0 +1,7 @@
+(eq (par.sum-squares 10 3) 285)
+(eq (par.sum-squares 100 7) 328350)
+(eq (par.sum-squares 1000 8) 332833500)
+(eq (par.sum-squares 3 10) 5)
+(eq (par.sum-squares 0 4) 0)
+(eq (par.sum-squares 1 1) 0)
+(eq (par.sum-squares 12 12) 506)

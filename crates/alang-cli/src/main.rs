@@ -29,7 +29,7 @@
 //! alang export --codebase <file> <dir>
 //! alang import --codebase <file> <dir>
 //! alang lib install --codebase <file> <bundle-dir|builtin> [--as <mount>]
-//! alang lib upgrade --codebase <file> <mount> <bundle-dir|builtin> [--dry-run]
+//! alang lib upgrade --codebase <file> <mount> <bundle-dir|builtin> [--dry-run] [--full-hashes]
 //! alang lib remove  --codebase <file> <mount> [--force]
 //! alang lib ls      --codebase <file>
 //! alang lib pack    --codebase <file> <namespace> <out-dir> [--name <n>] [--version <v>]
@@ -92,7 +92,7 @@ const USAGE: &str = "usage:
   alang export --codebase <file> <dir>
   alang import --codebase <file> <dir>
   alang lib install --codebase <file> <bundle-dir|builtin> [--as <mount>]
-  alang lib upgrade --codebase <file> <mount> <bundle-dir|builtin> [--dry-run]
+  alang lib upgrade --codebase <file> <mount> <bundle-dir|builtin> [--dry-run] [--full-hashes]
   alang lib remove  --codebase <file> <mount> [--force]
   alang lib ls      --codebase <file>
   alang lib pack    --codebase <file> <namespace> <out-dir> [--name <n>] [--version <v>]
@@ -185,7 +185,7 @@ directory, installing its libraries first.
 
 `lib` manages libraries: bundles made by `lib pack`, installed read-only under `lib.NAME` (or
 `--as <mount>`). `upgrade` swaps in a new version and moves the code that uses it, printing a
-JSON report (`--dry-run` only reports). `remove` refuses while code uses the library, unless
+JSON report (`--dry-run` only reports), with short hashes unless `--full-hashes`. `remove` refuses while code uses the library, unless
 `--force`, which puts that code in `todo`. `unmount --keep` keeps the names as editable code.
 Unmount, export and pack refuse a library migrate kept with a name a later built-in now hides
 (`resolve.reserved_name`): upgrade it first.
@@ -1308,6 +1308,7 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
     };
     let (sub, args) = (sub.to_string(), args.to_vec());
     let (mount_as, dry_run, force) = (a.mount_as.clone(), a.dry_run, a.force);
+    let full_hashes = a.full_hashes;
     let (name, version) = (a.name.clone(), a.version.clone());
     let r: Reply = w.call_blocking(move |st| {
         let one = |d| vec![d];
@@ -1337,7 +1338,12 @@ fn lib(codebase: PathBuf, sub: &str, args: &[String], a: &Args) -> Result<ExitCo
                 if !dry_run {
                     st.changed();
                 }
-                vec![alang_mcp::tools::upgrade_json(&u).to_string()]
+                // Short hashes, as the `lib_upgrade` tool gives them (A1 T9).
+                let mut v = alang_mcp::tools::upgrade_json(&u);
+                if !full_hashes {
+                    tools::shorten_hashes(&st.cb, &mut v);
+                }
+                vec![v.to_string()]
             }
             ("remove", _) => {
                 let r = st.cb.remove_lib(&args[0], force)?;
@@ -1500,8 +1506,10 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             rest.join(", ")
         )));
     }
-    if a.full_hashes && !a.json {
-        return Err(usage("`--full-hashes` goes with `--json`"));
+    // `lib upgrade` always prints JSON (A1 T9).
+    let upgrade = cmd == "lib" && a.positional.first().map(String::as_str) == Some("upgrade");
+    if a.full_hashes && !a.json && !upgrade {
+        return Err(usage("`--full-hashes` goes with `--json` or `lib upgrade`"));
     }
     if (a.namespace.is_some() || a.include_libs) && !matches!(cmd.as_str(), "ls" | "find") {
         return Err(usage(

@@ -3926,10 +3926,11 @@ impl Codebase {
                 [] => Err(not_found(&self.conn, name)),
                 [(kind, m)] => Ok((*kind, *m, None)),
                 _ => {
-                    // Listed as the hash path lists them: each member's short hash (with its
-                    // index when not 0) and its name.
+                    // Listed as the hash path lists them: at most `MAX_CANDIDATES`, each
+                    // member's short hash (with its index when not 0) and its name.
                     let candidates: Vec<String> = found
                         .iter()
+                        .take(MAX_CANDIDATES)
                         .map(|(kind, m)| {
                             let short = match m.idx {
                                 0 => self.short_hash(&m.hash)?,
@@ -3938,10 +3939,15 @@ impl Codebase {
                             Ok(format!("{short} ({})", member_name(&self.conn, *kind, *m)?))
                         })
                         .collect::<Result<_, Diagnostic>>()?;
+                    let more = if found.len() > MAX_CANDIDATES {
+                        ", and more"
+                    } else {
+                        ""
+                    };
                     Err(Diagnostic::new(
                         "store.ambiguous",
                         format!(
-                            "`{name}` matches several members: {}",
+                            "`{name}` matches several members: {}{more}",
                             candidates.join(", ")
                         ),
                     )
@@ -4290,10 +4296,13 @@ impl Codebase {
                 Some(n) => log(&self.conn, &n),
                 None => Err(Diagnostic::new(
                     "store.not_found",
-                    format!("`{name}` is an old version that no current name is bound to"),
+                    format!("no current name is bound to `{name}`, so it has no history"),
                 )
                 .at_path(&AstPath::root(name))
-                .hint("`view` shows its source; `history` takes the name it had")),
+                .hint(match crate::prelude::prelude_name(m) {
+                    Some(n) => format!("it is the built-in type `{n}`"),
+                    None => "`view` shows its source; `history` takes a name it had".to_string(),
+                })),
             },
         }
     }

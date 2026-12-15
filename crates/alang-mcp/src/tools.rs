@@ -526,7 +526,8 @@ pub struct DebugRedefineParams {
     /// and the redefinition stays this session's only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<bool>,
-    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    /// Return full 64-hex hashes in `commit`'s `moved` instead of the shortest unambiguous
+    /// prefixes. The `#` member texts (`hash`, `redirects`) stay short either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_hashes: Option<bool>,
 }
@@ -2509,8 +2510,10 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
         start,
         redact: st.redact.take(),
     };
-    // Replies made on the worker get short hashes (H-4); a pooled reply (an eval's value, a
-    // debug step) carries no member references.
+    // A reply made on the worker (at once, or a pooled call's last step) gets short hashes
+    // (H-4). A reply sent straight from the pool (`Done::Reply`: an eval's value, a debug
+    // stop, a check without a merge) is left whole: there is no codebase there, and none of
+    // those puts a member hash under `HASH_KEYS`.
     let full = wants_full(&call.input);
     let work = match answer {
         Answer::Now(reply) => {
@@ -2707,6 +2710,24 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
 mod tests {
     use super::*;
     use crate::worker::Worker;
+
+    #[test]
+    fn a_full_ref_is_64_lowercase_hex_and_an_optional_index() {
+        let hex = "0123456789abcdef".repeat(4);
+        let h = Hash::from_hex(&hex).unwrap();
+        assert_eq!(full_ref(&hex), Some((h, "")));
+        assert_eq!(full_ref(&format!("{hex}:3")), Some((h, ":3")));
+        for bad in [
+            format!("{hex}:"),
+            format!("{hex}:x"),
+            hex.to_uppercase(),
+            format!("{hex}0"),
+            hex[..63].to_string(),
+            "geo.area".to_string(),
+        ] {
+            assert_eq!(full_ref(&bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn a_failed_check_becomes_one_unchecked_entry() {

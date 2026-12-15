@@ -1836,6 +1836,34 @@ fn lib_pack_install_upgrade_remove() {
     assert_eq!(report["changed"][0]["name"], "lib.mylib.twice", "{report}");
     assert_eq!(report["added"][0]["name"], "lib.mylib.thrice", "{report}");
     assert_eq!(report["moved"][0]["name"], "four", "{report}");
+    // Its hashes are short, as the MCP tool's are; `--full-hashes` gives 64-hex (A1 T9).
+    for k in ["old", "new"] {
+        let h = report["moved"][0][k].as_str().unwrap();
+        assert!((8..64).contains(&h.len()), "{report}");
+    }
+    let o = alang(&[
+        "lib",
+        "upgrade",
+        "--codebase",
+        &user,
+        "lib.mylib",
+        &p("v2"),
+        "--dry-run",
+        "--full-hashes",
+    ]);
+    status(&o, 0);
+    let full: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    for k in ["old", "new"] {
+        let h = full["moved"][0][k].as_str().unwrap();
+        assert!(h.len() == 64 && h.starts_with(report["moved"][0][k].as_str().unwrap()));
+    }
+    let o = alang(&["lib", "ls", "--codebase", &user, "--full-hashes"]);
+    status(&o, 2);
+    assert!(
+        stderr(&o).contains("`--full-hashes` goes with `--json` or `lib upgrade`"),
+        "{}",
+        stderr(&o)
+    );
     let ls = |want: &str| {
         let o = alang(&["lib", "ls", "--codebase", &user]);
         status(&o, 0);
@@ -3970,7 +3998,7 @@ fn json_hashes_are_short_unless_full_hashes() {
     let o = alang(&["view", "--full-hashes", "--codebase", &db, "k"]);
     status(&o, 2);
     assert!(
-        stderr(&o).contains("`--full-hashes` goes with `--json`"),
+        stderr(&o).contains("`--full-hashes` goes with `--json` or `lib upgrade`"),
         "{}",
         stderr(&o)
     );

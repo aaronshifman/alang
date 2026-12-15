@@ -2592,3 +2592,53 @@ fn hashes_are_short_unless_asked() {
     assert_eq!(r["moved"][0]["old"], "geo.area", "{r}");
     assert_eq!(r["moved"][0]["new"], "shapes.area", "{r}");
 }
+
+/// A member other than its group's first (A1 T9): `index` shows, and its references are
+/// `SHORT:N`, which `view` takes back.
+#[test]
+fn a_recursive_group_member_is_short_with_its_index() {
+    let f = fx();
+    let r = f.ok(
+        "define",
+        json!({"source": "(def ev (fn (n) (if (< n 1) true (od (- n 1)))))\n(def od (fn (n) (if (< n 1) false (ev (- n 1)))))"}),
+    );
+    let items = r["items"].as_array().unwrap();
+    let second = items
+        .iter()
+        .find(|i| i.get("index").is_some())
+        .unwrap_or_else(|| panic!("a member with an index: {r}"))
+        .clone();
+    assert_eq!(second["index"], 1, "{second}");
+    assert!(is_short_hex(&second["hash"]), "{second}");
+    let name = second["name"].as_str().unwrap().to_string();
+    let member = format!("{}:1", second["hash"].as_str().unwrap());
+    let v = f.ok("view", json!({"name": member}));
+    assert_eq!(v["item"]["name"], json!(name), "{v}");
+    assert_eq!(v["item"]["index"], 1, "{v}");
+    // history and update's moved show `SHORT:1`.
+    let h = f.ok("history", json!({"name": name}));
+    assert_eq!(h["entries"][0]["new"], json!(member), "{h}");
+    let src = if name == "od" {
+        "(def od (fn (n) (if (< n 1) false (ev (- n 1)))))".replace("(< n 1)", "(<= n 0)")
+    } else {
+        "(def ev (fn (n) (if (< n 1) true (od (- n 1)))))".replace("(< n 1)", "(<= n 0)")
+    };
+    let u = f.ok("update", json!({"name": name, "source": src}));
+    let m = u["moved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == json!(name))
+        .unwrap_or_else(|| panic!("{name} moved: {u}"))
+        .clone();
+    assert_eq!(m["old"], json!(member), "{m}");
+    let new = m["new"].as_str().unwrap();
+    let (hex, idx) = new.split_once(':').unwrap_or((new, "0"));
+    assert!(
+        is_short_hex(&json!(hex)) && idx.parse::<u32>().is_ok(),
+        "{m}"
+    );
+    let h = f.ok("history", json!({"name": name}));
+    assert_eq!(h["entries"][1]["old"], json!(member), "{h}");
+    assert_eq!(h["entries"][1]["new"], m["new"], "{h}");
+}

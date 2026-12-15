@@ -1111,3 +1111,44 @@ fn history_takes_a_hash_prefix() {
     // A name never bound has no entries (the `history` tool says `store.not_found`).
     assert!(c.history("nope").unwrap().is_empty());
 }
+
+/// A prelude member's hash prefix is no "old version": `history` gives what the prelude name
+/// has (A1 T9 review).
+#[test]
+fn history_of_a_prelude_member_prefix() {
+    let mut c = cb();
+    c.define("(def x (Some 1))").unwrap();
+    let deps = c.dependencies("x").unwrap();
+    let item = deps
+        .iter()
+        .find(|i| i.name == "Option")
+        .unwrap_or_else(|| panic!("{deps:?}"))
+        .clone();
+    let short = c.short_hash(&item.hash).unwrap();
+    let q = match item.idx {
+        0 => short,
+        i => format!("{short}:{i}"),
+    };
+    match c.history(&q) {
+        Ok(h) => assert!(h.is_empty(), "{q}: {h:?}"),
+        Err(d) => {
+            assert!(!d.message.contains("old version"), "{d:?}");
+            assert_eq!(d.hint.as_deref(), Some("it is the built-in type `Option`"));
+        }
+    }
+}
+
+/// A display name `Name#prefix` matching many versions lists at most 10, as a hash prefix does
+/// (A1 Q6, T9 review).
+#[test]
+fn a_display_name_ambiguity_lists_at_most_10() {
+    let mut c = cb();
+    c.define("(def f 0)").unwrap();
+    for i in 1..=11 {
+        c.update("f", &format!("(def f {i})")).unwrap();
+    }
+    let d = c.view("f#").unwrap_err();
+    assert_eq!(d.code, "store.ambiguous");
+    assert_eq!(d.message.matches(" (f").count(), 10, "{d:?}");
+    assert!(d.message.ends_with(", and more"), "{d:?}");
+}

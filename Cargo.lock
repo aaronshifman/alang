@@ -15,6 +15,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "alang-bench"
+version = "0.1.0"
+dependencies = [
+ "alang-mcp",
+ "alang-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "alang-check"
 version = "0.1.0"
 dependencies = [

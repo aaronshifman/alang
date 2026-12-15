@@ -25,7 +25,10 @@ pub fn tool_path(p: &Path) -> PathBuf {
 /// affect the whole invocation (loading tasks, locating alang, the base image) are `Err`; a
 /// run's own failure is its result's `cause`.
 pub fn run_all(a: &RunArgs, each: &mut dyn FnMut(&RunResult)) -> Result<Vec<RunResult>, String> {
-    let tasks = load_all(&a.tasks_dir, &a.tasks)?;
+    // absolute, since setup steps run with cwd = each run's dir
+    let tasks_dir = std::fs::canonicalize(&a.tasks_dir)
+        .map_err(|e| format!("tasks dir {}: {e}", a.tasks_dir.display()))?;
+    let tasks = load_all(&tasks_dir, &a.tasks)?;
     let claude = tool_path(&a.claude);
     if a.dry_run {
         for t in &tasks {
@@ -91,7 +94,7 @@ fn attempt(
         copy_dir(files, dir).map_err(|e| format!("copy files/: {e}"))?;
     }
     let image = fresh_image(base, dir)?;
-    apply(alang, &image, dir, &t.setup)?;
+    apply(alang, &image, dir, &t.dir, &t.setup)?;
     clear_log(&image);
     let config = dir.join("mcp.json");
     std::fs::write(&config, mcp_config(alang, &image).to_string())

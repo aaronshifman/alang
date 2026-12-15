@@ -19,6 +19,7 @@ fn checks_pass_and_fail_individually() {
         common::alang(),
         &img,
         run.path(),
+        run.path(),
         &[Step::File {
             cmd: "define".into(),
             path: src,
@@ -48,6 +49,7 @@ fn bad_step_names_its_file() {
         common::alang(),
         &img,
         run.path(),
+        run.path(),
         &[Step::File {
             cmd: "define".into(),
             path: src,
@@ -64,6 +66,7 @@ fn bad_args_step_names_its_file() {
     let e = apply(
         common::alang(),
         &img,
+        run.path(),
         run.path(),
         &[Step::Args {
             cmd: "nosuchcmd".into(),
@@ -105,19 +108,20 @@ fn args_steps_substitute_task_and_run_dirs() {
     let run = tempfile::tempdir().unwrap();
     let task = tempfile::tempdir().unwrap();
     let img = fresh_image(base(), run.path()).unwrap();
-    // {task}: the dir holding the step's setup/ (here a hidden source); {dir}: the run dir.
+    // {task}: the task dir passed to apply (not derived from the step file); {dir}: the run dir.
     std::fs::create_dir_all(task.path().join("setup")).unwrap();
     std::fs::write(task.path().join("setup/one.src"), "(def one 1)\n").unwrap();
     std::fs::write(run.path().join("two.al"), "(def two 2)\n").unwrap();
     let step = |cmd: &str, arg: &str, file: &str| Step::Args {
         cmd: cmd.into(),
         args: vec![arg.into()],
-        path: task.path().join("setup").join(file),
+        path: run.path().join(file),
     };
     apply(
         common::alang(),
         &img,
         run.path(),
+        task.path(),
         &[
             step("define", "{task}/setup/one.src", "01-define.args"),
             step("define", "{dir}/two.al", "02-define.args"),

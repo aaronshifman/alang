@@ -387,3 +387,47 @@ fn setup_failure_is_reported_and_other_tasks_still_run() {
     let ok = rs.iter().find(|r| r.task == "ok").unwrap();
     assert!(ok.completed, "{ok:?}");
 }
+
+#[test]
+fn relative_tasks_dir_with_setup_steps_and_task_sources() {
+    // cwd = root and `--tasks-dir tasks`: setup steps run with cwd = the run dir, so step
+    // files and `{task}` must still find the task.
+    let root = setup(
+        "(eq (price 2) 4)\n(eq (double 2) 4)",
+        json!({"steps": define_double_then_eval()}),
+    );
+    let task = root.path().join("tasks/ok");
+    std::fs::create_dir_all(task.join("setup")).unwrap();
+    std::fs::write(task.join("setup/01-define.al"), "(def price (fn (x) x))\n").unwrap();
+    std::fs::write(
+        task.join("setup/price.src"),
+        "(def price (fn (x) (* 2 x)))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task.join("setup/02-update.args"),
+        "price {task}/setup/price.src\n",
+    )
+    .unwrap();
+    let (so, se) = (root.path().join("bench.out"), root.path().join("bench.err"));
+    let mut cmd = Command::new(common::bench());
+    cmd.arg("run")
+        .args(["--claude", common::stub(), "--alang"])
+        .arg(common::alang())
+        .args(["--tasks-dir", "tasks", "--out", "out"])
+        .args(["--runs", "1", "--model", "stub"])
+        .env("BM1_STUB_DIR", root.path().join("stub"))
+        .current_dir(root.path())
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&so).unwrap())
+        .stderr(std::fs::File::create(&se).unwrap());
+    let (ended, _) = run_capped(&mut cmd, Duration::from_secs(120), &mut || None).unwrap();
+    let Ended::Exited(status) = ended else {
+        panic!("alang-bench did not finish within 120 s");
+    };
+    let stderr = std::fs::read_to_string(se).unwrap();
+    assert!(status.success(), "stderr: {stderr}");
+    let r = report(root.path()).tasks.remove(0).runs.remove(0);
+    assert!(r.completed, "{r:?}");
+    assert_eq!((r.checks_passed, r.checks_total), (2, 2), "{r:?}");
+}

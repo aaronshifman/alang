@@ -33,7 +33,7 @@ fn prepared(base: &Base, t: &Task) -> Result<(tempfile::TempDir, PathBuf), Strin
     if let Some(files) = &t.files {
         copy_dir(files, run.path()).map_err(|e| format!("copy files/: {e}"))?;
     }
-    apply(common::alang(), &img, run.path(), &t.setup)?;
+    apply(common::alang(), &img, run.path(), &t.dir, &t.setup)?;
     Ok((run, img))
 }
 
@@ -53,7 +53,7 @@ fn verify(base: &Base, t: &Task) -> Result<(), String> {
     if before.passed == before.total {
         return Err("every check passes on setup alone".into());
     }
-    apply(common::alang(), &img, run.path(), &t.solution)?;
+    apply(common::alang(), &img, run.path(), &t.dir, &t.solution)?;
     let after = run_checks(common::alang(), &img, run.path(), &t.checks);
     if after.passed != after.total {
         return Err(format!(

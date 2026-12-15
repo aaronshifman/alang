@@ -3,7 +3,7 @@
 mod common;
 
 use alang_bench::proc::{Ended, run_capped};
-use alang_bench::report::RunResult;
+use alang_bench::report::{Report, RunResult};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -74,10 +74,31 @@ fn setup(check: &str, script: Value) -> TempDir {
 fn results(root: &Path, extra: &[&str]) -> Vec<RunResult> {
     let out = bench(root, common::stub(), extra);
     assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
-    out.stdout
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+    report(root)
+        .tasks
+        .into_iter()
+        .flat_map(|t| t.runs)
         .collect()
+}
+
+/// The single JSON report under `root/out`; also checks the partial file is gone.
+fn report(root: &Path) -> Report {
+    let files: Vec<_> = std::fs::read_dir(root.join("out"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        files
+            .iter()
+            .all(|f| !f.to_string_lossy().contains("partial")),
+        "{files:?}"
+    );
+    let json: Vec<_> = files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "json"))
+        .collect();
+    assert_eq!(json.len(), 1, "{files:?}");
+    serde_json::from_str(&std::fs::read_to_string(json[0]).unwrap()).unwrap()
 }
 
 fn one(root: &Path, extra: &[&str]) -> RunResult {
@@ -261,7 +282,54 @@ fn relative_tool_paths_work_from_the_run_dir() {
         &[],
     );
     assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
-    let r: RunResult = serde_json::from_str(out.stdout.trim()).unwrap();
+    let r = report(root.path()).tasks.remove(0).runs.remove(0);
     assert!(r.completed, "{r:?}");
     assert_eq!(r.metrics.tool_calls, 2, "{r:?}");
+}
+
+#[test]
+fn reports_are_written_progress_goes_to_stderr_and_compare_works() {
+    let root = setup(
+        "(eq (double 2) 4)",
+        json!({"steps": define_double_then_eval()}),
+    );
+    let out = bench(root.path(), common::stub(), &[]);
+    assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains("ok 1: completed, 2 calls,"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stdout.contains("**overall**"), "{}", out.stdout);
+    let rep = report(root.path());
+    assert_eq!(rep.model, "stub");
+    assert_eq!(rep.overall.completed, 1);
+    let names: Vec<String> = std::fs::read_dir(root.path().join("out"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(names.iter().any(|n| n.ends_with("-stub.json")), "{names:?}");
+    assert!(names.iter().any(|n| n.ends_with("-stub.md")), "{names:?}");
+    let json = root
+        .path()
+        .join("out")
+        .join(names.iter().find(|n| n.ends_with(".json")).unwrap());
+    let cmp = Command::new(common::bench())
+        .arg("compare")
+        .arg(&json)
+        .arg(&json)
+        .output()
+        .unwrap();
+    assert!(cmp.status.success());
+    let text = String::from_utf8(cmp.stdout).unwrap();
+    assert!(
+        text.contains("overall.completed_rate: 1.00 -> 1.00 (+0.00)"),
+        "{text}"
+    );
+    let bad = Command::new(common::bench())
+        .args(["compare", "/nonexistent.json"])
+        .arg(&json)
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
 }

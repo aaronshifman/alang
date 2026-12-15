@@ -2002,7 +2002,8 @@ pub fn shows_specs(c: &alang_store::NameContext) -> bool {
 
 /// A spec's (or a law's) status from its properties' cached results: `none` without any,
 /// `failing` if one failed (as `check`'s summary counts failures), `unchecked` if one has no
-/// verdict, else `checked`.
+/// verdict (`Unchecked`, or `Unimplemented`: a spec row whose definition is not there yet),
+/// else `checked`.
 pub fn spec_status(rs: &[CheckResult]) -> &'static str {
     let failing = |s| {
         matches!(
@@ -2041,7 +2042,9 @@ pub fn context_report(st: &mut State, p: NameParams) -> Result<ContextReport, Ve
             rs.retain(|r| context.spec_rows.iter().any(|(n, _)| *n == r.property));
             rs
         }
-    } else if st.cb.effect_law_names().map_err(one)?.contains(name) {
+    } else if context.item.kind == Kind::Law
+        && st.cb.effect_law_names().map_err(one)?.contains(name)
+    {
         // An effect law never runs on its own (V8 §3), as in `view`.
         Vec::new()
     } else {
@@ -2980,6 +2983,45 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
 mod tests {
     use super::*;
     use crate::worker::Worker;
+
+    fn results(statuses: &[Status]) -> Vec<CheckResult> {
+        statuses
+            .iter()
+            .enumerate()
+            .map(|(i, &status)| CheckResult {
+                property: format!("f/p{i}"),
+                status,
+                counterexample: None,
+                fault: None,
+                seed: 0,
+                trials: 0,
+                discarded: None,
+                warnings: Vec::new(),
+                drifted: false,
+                evidence: None,
+                proof: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_spec_status_comes_from_its_results() {
+        use Status::*;
+        for (statuses, want) in [
+            (&[][..], "none"),
+            (&[Unchecked][..], "unchecked"),
+            (&[Passed, Unimplemented][..], "unchecked"),
+            (&[Passed, Passed][..], "checked"),
+            (&[Failed][..], "failing"),
+            (&[BudgetExceeded][..], "failing"),
+            (&[TypeMismatch][..], "failing"),
+            (&[Effectful][..], "failing"),
+            // A failure outweighs a missing verdict.
+            (&[Passed, Unchecked, Failed][..], "failing"),
+        ] {
+            assert_eq!(spec_status(&results(statuses)), want, "{statuses:?}");
+        }
+    }
 
     #[test]
     fn a_full_ref_is_64_lowercase_hex_and_an_optional_index() {

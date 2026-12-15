@@ -381,6 +381,27 @@ fn context_of_a_definition() {
         "{down}"
     );
     assert_eq!(f.err("context", json!({"name": "nope"})), "store.not_found");
+    // A spec row and a law: their own result and lock.
+    let row = f.ok("context", json!({"name": "twice/even"}));
+    assert_eq!(row["kind"], "spec", "{row}");
+    assert_eq!(row["specs"]["status"], "checked", "{row}");
+    assert_eq!(row["lock"], "locked", "{row}");
+    let law = f.ok("context", json!({"name": "twice-add"}));
+    assert_eq!(law["kind"], "law", "{law}");
+    assert_eq!(law["specs"]["status"], "checked", "{law}");
+    assert!(law.get("lock").is_none(), "{law}");
+}
+
+#[test]
+fn a_refines_law_shows_in_both_contexts() {
+    let f = fx(
+        "(def isort (fn (n) (+ n 0)))\n(def fsort (fn (n) (isort n)))\n(refines agree fsort isort)",
+    );
+    for n in ["fsort", "isort"] {
+        let c = f.ok("context", json!({ "name": n }));
+        assert_eq!(c["specs"]["refines"]["items"], json!(["agree"]), "{n}: {c}");
+        assert_eq!(c["specs"]["laws"]["items"], json!([]), "{n}: {c}");
+    }
 }
 
 #[test]

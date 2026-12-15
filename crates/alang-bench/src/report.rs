@@ -168,32 +168,71 @@ fn sanitize(model: &str) -> String {
         .collect()
 }
 
-/// `out/<date>-<model>.partial.jsonl`: finished runs, appended as they complete.
-pub fn partial_path(out: &Path, date: &str, model: &str) -> PathBuf {
-    out.join(format!("{date}-{}.partial.jsonl", sanitize(model)))
+fn suffixed(stem: &str, n: u32) -> String {
+    if n == 1 {
+        stem.to_string()
+    } else {
+        format!("{stem}-{n}")
+    }
+}
+
+fn create_new(p: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(p)
+}
+
+/// Creates `out/<date>-<model>[-N].partial.jsonl` fresh (never an existing file, so a
+/// leftover from a crashed run or a concurrent run is left alone) for appending finished runs.
+pub fn open_partial(
+    out: &Path,
+    date: &str,
+    model: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    std::fs::create_dir_all(out)?;
+    let stem = format!("{date}-{}", sanitize(model));
+    for n in 1.. {
+        let p = out.join(format!("{}.partial.jsonl", suffixed(&stem, n)));
+        match create_new(&p) {
+            Ok(f) => return Ok((p, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 /// Writes `out/<date>-<model>.json` and `.md` (suffix -2, -3 … if taken); creates `out`.
 pub fn write(r: &Report, out: &Path) -> Result<(PathBuf, PathBuf), String> {
+    use std::io::Write;
+    let io = |p: &Path, e: std::io::Error| format!("write {}: {e}", p.display());
     std::fs::create_dir_all(out).map_err(|e| format!("create {}: {e}", out.display()))?;
     let stem = format!("{}-{}", r.date, sanitize(&r.model));
-    let mut n = 1;
-    let (json, md) = loop {
-        let s = if n == 1 {
-            stem.clone()
-        } else {
-            format!("{stem}-{n}")
-        };
-        let (j, m) = (out.join(format!("{s}.json")), out.join(format!("{s}.md")));
-        if !j.exists() && !m.exists() {
-            break (j, m);
-        }
-        n += 1;
-    };
     let text = serde_json::to_string_pretty(r).map_err(|e| e.to_string())?;
-    std::fs::write(&json, text).map_err(|e| format!("write {}: {e}", json.display()))?;
-    std::fs::write(&md, markdown(r)).map_err(|e| format!("write {}: {e}", md.display()))?;
-    Ok((json, md))
+    for n in 1.. {
+        let s = suffixed(&stem, n);
+        let (jp, mp) = (out.join(format!("{s}.json")), out.join(format!("{s}.md")));
+        let mut jf = match create_new(&jp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(&jp, e)),
+        };
+        let mut mf = match create_new(&mp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                drop(jf);
+                let _ = std::fs::remove_file(&jp);
+                continue;
+            }
+            Err(e) => return Err(io(&mp, e)),
+        };
+        jf.write_all(text.as_bytes()).map_err(|e| io(&jp, e))?;
+        mf.write_all(markdown(r).as_bytes())
+            .map_err(|e| io(&mp, e))?;
+        return Ok((jp, mp));
+    }
+    unreachable!()
 }
 
 fn metrics(s: &Summary) -> [(&'static str, f64); 6] {
@@ -336,6 +375,14 @@ mod tests {
         assert!(j1.ends_with("2026-12-15-my_model.json") && m1.exists());
         let (j2, _) = write(&r, dir.path()).unwrap();
         assert!(j2.ends_with("2026-12-15-my_model-2.json"), "{j2:?}");
+        assert!(dir.path().join("2026-12-15-my_model-2.md").exists());
+        let (p1, _f1) = open_partial(dir.path(), "2026-12-15", "my/model").unwrap();
+        let (p2, _f2) = open_partial(dir.path(), "2026-12-15", "my/model").unwrap();
+        assert!(p1.ends_with("2026-12-15-my_model.partial.jsonl"), "{p1:?}");
+        assert!(
+            p2.ends_with("2026-12-15-my_model-2.partial.jsonl"),
+            "{p2:?}"
+        );
         let back: Report = serde_json::from_str(&std::fs::read_to_string(j1).unwrap()).unwrap();
         assert_eq!(back, r);
     }

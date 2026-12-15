@@ -67,7 +67,12 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
-            "--model" => r.model = value(&mut it, a)?.clone(),
+            "--model" => {
+                r.model = value(&mut it, a)?.clone();
+                if r.model.trim().is_empty() {
+                    return Err("--model needs a non-empty name".into());
+                }
+            }
             "--runs" => r.runs = number(value(&mut it, a)?, a)?,
             "--tasks" => {
                 r.tasks = value(&mut it, a)?
@@ -100,6 +105,12 @@ mod tests {
 
     fn p(a: &[&str]) -> Result<Command, String> {
         parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn empty_model_is_rejected() {
+        assert!(p(&["--model", ""]).is_err());
+        assert!(p(&["--model", "  "]).is_err());
     }
 
     #[test]

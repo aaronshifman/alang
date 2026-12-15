@@ -44,7 +44,7 @@ fn fail(e: String) -> ! {
 /// crash never loses paid runs; the partial file goes once the report is written.
 fn run(a: &RunArgs) {
     let date = report::today_utc();
-    let partial = report::partial_path(&a.out, &date, &a.model);
+    let mut partial = None;
     let mut file = None;
     let results = run::run_all(a, &mut |r| {
         let secs = r.wall_ms as f64 / 1000.0;
@@ -56,13 +56,13 @@ fn run(a: &RunArgs) {
             r.metrics.tool_calls
         );
         if file.is_none() {
-            let _ = std::fs::create_dir_all(&a.out);
-            file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&partial)
-                .map_err(|e| eprintln!("alang-bench: warning: {}: {e}", partial.display()))
-                .ok();
+            match report::open_partial(&a.out, &date, &a.model) {
+                Ok((p, f)) => {
+                    partial = Some(p);
+                    file = Some(f);
+                }
+                Err(e) => eprintln!("alang-bench: warning: partial results: {e}"),
+            }
         }
         if let Some(f) = &mut file {
             let line = serde_json::to_string(r).unwrap();
@@ -78,7 +78,9 @@ fn run(a: &RunArgs) {
     let rep = report::build(&a.model, a, &date, results);
     let (json, md) = report::write(&rep, &a.out).unwrap_or_else(|e| fail(e));
     drop(file);
-    let _ = std::fs::remove_file(&partial);
+    if let Some(p) = partial {
+        let _ = std::fs::remove_file(p);
+    }
     print!("{}", report::markdown(&rep));
     println!("\n{}\n{}", json.display(), md.display());
 }

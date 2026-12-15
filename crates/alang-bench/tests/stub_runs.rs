@@ -333,3 +333,57 @@ fn reports_are_written_progress_goes_to_stderr_and_compare_works() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn existing_partial_file_is_left_alone() {
+    let root = setup(
+        "(eq (double 2) 4)",
+        json!({"steps": define_double_then_eval()}),
+    );
+    let out = root.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let date = alang_bench::report::today_utc();
+    let old = out.join(format!("{date}-stub.partial.jsonl"));
+    std::fs::write(&old, "left by a crashed run\n").unwrap();
+    let o = bench(root.path(), common::stub(), &[]);
+    assert_eq!(o.status, Some(0), "stderr: {}", o.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&old).unwrap(),
+        "left by a crashed run\n"
+    );
+    let names: Vec<String> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        names.iter().filter(|n| n.contains("partial")).count(),
+        1,
+        "{names:?}"
+    );
+}
+
+#[test]
+fn setup_failure_is_reported_and_other_tasks_still_run() {
+    let root = setup(
+        "(eq (double 2) 4)",
+        json!({"steps": define_double_then_eval()}),
+    );
+    // Sorts before `ok`, so the good task runs after the failure.
+    common::write_task(
+        &root.path().join("tasks"),
+        "aaa-bad",
+        "Never shown.",
+        "(eq 1 1)",
+        Some("(((not alang"),
+    );
+    let rs = results(root.path(), &[]);
+    assert_eq!(rs.len(), 2, "{rs:?}");
+    let bad = rs.iter().find(|r| r.task == "aaa-bad").unwrap();
+    assert!(!bad.completed, "{bad:?}");
+    assert!(
+        bad.cause.as_deref().unwrap().starts_with("setup_failed"),
+        "{bad:?}"
+    );
+    let ok = rs.iter().find(|r| r.task == "ok").unwrap();
+    assert!(ok.completed, "{ok:?}");
+}

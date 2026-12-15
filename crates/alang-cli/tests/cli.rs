@@ -4341,11 +4341,20 @@ fn context_json_equals_the_mcp_result() {
     }
     assert_eq!(cli[0]["dependents"]["items"][0]["name"], "g", "{}", cli[0]);
     assert_eq!(cli[4]["hash"].as_str().unwrap().len(), 64, "{}", cli[4]);
+    // A hash prefix as results show it, 8 hex digits of f's.
+    let prefix = cli[4]["hash"].as_str().unwrap()[..8].to_string();
+    let o = alang(&["context", "--json", "--codebase", &db, &prefix]);
+    status(&o, 0);
+    let by_prefix: Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+    assert_eq!(by_prefix["name"], "f", "{by_prefix}");
     let w = alang_mcp::Worker::open(PathBuf::from(&db)).unwrap();
     for ((args, input), from_cli) in runs.into_iter().zip(cli) {
         let reply = w.call_blocking(move |st| alang_mcp::tools::dispatch(st, "context", input));
         assert_eq!(reply.unwrap(), from_cli, "{args:?}");
     }
+    let input = json!({ "name": prefix });
+    let reply = w.call_blocking(move |st| alang_mcp::tools::dispatch(st, "context", input));
+    assert_eq!(reply.unwrap(), by_prefix);
     drop(w);
 }
 
@@ -4371,7 +4380,7 @@ fn context_prints_lines() {
     assert!(out.starts_with("term g : "), "{out}");
     assert!(
         out.lines()
-            .any(|l| l == "uses term f : (forall (a) (-> a a))"),
+            .any(|l| l.starts_with("uses term f : (forall (a) (-> a a))  #")),
         "{out}"
     );
     assert!(out.lines().any(|l| l == "spec: none"), "{out}");

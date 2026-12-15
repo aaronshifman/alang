@@ -356,22 +356,7 @@ fn check_result_of(c: &Value) -> CheckResult {
 /// source begins with `;`.
 pub fn view_lines(r: &ViewReport) -> Vec<String> {
     let i = &r.view.item;
-    let mut out = vec![match i.kind {
-        Kind::Data => format!("; data {}  #{}", i.type_text, i.hash.short()),
-        // An effect's head already reads `effect NAME`.
-        Kind::Effect => format!("; {}  #{}", i.type_text, i.hash.short()),
-        // An assumption, or a term with no current name, has no type to show.
-        _ if i.type_text.is_empty() => {
-            format!("; {} {}  #{}", i.kind.as_str(), i.name, i.hash.short())
-        }
-        _ => format!(
-            "; {} {} : {}  #{}",
-            i.kind.as_str(),
-            i.name,
-            i.type_text,
-            i.hash.short()
-        ),
-    }];
+    let mut out = vec![format!("; {}", item_head(i))];
     out.extend(r.view.source.lines().map(str::to_string));
     if let Some(s) = &r.spec {
         out.push("; spec".into());
@@ -434,6 +419,20 @@ pub fn view_lines(r: &ViewReport) -> Vec<String> {
     out
 }
 
+/// An item as `view` and `context` head it: `KIND NAME : TYPE  #HASH8` (a data type or effect
+/// shows its head instead; without a type, ` : TYPE` is left out).
+fn item_head(i: &alang_store::Item) -> String {
+    let head = match i.kind {
+        Kind::Data => format!("data {}", i.type_text),
+        // An effect's head already reads `effect NAME`.
+        Kind::Effect => i.type_text.clone(),
+        // An assumption, or a term with no current name, has no type to show.
+        _ if i.type_text.is_empty() => format!("{} {}", i.kind.as_str(), i.name),
+        _ => format!("{} {} : {}", i.kind.as_str(), i.name, i.type_text),
+    };
+    format!("{head}  #{}", i.hash.short())
+}
+
 /// Pushes `lines`, at most `CONTEXT_CAP` of them, then `... and N more`, as the `context` tool
 /// caps its lists (W1a §2).
 fn push_capped(out: &mut Vec<String>, lines: impl ExactSizeIterator<Item = String>) {
@@ -445,34 +444,33 @@ fn push_capped(out: &mut Vec<String>, lines: impl ExactSizeIterator<Item = Strin
 }
 
 /// `context`'s lines (W1a §2): `KIND NAME : TYPE  #HASH`, `view`'s header without its `; `
-/// (a data type or effect: its head); `todo: REASON`, `notes: N (S stale)` and `holes: N` when
-/// there are any; `uses KIND NAME : TYPE` per dependency; `used by KIND NAME` per dependent
+/// (a data type or effect: its head); `todo: REASON`, `notes: N` (with ` (S stale)`) and
+/// `holes: N` when there are any; `uses KIND NAME : TYPE  #HASH` per dependency; `used by KIND NAME` per dependent
 /// (with `  (todo: REASON)`); then for a current definition, spec row or law `spec: STATUS`
 /// with `  PROP: STATUS` per property (with `, proof: P` and `  [LOCK]`), `law NAME`,
 /// `refines NAME` and `assume-total: current|stale` (with `, LOCK`); last `lock: STATE`, a
 /// spec row's or law's own. Each list stops at `CONTEXT_CAP` entries.
 pub fn context_lines(r: &ContextReport) -> Vec<String> {
     let c = &r.context;
-    let head = |i: &alang_store::Item| match i.kind {
-        Kind::Data => format!("data {}", i.type_text),
-        // An effect's head already reads `effect NAME`.
-        Kind::Effect => i.type_text.clone(),
-        _ if i.type_text.is_empty() => format!("{} {}", i.kind.as_str(), i.name),
-        _ => format!("{} {} : {}", i.kind.as_str(), i.name, i.type_text),
-    };
-    let mut out = vec![format!("{}  #{}", head(&c.item), c.item.hash.short())];
+    let mut out = vec![item_head(&c.item)];
     if let Some(t) = &c.todo {
         out.push(format!("todo: {t}"));
     }
     if c.notes > 0 {
-        out.push(format!("notes: {} ({} stale)", c.notes, c.stale_notes));
+        let mut s = format!("notes: {}", c.notes);
+        if c.stale_notes > 0 {
+            s.push_str(&format!(" ({} stale)", c.stale_notes));
+        }
+        out.push(s);
     }
     if c.holes > 0 {
         out.push(format!("holes: {}", c.holes));
     }
     push_capped(
         &mut out,
-        c.dependencies.iter().map(|i| format!("uses {}", head(i))),
+        c.dependencies
+            .iter()
+            .map(|i| format!("uses {}", item_head(i))),
     );
     push_capped(
         &mut out,
@@ -1067,6 +1065,16 @@ mod tests {
             })
             .collect();
         dependents[0].todo = Some("type changed".into());
+        let mut proved = failed("f/q");
+        proved.status = alang_check::Status::Passed;
+        proved.proof = Some(alang_check::Proof {
+            status: alang_check::ProofStatus::Proved,
+            method: Some("smt".into()),
+            solver: Some("z3 5.4.1".into()),
+            assumptions: vec![],
+            reason: None,
+            callees: vec![],
+        });
         let r = ContextReport {
             context: NameContext {
                 item: item(Kind::Term, "f", "(-> Int Int)", 2),
@@ -1079,7 +1087,7 @@ mod tests {
                 holes: 1,
                 spec_rows: vec![("f/p".into(), Some(Locked)), ("f/q".into(), None)],
                 laws: vec!["f-law".into()],
-                refines: vec![],
+                refines: vec!["f-refines-g".into()],
                 assumption: Some(Assumption {
                     name: "f".into(),
                     at,
@@ -1088,7 +1096,7 @@ mod tests {
                 }),
                 lock: None,
             },
-            checks: vec![failed("f/p"), failed("f/q")],
+            checks: vec![failed("f/p"), proved],
         };
         let lines = context_lines(&r);
         let head = [
@@ -1096,7 +1104,7 @@ mod tests {
             "todo: hole",
             "notes: 2 (1 stale)",
             "holes: 1",
-            "uses data (List a)",
+            "uses data (List a)  #1a1a1a1a",
             "used by term u00  (todo: type changed)",
         ];
         assert_eq!(lines[..head.len()], head, "{lines:#?}");
@@ -1105,11 +1113,15 @@ mod tests {
             "... and 2 more",
             "spec: failing",
             "  f/p: failed  [locked]",
-            "  f/q: failed",
+            "  f/q: passed, proof: proved",
             "law f-law",
+            "refines f-refines-g",
             "assume-total: stale, drifted",
         ];
         assert_eq!(lines[lines.len() - tail.len()..], tail, "{lines:#?}");
-        assert_eq!(lines.len(), 5 + CONTEXT_CAP + 1 + 5, "{lines:#?}");
+        assert_eq!(lines.len(), 5 + CONTEXT_CAP + 1 + 6, "{lines:#?}");
+        let mut fresh = r.clone();
+        fresh.context.stale_notes = 0;
+        assert_eq!(context_lines(&fresh)[2], "notes: 2");
     }
 }

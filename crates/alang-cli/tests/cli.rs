@@ -3531,7 +3531,7 @@ fn json_namespace_and_include_libs_are_refused_elsewhere() {
     status(&o, 2);
     assert!(
         stderr(&o).contains(
-            "only `define`, `update`, `fill`, `view`, `ls`, `find`, `typeof` and `context` take `--json`"
+            "only `define`, `update`, `fill`, `patch`, `view`, `ls`, `find`, `typeof` and `context` take `--json`"
         ),
         "{}",
         stderr(&o)
@@ -3540,7 +3540,7 @@ fn json_namespace_and_include_libs_are_refused_elsewhere() {
     status(&o, 2);
     assert!(
         stderr(&o).contains(
-            "only `define`, `update`, `fill`, `view`, `ls`, `find`, `typeof` and `context` take `--json`"
+            "only `define`, `update`, `fill`, `patch`, `view`, `ls`, `find`, `typeof` and `context` take `--json`"
         ),
         "{}",
         stderr(&o)
@@ -4262,14 +4262,16 @@ fn dry_run_json_equals_the_mcp_result_and_keeps_nothing() {
     assert!(!stdout(&d).contains("dry run"), "{}", stdout(&d));
 }
 
-/// `--dry-run` goes with define, update, fill and `lib upgrade` only, and a dry run never
+/// `--dry-run` goes with define, update, fill, patch and `lib upgrade` only, and a dry run never
 /// creates a codebase.
 #[test]
 fn dry_run_flag_placement_and_no_new_codebase() {
     let o = alang(&["view", "--dry-run", "--codebase", "x.db", "k"]);
     status(&o, 2);
     assert!(
-        stderr(&o).contains("only `define`, `update`, `fill` and `lib upgrade` take `--dry-run`"),
+        stderr(&o).contains(
+            "only `define`, `update`, `fill`, `patch` and `lib upgrade` take `--dry-run`"
+        ),
         "{}",
         stderr(&o)
     );
@@ -4392,4 +4394,124 @@ fn context_prints_lines() {
     status(&o, 1);
     assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
     assert!(!tmp.path().join("none.db").exists());
+}
+
+/// `alang patch --json` replies as the MCP `patch` tool does (W1b C6).
+#[test]
+fn patch_json_equals_the_mcp_result() {
+    let dir = temp_dir("w1b-patch");
+    let db = dir.path().join("c.db");
+    let db = db.to_str().unwrap();
+    let defs = dir.path().join("d.al");
+    std::fs::write(&defs, "(def one 1)\n(def two (+ one 1))").unwrap();
+    status(
+        &alang(&["define", "--codebase", db, defs.to_str().unwrap()]),
+        0,
+    );
+    let src = dir.path().join("p.al");
+    std::fs::write(&src, "\"s\"").unwrap();
+    let args = [
+        "patch",
+        "--codebase",
+        db,
+        "one",
+        "one/body",
+        src.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ];
+    let o = alang(&args);
+    status(&o, 0);
+    assert_eq!(stdout(&o).lines().count(), 1, "{}", stdout(&o));
+    let cli: serde_json::Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+    let w = alang_mcp::Worker::open(PathBuf::from(db)).unwrap();
+    let input = serde_json::json!({
+        "name": "one", "path": "one/body", "source": "\"s\"", "dry_run": true
+    });
+    let mcp = w
+        .call_blocking(move |st| alang_mcp::tools::dispatch(st, "patch", input))
+        .unwrap();
+    drop(w);
+    assert_eq!(cli, mcp);
+    assert_eq!(cli["dry_run"], true, "{cli}");
+    assert_eq!(cli["todo"][0]["name"], "two", "{cli}");
+    // The text form ends as every dry run does, and nothing changed.
+    let mut text = args.to_vec();
+    text.pop();
+    let o = alang(&text);
+    status(&o, 0);
+    assert_eq!(
+        stdout(&o).lines().last(),
+        Some("dry run: nothing changed"),
+        "{}",
+        stdout(&o)
+    );
+    let o = alang(&["view", "--codebase", db, "one"]);
+    status(&o, 0);
+    assert!(stdout(&o).contains("(def one 1)"), "{}", stdout(&o));
+}
+
+/// `alang patch` reads stdin, refuses a stale `--at`, and only `patch` takes `--at`.
+#[test]
+fn patch_reads_stdin_takes_at_and_reports_errors_as_json() {
+    let dir = temp_dir("w1b-patch-at");
+    let db = dir.path().join("c.db");
+    let db = db.to_str().unwrap();
+    let defs = dir.path().join("d.al");
+    std::fs::write(&defs, "(def f (fn (x) (+ x 1)))").unwrap();
+    status(
+        &alang(&["define", "--codebase", db, defs.to_str().unwrap()]),
+        0,
+    );
+    let path = "f/body/fn-body/arg[1]";
+    let o = alang_with_stdin_within(
+        &[
+            "patch",
+            "--codebase",
+            db,
+            "f",
+            path,
+            "-",
+            "--at",
+            "00000000",
+        ],
+        "2",
+    );
+    status(&o, 1);
+    assert_eq!(codes(&o), ["patch.stale"], "{}", stderr(&o));
+    let ctx = alang(&["context", "--json", "--codebase", db, "f"]);
+    status(&ctx, 0);
+    let ctx: serde_json::Value = serde_json::from_str(stdout(&ctx).trim()).unwrap();
+    let at = ctx["hash"].as_str().unwrap().to_string();
+    let o = alang_with_stdin_within(
+        &["patch", "--codebase", db, "f", path, "-", "--at", &at],
+        "2",
+    );
+    status(&o, 0);
+    assert!(stdout(&o).contains("moved term f"), "{}", stdout(&o));
+    let o = alang(&["view", "--codebase", db, "f"]);
+    assert!(stdout(&o).contains("(+ x 2)"), "{}", stdout(&o));
+    let o = alang(&["update", "--codebase", db, "f", "-", "--at", "00000000"]);
+    status(&o, 2);
+    assert!(
+        stderr(&o).contains("only `patch` takes `--at`"),
+        "{}",
+        stderr(&o)
+    );
+    // No codebase: refused before stdin is read.
+    let missing = dir.path().join("none.db");
+    let o = alang_with_stdin_within(
+        &[
+            "patch",
+            "--codebase",
+            missing.to_str().unwrap(),
+            "f",
+            path,
+            "-",
+        ],
+        "2",
+    );
+    status(&o, 1);
+    assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
+    assert!(!missing.exists());
 }

@@ -7,6 +7,8 @@
 //! alang define --codebase <file> <source-file|-> [--dry-run] [--json [--full-hashes]]
 //! alang update --codebase <file> <name> <source-file|-> [--dry-run] [--json [--full-hashes]]
 //! alang fill   --codebase <file> <name> <hole> <source-file|-> [--dry-run] [--json [--full-hashes]]
+//! alang patch  --codebase <file> <name> <path> <source-file|-> [--at <hash>] [--dry-run]
+//!              [--json [--full-hashes]]
 //! alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
 //! alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
 //!              [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
@@ -57,7 +59,8 @@ use alang_syntax::Diagnostic;
 use serde_json::{Value, json};
 
 use alang_mcp::tools::{
-    self, DefineParams, FillParams, FindParams, LsParams, NameParams, TypeofParams, UpdateParams,
+    self, DefineParams, FillParams, FindParams, LsParams, NameParams, PatchParams, TypeofParams,
+    UpdateParams,
 };
 use alang_mcp::tree;
 
@@ -71,6 +74,8 @@ const USAGE: &str = "usage:
   alang define --codebase <file> <source-file|-> [--dry-run] [--json [--full-hashes]]
   alang update --codebase <file> <name> <source-file|-> [--dry-run] [--json [--full-hashes]]
   alang fill   --codebase <file> <name> <hole> <source-file|-> [--dry-run] [--json [--full-hashes]]
+  alang patch  --codebase <file> <name> <path> <source-file|-> [--at <hash>] [--dry-run]
+               [--json [--full-hashes]]
   alang eval   --codebase <file> [--seed n] [--real-clock] '<expr>'
   alang debug  --codebase <file> ('<expr>' | --replay <property> [--implementation <name>])
                [--break <path> [--when <expr>]]... [--max-steps n] [--timeout-ms n]
@@ -170,8 +175,10 @@ one prints `passed (proved)`; any other keeps its evidence and adds `; proof: ST
 
 `update` replaces one name (a spec by its target's name), as the MCP tool does. `fill` replaces
 one typed hole (`?` or `?name`) of a definition, <hole> being its number or name as `view`
-shows it, and prints what `update` prints.
-`--dry-run` on `define`, `update` and `fill` does all their work, checks included, prints
+shows it, and prints what `update` prints. `patch` replaces the expression at a node path (as
+errors print it) and prints what `update` prints; `--at` refuses with `patch.stale` if the name
+changed since that hash.
+`--dry-run` on `define`, `update`, `fill` and `patch` does all their work, checks included, prints
 the same (with \"dry_run\": true under `--json`, else a last line `dry run: nothing changed`)
 and keeps nothing; it needs an existing codebase. `view`, `context`, `ls`, `find` and `typeof`
 are the MCP tools (`context`: one name's type, dependencies, dependents with todo reasons,
@@ -207,7 +214,7 @@ const FAULT: u8 = 101;
 
 /// The commands that take `--json`.
 const JSON_COMMANDS: &[&str] = &[
-    "define", "update", "fill", "view", "ls", "find", "typeof", "context",
+    "define", "update", "fill", "patch", "view", "ls", "find", "typeof", "context",
 ];
 
 #[derive(Debug, Default)]
@@ -229,8 +236,11 @@ struct Args {
     prove: bool,
     /// `--as <mount>` (`lib install`).
     mount_as: Option<String>,
-    /// `--dry-run` was given (`define`, `update`, `fill` and `lib upgrade` keep nothing).
+    /// `--dry-run` was given (`define`, `update`, `fill`, `patch` and `lib upgrade` keep
+    /// nothing).
     dry_run: bool,
+    /// `--at <hash>` (`patch` refuses with `patch.stale` if the name moved off it).
+    at: Option<String>,
     /// `--force` was given (`lib remove` puts users in todo).
     force: bool,
     /// `--keep` was given (`lib unmount` keeps the names).
@@ -255,8 +265,8 @@ struct Args {
     allow_net: bool,
     /// `--allow-fs` was given (`serve`'s eval and debug sessions use any path).
     allow_fs: bool,
-    /// `--json` was given (`define`, `update`, `fill`, `view`, `ls`, `find`, `typeof` and
-    /// `context` print the MCP tool's reply).
+    /// `--json` was given (`define`, `update`, `fill`, `patch`, `view`, `ls`, `find`, `typeof`
+    /// and `context` print the MCP tool's reply).
     json: bool,
     /// `--full-hashes` was given (with `--json`: 64-hex hashes, not the shortest prefixes).
     full_hashes: bool,
@@ -341,6 +351,7 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--target" if flags => a.target = Some(value(arg)?),
             "--as" if flags => a.mount_as = Some(value(arg)?),
             "--dry-run" if flags => a.dry_run = true,
+            "--at" if flags => a.at = Some(value(arg)?),
             "--force" if flags => a.force = true,
             "--keep" if flags => a.keep = true,
             "--name" if flags => a.name = Some(value(arg)?),
@@ -579,6 +590,41 @@ fn fill(
                     name,
                     hole,
                     source,
+                    dry_run,
+                    full_hashes: None,
+                },
+            )
+        },
+        tools::update_json,
+        render::update_lines,
+    )
+}
+
+/// `alang patch`: replaces the expression at a node path through `tools::patch_report`,
+/// printing what `update` prints (W1b, C6).
+fn patch(
+    codebase: PathBuf,
+    name: String,
+    path: String,
+    file: &str,
+    at: Option<String>,
+    out: Out,
+    dry_run: bool,
+) -> Result<ExitCode, ExitCode> {
+    // Opened before the text is read, as in `update`.
+    let w = open_existing(codebase)?;
+    let source = read_text(file)?;
+    report_command(
+        w,
+        out,
+        move |st| {
+            tools::patch_report(
+                st,
+                PatchParams {
+                    name,
+                    path,
+                    source,
+                    at,
                     dry_run,
                     full_hashes: None,
                 },
@@ -1518,10 +1564,13 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
             "only `lib` takes `--as`, `--force`, `--keep`, `--name` and `--version`",
         ));
     }
-    if a.dry_run && !matches!(cmd.as_str(), "define" | "update" | "fill" | "lib") {
+    if a.dry_run && !matches!(cmd.as_str(), "define" | "update" | "fill" | "patch" | "lib") {
         return Err(usage(
-            "only `define`, `update`, `fill` and `lib upgrade` take `--dry-run`",
+            "only `define`, `update`, `fill`, `patch` and `lib upgrade` take `--dry-run`",
         ));
+    }
+    if a.at.is_some() && cmd != "patch" {
+        return Err(usage("only `patch` takes `--at`"));
     }
     if (a.replay.is_some()
         || a.implementation.is_some()
@@ -1633,6 +1682,19 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
                 a.positional[0].clone(),
                 a.positional[1].clone(),
                 &a.positional[2],
+                a.output(),
+                a.dry_run,
+            )
+        }
+        "patch" => {
+            no_extra(&a, 3)?;
+            only_codebase(&a)?;
+            patch(
+                codebase,
+                a.positional[0].clone(),
+                a.positional[1].clone(),
+                &a.positional[2],
+                a.at.clone(),
                 a.output(),
                 a.dry_run,
             )

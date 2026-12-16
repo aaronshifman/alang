@@ -8,7 +8,6 @@ use crate::EvalContext;
 use crate::codebase::{Codebase, TodoItem, stored_form};
 use crate::db::{Kind, internal};
 use crate::resolve::{Scope, display_form_in};
-use crate::view::load_view;
 
 /// Todo reason codes whose re-check may carry a repair.
 const FIXABLE: [&str; 5] = [
@@ -24,35 +23,47 @@ impl Codebase {
     /// as `update` would (`debug_redefinition`), its first repair as `patch` arguments. Runs
     /// after any mutation committed and never fails: an entry it can't fix keeps `None`.
     pub(crate) fn attach_fixes(&self, todo: &mut [TodoItem]) {
-        let wanted = |t: &TodoItem| {
-            t.kind == Kind::Term
-                && FIXABLE
-                    .iter()
-                    .any(|c| t.reason.strip_prefix(c).is_some_and(|r| r.starts_with(':')))
+        let code = |t: &TodoItem| -> Option<&'static str> {
+            let c = t.reason.split_once(':')?.0;
+            let c = FIXABLE.iter().find(|f| **f == c)?;
+            (t.kind == Kind::Term).then_some(*c)
         };
-        if !todo.iter().any(wanted) {
+        if !todo.iter().any(|t| code(t).is_some()) {
             return;
         }
         let Ok(cx) = self.eval_context() else {
             return;
         };
-        for t in todo.iter_mut().filter(|t| wanted(t)) {
-            t.fix = self.patch_fix(&cx, &t.name).ok().flatten();
+        let scope = Scope::from_env(cx.env());
+        for t in todo.iter_mut() {
+            if let Some(c) = code(t) {
+                t.fix = self.patch_fix(&cx, &scope, &t.name, c).ok().flatten();
+            }
         }
     }
 
     /// `patch` arguments repairing the current term `name`, when re-checking its stored source
     /// gives a diagnostic with a repair that applies unambiguously to the code `view` shows.
-    fn patch_fix(&self, cx: &EvalContext, name: &str) -> Result<Option<PatchFix>, Diagnostic> {
+    /// The diagnostic with the entry's reason `code` is preferred, then the first with a repair.
+    fn patch_fix(
+        &self,
+        cx: &EvalContext,
+        scope: &Scope,
+        name: &str,
+        code: &str,
+    ) -> Result<Option<PatchFix>, Diagnostic> {
         let Some(src) = self.stored_source(Kind::Term, name)? else {
             return Ok(None);
         };
         let Err(ds) = self.debug_redefinition(cx, name, &src) else {
             return Ok(None);
         };
+        let fixable = |d: &&Diagnostic| d.repair.is_some() && d.path.is_some();
         let Some(d) = ds
-            .into_iter()
-            .find(|d| d.repair.is_some() && d.path.is_some())
+            .iter()
+            .filter(fixable)
+            .find(|d| d.code == code)
+            .or_else(|| ds.iter().find(fixable))
         else {
             return Ok(None);
         };
@@ -69,11 +80,10 @@ impl Codebase {
         // The repair is made in the stored form (full names, as the checker wrote it), and
         // the result printed as `view` would print it. `patch` splices into the current form
         // as `view` shows it, so both must be written in the same namespace.
-        let scope = Scope::from_env(&load_view(&self.conn, &[])?.env);
         let TopLevel::Def(mut def) = stored_form(&self.conn, Kind::Term, name)? else {
             return Ok(None);
         };
-        let (_, ns) = display_form_in(&scope, name, &Form::Top(TopLevel::Def(def.clone())));
+        let (_, ns) = display_form_in(scope, name, &Form::Top(TopLevel::Def(def.clone())));
         // The deepest expression at or above the error's path.
         let mut k = steps.len() - 1;
         while alang_syntax::expr_at_path(&def.body, &steps[1..1 + k]).is_err() {
@@ -92,7 +102,9 @@ impl Codebase {
             return Ok(None);
         };
         *node = new;
-        let (shown, shown_ns) = display_form_in(&scope, name, &Form::Top(TopLevel::Def(def)));
+        // `display_form_in` only rewrites names (shortening references), never the tree's
+        // shape, so `at_node` addresses the same node in the form it prints.
+        let (shown, shown_ns) = display_form_in(scope, name, &Form::Top(TopLevel::Def(def)));
         if shown_ns != ns {
             return Ok(None);
         }

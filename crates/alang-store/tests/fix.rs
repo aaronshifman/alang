@@ -195,3 +195,78 @@ fn a_todo_entry_with_no_repair_has_no_fix() {
     let u = c.update("one", "(def one \"s\")").unwrap();
     assert_eq!(u.todo[0].fix, None);
 }
+
+/// `name`'s todo entry after `update`ing `target` with `src`.
+fn todo_after(c: &mut Codebase, target: &str, src: &str, name: &str) -> alang_store::TodoItem {
+    let u = c.update(target, src).unwrap_or_else(|d| panic!("{d:#?}"));
+    u.todo
+        .into_iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("{name} not in todo"))
+}
+
+#[test]
+fn a_constructor_in_an_expression_gets_a_patch_at_its_own_node() {
+    let mut c = cb("(data Shape (Circle Int) (Square Int))\n\
+         (def mk (fn (n) (if (eq n 0) (Circle 0) (Square n))))");
+    let t = todo_after(
+        &mut c,
+        "Shape",
+        "(data Shape (Circle Int) (Squares Int))",
+        "mk",
+    );
+    let f = t.fix.expect("a patch fix");
+    assert_eq!(
+        (f.path.as_str(), f.source.as_str()),
+        ("mk/body/fn-body/else", "(Squares n)")
+    );
+    c.patch(&f.name, &f.path, &f.source, Some(&f.at))
+        .unwrap_or_else(|d| panic!("{f:?}: {d:#?}"));
+    assert!(c.todo().unwrap().iter().all(|t| t.name != "mk"));
+}
+
+#[test]
+fn a_member_after_the_first_gets_an_at_with_its_index() {
+    // The group's types don't mention `Shape`: re-checking one member alone, against its
+    // stored sibling, then fails only on the renamed constructor. (When they do, the stored
+    // sibling's old `Shape` makes it a `type.mismatch` instead, and there is no fix.)
+    let mut c = cb("(data Shape (Circle Int) (Square Int))\n\
+         (def ev (fn (n) (if (eq n 0) true (od (- n 1)))))\n\
+         (def od (fn (n) (match (Circle n) ((Circle r) (ev r)) ((Square w) false))))");
+    let idx = |c: &Codebase, n: &str| c.current_member(Kind::Term, n).unwrap().unwrap().idx;
+    // Whichever of the two is member 1 of their group.
+    let second = if idx(&c, "od") > 0 { "od" } else { "ev" };
+    assert!(idx(&c, second) > 0);
+    let u = c
+        .update("Shape", "(data Shape (Circle Int) (Squares Int))")
+        .unwrap();
+    let fixed: Vec<_> = u.todo.iter().filter_map(|t| t.fix.clone()).collect();
+    let f = fixed
+        .iter()
+        .find(|f| f.at.contains(':'))
+        .unwrap_or_else(|| panic!("no fix on a member > 0 (second is {second}): {u:#?}"))
+        .clone();
+    c.patch(&f.name, &f.path, &f.source, Some(&f.at))
+        .unwrap_or_else(|d| panic!("{f:?}: {d:#?}"));
+    assert!(
+        c.todo()
+            .unwrap()
+            .iter()
+            .all(|t| !t.reason.starts_with("resolve.unknown_ctor")),
+        "{:#?}",
+        c.todo().unwrap()
+    );
+}
+
+#[test]
+fn an_arity_change_gets_no_fix() {
+    let mut c = cb("(data Shape (Circle Int) (Square Int))\n\
+         (def mk (fn (n) (Square n)))");
+    let t = todo_after(
+        &mut c,
+        "Shape",
+        "(data Shape (Circle Int) (Square Int Int))",
+        "mk",
+    );
+    assert_eq!(t.fix, None, "{t:?}");
+}

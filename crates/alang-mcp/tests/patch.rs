@@ -375,3 +375,47 @@ fn full_hashes_keeps_a_todo_fix_at_full() {
         "{item}"
     );
 }
+
+#[test]
+fn a_todo_entry_whose_hint_the_store_rewrote_has_no_fix() {
+    // `JNul` is gone; the checker's guess is std's `JNull`, so the store's std hint replaces
+    // the checker's and the repair is dropped, as for a failed define.
+    let f = fx("(data J (JNul) (JX Int))\n(def nil (JNul))");
+    let u = f.ok(
+        "update",
+        json!({"name": "J", "source": "(data J (Zzzz) (JX Int))"}),
+    );
+    let item = u["todo"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "nil")
+        .unwrap_or_else(|| panic!("{u}"))
+        .clone();
+    assert!(
+        item["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("resolve.unknown_ctor"),
+        "{item}"
+    );
+    assert!(item.get("fix").is_none(), "{item}");
+    // Re-checked as the fix would be, the hint names both: the case is the one meant.
+    let hint =
+        f.w.call_blocking(|st| {
+            let cx = st.cb.eval_context().map_err(|d| vec![d])?;
+            let src = st
+                .cb
+                .stored_source(alang_store::Kind::Term, "nil")
+                .map_err(|d| vec![d])?
+                .unwrap();
+            let ds = st.cb.debug_redefinition(&cx, "nil", &src).err().unwrap();
+            Ok(json!(ds[0].hint))
+        })
+        .unwrap();
+    let hint = hint.as_str().unwrap_or_default();
+    assert!(
+        hint.contains("JNull") && hint.contains("std"),
+        "pick another std name: {hint}"
+    );
+}

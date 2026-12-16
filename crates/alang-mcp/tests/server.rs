@@ -804,11 +804,23 @@ async fn the_tool_descriptions_explain_data_options() {
 
 #[test]
 fn the_instructions_mention_dry_run() {
-    assert!(
-        INSTRUCTIONS
-            .contains("`dry_run: true` (define/update/fill) replies the same and changes nothing")
+    assert!(INSTRUCTIONS.contains(
+        "`dry_run: true` (define/update/fill/patch) replies the same and changes nothing"
+    ));
+    assert_eq!(INSTRUCTIONS.lines().count(), 65);
+}
+
+/// Agents learn `patch` and that a `fix` applies as is (W1b T8).
+#[test]
+fn the_instructions_mention_patch_and_fix() {
+    shown(
+        "`patch {name, path, source, at?}` replaces the expression at an error's path, then is an `update`",
+    );
+    shown(
+        "may carry \"fix\": {\"edit\": {offset, length, replace_with}} (byte offsets; splice into the source you sent) or {\"patch\": {...}} (pass to `patch` as is)",
     );
     assert_eq!(INSTRUCTIONS.lines().count(), 65);
+    assert!(INSTRUCTIONS.chars().count() <= 21_000);
 }
 
 #[test]

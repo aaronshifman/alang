@@ -4538,3 +4538,75 @@ fn patch_reads_stdin_takes_at_and_reports_errors_as_json() {
     assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
     assert!(!missing.exists());
 }
+
+/// A dependent's todo `fix` reads the same from `alang update --json` as from MCP `update`, the
+/// text form prints it, MCP `todo` holds it, and a failed define's stderr JSON carries an edit
+/// fix (W1b T8).
+#[test]
+fn update_json_with_a_fix_equals_the_mcp_result_and_errors_carry_fix() {
+    let dir = temp_dir("w1b-fix");
+    let db = dir.path().join("c.db");
+    let db = db.to_str().unwrap();
+    let d = dir.path().join("d.al");
+    std::fs::write(
+        &d,
+        "(data Shape (Circle Int) (Square Int))\n(def area (fn (s) (match s ((Circle r) r) ((Square w) w))))",
+    )
+    .unwrap();
+    status(
+        &alang(&["define", "--codebase", db, d.to_str().unwrap()]),
+        0,
+    );
+    let new = "(data Shape (Circle Int) (Square Int) (Tri Int))";
+    let u = dir.path().join("u.al");
+    std::fs::write(&u, new).unwrap();
+    let u = u.to_str().unwrap();
+    let o = alang(&[
+        "update",
+        "--codebase",
+        db,
+        "Shape",
+        u,
+        "--dry-run",
+        "--json",
+    ]);
+    status(&o, 0);
+    let cli: serde_json::Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+    let w = alang_mcp::Worker::open(PathBuf::from(db)).unwrap();
+    let input = serde_json::json!({ "name": "Shape", "source": new, "dry_run": true });
+    let mcp = w
+        .call_blocking(move |st| alang_mcp::tools::dispatch(st, "update", input))
+        .unwrap();
+    drop(w);
+    assert_eq!(cli, mcp);
+    let fix = &cli["todo"][0]["fix"]["patch"];
+    assert_eq!(fix["name"], "area", "{cli}");
+    assert_eq!(fix["path"], "area/body/fn-body", "{cli}");
+    // The text form prints the fix; MCP `todo` then holds the same one.
+    let o = alang(&["update", "--codebase", db, "Shape", u]);
+    status(&o, 0);
+    assert!(
+        stdout(&o).contains("  fix: patch area/body/fn-body with "),
+        "{}",
+        stdout(&o)
+    );
+    let w = alang_mcp::Worker::open(PathBuf::from(db)).unwrap();
+    let todo = w
+        .call_blocking(|st| alang_mcp::tools::dispatch(st, "todo", serde_json::json!({})))
+        .unwrap();
+    drop(w);
+    let entry = todo["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "area")
+        .cloned()
+        .unwrap();
+    assert_eq!(entry["fix"], cli["todo"][0]["fix"], "{todo}");
+    // A failed define's error JSON on stderr carries the edit fix.
+    let bad = dir.path().join("bad.al");
+    std::fs::write(&bad, "(def g (fn (s) (match s ((Circle r) r))))").unwrap();
+    let o = alang(&["define", "--codebase", db, bad.to_str().unwrap()]);
+    status(&o, 1);
+    assert!(stderr(&o).contains("\"fix\":{\"edit\""), "{}", stderr(&o));
+}

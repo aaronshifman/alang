@@ -1,0 +1,228 @@
+//! W1b: the `patch` tool (replace the expression at a node path, then `update`), through
+//! `tools::dispatch` on the worker as the server calls it.
+#![allow(clippy::result_large_err)]
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use alang_mcp::{Reply, Worker, tools};
+use serde_json::{Value, json};
+
+/// The longest any call may take before the test fails instead of hanging.
+const WAIT: Duration = Duration::from_secs(120);
+
+/// An image with std, made once for this binary and copied by each fixture (as
+/// `workflow.rs`'s `template`).
+fn template() -> &'static Path {
+    static T: OnceLock<PathBuf> = OnceLock::new();
+    T.get_or_init(|| {
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let dir = tempfile::Builder::new()
+            .prefix("alang-w1b-tpl-")
+            .tempdir_in(tmp)
+            .unwrap();
+        let built = dir.path().join("code.db");
+        let mut cb = alang_store::Codebase::open(&built).unwrap();
+        cb.install(
+            &alang_mcp::stdlib::std_bundle(),
+            None,
+            alang_mcp::stdlib::BUILTIN,
+        )
+        .unwrap();
+        drop(cb);
+        let p = tmp.join("alang-w1b-patch-template.db");
+        std::fs::rename(&built, &p).unwrap();
+        p
+    })
+}
+
+struct Fx {
+    w: Worker,
+    dir: tempfile::TempDir,
+}
+
+/// A copy of the template image, with `defs` defined (unless empty).
+fn fx(defs: &str) -> Fx {
+    let dir = tempfile::Builder::new()
+        .prefix("alang-mcp-w1b-")
+        .tempdir()
+        .unwrap();
+    let p = dir.path().join("code.db");
+    std::fs::copy(template(), &p).unwrap();
+    let w = Worker::open(p).unwrap();
+    // A generous check budget, so a slow machine never turns a verdict into `unchecked`.
+    w.call_blocking(|st| {
+        st.check_time = Some(Duration::from_secs(60));
+        Ok(Value::Null)
+    })
+    .unwrap();
+    let f = Fx { w, dir };
+    if !defs.is_empty() {
+        f.ok("define", json!({ "source": defs }));
+    }
+    f
+}
+
+impl Fx {
+    /// `tool` through the worker, failing the test after `WAIT` instead of hanging.
+    fn call(&self, tool: &str, input: Value) -> Reply {
+        let (w, tool) = (self.w.clone(), tool.to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let name = tool.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(w.call_blocking(move |st| tools::dispatch(st, &tool, input)));
+        });
+        rx.recv_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("{name} took longer than {WAIT:?}"))
+    }
+
+    fn ok(&self, tool: &str, input: Value) -> Value {
+        self.call(tool, input)
+            .unwrap_or_else(|ds| panic!("{tool}: {ds:#?}"))
+    }
+
+    fn err(&self, tool: &str, input: Value) -> String {
+        match self.call(tool, input) {
+            Ok(v) => panic!("{tool}: expected an error, got {v}"),
+            Err(ds) => ds[0].code.clone(),
+        }
+    }
+
+    /// The server's in-memory state a dry run must not touch.
+    fn generation(&self) -> u64 {
+        self.w
+            .call_blocking(|st| Ok(json!(st.generation)))
+            .unwrap()
+            .as_u64()
+            .unwrap()
+    }
+
+    /// What a reader of the image sees: names (with hashes and types) and todo.
+    fn image(&self) -> Value {
+        json!({ "ls": self.ok("ls", json!({})), "todo": self.ok("todo", json!({})) })
+    }
+
+    /// Locks `name` as a human would (`alang lock`): no tool does.
+    fn lock(&self, name: &str) {
+        let name = name.to_string();
+        self.w
+            .call_blocking(move |st| {
+                st.cb.lock(&name).map_err(|d| vec![d])?;
+                Ok(Value::Null)
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn patch_replies_as_update_and_breaks_a_dependent_into_todo() {
+    let f = fx("(def one 1)\n(def two (+ one 1))");
+    let r = f.ok(
+        "patch",
+        json!({"name": "one", "path": "one/body", "source": "\"s\""}),
+    );
+    let keys: Vec<_> = r.as_object().unwrap().keys().cloned().collect();
+    let u = f.ok("update", json!({"name": "two", "source": "(def two 2)"}));
+    let ukeys: Vec<_> = u.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ukeys, "{r}");
+    assert_eq!(r["moved"][0]["old_type"], "Int", "{r}");
+    assert_eq!(r["moved"][0]["new_type"], "String", "{r}");
+    assert_eq!(r["todo"][0]["name"], "two", "{r}");
+    assert_eq!(
+        f.ok("view", json!({"name": "one"}))["source"],
+        "(def one \"s\")"
+    );
+}
+
+#[test]
+fn a_dry_run_patch_keeps_nothing() {
+    let f = fx("(def one 1)\n(def two (+ one 1))");
+    let (img, generation) = (f.image(), f.generation());
+    let r = f.ok(
+        "patch",
+        json!({"name": "one", "path": "one/body", "source": "\"s\"", "dry_run": true}),
+    );
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert_eq!(r["todo"][0]["name"], "two", "{r}");
+    assert_eq!(f.image(), img);
+    assert_eq!(f.generation(), generation);
+    let real = f.ok(
+        "patch",
+        json!({"name": "one", "path": "one/body", "source": "\"s\""}),
+    );
+    assert_eq!(real["todo"], r["todo"]);
+    assert!(real.get("dry_run").is_none(), "{real}");
+}
+
+#[test]
+fn a_locked_law_is_refused_as_update_refuses_it() {
+    let f = fx("(def id (fn (x) x))\n(law l (fn (n) (eq (id n) n)))");
+    f.lock("l");
+    let img = f.image();
+    let code = f.err(
+        "patch",
+        json!({"name": "l", "path": "l/body/fn-body/arg[1]", "source": "(id n)"}),
+    );
+    let upd = f.err(
+        "update",
+        json!({"name": "l", "source": "(law l (fn (n) (eq (id n) (id n))))"}),
+    );
+    assert_eq!(code, upd);
+    assert_eq!(code, "spec.locked");
+    // A dry run is refused the same way.
+    assert_eq!(
+        f.err(
+            "patch",
+            json!({"name": "l", "path": "l/body/fn-body/arg[1]", "source": "(id n)", "dry_run": true}),
+        ),
+        "spec.locked"
+    );
+    assert_eq!(f.image(), img);
+}
+
+#[test]
+fn a_read_only_library_is_refused_as_update_refuses_it() {
+    let f = fx("");
+    let mut dev = alang_store::Codebase::open_in_memory().unwrap();
+    dev.define("(namespace geo)\n(def area (fn (r) (*. r r)))")
+        .unwrap();
+    let b = dev.pack("geo", None, Some("1")).unwrap();
+    alang_mcp::tree::write_bundle(&b, &f.dir.path().join("geo1")).unwrap();
+    f.ok("lib_install", json!({"bundle": "geo1"}));
+    assert_eq!(
+        f.err(
+            "patch",
+            json!({"name": "lib.geo.area", "path": "area/body/fn-body", "source": "r"}),
+        ),
+        "lib.read_only"
+    );
+}
+
+#[test]
+fn at_takes_the_short_hash_replies_print() {
+    let f = fx("(def f (fn (x) (+ x 1)))");
+    let at = f.ok("view", json!({"name": "f"}))["item"]["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(at.len() < 64, "{at}");
+    f.ok(
+        "patch",
+        json!({"name": "f", "path": "f/body/fn-body/arg[1]", "source": "2", "at": at}),
+    );
+    assert_eq!(
+        f.err(
+            "patch",
+            json!({"name": "f", "path": "f/body/fn-body/arg[1]", "source": "3", "at": at})
+        ),
+        "patch.stale"
+    );
+    assert_eq!(
+        f.err(
+            "patch",
+            json!({"name": "f", "path": "f/body/nope", "source": "3"})
+        ),
+        "patch.bad_path"
+    );
+}

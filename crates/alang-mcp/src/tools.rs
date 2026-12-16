@@ -101,6 +101,31 @@ pub struct FillParams {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+pub struct PatchParams {
+    /// The full current name of the definition or law to edit, e.g. `geo.area`.
+    pub name: String,
+    /// The node to replace, as errors and `debug_frames` print it, e.g.
+    /// `area/body/fn-body/arm[1]/rhs`; it must name an expression.
+    pub path: String,
+    /// One expression to put there, written as in `view`'s source; it may hold holes.
+    pub source: String,
+    /// The hash (prefix) `view` or `context` showed for `name`; refused with `patch.stale`
+    /// if `name` has changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// Do everything the call does (checks included) and reply the same, with
+    /// `"dry_run": true`, but keep nothing: no change to the codebase, and open debug sessions
+    /// stay usable. It holds the image's write lock until its checks finish, so another
+    /// writer may get SQLITE_BUSY meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+    /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_hashes: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 pub struct EvalParams {
     /// An expression to type-check and run against the current definitions, e.g. `(length xs)`,
     /// optionally after `(namespace NS)` and `(use NS)` directives that say where to look up
@@ -1125,7 +1150,29 @@ pub fn fill_report(st: &mut State, p: FillParams) -> Result<UpdateReport, Vec<Di
     Ok(updated_report(st, updated, p.name, None))
 }
 
-/// The report of an `update` or a `fill` that replaced `name`: runs the checks it left pending.
+/// Patches the expression at `p.path` of `p.name` with `p.source` (W1b), then as
+/// `update_report`.
+pub fn patch_report(st: &mut State, p: PatchParams) -> Result<UpdateReport, Vec<Diagnostic>> {
+    bounded("source", &p.source)?;
+    let at = p.at.as_deref();
+    if p.dry_run {
+        let (updated, checks) = dry(
+            st,
+            |cb| cb.patch(&p.name, &p.path, &p.source, at),
+            |u| updated_scope(u, &p.name),
+        )?;
+        return Ok(UpdateReport {
+            updated,
+            checks,
+            dry_run: true,
+        });
+    }
+    let updated = st.cb.patch(&p.name, &p.path, &p.source, at)?;
+    st.failed_defines.remove(&p.name);
+    Ok(updated_report(st, updated, p.name, None))
+}
+
+/// The report of an `update`, a `fill` or a `patch` that replaced `name`: runs the checks it left pending.
 /// Every open debug session goes stale but `keep` (`State::changed_keeping`).
 fn updated_report(
     st: &mut State,
@@ -1170,6 +1217,11 @@ pub fn update(st: &mut State, p: UpdateParams) -> Reply {
 /// The `fill` tool: `fill_report` rendered by `update_json`, as `update` replies.
 pub fn fill(st: &mut State, p: FillParams) -> Reply {
     Ok(update_json(&fill_report(st, p)?))
+}
+
+/// The `patch` tool: `patch_report` rendered by `update_json`, as `update` replies.
+pub fn patch(st: &mut State, p: PatchParams) -> Reply {
+    Ok(update_json(&patch_report(st, p)?))
 }
 
 /// The call-level `check.no_solver` note (info, V5 A20) when `prove` found no solver for some
@@ -2574,6 +2626,7 @@ pub const TOOLS: &[&str] = &[
     "define",
     "update",
     "fill",
+    "patch",
     "eval",
     "typeof",
     "view",
@@ -2820,9 +2873,9 @@ pub fn route(st: &mut State, tool: &str, input: Value, halt: Halt) -> Answer {
     }))
 }
 
-/// Whether `input` asks `tool` (`define`, `update` or `fill`) for a dry run (W1a).
+/// Whether `input` asks `tool` (`define`, `update`, `fill` or `patch`) for a dry run (W1a, W1b).
 fn is_dry_run(tool: &str, input: &Value) -> bool {
-    matches!(tool, "define" | "update" | "fill")
+    matches!(tool, "define" | "update" | "fill" | "patch")
         && input.get("dry_run").and_then(Value::as_bool) == Some(true)
 }
 
@@ -2924,6 +2977,7 @@ fn call(st: &mut State, tool: &str, input: &Value, halt: &Halt) -> Answer {
         "define" => run(st, tool, &input, define),
         "update" => run(st, tool, &input, update),
         "fill" => run(st, tool, &input, fill),
+        "patch" => run(st, tool, &input, patch),
         "eval" => run_answer(st, tool, &input, halt, eval),
         "typeof" => run(st, tool, &input, type_of),
         "view" => run(st, tool, &input, view),

@@ -239,6 +239,25 @@ impl AlangServer {
     }
 
     #[tool(
+        description = concat!(
+            "Replace the expression at a node path in a definition or law with a new one, then \
+             update it. `path` is as errors and `debug_frames` print it (e.g. \
+             `area/body/fn-body/arm[1]/rhs`); `source` is one expression written as in `view` \
+             (holes allowed); `at` (optional) is the hash `view` or `context` showed, refused \
+             with `patch.stale` if the name has changed since. A path that names no expression \
+             is `patch.bad_path`, listing the steps valid where it stopped. An error's \
+             `fix: {\"patch\": {...}}` is these arguments. Locks and read-only libraries refuse \
+             it as `update`. Result: as `update`'s.",
+            dry_run_note!(),
+            one_at_a_time!()
+        ),
+        input_schema = schema::<tools::PatchParams>()
+    )]
+    async fn patch(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
+        self.run("patch", args).await
+    }
+
+    #[tool(
         description = concat!("Type-check and run an expression against the current definitions, in the interpreter, with budgets: `max_steps` (default and maximum 1000000000) and `timeout_ms` (default 5000, at most 60000), a heap of about 50000000 words, and 1 MiB of captured output (the rest is dropped, with a marker); a printed value past 1 MiB is cut the same way, its marker giving the full length. `seed` (an integer, default 0) picks the scheduler's interleaving of spawned tasks, reproducibly; `clock` is `virtual` (default: `sleep` costs no time) or `real`. Result: {\"value\": printed value, \"type\", \"stdout\", \"notes\"?}, or {\"exit_code\", \"type\", \"stdout\", \"notes\"?} if it called `exit`, with {\"seed\": \"<digits>\"} when one was given. Networking is loopback-only unless the server runs with `--allow-net`; the first refusal adds a `net.not_allowed` note to `notes`. File builtins see only the codebase's directory tree (relative paths resolve against the server's cwd when it is inside, else the directory, which `cwd` returns) and never write the codebase, its log or an export: `(Err (Other \"not allowed\"))` with an `fs.not_allowed` note; `--allow-fs` lifts the directory limit. The log line of a call that read an env var is redacted. A splice that would perform io is refused with `splice.io`. An expression that may perform a declared effect outside any `handle` is refused before it runs (`type.unhandled_effect`), except std's `Fs`, which eval handles itself with `with-real-fs` (the file rules above apply). A runtime fault is an `eval.*` error (resuming a continuation twice: `eval.resumed_twice`). Code it reaches that sits in `todo` runs as stored, with one `eval.stale` note per name. Past 2 × the eval slots + 8 runs waiting for a slot (ALANG_EVAL_THREADS, default min(4, cores)), a new eval, check or debug call is refused with `mcp.busy`: retry once some have replied.", off_the_queue!()),
         input_schema = schema::<tools::EvalParams>()
     )]

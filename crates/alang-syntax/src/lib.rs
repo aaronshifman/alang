@@ -35,6 +35,9 @@ pub use convert::{
     pattern_from, refines_from, toplevel_from, type_from,
 };
 pub use holes::{has_hole_segment, hole_label, holes_in, is_hole_token, number_holes};
+mod steps;
+
+pub use steps::{BadStep, expr_at_path, expr_at_path_mut, expr_steps};
 mod unparse;
 
 pub use unparse::print_program;

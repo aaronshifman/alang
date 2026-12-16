@@ -22,6 +22,7 @@ mod locks;
 mod modular;
 mod name_context;
 mod notes;
+mod patch;
 mod preconds;
 mod prelude;
 mod probe;

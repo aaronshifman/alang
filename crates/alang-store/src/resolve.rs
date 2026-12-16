@@ -1016,6 +1016,18 @@ pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
 /// `display_source`, with the namespace the text is written in: `name`'s when the text has its
 /// header, `""` (the root) otherwise.
 pub(crate) fn display_source_in(scope: &Scope, name: &str, form: &Form) -> (String, String) {
+    let (shown, ns) = display_form_in(scope, name, form);
+    let text = if ns.is_empty() {
+        shown.to_sexpr().to_string()
+    } else {
+        format!("(namespace {ns})\n{}", shown.to_sexpr())
+    };
+    (text, ns)
+}
+
+/// `display_source_in` before printing: the form as `view` shows it (short names) and the
+/// namespace its text is written in (`""` for the root).
+pub(crate) fn display_form_in(scope: &Scope, name: &str, form: &Form) -> (Form, String) {
     let mut own = Vec::new();
     form_binders(form, &mut own);
     // `view` and export print current names, whose binders are already in `scope`; cloning it
@@ -1040,10 +1052,7 @@ pub(crate) fn display_source_in(scope: &Scope, name: &str, form: &Form) -> (Stri
         if let Ok(r) = Resolver::new(scope, &d) {
             let (short, ok) = r.shorten_form(form);
             if ok {
-                return (
-                    format!("(namespace {ns})\n{}", short.to_sexpr()),
-                    ns.to_string(),
-                );
+                return (short, ns.to_string());
             }
         }
     }
@@ -1052,10 +1061,7 @@ pub(crate) fn display_source_in(scope: &Scope, name: &str, form: &Form) -> (Stri
         ns: String::new(),
         uses: Vec::new(),
     };
-    (
-        root.shorten_form(form).0.to_sexpr().to_string(),
-        String::new(),
-    )
+    (root.shorten_form(form).0, String::new())
 }
 
 /// Where std is mounted in every image. Hints are only given for std there: a std mounted

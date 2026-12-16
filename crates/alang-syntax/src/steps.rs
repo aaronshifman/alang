@@ -170,8 +170,49 @@ mod tests {
             &crate::Expr::Lit(crate::Lit::Int(2))
         );
         let e = parse_expr("(do (f) (g))").unwrap();
-        assert!(expr_at_path(&e, &segs("bind[0]")).is_ok());
-        assert!(expr_at_path(&e, &segs("let-body")).is_ok());
+        assert_eq!(
+            expr_at_path(&e, &segs("bind[0]/head")).unwrap(),
+            &crate::Expr::Var("f".into())
+        );
+        assert_eq!(
+            expr_at_path(&e, &segs("let-body/head")).unwrap(),
+            &crate::Expr::Var("g".into())
+        );
+    }
+
+    #[test]
+    fn walks_handler_clauses_return_letrec_and_head() {
+        let e = parse_expr("(handle (f 1) (op (x k) (k x)) (return (r) (g r)))").unwrap();
+        assert_eq!(
+            expr_at_path(&e, &segs("handled/head")).unwrap(),
+            &crate::Expr::Var("f".into())
+        );
+        assert_eq!(
+            expr_at_path(&e, &segs("clause[0]/clause-body/arg[0]")).unwrap(),
+            &crate::Expr::Var("x".into())
+        );
+        assert_eq!(
+            expr_at_path(&e, &segs("return/clause-body/head")).unwrap(),
+            &crate::Expr::Var("g".into())
+        );
+        assert_eq!(
+            expr_at_path(&e, &segs("return/param[0]")).unwrap_err(),
+            BadStep {
+                consumed: 1,
+                valid: vec!["clause-body".into()]
+            }
+        );
+        let mut e = parse_expr("(letrec ((ev (fn (n) (od n))) (od (fn (n) n))) (ev 2))").unwrap();
+        assert_eq!(
+            expr_at_path(&e, &segs("bind[1]/fn-body")).unwrap(),
+            &crate::Expr::Var("n".into())
+        );
+        *expr_at_path_mut(&mut e, &segs("let-body/arg[0]")).unwrap() =
+            crate::Expr::Lit(crate::Lit::Int(3));
+        assert_eq!(
+            expr_at_path(&e, &segs("let-body/arg[0]")).unwrap(),
+            &crate::Expr::Lit(crate::Lit::Int(3))
+        );
     }
 
     #[test]

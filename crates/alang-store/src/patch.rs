@@ -3,10 +3,10 @@
 
 use alang_syntax::{AstPath, Diagnostic, Expr, Form, TopLevel};
 
-use crate::codebase::{Codebase, Updated, not_found, one, stored_form};
+use crate::codebase::{Codebase, MIN_PREFIX, Updated, hash_ref, not_found, one, stored_form};
 use crate::db::{Kind, MemberRef, get_name};
 use crate::props::stored_prop_form;
-use crate::resolve::{Scope, display_form_in};
+use crate::resolve::{Scope, display_form_in, print_in};
 use crate::view::load_view;
 
 type Res<T> = Result<T, Vec<Diagnostic>>;
@@ -64,12 +64,7 @@ impl Codebase {
             one(bad_path(name, path, &reached, &b.valid))
         })?;
         *slot = new;
-        let text = if ns.is_empty() {
-            shown.to_sexpr().to_string()
-        } else {
-            format!("(namespace {ns})\n{}", shown.to_sexpr())
-        };
-        self.update(name, &text)
+        self.update(name, &print_in(&shown, &ns))
     }
 
     /// `name`'s kind and member, when it is a current definition or law.
@@ -95,7 +90,7 @@ impl Codebase {
         Err(not_found(&self.conn, name))
     }
 
-    /// `patch.stale` unless `at` (`[#]HEX[:N]`, 8 to 64 hex) names `current`.
+    /// `patch.stale` unless `at` (`[#]HEX[:N]`, as `hash_ref` reads it) names `current`.
     fn refuse_stale(&self, name: &str, current: MemberRef, at: &str) -> Result<(), Diagnostic> {
         let short = self.short_hash(&current.hash)?;
         let shown = if current.idx == 0 {
@@ -110,26 +105,13 @@ impl Codebase {
                     "view the current code and patch that, or pass at: {shown}"
                 ))
         };
-        let a = at.strip_prefix('#').unwrap_or(at);
-        let (hex, idx) = match a.split_once(':') {
-            Some((h, n)) => (h, n.parse::<u32>().ok()),
-            None => (a, Some(0)),
-        };
-        let well_formed = (8..=64).contains(&hex.len())
-            && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            && idx.is_some();
-        if !well_formed {
+        let Some((hex, idx)) = hash_ref(at) else {
             return Err(stale(format!(
-                "`at` must be a hash prefix as results show it (8+ hex, `:N` for member N); \
-                 `{name}` is now `{shown}`"
+                "`at` must be a hash prefix as results show it ({MIN_PREFIX}+ lowercase hex, \
+                 `:N` for member N); `{name}` is now `{shown}`"
             )));
-        }
-        if current
-            .hash
-            .to_string()
-            .starts_with(&hex.to_ascii_lowercase())
-            && idx == Some(current.idx)
-        {
+        };
+        if current.hash.to_string().starts_with(hex) && idx == current.idx {
             return Ok(());
         }
         Err(stale(format!(
@@ -146,7 +128,20 @@ fn path_steps<'p>(name: &str, path: &'p str) -> Result<Vec<&'p str>, Diagnostic>
             return Ok(rest.split('/').collect());
         }
     }
-    Err(bad_path(name, path, name, &["body".into()]))
+    let roots = if short == name {
+        format!("`{name}/`")
+    } else {
+        format!("`{name}/` or `{short}/`")
+    };
+    Err(Diagnostic::new(
+        "patch.bad_path",
+        format!("`{path}` is not a path to an expression in `{name}`"),
+    )
+    .at_path(&AstPath::root(name))
+    .hint(format!(
+        "a path starts with {roots}, then steps such as `body/fn-body`; errors and \
+         `debug_frames` print paths"
+    )))
 }
 
 /// `patch.bad_path`, naming the deepest node reached (`at`) and the steps valid there.

@@ -1017,12 +1017,17 @@ pub(crate) fn display_source(scope: &Scope, name: &str, form: &Form) -> String {
 /// header, `""` (the root) otherwise.
 pub(crate) fn display_source_in(scope: &Scope, name: &str, form: &Form) -> (String, String) {
     let (shown, ns) = display_form_in(scope, name, form);
-    let text = if ns.is_empty() {
-        shown.to_sexpr().to_string()
+    (print_in(&shown, &ns), ns)
+}
+
+/// `form`'s text written in namespace `ns`: under a `(namespace ns)` header, or bare at the
+/// root (`ns` empty).
+pub(crate) fn print_in(form: &Form, ns: &str) -> String {
+    if ns.is_empty() {
+        form.to_sexpr().to_string()
     } else {
-        format!("(namespace {ns})\n{}", shown.to_sexpr())
-    };
-    (text, ns)
+        format!("(namespace {ns})\n{}", form.to_sexpr())
+    }
 }
 
 /// `display_source_in` before printing: the form as `view` shows it (short names) and the

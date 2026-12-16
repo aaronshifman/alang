@@ -55,6 +55,12 @@ fn a_bad_path_lists_the_steps_at_the_deepest_node() {
         let e = c.patch("f", bad, "1", None).unwrap_err();
         assert_eq!(e[0].code, "patch.bad_path", "{bad}: {e:?}");
     }
+    let mut n = cb("(namespace geo)\n(def h 1)");
+    let e = n.patch("geo.h", "g/body", "1", None).unwrap_err();
+    let hint = e[0].hint.as_deref().unwrap();
+    assert!(hint.contains("`geo.h/`") && hint.contains("`h/`"), "{hint}");
+    let e = c.patch("f", "g/body", "1", None).unwrap_err();
+    assert!(e[0].hint.as_deref().unwrap().contains("`f/`"), "{e:?}");
     let e = c.patch("f", "f/body/fn-body/elze", "1", None).unwrap_err();
     assert_eq!(e[0].code, "patch.bad_path");
 }
@@ -84,7 +90,8 @@ fn a_stale_at_is_refused_and_a_current_one_accepted() {
     let now_short = c.short_hash(&now.hash).unwrap();
     assert!(e[0].message.contains(&now_short), "{e:?}");
     let wrong_member = format!("#{now_short}:1");
-    for bad in ["zz", "1234", wrong_member.as_str()] {
+    let upper = now_short.to_ascii_uppercase();
+    for bad in ["zz", "1234", wrong_member.as_str(), upper.as_str()] {
         let e = c
             .patch("f", "f/body/fn-body/arg[1]", "3", Some(bad))
             .unwrap_err();

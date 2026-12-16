@@ -837,7 +837,21 @@ fn no_such_hole(name: &str, hole: &str) -> Diagnostic {
 }
 
 /// The fewest hash digits a prefix may have (A1 Q6).
-const MIN_PREFIX: usize = 8;
+pub(crate) const MIN_PREFIX: usize = 8;
+
+/// A hash reference as results print one: a hash or a hash prefix of at least `MIN_PREFIX`
+/// lowercase hex digits, with or without a leading `#`, alone for member 0 of its group or as
+/// `HASH:N` for member N. The hex part and the member index, or `None` when malformed.
+pub(crate) fn hash_ref(s: &str) -> Option<(&str, u32)> {
+    let bare = s.strip_prefix('#').unwrap_or(s);
+    let (hex, idx) = match bare.split_once(':') {
+        Some((h, i)) => (h, i.parse::<u32>().ok()?),
+        None => (bare, 0),
+    };
+    let is_hex = (MIN_PREFIX..=64).contains(&hex.len())
+        && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    is_hex.then_some((hex, idx))
+}
 /// The most candidates an ambiguous prefix lists (A1 Q6).
 const MAX_CANDIDATES: usize = 10;
 
@@ -3956,16 +3970,7 @@ impl Codebase {
                 }
             };
         }
-        // A hash or a hash prefix of at least `MIN_PREFIX` digits, with or without a leading
-        // `#`, alone for member 0 of its group or as `HASH:N` for member N.
-        let bare = name.strip_prefix('#').unwrap_or(name);
-        let (hex, idx) = match bare.split_once(':') {
-            Some((h, i)) => (h, i.parse::<u32>().ok()),
-            None => (bare, Some(0)),
-        };
-        let is_hex = (MIN_PREFIX..=64).contains(&hex.len())
-            && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
-        let (true, Some(idx)) = (is_hex, idx) else {
+        let Some((hex, idx)) = hash_ref(name) else {
             return Err(not_found(&self.conn, name));
         };
         let found = crate::db::hashes_with_prefix(&self.conn, hex, MAX_CANDIDATES + 1)?;

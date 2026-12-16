@@ -4647,3 +4647,45 @@ fn update_json_with_a_fix_equals_the_mcp_result_and_errors_carry_fix() {
     assert_eq!(&src[off..off + len], "Circel", "{cli_fix}");
     assert_eq!(e["replace_with"], "Circle", "{cli_fix}");
 }
+
+/// A todo fix printed for a member after the first of its group keeps `:N`, and the printed
+/// `at` is accepted by `alang patch --at`.
+#[test]
+fn a_printed_todo_fix_at_a_later_member_patches_with_its_at() {
+    let dir = temp_dir("w1b-fix-member");
+    let db = dir.path().join("c.db");
+    let db = db.to_str().unwrap();
+    let d = dir.path().join("d.al");
+    std::fs::write(
+        &d,
+        "(data Shape (Circle Int) (Square Int))\n\
+         (def ev (fn (n) (if (eq n 0) true (od (- n 1)))))\n\
+         (def od (fn (n) (match (Circle n) ((Circle r) (ev r)) ((Square w) false))))",
+    )
+    .unwrap();
+    status(
+        &alang(&["define", "--codebase", db, d.to_str().unwrap()]),
+        0,
+    );
+    let u = dir.path().join("u.al");
+    std::fs::write(&u, "(data Shape (Circle Int) (Squares Int))").unwrap();
+    let o = alang(&["update", "--codebase", db, "Shape", u.to_str().unwrap()]);
+    status(&o, 0);
+    let out = stdout(&o);
+    let line = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("  fix: patch "))
+        .find(|l| l.ends_with(')') && l.rsplit_once("(at ").is_some_and(|(_, a)| a.contains(':')))
+        .unwrap_or_else(|| panic!("no fix on a member > 0: {out}"));
+    let (rest, at) = line.rsplit_once(" (at ").unwrap();
+    let at = at.strip_suffix(')').unwrap();
+    let (path, source) = rest.split_once(" with ").unwrap();
+    let name = path.split('/').next().unwrap();
+    let o = alang_with_stdin_within(
+        &["patch", "--codebase", db, name, path, "-", "--at", at],
+        source,
+    );
+    status(&o, 0);
+    let o = alang(&["todo", "--codebase", db]);
+    assert!(!stdout(&o).contains("unknown_ctor"), "{}", stdout(&o));
+}

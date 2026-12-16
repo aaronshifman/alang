@@ -89,7 +89,7 @@ Workflow:
 Notes: `note_add` attaches notes (rationale, invariants, gotchas) to a definition or type (hidden; `notes` reads them; stale once the name or a dependency changes, then `note_edit`).
 Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each error is structured:
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
-  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, task.*, net.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree; a reader error (unbalanced parens, a bad literal) has "line" and "column" (from 1, column in chars) and "offset" (bytes from 0) into the source text instead. A failed call changes nothing. An error or todo entry may carry "fix": {"edit": {offset, length, replace_with}} (byte offsets; splice into the source you sent) or {"patch": {...}} (pass to `patch` as is)."#;
+  Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, task.*, net.*, debug.*, build.*, patch.*, mcp.*, internal). Paths locate the error in the definition's syntax tree; a reader error (unbalanced parens, a bad literal) has "line" and "column" (from 1, column in chars) and "offset" (bytes from 0) into the source text instead. A failed call changes nothing. An error or todo entry may carry "fix": {"edit": {offset, length, replace_with}} (byte offsets; splice into the source you sent) or {"patch": {...}} (pass to `patch` as is)."#;
 
 /// The sentence on `dry_run` that ends `define`'s, `update`'s, `fill`'s and `patch`'s descriptions
 /// (W1a, W1b).

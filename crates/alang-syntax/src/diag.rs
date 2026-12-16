@@ -120,11 +120,6 @@ impl Diagnostic {
         self
     }
 
-    pub fn with_fix(mut self, f: Fix) -> Self {
-        self.fix = Some(Box::new(f));
-        self
-    }
-
     pub fn repair(mut self, r: Repair) -> Self {
         self.repair = Some(Box::new(r));
         self
@@ -181,13 +176,12 @@ mod tests {
 
     #[test]
     fn an_edit_fix_serializes_under_edit() {
-        let d = Diagnostic::new("resolve.unknown_var", "unknown variable `lenght`").with_fix(
-            Fix::Edit(EditFix {
-                offset: 12,
-                length: 6,
-                replace_with: "length".into(),
-            }),
-        );
+        let mut d = Diagnostic::new("resolve.unknown_var", "unknown variable `lenght`");
+        d.fix = Some(Box::new(Fix::Edit(EditFix {
+            offset: 12,
+            length: 6,
+            replace_with: "length".into(),
+        })));
         let json = serde_json::to_value(&d).unwrap();
         assert_eq!(
             json["fix"],

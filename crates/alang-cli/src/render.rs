@@ -117,11 +117,13 @@ pub fn todo_lines(t: &TodoItem) -> Vec<String> {
     let mut out = vec![format!("todo {} {}: {}", t.kind.as_str(), t.name, t.reason)];
     out.extend(t.holes.iter().map(|h| format!("  {}", hole_text(h))));
     if let Some(f) = &t.fix {
+        // The hash shortened as replies print it; a member after the first keeps its `:N`.
+        let (hex, member) = f.at.split_at(f.at.find(':').unwrap_or(f.at.len()));
         out.push(format!(
-            "  fix: patch {} with {} (at {})",
+            "  fix: patch {} with {} (at {}{member})",
             f.path,
             f.source,
-            &f.at[..8.min(f.at.len())]
+            &hex[..8.min(hex.len())]
         ));
     }
     out
@@ -586,6 +588,26 @@ mod tests {
                 "  fix: patch area/body/fn-body with (match s ((Squares w) w)) (at 4a3b810f)"
                     .to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn a_todo_fix_on_a_later_member_keeps_its_index() {
+        let t = TodoItem {
+            kind: Kind::Term,
+            name: "od".into(),
+            reason: "resolve.unknown_ctor: unknown constructor `Square`".into(),
+            holes: Vec::new(),
+            fix: Some(alang_syntax::PatchFix {
+                name: "od".into(),
+                path: "od/body/fn-body".into(),
+                source: "(f x)".into(),
+                at: "4a3b810f2e4aeb11:1".into(),
+            }),
+        };
+        assert_eq!(
+            todo_lines(&t)[1],
+            "  fix: patch od/body/fn-body with (f x) (at 4a3b810f:1)"
         );
     }
 

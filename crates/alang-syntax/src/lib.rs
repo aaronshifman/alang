@@ -7,7 +7,7 @@
 mod diag;
 mod path;
 
-pub use diag::Diagnostic;
+pub use diag::{Diagnostic, EditFix, Fix, PatchFix, Repair};
 pub use path::AstPath;
 
 mod sexpr;

@@ -331,7 +331,12 @@ pub(crate) fn unknown_name<'a>(
         }
     }
     match suggest(name, candidates) {
-        Some(s) => d.hint(format!("did you mean `{s}`?")),
+        Some(s) => d
+            .hint(format!("did you mean `{s}`?"))
+            .repair(alang_syntax::Repair::Rename {
+                from: name.to_string(),
+                to: s.to_string(),
+            }),
         None => d,
     }
 }
@@ -339,10 +344,12 @@ pub(crate) fn unknown_name<'a>(
 /// `d`, from checking `value`, the value of the `let` binding `name`: when it is about `name`
 /// itself being unknown, the hint says a `let` can't see itself, and points a function at
 /// `letrec` (LR1) and any other value at another name (`letrec` binds only functions).
-pub(crate) fn let_names_itself(d: Diagnostic, name: &str, value: &Expr) -> Diagnostic {
+pub(crate) fn let_names_itself(mut d: Diagnostic, name: &str, value: &Expr) -> Diagnostic {
     if d.code != "resolve.unknown_var" || d.message != format!("unknown variable `{name}`") {
         return d;
     }
+    // The hint no longer names a single candidate (W1b fixes).
+    d.repair = None;
     let mut v = value;
     while let Expr::The(_, e) = v {
         v = e;

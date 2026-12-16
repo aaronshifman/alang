@@ -11,6 +11,7 @@ mod db;
 mod decode;
 mod effect;
 mod encode;
+mod fix;
 mod group;
 mod hash;
 mod hir;

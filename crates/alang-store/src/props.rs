@@ -817,6 +817,7 @@ fn about_row(
         h.contains(checked) || hidden.iter().any(|r| h.contains(&format!("`{r}`")))
     }) {
         d.hint = None;
+        d.repair = None;
     }
     d
 }

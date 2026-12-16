@@ -2512,7 +2512,9 @@ impl Codebase {
     /// may use definitions from the same batch. The source may start with `(namespace …)` and
     /// `(use …)`.
     pub fn define(&mut self, source: &str) -> Res<Defined> {
-        let mut out = self.define_batches(&[source])?;
+        let mut out = self
+            .define_batches(&[source])
+            .map_err(|ds| crate::fix::with_edit_fixes(source, ds))?;
         self.attach_hole_infos(&mut out.todo);
         Ok(out)
     }
@@ -2898,6 +2900,13 @@ impl Codebase {
     /// reaches the replaced member only through an alias (and is in todo, still pointing at an
     /// old version) can be absorbed and make the update fail. Workaround: fix that name first.
     pub fn update(&mut self, name: &str, source: &str) -> Res<Updated> {
+        self.update_unfixed(name, source)
+            .map_err(|ds| crate::fix::with_edit_fixes(source, ds))
+    }
+
+    /// `update`, with the checker's repairs left on its diagnostics and no `fix` (W1b): for
+    /// callers that place the source themselves (`patch`, `fill`).
+    pub(crate) fn update_unfixed(&mut self, name: &str, source: &str) -> Res<Updated> {
         let mut out = self.update_capped(name, source, None)?;
         self.attach_hole_infos(&mut out.todo);
         self.attach_type_changes(&mut out.moved);
@@ -3045,7 +3054,8 @@ impl Codebase {
         for &k in wanted.iter().rev() {
             new.replace_range(spans[k].start..spans[k].end, &fill);
         }
-        self.update(name, &new)
+        self.update_unfixed(name, &new)
+            .map_err(crate::fix::without_repairs)
     }
 
     /// `update`, with at most `cap` group moves in propagation (`move_cap` when `None`).

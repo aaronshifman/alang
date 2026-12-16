@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use alang_syntax::{AstPath, Diagnostic, EffLabel, EffRow, Type as SType};
+use alang_syntax::{AstPath, Diagnostic, EffLabel, EffRow, Repair, Type as SType};
 
 use crate::effects::Labels;
 use crate::env::{Env, TypeInfo};
@@ -120,7 +120,12 @@ pub fn convert_type(
                     );
                 }
                 return Err(match suggest(n, env.types.keys().map(String::as_str)) {
-                    Some(s) => d.hint(format!("did you mean `{s}`?")),
+                    Some(s) => d
+                        .hint(format!("did you mean `{s}`?"))
+                        .repair(Repair::Rename {
+                            from: n.clone(),
+                            to: s.to_string(),
+                        }),
                     None => d,
                 });
             };
@@ -263,7 +268,13 @@ fn convert_row(
                     }
                     return Err(
                         match suggest(n, env.effect_decls.keys().map(String::as_str)) {
-                            Some(s) => d.hint(format!("did you mean `{s}`?")),
+                            Some(s) => {
+                                d.hint(format!("did you mean `{s}`?"))
+                                    .repair(Repair::Rename {
+                                        from: n.clone(),
+                                        to: s.to_string(),
+                                    })
+                            }
                             None => d.hint(
                                 "the built-in effects are io, st, exn, div and async; declare \
                                  others with (effect NAME (OP : (-> ARG ... RESULT)) ...)",

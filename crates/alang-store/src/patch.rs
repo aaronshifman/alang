@@ -64,7 +64,13 @@ impl Codebase {
             one(bad_path(name, path, &reached, &b.valid))
         })?;
         *slot = new;
-        self.update(name, &print_in(&shown, &ns))
+        // An error's fix is an edit into `source`, the expression placed at `root` (W1b §3).
+        let root = std::iter::once(name)
+            .chain(steps.iter().copied())
+            .collect::<Vec<_>>()
+            .join("/");
+        self.update_unfixed(name, &print_in(&shown, &ns))
+            .map_err(|ds| crate::fix::with_patch_edit_fixes(&root, source, ds))
     }
 
     /// `name`'s kind and member, when it is a current definition or law.

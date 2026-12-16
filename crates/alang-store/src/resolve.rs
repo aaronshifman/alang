@@ -1139,7 +1139,9 @@ pub(crate) fn with_std_hints(env: &Env, ds: Vec<Diagnostic>) -> Vec<Diagnostic> 
                     .and_then(suggested)
                     .is_some_and(private_std)
             {
+                // The hint now names std's candidates, not the checker's one (W1b fixes).
                 d.hint = hint;
+                d.repair = None;
             }
             d
         })

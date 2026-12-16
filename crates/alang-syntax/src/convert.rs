@@ -90,7 +90,43 @@ fn bad_type_var(v: &Sexpr, path: &AstPath) -> Diagnostic {
         .actual(v.to_string())
 }
 
+thread_local! {
+    /// While `spans::locate_paths` runs: each converted node's path and the `Sexpr` it came
+    /// from, in conversion order (W1b fixes).
+    static RECORD: std::cell::RefCell<Option<Vec<(String, *const Sexpr)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Records that `s` converts at `path`, when `recording`. Out of line so the recursive
+/// converters' frames stay small.
+#[inline(never)]
+fn note(s: &Sexpr, path: &AstPath) {
+    RECORD.with(|r| {
+        if let Some(v) = r.borrow_mut().as_mut() {
+            v.push((path.to_string(), s as *const Sexpr));
+        }
+    });
+}
+
+/// Runs `f` with the recorder on, and returns what it recorded (W1b fixes).
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, *const Sexpr)>) {
+    /// Turns the recorder off even if `f` unwinds.
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            RECORD.with(|r| r.borrow_mut().take());
+        }
+    }
+    RECORD.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let off = Off;
+    let out = f();
+    let rec = RECORD.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    drop(off);
+    (out, rec)
+}
+
 pub fn type_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
+    note(s, path);
     let bad = || {
         Diagnostic::new("parse.bad_type", "not a valid type")
             .at_path(path)
@@ -156,6 +192,7 @@ pub fn type_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
 
 /// An argument of a type application: a type, or a row written `[…]` (`(Handler [io | e])`).
 fn type_arg_from(s: &Sexpr, path: &AstPath) -> Result<Type, Diagnostic> {
+    note(s, path);
     match s {
         Sexpr::Bracket(_) => Ok(Type::Row(row_from(s, path)?)),
         _ => type_from(s, path),
@@ -189,6 +226,7 @@ fn misplaced_bracket(path: &AstPath) -> Diagnostic {
 /// `(Effect ARG ...)` (a user effect applied to types). Each name appears at most once; which
 /// labels exist is the checker's business (`type.unknown_effect`).
 fn row_from(s: &Sexpr, path: &AstPath) -> Result<EffRow, Diagnostic> {
+    note(s, path);
     let shape = "[LABEL ...], [LABEL ... | VAR] or VAR";
     match s {
         Sexpr::Symbol(v) if is_type_var(v) => Ok(EffRow {
@@ -314,6 +352,7 @@ pub fn expr_from(s: &Sexpr, path: &AstPath) -> Result<Expr, Diagnostic> {
 // separate functions; that keeps the recursive frames small enough for deeply nested literals.
 // `d` is the desugared depth of `s`.
 fn expr_at(s: &Sexpr, path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
+    note(s, path);
     if d > MAX_DEPTH {
         return Err(too_deep(path));
     }
@@ -939,6 +978,7 @@ fn match_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnost
 }
 
 pub fn pattern_from(s: &Sexpr, path: &AstPath) -> Result<Pattern, Diagnostic> {
+    note(s, path);
     match s {
         Sexpr::Symbol(n) => match n.as_str() {
             "_" => Ok(Pattern::Wild),

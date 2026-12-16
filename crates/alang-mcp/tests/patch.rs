@@ -233,3 +233,63 @@ fn at_takes_the_short_hash_replies_print() {
         "patch.bad_path"
     );
 }
+
+/// `tool`'s error diagnostics.
+fn errors(f: &Fx, tool: &str, input: Value) -> Vec<alang_syntax::Diagnostic> {
+    match f.call(tool, input) {
+        Err(ds) => ds,
+        Ok(v) => panic!("{tool}: expected an error, got {v}"),
+    }
+}
+
+#[test]
+fn no_fix_when_the_hint_names_several_candidates() {
+    // The checker's guess is the user's `string-spli`; the store's std hint adds std's
+    // `string.split` after it, so the hint names two candidates.
+    let f = fx("(def string-spli (fn (sep s) s))");
+    let src = "(def f (fn (s) (string-split \",\" s)))";
+    let ds = errors(&f, "define", json!({ "source": src }));
+    let hint = ds[0].hint.clone().unwrap_or_default();
+    assert!(
+        hint.contains("`string-spli`") && hint.contains("std has"),
+        "pick another misspelling that triggers the std hint: {hint}"
+    );
+    assert!(ds[0].fix.is_none(), "{ds:#?}");
+}
+
+#[test]
+fn a_fix_survives_to_the_mcp_error_json() {
+    let f = fx("(def frobnicate (fn (x) x))");
+    let src = "(def g (fn (y) (frobnicat y)))";
+    let ds = errors(&f, "define", json!({ "source": src }));
+    let j = serde_json::to_value(&ds[0]).unwrap();
+    assert_eq!(j["fix"]["edit"]["replace_with"], "frobnicate", "{j}");
+    assert_eq!(j["fix"]["edit"]["offset"], 16, "{j}");
+    // A dry run's error carries the same fix.
+    let dry = errors(&f, "define", json!({ "source": src, "dry_run": true }));
+    assert_eq!(dry[0].fix, ds[0].fix);
+    // So does a patch's, as an edit into the patch's source.
+    let pds = errors(
+        &f,
+        "patch",
+        json!({"name": "frobnicate", "path": "frobnicate/body/fn-body", "source": "(frobnicat x)"}),
+    );
+    let pj = serde_json::to_value(&pds[0]).unwrap();
+    assert_eq!(
+        pj["fix"],
+        json!({"edit": {"offset": 1, "length": 9, "replace_with": "frobnicate"}}),
+        "{pj}"
+    );
+}
+
+#[test]
+fn a_name_from_a_failed_define_gets_no_fix() {
+    let f = fx("(def foo 1)");
+    // `fooo` fails; `g` then names it, and the checker's guess would be `foo`.
+    errors(&f, "define", json!({"source": "(def fooo (+ 1 \"s\"))"}));
+    let ds = errors(&f, "define", json!({"source": "(def g (fooo 1))"}));
+    assert_eq!(ds[0].code, "resolve.unknown_var");
+    let hint = ds[0].hint.as_deref().unwrap_or("");
+    assert!(hint.contains("failed") && hint.contains("`foo`"), "{ds:#?}");
+    assert!(ds[0].fix.is_none(), "{ds:#?}");
+}

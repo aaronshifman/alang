@@ -25,6 +25,7 @@ fn read_forms(src: &str, numbered: bool) -> Result<Vec<Sexpr>, Diagnostic> {
         depth: 0,
         holes: 0,
         hole_tokens: None,
+        spans: None,
     };
     let mut out = Vec::new();
     loop {
@@ -63,6 +64,7 @@ pub fn hole_spans(src: &str) -> Result<Vec<HoleSpan>, Diagnostic> {
         depth: 0,
         holes: 0,
         hole_tokens: Some(Vec::new()),
+        spans: None,
     };
     loop {
         r.skip_ws();
@@ -167,6 +169,46 @@ struct Reader<'a> {
     /// The byte ranges of the typed-hole tokens read so far (TH1: symbols starting with `?`),
     /// when they are being collected (`hole_spans`). Not the interpolation `holes` above.
     hole_tokens: Option<Vec<(usize, usize)>>,
+    /// When spans are being collected (`read_spanned`): a stack of the kids of each node being
+    /// read, innermost last; the bottom entry collects the top-level forms.
+    spans: Option<Vec<Vec<SpanNode>>>,
+}
+
+/// Where a node read from a source sits (W1b fixes): its byte range, and one kid per item of a
+/// list, except where the reader builds a list that is not in the text (an interpolated
+/// string), whose kids then don't line up with its items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpanNode {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) kids: Vec<SpanNode>,
+}
+
+/// Every top-level form of `src` with the span tree of its tokens and lists (W1b).
+pub(crate) fn read_spanned(src: &str) -> Result<Vec<(Sexpr, SpanNode)>, Diagnostic> {
+    let mut r = Reader {
+        src,
+        pos: 0,
+        depth: 0,
+        holes: 0,
+        hole_tokens: None,
+        spans: Some(vec![Vec::new()]),
+    };
+    let mut out = Vec::new();
+    loop {
+        r.skip_ws();
+        if r.peek().is_none() {
+            return Ok(out);
+        }
+        let s = r.read()?;
+        let node = r
+            .spans
+            .as_mut()
+            .and_then(|st| st.first_mut())
+            .and_then(Vec::pop)
+            .expect("a span per form");
+        out.push((s, node));
+    }
 }
 
 impl Reader<'_> {
@@ -210,7 +252,10 @@ impl Reader<'_> {
     fn read(&mut self) -> Result<Sexpr, Diagnostic> {
         self.skip_ws();
         let start = self.pos;
-        match self.peek() {
+        if self.spans.is_some() {
+            self.span_open();
+        }
+        let r = match self.peek() {
             None => Err(self.err("parse.unexpected_eof", "expected an expression", start)),
             Some('(') => self.read_seq(start, ')').map(Sexpr::List),
             Some('[') => self.read_seq(start, ']').map(Sexpr::Bracket),
@@ -223,6 +268,30 @@ impl Reader<'_> {
             Some('"') => self.read_string(start),
             Some('#') => self.read_hash(start),
             Some(_) => self.read_atom(start),
+        };
+        if self.spans.is_some() {
+            self.span_close(start, r.is_ok());
+        }
+        r
+    }
+
+    /// Starts collecting the kids of the node `read` is reading (`read_spanned`).
+    #[inline(never)]
+    fn span_open(&mut self) {
+        if let Some(st) = &mut self.spans {
+            st.push(Vec::new());
+        }
+    }
+
+    /// Ends the node `read` began at `start`: when it read, it becomes a kid of its parent.
+    #[inline(never)]
+    fn span_close(&mut self, start: usize, ok: bool) {
+        let end = self.pos;
+        if let Some(st) = &mut self.spans {
+            let kids = st.pop().unwrap_or_default();
+            if let (true, Some(parent)) = (ok, st.last_mut()) {
+                parent.push(SpanNode { start, end, kids });
+            }
         }
     }
 

@@ -102,3 +102,72 @@ fn redundant_arms_are_errors() {
         );
     }
 }
+
+fn arms(d: &alang_syntax::Diagnostic) -> Option<Vec<String>> {
+    match d.repair.as_deref() {
+        Some(alang_syntax::Repair::AddArms(a)) => Some(a.clone()),
+        Some(other) => panic!("{other:?}"),
+        None => None,
+    }
+}
+
+#[test]
+fn a_non_exhaustive_match_repairs_with_every_missing_arm() {
+    let cases: [(&str, &[&str]); 4] = [
+        ("(fn (xs) (match xs ((Nil) 0)))", &["(Cons _ _)"]),
+        (
+            "(fn (o) (match o ((Some (Some x)) x) ((None) 0)))",
+            &["(Some (None))"],
+        ),
+        ("(fn (b) (match b (true 1)))", &["false"]),
+        ("(fn (n) (match n (0 1) (1 2)))", &["_"]),
+    ];
+    for (src, want) in cases {
+        let d = err(src);
+        assert_eq!(d.code, "type.non_exhaustive", "{src}");
+        assert_eq!(
+            arms(&d),
+            Some(want.iter().map(|s| s.to_string()).collect()),
+            "{src}"
+        );
+    }
+    let d = err("(fn (p) (match p ((Pair (None) (Nil)) 0)))");
+    let a = arms(&d).expect("a repair");
+    assert_eq!(a, ["(Pair (Some _) _)", "(Pair (None) (Cons _ _))"]);
+    // The arms together cover the rest: adding them gives an exhaustive match.
+    let whole = format!(
+        "(fn (p) (match p ((Pair (None) (Nil)) 0) {}))",
+        a.iter().map(|p| format!("({p} 0)")).collect::<String>()
+    );
+    ok(&whole);
+}
+
+/// An env with one type of `n` nullary constructors `C0`..`Cn-1`.
+fn wide(n: usize) -> Env {
+    let ctors: String = (0..n).map(|i| format!(" (C{i})")).collect();
+    let TopLevel::Data(d) = parse_program(&format!("(data W{ctors})"))
+        .unwrap()
+        .remove(0)
+    else {
+        unreachable!()
+    };
+    let mut env = Env::new();
+    assert!(check_data_batch(&mut env, &[d]).is_empty());
+    env
+}
+
+#[test]
+fn the_repair_adds_at_most_16_arms() {
+    let src = "(fn (w) (match w ((C0) 0)))";
+    let d = check_expr(&wide(17), &parse_expr(src).unwrap())
+        .unwrap_err()
+        .remove(0);
+    let a = arms(&d).expect("16 arms fit");
+    assert_eq!(a.len(), 16);
+    assert_eq!((a[0].as_str(), a[15].as_str()), ("(C1)", "(C16)"));
+    let d = check_expr(&wide(18), &parse_expr(src).unwrap())
+        .unwrap_err()
+        .remove(0);
+    assert_eq!(d.code, "type.non_exhaustive");
+    assert_eq!(arms(&d), None);
+}

@@ -270,3 +270,84 @@ fn an_arity_change_gets_no_fix() {
     );
     assert_eq!(t.fix, None, "{t:?}");
 }
+
+#[test]
+fn a_non_exhaustive_define_gets_hole_arms_that_land_in_todo() {
+    let mut c = cb("(data Shape (Circle Int) (Square Int) (Tri Int))");
+    let src = "(def area (fn (s) (match s ((Circle r) r))))";
+    let ds = c.define(src).unwrap_err();
+    assert_eq!(ds[0].code, "type.non_exhaustive");
+    let e = edit(&ds);
+    assert_eq!(e.length, 0);
+    assert_eq!(e.replace_with, " ((Square _) ?) ((Tri _) ?)");
+    let fixed = apply(src, e);
+    let d = c.define(&fixed).unwrap_or_else(|d| panic!("{d:#?}"));
+    let t = d.todo.iter().find(|t| t.name == "area").unwrap();
+    assert_eq!(t.holes.len(), 2, "{t:?}");
+    assert!(
+        c.todo()
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "area" && t.holes.len() == 2)
+    );
+}
+
+#[test]
+fn a_literal_scrutinee_gets_one_wildcard_arm() {
+    let mut c = Codebase::open_in_memory().unwrap();
+    let src = "(def f (fn (n) (match n (0 1))))";
+    let ds = c.define(src).unwrap_err();
+    assert_eq!(edit(&ds).replace_with, " (_ ?)");
+}
+
+#[test]
+fn a_new_constructor_puts_a_dependent_in_todo_with_a_patch_adding_its_arm() {
+    let mut c = cb("(data Shape (Circle Int) (Square Int))\n\
+         (def area (fn (s) (match s ((Circle r) r) ((Square w) w))))");
+    let u = c
+        .update("Shape", "(data Shape (Circle Int) (Square Int) (Tri Int))")
+        .unwrap();
+    let t = u
+        .todo
+        .iter()
+        .find(|t| t.name == "area")
+        .expect("area in todo");
+    assert!(t.reason.starts_with("type.non_exhaustive"), "{t:?}");
+    let f = t.fix.clone().expect("a patch fix");
+    assert_eq!(f.path, "area/body/fn-body");
+    assert!(f.source.ends_with("((Tri _) ?))"), "{f:?}");
+    let p = c
+        .patch(&f.name, &f.path, &f.source, Some(&f.at))
+        .unwrap_or_else(|d| panic!("{f:?}: {d:#?}"));
+    let t = p.todo.iter().find(|t| t.name == "area").unwrap();
+    assert!(t.reason.starts_with("type.hole"), "{t:?}");
+    assert_eq!(t.holes.len(), 1);
+}
+
+#[test]
+fn namespaced_missing_arms_define_and_patch() {
+    let mut c = cb("(namespace geo)\n(data Shape (Circle Int) (Square Int))");
+    let src = "(namespace geo)\n(def area (fn (s) (match s ((Circle r) r))))";
+    let ds = c.define(src).unwrap_err();
+    let fixed = apply(src, edit(&ds));
+    c.define(&fixed)
+        .unwrap_or_else(|d| panic!("{fixed}: {d:#?}"));
+    let mut c = cb("(namespace geo)\n\
+         (data Shape (Circle Int) (Square Int))\n\
+         (def area (fn (s) (match s ((Circle r) r) ((Square w) w))))");
+    let u = c
+        .update(
+            "geo.Shape",
+            "(data Shape (Circle Int) (Square Int) (Tri Int))",
+        )
+        .unwrap();
+    let t = u.todo.iter().find(|t| t.name == "geo.area").unwrap();
+    let f = t.fix.clone().expect("a patch fix");
+    // Shown as `view` shows `geo.area`: short constructor names.
+    assert_eq!(
+        f.source,
+        "(match s ((Circle r) r) ((Square w) w) ((Tri _) ?))"
+    );
+    c.patch(&f.name, &f.path, &f.source, Some(&f.at))
+        .unwrap_or_else(|d| panic!("{f:?}: {d:#?}"));
+}

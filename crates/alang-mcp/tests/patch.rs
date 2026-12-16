@@ -419,3 +419,42 @@ fn a_todo_entry_whose_hint_the_store_rewrote_has_no_fix() {
         "pick another std name: {hint}"
     );
 }
+
+#[test]
+fn a_missing_arm_fix_from_todo_patches_in_a_hole_that_todo_then_lists() {
+    let f = fx("(data Shape (Circle Int) (Square Int))\n\
+         (def area (fn (s) (match s ((Circle r) r) ((Square w) w))))");
+    f.ok(
+        "update",
+        json!({"name": "Shape", "source": "(data Shape (Circle Int) (Square Int) (Tri Int))"}),
+    );
+    let area = |todo: &Value| {
+        todo["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "area")
+            .unwrap_or_else(|| panic!("{todo}"))
+            .clone()
+    };
+    let item = area(&f.ok("todo", json!({})));
+    assert!(
+        item["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("type.non_exhaustive"),
+        "{item}"
+    );
+    let fix = item["fix"]["patch"].clone();
+    assert!(
+        fix["source"].as_str().unwrap().ends_with("((Tri _) ?))"),
+        "{fix}"
+    );
+    f.ok("patch", fix);
+    let item = area(&f.ok("todo", json!({})));
+    assert!(
+        item["reason"].as_str().unwrap().starts_with("type.hole"),
+        "{item}"
+    );
+    assert_eq!(item["holes"].as_array().map(Vec::len), Some(1), "{item}");
+}

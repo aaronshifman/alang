@@ -24,9 +24,13 @@ enum Head {
 #[derive(Debug, Clone)]
 enum Wit {
     Wild,
-    Ctor(String, Vec<Wit>),
+    /// Constructor index, name, fields.
+    Ctor(usize, String, Vec<Wit>),
     Lit(Lit),
 }
+
+/// The most hole arms a `type.non_exhaustive` repair adds; past that it carries none.
+const MAX_FIX_ARMS: usize = 16;
 
 type Row = Vec<P>;
 
@@ -61,14 +65,49 @@ pub(crate) fn check_match(
     }
     if let Some(w) = missing(env, &rows, &tys) {
         let text = wit_pattern(&w[0]).to_sexpr().to_string();
-        return Err(Diagnostic::new(
+        let d = Diagnostic::new(
             "type.non_exhaustive",
             format!("this match does not cover {text}"),
         )
         .at_path(path)
-        .hint(format!("add an arm for {text}, or a final `_` arm")));
+        .hint(format!("add an arm for {text}, or a final `_` arm"));
+        return Err(match missing_arms(env, rows, &tys, &w[0], text) {
+            Some(arms) => d.repair(alang_syntax::Repair::AddArms(arms)),
+            None => d,
+        });
     }
     Ok(())
+}
+
+/// The patterns of arms that, appended to `rows`, make the match exhaustive: `first` (printed
+/// as `text`), then a witness of each gap left after adding the ones before. `None` past
+/// `MAX_FIX_ARMS`.
+fn missing_arms(
+    env: &Env,
+    mut rows: Vec<Row>,
+    tys: &[Ty],
+    first: &Wit,
+    text: String,
+) -> Option<Vec<String>> {
+    let mut arms = vec![text];
+    rows.push(vec![wit_row(first)]);
+    while let Some(w) = missing(env, &rows, tys) {
+        if arms.len() == MAX_FIX_ARMS {
+            return None;
+        }
+        arms.push(wit_pattern(&w[0]).to_sexpr().to_string());
+        rows.push(vec![wit_row(&w[0])]);
+    }
+    Some(arms)
+}
+
+/// A witness as a row pattern: the arm that matches exactly it.
+fn wit_row(w: &Wit) -> P {
+    match w {
+        Wit::Wild => P::Wild,
+        Wit::Lit(l) => P::Lit(l.clone()),
+        Wit::Ctor(i, _, ws) => P::Ctor(*i, ws.iter().map(wit_row).collect()),
+    }
 }
 
 fn simplify(p: &CPat) -> P {
@@ -83,7 +122,7 @@ fn wit_pattern(w: &Wit) -> Pattern {
     match w {
         Wit::Wild => Pattern::Wild,
         Wit::Lit(l) => Pattern::Lit(l.clone()),
-        Wit::Ctor(n, ws) => Pattern::Ctor(n.clone(), ws.iter().map(wit_pattern).collect()),
+        Wit::Ctor(_, n, ws) => Pattern::Ctor(n.clone(), ws.iter().map(wit_pattern).collect()),
     }
 }
 
@@ -290,7 +329,7 @@ fn missing(env: &Env, rows: &[Row], tys: &[Ty]) -> Option<Vec<Wit>> {
                         debug_assert!(w.len() >= *arity);
                         let rest = w.split_off(*arity);
                         let fields = std::mem::replace(&mut w, rest);
-                        Wit::Ctor(ctor_name(env, &tys[0], *i), fields)
+                        Wit::Ctor(*i, ctor_name(env, &tys[0], *i), fields)
                     }
                     Head::Lit(l) => Wit::Lit(l.clone()),
                 };
@@ -305,7 +344,7 @@ fn missing(env: &Env, rows: &[Row], tys: &[Ty]) -> Option<Vec<Wit>> {
     let first = match all_heads(env, &tys[0]) {
         Some(heads) if any_head => match heads.into_iter().find(|h| !head_present(rows, h)) {
             Some(Head::Ctor(i, arity)) => {
-                Wit::Ctor(ctor_name(env, &tys[0], i), vec![Wit::Wild; arity])
+                Wit::Ctor(i, ctor_name(env, &tys[0], i), vec![Wit::Wild; arity])
             }
             Some(Head::Lit(l)) => Wit::Lit(l),
             None => Wit::Wild,

@@ -40,7 +40,9 @@ type Row = Vec<P>;
 /// Known v1 limitation (GADTs): whether a constructor is possible is decided per constructor,
 /// from its column's type alone. No equations are tracked across columns, or between repeated
 /// variables of a result type. So a reported missing pattern may itself be impossible to write
-/// (pattern typing would reject it); in that case the user has to add a `_` arm.
+/// (pattern typing would reject it); in that case the user has to add a `_` arm. For the same
+/// reason a match whose missing arms name a constructor of a refining (GADT) type carries no
+/// `AddArms` repair: an arm the fix adds might not type.
 ///
 /// Precondition: every column holding a constructor or literal pattern has a concrete, zonked
 /// type (a `Ty::Con`), which pattern typing guarantees by unifying the pattern with its column.
@@ -89,16 +91,48 @@ fn missing_arms(
     first: &Wit,
     text: String,
 ) -> Option<Vec<String>> {
+    if refining(env, first) {
+        return None;
+    }
     let mut arms = vec![text];
     rows.push(vec![wit_row(first)]);
     while let Some(w) = missing(env, &rows, tys) {
-        if arms.len() == MAX_FIX_ARMS {
+        if arms.len() == MAX_FIX_ARMS || refining(env, &w[0]) {
             return None;
         }
         arms.push(wit_pattern(&w[0]).to_sexpr().to_string());
         rows.push(vec![wit_row(&w[0])]);
     }
     Some(arms)
+}
+
+/// Whether `w` names a constructor of a type with a refining constructor (one whose result
+/// arguments are not distinct parameters), or one the env doesn't know: such a witness may be
+/// impossible to write (see `check_match`).
+fn refining(env: &Env, w: &Wit) -> bool {
+    match w {
+        Wit::Wild | Wit::Lit(_) => false,
+        Wit::Ctor(_, n, ws) => {
+            let Some(d) = env.ctor(n).and_then(|c| env.data(&c.type_name)) else {
+                return true;
+            };
+            let plain = |c: &crate::env::CtorInfo| {
+                let mut seen = Vec::new();
+                c.result.iter().all(|t| match t {
+                    Ty::Gen(i) if !seen.contains(&(false, *i)) => {
+                        seen.push((false, *i));
+                        true
+                    }
+                    Ty::RowGen(j) if !seen.contains(&(true, *j)) => {
+                        seen.push((true, *j));
+                        true
+                    }
+                    _ => false,
+                })
+            };
+            !d.ctors.iter().all(plain) || ws.iter().any(|w| refining(env, w))
+        }
+    }
 }
 
 /// A witness as a row pattern: the arm that matches exactly it.

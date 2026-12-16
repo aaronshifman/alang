@@ -329,6 +329,8 @@ fn namespaced_missing_arms_define_and_patch() {
     let mut c = cb("(namespace geo)\n(data Shape (Circle Int) (Square Int))");
     let src = "(namespace geo)\n(def area (fn (s) (match s ((Circle r) r))))";
     let ds = c.define(src).unwrap_err();
+    // The checker's names are full, so the edit inserts the qualified constructor.
+    assert_eq!(edit(&ds).replace_with, " ((geo.Square _) ?)");
     let fixed = apply(src, edit(&ds));
     c.define(&fixed)
         .unwrap_or_else(|d| panic!("{fixed}: {d:#?}"));

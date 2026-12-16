@@ -469,3 +469,22 @@ fn non_first_order_pattern_skolems_are_explained() {
          but a first-order type is required here"
     );
 }
+
+#[test]
+fn a_gadt_match_gets_no_add_arms_repair() {
+    // The witness may be an arm pattern typing rejects, so no fix adds it.
+    let src = format!(
+        "{EXPR}(def ei : (-> (Expr Int) Int) (fn (e) (match e ((Add x y) 0) ((If c a b) 0))))"
+    );
+    let ds = check_program(&Env::new(), &parse_program(&src).unwrap()).unwrap_err();
+    assert_eq!(ds[0].code, "type.non_exhaustive");
+    assert!(ds[0].repair.is_none(), "{:?}", ds[0].repair);
+    // A plain type nested under nothing refining still gets one.
+    let src = "(data (Opt a) (No) (Yes a))\n(def f (fn (o) (match o ((No) 0))))";
+    let ds = check_program(&Env::new(), &parse_program(src).unwrap()).unwrap_err();
+    assert!(
+        matches!(ds[0].repair.as_deref(), Some(alang_syntax::Repair::AddArms(a)) if a == &["(Yes _)"]),
+        "{:?}",
+        ds[0].repair
+    );
+}

@@ -589,6 +589,7 @@ pub(crate) fn drift_todos(conn: &Connection) -> DbResult<Vec<TodoItem>> {
                 l.name, l.name
             ),
             holes: Vec::new(),
+            fix: None,
         });
     }
     Ok(out)

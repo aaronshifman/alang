@@ -660,6 +660,9 @@ fn todo_json(t: &TodoItem) -> Value {
     if !t.holes.is_empty() {
         v["holes"] = holes_json(&t.holes);
     }
+    if let Some(f) = &t.fix {
+        v["fix"] = json!({ "patch": f });
+    }
     v
 }
 

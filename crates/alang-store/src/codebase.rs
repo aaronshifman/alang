@@ -196,6 +196,9 @@ pub struct TodoItem {
     pub reason: String,
     /// For a `type.hole` entry, its holes' reports (TH1); empty otherwise.
     pub holes: Vec<crate::holes::HoleInfo>,
+    /// `patch` arguments that clear this entry, for an unambiguous repair (W1b §3). Computed
+    /// when the entry is reported, never stored.
+    pub fix: Option<alang_syntax::PatchFix>,
 }
 
 /// The outcome of an update. A name can appear in both `moved` and `todo`: it moved (its entry
@@ -1155,6 +1158,7 @@ pub(crate) fn add_todo(
             name: n.clone(),
             reason: reason.to_string(),
             holes: Vec::new(),
+            fix: None,
         });
     }
     Ok(())
@@ -2293,6 +2297,7 @@ pub(crate) fn sync_conformances(
                     name: row,
                     reason,
                     holes: Vec::new(),
+                    fix: None,
                 });
             }
         }
@@ -2360,6 +2365,7 @@ fn set_pending_todo(
         name: row,
         reason,
         holes: Vec::new(),
+        fix: None,
     });
     Ok(())
 }
@@ -2516,6 +2522,7 @@ impl Codebase {
             .define_batches(&[source])
             .map_err(|ds| crate::fix::with_edit_fixes(source, ds))?;
         self.attach_hole_infos(&mut out.todo);
+        self.attach_fixes(&mut out.todo);
         Ok(out)
     }
 
@@ -2909,6 +2916,7 @@ impl Codebase {
     pub(crate) fn update_unfixed(&mut self, name: &str, source: &str) -> Res<Updated> {
         let mut out = self.update_capped(name, source, None)?;
         self.attach_hole_infos(&mut out.todo);
+        self.attach_fixes(&mut out.todo);
         self.attach_type_changes(&mut out.moved);
         Ok(out)
     }
@@ -4501,8 +4509,10 @@ impl Codebase {
                 kind,
                 name,
                 reason,
+                fix: None,
             })
             .collect();
+        self.attach_fixes(&mut out);
         out.extend(self.check_todos()?);
         out.extend(crate::locks::drift_todos(&self.conn)?);
         Ok(out)

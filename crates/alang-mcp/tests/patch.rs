@@ -311,3 +311,67 @@ fn a_dry_run_update_or_patch_carries_the_same_fix_json() {
         }
     }
 }
+
+#[test]
+fn a_todo_fix_is_passable_verbatim_to_patch() {
+    let f = fx("(data Shape (Circle Int) (Square Int))\n\
+         (def area (fn (s) (match s ((Circle r) r) ((Square w) w))))");
+    let u = f.ok(
+        "update",
+        json!({"name": "Shape", "source": "(data Shape (Circle Int) (Squares Int))"}),
+    );
+    let in_reply = u["todo"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "area")
+        .unwrap()
+        .clone();
+    let todo = f.ok("todo", json!({}));
+    let item = todo["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "area")
+        .unwrap()
+        .clone();
+    assert_eq!(in_reply["fix"], item["fix"], "{u}");
+    let fix = item["fix"]["patch"].clone();
+    assert!(fix["at"].as_str().unwrap().len() < 64, "short hash: {fix}");
+    f.ok("patch", fix);
+    let todo = f.ok("todo", json!({}));
+    assert!(
+        todo["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "area"),
+        "{todo}"
+    );
+}
+
+#[test]
+fn full_hashes_keeps_a_todo_fix_at_full() {
+    let f = fx("(data Shape (Circle Int) (Square Int))\n\
+         (def area (fn (s) (match s ((Circle r) r) ((Square w) w))))");
+    let u = f.ok(
+        "update",
+        json!({
+            "name": "Shape",
+            "source": "(data Shape (Circle Int) (Squares Int))",
+            "full_hashes": true,
+        }),
+    );
+    let item = u["todo"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "area")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        item["fix"]["patch"]["at"].as_str().unwrap().len(),
+        64,
+        "{item}"
+    );
+}

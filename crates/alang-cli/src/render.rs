@@ -116,6 +116,14 @@ fn hole_text(h: &HoleInfo) -> String {
 pub fn todo_lines(t: &TodoItem) -> Vec<String> {
     let mut out = vec![format!("todo {} {}: {}", t.kind.as_str(), t.name, t.reason)];
     out.extend(t.holes.iter().map(|h| format!("  {}", hole_text(h))));
+    if let Some(f) = &t.fix {
+        out.push(format!(
+            "  fix: patch {} with {} (at {})",
+            f.path,
+            f.source,
+            &f.at[..8.min(f.at.len())]
+        ));
+    }
     out
 }
 
@@ -234,6 +242,7 @@ pub fn update_report_of(v: &Value) -> UpdateReport {
             name: text(&t["name"]),
             reason: text(&t["reason"]),
             holes: entries(&t["holes"]).iter().map(hole).collect(),
+            fix: serde_json::from_value(t["fix"]["patch"].clone()).ok(),
         })
         .collect();
     let warnings = entries(&v["warnings"])
@@ -557,6 +566,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_todo_entry_with_a_fix_prints_its_patch() {
+        let t = TodoItem {
+            kind: Kind::Term,
+            name: "area".into(),
+            reason: "resolve.unknown_ctor: unknown constructor `Square`".into(),
+            holes: Vec::new(),
+            fix: Some(alang_syntax::PatchFix {
+                name: "area".into(),
+                path: "area/body/fn-body".into(),
+                source: "(match s ((Squares w) w))".into(),
+                at: "4a3b810f2e4aeb11".into(),
+            }),
+        };
+        assert_eq!(
+            todo_lines(&t),
+            vec![
+                "todo term area: resolve.unknown_ctor: unknown constructor `Square`".to_string(),
+                "  fix: patch area/body/fn-body with (match s ((Squares w) w)) (at 4a3b810f)"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_todo_fix_reads_back_from_its_json() {
+        let v = serde_json::json!({
+            "moved": [],
+            "todo": [{
+                "kind": "term", "name": "area", "reason": "r",
+                "fix": {"patch": {"name": "area", "path": "area/body", "source": "1", "at": "4a3b810f"}},
+            }],
+        });
+        let fix = update_report_of(&v).updated.todo[0].fix.clone();
+        assert_eq!(fix.map(|f| f.at), Some("4a3b810f".to_string()));
+    }
+
+    #[test]
     fn a_failed_check_becomes_one_unchecked_line() {
         assert_eq!(
             mutation_check_lines(&Err("internal: the checker panicked".to_string())),
@@ -647,6 +693,7 @@ mod tests {
                     name: "use-k".into(),
                     reason: "type changed".into(),
                     holes: Vec::new(),
+                    fix: None,
                 }],
                 refines: vec![Refinement {
                     law: "geo.l".into(),
@@ -982,6 +1029,7 @@ mod tests {
                         locals: vec![("x".into(), "Int".into())],
                         candidates: vec!["x".into()],
                     }],
+                    fix: None,
                 }],
                 refines: vec![Refinement {
                     law: "geo.l".into(),

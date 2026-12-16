@@ -137,3 +137,61 @@ fn an_unknown_effect_gets_an_edit() {
     c.define(&fixed)
         .unwrap_or_else(|d| panic!("{fixed}: {d:#?}"));
 }
+
+#[test]
+fn a_todo_entry_from_a_renamed_constructor_carries_a_patch_that_clears_it() {
+    let mut c = cb("(data Shape (Circle Int) (Square Int))\n\
+         (def area (fn (s) (match s ((Circle r) r) ((Square w) w))))");
+    let u = c
+        .update("Shape", "(data Shape (Circle Int) (Squares Int))")
+        .unwrap();
+    let t = u
+        .todo
+        .iter()
+        .find(|t| t.name == "area")
+        .expect("area in todo");
+    assert!(t.reason.starts_with("resolve.unknown_ctor"), "{t:?}");
+    let f = t.fix.clone().expect("a patch fix");
+    assert_eq!(f.name, "area");
+    assert_eq!(f.path, "area/body/fn-body");
+    assert!(f.source.contains("(Squares w)"), "{f:?}");
+    let listed = c.todo().unwrap();
+    assert_eq!(
+        listed.iter().find(|t| t.name == "area").unwrap().fix,
+        Some(f.clone())
+    );
+    c.patch(&f.name, &f.path, &f.source, Some(&f.at))
+        .unwrap_or_else(|d| panic!("{f:?}: {d:#?}"));
+    assert!(c.todo().unwrap().iter().all(|t| t.name != "area"));
+}
+
+#[test]
+fn a_namespaced_todo_entry_gets_a_patch_that_resolves_where_patch_splices_it() {
+    let mut c = cb("(namespace geo)\n\
+         (data Shape (Circle Int) (Square Int))\n\
+         (def area (fn (s) (match s ((Circle r) r) ((Square w) w))))");
+    let u = c
+        .update("geo.Shape", "(data Shape (Circle Int) (Squares Int))")
+        .unwrap();
+    let t = u
+        .todo
+        .iter()
+        .find(|t| t.name == "geo.area")
+        .expect("area in todo");
+    assert!(t.reason.starts_with("resolve.unknown_ctor"), "{t:?}");
+    let f = t.fix.clone().expect("a patch fix");
+    assert_eq!(f.name, "geo.area");
+    // Written as `view` shows `geo.area`: under its namespace, short names.
+    assert_eq!(f.path, "geo.area/body/fn-body");
+    assert_eq!(f.source, "(match s ((Circle r) r) ((Squares w) w))");
+    c.patch(&f.name, &f.path, &f.source, Some(&f.at))
+        .unwrap_or_else(|d| panic!("{f:?}: {d:#?}"));
+    assert!(c.todo().unwrap().iter().all(|t| t.name != "geo.area"));
+}
+
+#[test]
+fn a_todo_entry_with_no_repair_has_no_fix() {
+    let mut c = cb("(def one 1)\n(def two (+ one 1))");
+    let u = c.update("one", "(def one \"s\")").unwrap();
+    assert_eq!(u.todo[0].fix, None);
+}

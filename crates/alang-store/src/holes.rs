@@ -585,6 +585,7 @@ pub(crate) fn todo_items(conn: &Connection, names: &[(Kind, String)]) -> DbResul
                 name: name.clone(),
                 reason,
                 holes: Vec::new(),
+                fix: None,
             });
         }
     }

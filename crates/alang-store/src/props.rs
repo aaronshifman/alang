@@ -2226,6 +2226,7 @@ impl Codebase {
                                     name: t.clone(),
                                     reason: format!("{reason}{locked}"),
                                     holes: Vec::new(),
+                                    fix: None,
                                 });
                             }
                             continue;
@@ -2270,6 +2271,7 @@ impl Codebase {
                 name,
                 reason: format!("spec.failed: {}", props.join(", ")),
                 holes: Vec::new(),
+                fix: None,
             });
         }
         Ok(out)
@@ -2285,6 +2287,7 @@ fn target_todo(t: &str, imp: &Implementation) -> Option<TodoItem> {
             name: t.to_string(),
             reason: format!("spec.unimplemented: `{t}` has a spec but no definition"),
             holes: Vec::new(),
+            fix: None,
         }),
         Implementation::Mismatch {
             expected, actual, ..
@@ -2295,6 +2298,7 @@ fn target_todo(t: &str, imp: &Implementation) -> Option<TodoItem> {
                 "spec.type_mismatch: its spec wants {expected}, but it has type {actual}"
             ),
             holes: Vec::new(),
+            fix: None,
         }),
         _ => None,
     }

@@ -127,7 +127,7 @@ impl Codebase {
 }
 
 /// The segments of `path` after its name part (`name` or its last segment).
-fn path_steps<'p>(name: &str, path: &'p str) -> Result<Vec<&'p str>, Diagnostic> {
+pub(crate) fn path_steps<'p>(name: &str, path: &'p str) -> Result<Vec<&'p str>, Diagnostic> {
     let short = alang_syntax::last_segment(name);
     for root in [name, short] {
         if let Some(rest) = path.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {

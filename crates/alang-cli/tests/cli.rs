@@ -4479,6 +4479,32 @@ fn patch_reads_stdin_takes_at_and_reports_errors_as_json() {
     );
     status(&o, 1);
     assert_eq!(codes(&o), ["patch.stale"], "{}", stderr(&o));
+    // Under `--json` too, the refusal is one JSON diagnostic on stderr and stdout is empty.
+    let o = alang_with_stdin_within(
+        &[
+            "patch",
+            "--json",
+            "--codebase",
+            db,
+            "f",
+            path,
+            "-",
+            "--at",
+            "00000000",
+        ],
+        "2",
+    );
+    status(&o, 1);
+    assert!(stdout(&o).is_empty(), "{}", stdout(&o));
+    let err: serde_json::Value = serde_json::from_str(stderr(&o).trim()).unwrap();
+    assert_eq!(err["code"], "patch.stale", "{err}");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("`f` is no longer at"),
+        "{err}"
+    );
     let ctx = alang(&["context", "--json", "--codebase", db, "f"]);
     status(&ctx, 0);
     let ctx: serde_json::Value = serde_json::from_str(stdout(&ctx).trim()).unwrap();
@@ -4498,19 +4524,16 @@ fn patch_reads_stdin_takes_at_and_reports_errors_as_json() {
         "{}",
         stderr(&o)
     );
-    // No codebase: refused before stdin is read.
+    // No codebase: refused with `cli.no_codebase` (stdin closed), and none is created.
     let missing = dir.path().join("none.db");
-    let o = alang_with_stdin_within(
-        &[
-            "patch",
-            "--codebase",
-            missing.to_str().unwrap(),
-            "f",
-            path,
-            "-",
-        ],
-        "2",
-    );
+    let o = alang(&[
+        "patch",
+        "--codebase",
+        missing.to_str().unwrap(),
+        "f",
+        path,
+        "-",
+    ]);
     status(&o, 1);
     assert_eq!(codes(&o), ["cli.no_codebase"], "{}", stderr(&o));
     assert!(!missing.exists());

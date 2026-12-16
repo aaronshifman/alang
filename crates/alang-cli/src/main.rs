@@ -177,7 +177,7 @@ one prints `passed (proved)`; any other keeps its evidence and adds `; proof: ST
 one typed hole (`?` or `?name`) of a definition, <hole> being its number or name as `view`
 shows it, and prints what `update` prints. `patch` replaces the expression at a node path (as
 errors print it) and prints what `update` prints; `--at` refuses with `patch.stale` if the name
-changed since that hash.
+changed since that hash (`patch.bad_at` if it is not a hash prefix as results print one).
 `--dry-run` on `define`, `update`, `fill` and `patch` does all their work, checks included, prints
 the same (with \"dry_run\": true under `--json`, else a last line `dry run: nothing changed`)
 and keeps nothing; it needs an existing codebase. `view`, `context`, `ls`, `find` and `typeof`
@@ -239,7 +239,8 @@ struct Args {
     /// `--dry-run` was given (`define`, `update`, `fill`, `patch` and `lib upgrade` keep
     /// nothing).
     dry_run: bool,
-    /// `--at <hash>` (`patch` refuses with `patch.stale` if the name moved off it).
+    /// `--at <hash>` (`patch` refuses with `patch.stale` if the name moved off it, and
+    /// `patch.bad_at` if it is not a hash prefix).
     at: Option<String>,
     /// `--force` was given (`lib remove` puts users in todo).
     force: bool,

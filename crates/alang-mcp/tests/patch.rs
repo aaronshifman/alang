@@ -225,6 +225,18 @@ fn at_takes_the_short_hash_replies_print() {
         ),
         "patch.stale"
     );
+    // Not written as replies print a hash: a usage error, not stale.
+    let upper = at.to_ascii_uppercase();
+    for bad in [upper.as_str(), &at[..7]] {
+        assert_eq!(
+            f.err(
+                "patch",
+                json!({"name": "f", "path": "f/body/fn-body/arg[1]", "source": "3", "at": bad})
+            ),
+            "patch.bad_at",
+            "{bad}"
+        );
+    }
     assert_eq!(
         f.err(
             "patch",

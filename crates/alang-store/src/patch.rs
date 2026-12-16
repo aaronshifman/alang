@@ -17,7 +17,8 @@ const HINT_STEPS: usize = 12;
 impl Codebase {
     /// Replaces the expression at `path` in `name`'s code with `source` (one expression, as
     /// `view` writes it; holes allowed), then `update`s `name` with the result. `at`, a hash
-    /// prefix as replies print it, must name `name`'s current member (`patch.stale`).
+    /// prefix as replies print it, must name `name`'s current member (`patch.stale`; one not
+    /// written as replies print it is `patch.bad_at`).
     ///
     /// `path` starts with `name` or its last segment, then the steps errors print
     /// (`f/body/fn-body/else`); it must end on an expression.
@@ -96,7 +97,8 @@ impl Codebase {
         Err(not_found(&self.conn, name))
     }
 
-    /// `patch.stale` unless `at` (`[#]HEX[:N]`, as `hash_ref` reads it) names `current`.
+    /// `patch.stale` unless `at` (`[#]HEX[:N]`, as `hash_ref` reads it) names `current`;
+    /// `patch.bad_at` when `at` is not such a reference.
     fn refuse_stale(&self, name: &str, current: MemberRef, at: &str) -> Result<(), Diagnostic> {
         let short = self.short_hash(&current.hash)?;
         let shown = if current.idx == 0 {
@@ -112,9 +114,16 @@ impl Codebase {
                 ))
         };
         let Some((hex, idx)) = hash_ref(at) else {
-            return Err(stale(format!(
-                "`at` must be a hash prefix as results show it ({MIN_PREFIX}+ lowercase hex, \
-                 `:N` for member N); `{name}` is now `{shown}`"
+            return Err(Diagnostic::new(
+                "patch.bad_at",
+                format!(
+                    "`at` must be a hash prefix as results show it ({MIN_PREFIX}+ lowercase hex, \
+                     `:N` for member N), not `{at}`"
+                ),
+            )
+            .at_path(&AstPath::root(name))
+            .hint(format!(
+                "pass the hash `view` or `context` showed; `{name}` is now at: {shown}"
             )));
         };
         if current.hash.to_string().starts_with(hex) && idx == current.idx {

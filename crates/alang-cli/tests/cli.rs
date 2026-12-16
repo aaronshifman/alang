@@ -4505,6 +4505,22 @@ fn patch_reads_stdin_takes_at_and_reports_errors_as_json() {
             .contains("`f` is no longer at"),
         "{err}"
     );
+    // A malformed `--at` is a usage error, not a stale one.
+    let o = alang_with_stdin_within(
+        &[
+            "patch",
+            "--codebase",
+            db,
+            "f",
+            path,
+            "-",
+            "--at",
+            "ABCDEF12",
+        ],
+        "2",
+    );
+    status(&o, 1);
+    assert_eq!(codes(&o), ["patch.bad_at"], "{}", stderr(&o));
     let ctx = alang(&["context", "--json", "--codebase", db, "f"]);
     status(&ctx, 0);
     let ctx: serde_json::Value = serde_json::from_str(stdout(&ctx).trim()).unwrap();
@@ -4603,10 +4619,31 @@ fn update_json_with_a_fix_equals_the_mcp_result_and_errors_carry_fix() {
         .cloned()
         .unwrap();
     assert_eq!(entry["fix"], cli["todo"][0]["fix"], "{todo}");
-    // A failed define's error JSON on stderr carries the edit fix.
+    // A failed define's error JSON on stderr carries the edit fix MCP `define` gives, at the
+    // misspelled name.
+    let src = "(def g (fn (s) (match s ((Circel r) r) ((Square w) w) ((Tri t) t))))";
     let bad = dir.path().join("bad.al");
-    std::fs::write(&bad, "(def g (fn (s) (match s ((Circle r) r))))").unwrap();
+    std::fs::write(&bad, src).unwrap();
     let o = alang(&["define", "--codebase", db, bad.to_str().unwrap()]);
     status(&o, 1);
-    assert!(stderr(&o).contains("\"fix\":{\"edit\""), "{}", stderr(&o));
+    let lines: Vec<serde_json::Value> = stderr(&o)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("not JSON: {l}")))
+        .collect();
+    assert_eq!(lines.len(), 1, "{}", stderr(&o));
+    let cli_fix = lines[0]["fix"].clone();
+    let w = alang_mcp::Worker::open(PathBuf::from(db)).unwrap();
+    let input = serde_json::json!({ "source": src });
+    let ds = w
+        .call_blocking(move |st| alang_mcp::tools::dispatch(st, "define", input))
+        .unwrap_err();
+    drop(w);
+    assert_eq!(ds.len(), 1, "{ds:#?}");
+    let mcp_fix = serde_json::to_value(&ds[0]).unwrap()["fix"].clone();
+    assert_eq!(cli_fix, mcp_fix);
+    let e = &cli_fix["edit"];
+    let off = e["offset"].as_u64().unwrap() as usize;
+    let len = e["length"].as_u64().unwrap() as usize;
+    assert_eq!(&src[off..off + len], "Circel", "{cli_fix}");
+    assert_eq!(e["replace_with"], "Circle", "{cli_fix}");
 }

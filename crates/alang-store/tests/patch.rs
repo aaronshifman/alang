@@ -89,13 +89,25 @@ fn a_stale_at_is_refused_and_a_current_one_accepted() {
     let now = c.current_member(Kind::Term, "f").unwrap().unwrap();
     let now_short = c.short_hash(&now.hash).unwrap();
     assert!(e[0].message.contains(&now_short), "{e:?}");
+    // Well-formed but naming another member: stale.
     let wrong_member = format!("#{now_short}:1");
-    let upper = now_short.to_ascii_uppercase();
-    for bad in ["zz", "1234", wrong_member.as_str(), upper.as_str()] {
+    for bad in [wrong_member.as_str(), "00000000"] {
         let e = c
             .patch("f", "f/body/fn-body/arg[1]", "3", Some(bad))
             .unwrap_err();
         assert_eq!(e[0].code, "patch.stale", "{bad}");
+    }
+    // Not a hash prefix as results print one: a usage error, naming the current hash.
+    let upper = now_short.to_ascii_uppercase();
+    let short = &now_short[..7];
+    let bad_idx = format!("{now_short}:x");
+    for bad in ["zz", "1234", upper.as_str(), short, bad_idx.as_str(), ""] {
+        let e = c
+            .patch("f", "f/body/fn-body/arg[1]", "3", Some(bad))
+            .unwrap_err();
+        assert_eq!(e[0].code, "patch.bad_at", "{bad}: {e:?}");
+        assert!(e[0].message.contains("8+ lowercase hex"), "{e:?}");
+        assert!(e[0].hint.as_deref().unwrap().contains(&now_short), "{e:?}");
     }
     c.patch(
         "f",

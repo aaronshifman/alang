@@ -110,7 +110,7 @@ pub struct PatchParams {
     /// One expression to put there, written as in `view`'s source; it may hold holes.
     pub source: String,
     /// The hash (prefix) `view` or `context` showed for `name`; refused with `patch.stale`
-    /// if `name` has changed since.
+    /// if `name` has changed since, `patch.bad_at` if it is not a hash prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
     /// Do everything the call does (checks included) and reply the same, with

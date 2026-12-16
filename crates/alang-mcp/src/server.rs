@@ -245,7 +245,8 @@ impl AlangServer {
              update it. `path` is as errors and `debug_frames` print it (e.g. \
              `area/body/fn-body/arm[1]/rhs`); `source` is one expression written as in `view` \
              (holes allowed); `at` (optional) is the hash `view` or `context` showed, refused \
-             with `patch.stale` if the name has changed since. A path that names no expression \
+             with `patch.stale` if the name has changed since (`patch.bad_at` if it is not a \
+             hash prefix as results print one). A path that names no expression \
              is `patch.bad_path`, listing the steps valid where it stopped. An error's \
              `fix: {\"patch\": {...}}` is these arguments. Locks and read-only libraries refuse \
              it as `update`. Result: as `update`'s.",

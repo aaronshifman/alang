@@ -353,3 +353,74 @@ fn namespaced_missing_arms_define_and_patch() {
     c.patch(&f.name, &f.path, &f.source, Some(&f.at))
         .unwrap_or_else(|d| panic!("{f:?}: {d:#?}"));
 }
+
+/// A codebase with a small fake std mounted where std is, and `src`.
+fn with_fake_std(src: &str) -> Codebase {
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define("(namespace lib.std.string)\n(def split (fn (s sep) s))")
+        .unwrap();
+    c.define("(namespace lib.std.map)\n(def map-get (fn (m k) k))\n(def get (fn (m k) k))")
+        .unwrap();
+    c.define("(namespace lib.std.json)\n(data Json (JNull) (JStr String))")
+        .unwrap();
+    if !src.is_empty() {
+        c.define(src).unwrap_or_else(|d| panic!("{d:#?}"));
+    }
+    c
+}
+
+#[test]
+fn a_hint_rewritten_to_one_std_name_gets_an_edit_to_it() {
+    let mut c = with_fake_std("");
+    let src = "(def f (fn (s) (string-split s \",\")))";
+    let ds = c.define(src).unwrap_err();
+    assert_eq!(ds[0].code, "resolve.unknown_var");
+    assert!(
+        ds[0]
+            .hint
+            .as_deref()
+            .unwrap()
+            .starts_with("std has `lib.std.string.split`")
+    );
+    let e = edit(&ds);
+    assert_eq!(&src[e.offset..e.offset + e.length], "string-split");
+    assert_eq!(e.replace_with, "lib.std.string.split");
+    c.define(&apply(src, e))
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+    // The same under a namespace.
+    let src = "(namespace geo)\n(def g (fn (s) (string-split s \",\")))";
+    let ds = c.define(src).unwrap_err();
+    c.define(&apply(src, edit(&ds)))
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+}
+
+#[test]
+fn a_hint_rewritten_to_two_std_names_gets_no_fix() {
+    let mut c = with_fake_std("");
+    // `map.gett` is near both std's `map.map-get` and `map.get`.
+    let ds = c.define("(def f (fn (m) (map.gett m 1)))").unwrap_err();
+    let hint = ds[0].hint.as_deref().unwrap_or("");
+    assert!(hint.matches("`lib.std.").count() >= 2, "{ds:#?}");
+    assert!(ds[0].fix.is_none(), "{ds:#?}");
+}
+
+#[test]
+fn a_todo_entry_whose_hint_is_rewritten_to_one_std_name_gets_a_patch_to_it() {
+    let mut c = with_fake_std("(data J (JNul) (JX Int))\n(def nil (JNul))");
+    let t = todo_after(&mut c, "J", "(data J (Zzzz) (JX Int))", "nil");
+    assert!(t.reason.starts_with("resolve.unknown_ctor"), "{t:?}");
+    // The re-check's hint is the store's std hint, naming only std's `JNull`.
+    let cx = c.eval_context().unwrap();
+    let stored = c.stored_source(Kind::Term, "nil").unwrap().unwrap();
+    let ds = c.debug_redefinition(&cx, "nil", &stored).unwrap_err();
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some("std has `lib.std.json.JNull`: add `(use std.json)` and write `JNull`")
+    );
+    let f = t.fix.clone().expect("a patch fix");
+    // As `view` prints it: a unique suffix.
+    assert_eq!(f.source, "(JNull)");
+    c.patch(&f.name, &f.path, &f.source, Some(&f.at))
+        .unwrap_or_else(|d| panic!("{f:?}: {d:#?}"));
+    assert!(c.todo().unwrap().iter().all(|t| t.name != "nil"));
+}

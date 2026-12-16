@@ -1035,7 +1035,8 @@ fn explain_failed(failed: &std::collections::HashMap<String, String>, ds: &mut [
         });
         let Some(first) = first else { continue };
         let why = format!("`{name}` was in a define that failed: {first}");
-        // The name is the agent's own, from a failed define: renaming it is no fix (W1b).
+        // The name is the agent's own, from a failed define: the hint now says to fix that
+        // define, so renaming to a near miss is no fix even when a did-you-mean follows (W1b).
         d.fix = None;
         d.hint = Some(match d.hint.take() {
             Some(h) => format!("{why}; {h}"),

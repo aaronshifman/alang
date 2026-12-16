@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use alang_syntax::{
-    AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, KEYWORDS, TopLevel, Type, last_segment,
-    namespace_of, qualify, segments,
+    AstPath, CtorDecl, Diagnostic, Directives, Expr, Form, KEYWORDS, Repair, TopLevel, Type,
+    last_segment, namespace_of, qualify, segments,
 };
 use alang_types::{Env, Ty};
 
@@ -1102,7 +1102,7 @@ fn private_std(name: &str) -> bool {
     name.starts_with(STD) && (owner(name).is_some() || transitive(name))
 }
 
-/// std's current public names of `kind` in `env`: the candidates `std_hint` picks from.
+/// std's current public names of `kind` in `env`: the candidates `std_suggestion` picks from.
 fn std_names(env: &Env, kind: NameKind) -> Vec<&str> {
     let keys: Box<dyn Iterator<Item = &String>> = match kind {
         NameKind::Term => Box::new(env.globals.keys()),
@@ -1131,17 +1131,28 @@ pub(crate) fn with_std_hints(env: &Env, ds: Vec<Diagnostic>) -> Vec<Diagnostic> 
             let Some(kind) = unknown_kind(&d.code) else {
                 return d;
             };
-            let hint =
-                unknown_in(&d).and_then(|x| std_hint(&std_names(env, kind), x, d.hint.as_deref()));
+            let unknown = unknown_in(&d).map(str::to_string);
+            let hint = unknown
+                .as_deref()
+                .and_then(|x| std_suggestion(&std_names(env, kind), x, d.hint.as_deref()));
             if hint.is_some()
                 || d.hint
                     .as_deref()
                     .and_then(suggested)
                     .is_some_and(private_std)
             {
-                // The hint now names std's candidates, not the checker's one (W1b fixes).
+                // The hint now names std's candidates, not the checker's one: the repair is a
+                // rename to the one it names, if it names just one (W1b fixes). The checker's
+                // own repair, if any, already reads the name as written.
+                let from = match d.repair.as_deref() {
+                    Some(Repair::Rename { from, .. }) => Some(from.clone()),
+                    _ => unknown,
+                };
+                let (hint, only) = hint.unzip();
                 d.hint = hint;
-                d.repair = None;
+                d.repair = from
+                    .zip(only.flatten())
+                    .map(|(from, to)| Box::new(Repair::Rename { from, to }));
             }
             d
         })
@@ -1163,7 +1174,14 @@ pub(crate) fn with_std_hints(env: &Env, ds: Vec<Diagnostic>) -> Vec<Diagnostic> 
 /// Rules 1-4 read `unknown` without a leading `lib.std.` or `std.` (`std.string-split`).
 /// 4. `M.REST` or `M-REST` for a std module `M`, with `REST` misspelled (`list.mapp`);
 /// 5. the closest std name by spelling.
-pub(crate) fn std_hint(cands: &[&str], unknown: &str, current: Option<&str>) -> Option<String> {
+///
+/// With the hint, the std name it offers when it offers just one (no better non-std
+/// suggestion before it, no second std name): what a fix renames to (W1b fixes).
+fn std_suggestion(
+    cands: &[&str],
+    unknown: &str,
+    current: Option<&str>,
+) -> Option<(String, Option<String>)> {
     let cands: Vec<&str> = cands.iter().copied().filter(|c| *c != unknown).collect();
     // The short names of std module `m`'s candidates, as written after `(use std.m)`.
     let in_module = |m: &str| -> Vec<&str> {
@@ -1246,8 +1264,11 @@ pub(crate) fn std_hint(cands: &[&str], unknown: &str, current: Option<&str>) -> 
         .collect();
     let std = format!("std has {}", each.join("; "));
     Some(match current {
-        Some(h) if better => format!("{h} Or {std}"),
-        _ => std,
+        Some(h) if better => (format!("{h} Or {std}"), None),
+        _ => {
+            let only = (hits.len() == 1).then(|| hits.swap_remove(0));
+            (std, only)
+        }
     })
 }
 
@@ -1766,6 +1787,11 @@ mod tests {
         "lib.std.int.min",
         "lib.std.string.split",
     ];
+
+    /// `std_suggestion`'s hint alone.
+    fn std_hint(cands: &[&str], unknown: &str, current: Option<&str>) -> Option<String> {
+        std_suggestion(cands, unknown, current).map(|(h, _)| h)
+    }
 
     fn hint(x: &str, current: Option<&str>) -> Option<String> {
         std_hint(FAKE_STD, x, current)

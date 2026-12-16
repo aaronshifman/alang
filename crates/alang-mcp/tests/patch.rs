@@ -377,9 +377,9 @@ fn full_hashes_keeps_a_todo_fix_at_full() {
 }
 
 #[test]
-fn a_todo_entry_whose_hint_the_store_rewrote_has_no_fix() {
-    // `JNul` is gone; the checker's guess is std's `JNull`, so the store's std hint replaces
-    // the checker's and the repair is dropped, as for a failed define.
+fn a_todo_entry_whose_hint_the_store_rewrote_to_one_std_name_patches_to_it() {
+    // `JNul` is gone; the store's std hint replaces the checker's with std's `JNull` alone,
+    // so the fix renames to it.
     let f = fx("(data J (JNul) (JX Int))\n(def nil (JNul))");
     let u = f.ok(
         "update",
@@ -399,8 +399,7 @@ fn a_todo_entry_whose_hint_the_store_rewrote_has_no_fix() {
             .starts_with("resolve.unknown_ctor"),
         "{item}"
     );
-    assert!(item.get("fix").is_none(), "{item}");
-    // Re-checked as the fix would be, the hint names both: the case is the one meant.
+    // Re-checked as the fix is, the hint is std's, naming only `JNull`.
     let hint =
         f.w.call_blocking(|st| {
             let cx = st.cb.eval_context().map_err(|d| vec![d])?;
@@ -415,9 +414,45 @@ fn a_todo_entry_whose_hint_the_store_rewrote_has_no_fix() {
         .unwrap();
     let hint = hint.as_str().unwrap_or_default();
     assert!(
-        hint.contains("JNull") && hint.contains("std"),
+        hint.starts_with("std has `lib.std.") && hint.matches("`lib.std.").count() == 1,
         "pick another std name: {hint}"
     );
+    let fix = item["fix"]["patch"].clone();
+    assert_eq!(fix["source"], "(JNull)", "{item}");
+    f.ok("patch", fix);
+    let todo = f.ok("todo", json!({}));
+    assert!(
+        todo["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "nil"),
+        "{todo}"
+    );
+}
+
+#[test]
+fn a_define_whose_hint_the_store_rewrote_to_one_std_name_gets_an_edit_to_it() {
+    let f = fx("(def unrelated 1)");
+    let src = "(def f (fn (s) (string-splt s \",\")))";
+    let ds = errors(&f, "define", json!({ "source": src }));
+    let hint = ds[0].hint.clone().unwrap_or_default();
+    assert!(
+        hint.starts_with("std has `lib.std.") && hint.matches("`lib.std.").count() == 1,
+        "pick another std misspelling: {hint}"
+    );
+    let j = serde_json::to_value(&ds[0]).unwrap();
+    let e = &j["fix"]["edit"];
+    let (off, len) = (
+        e["offset"].as_u64().unwrap() as usize,
+        e["length"].as_u64().unwrap() as usize,
+    );
+    assert_eq!(&src[off..off + len], "string-splt", "{j}");
+    let to = e["replace_with"].as_str().unwrap();
+    assert!(hint.contains(&format!("`{to}`")), "{j}");
+    let mut fixed = src.to_string();
+    fixed.replace_range(off..off + len, to);
+    f.ok("define", json!({ "source": fixed }));
 }
 
 #[test]

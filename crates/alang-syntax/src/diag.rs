@@ -25,9 +25,11 @@ pub struct Diagnostic {
     pub hint: Option<String>,
     /// Boxed, like `repair`: `Result<_, Diagnostic>` is returned through deep recursion (the
     /// converter nests up to `MAX_DEPTH`), so the struct must stay small.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<Box<Fix>>,
-    /// The checker's repair, for the store to turn into `fix` (W1b). Not part of the JSON.
+    /// The checker's repair, for the store to turn into `fix` (W1b). Serde skips it but
+    /// `PartialEq` compares it, so convert it to `fix` (or strip it) before any JSON boundary or
+    /// cache; tests of checker diagnostics should compare fields, not whole structs.
     #[serde(skip)]
     pub repair: Option<Box<Repair>>,
 }
@@ -206,8 +208,14 @@ mod tests {
         let json = serde_json::to_value(&f).unwrap();
         assert_eq!(json["patch"]["name"], "area");
         assert_eq!(json["patch"]["path"], "area/body/fn-body");
+        assert_eq!(
+            json["patch"]["source"],
+            "(match s ((Circle r) r) ((Square _) ?))"
+        );
         assert_eq!(json["patch"]["at"], "ab".repeat(32));
         assert_eq!(json.as_object().unwrap().len(), 1);
+        let back: Fix = serde_json::from_value(json).unwrap();
+        assert_eq!(back, f);
     }
 
     #[test]

@@ -91,7 +91,8 @@ Every tool returns one JSON text: {"ok": RESULT or null, "errors": [...]}. Each 
   {"code": "type.mismatch", "message": ..., "path": "length/body/fn-body/arm[1]/rhs", "expected": ..., "actual": ..., "hint": ...}
   Codes are stable and namespaced by phase (parse.*, resolve.*, type.*, store.*, check.*, spec.*, refines.*, effect.*, eval.*, int.*, task.*, net.*, debug.*, build.*, mcp.*, internal). Paths locate the error in the definition's syntax tree; a reader error (unbalanced parens, a bad literal) has "line" and "column" (from 1, column in chars) and "offset" (bytes from 0) into the source text instead. A failed call changes nothing."#;
 
-/// The sentence on `dry_run` that ends `define`'s, `update`'s and `fill`'s descriptions (W1a).
+/// The sentence on `dry_run` that ends `define`'s, `update`'s, `fill`'s and `patch`'s descriptions
+/// (W1a, W1b).
 macro_rules! dry_run_note {
     () => {
         " With `dry_run: true` it does all of this, checks included, and replies the same plus \"dry_run\": true, but keeps nothing: the codebase is unchanged and open debug sessions stay usable; an error is the one the real call would give."

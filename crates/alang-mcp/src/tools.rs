@@ -1154,7 +1154,11 @@ pub fn fill_report(st: &mut State, p: FillParams) -> Result<UpdateReport, Vec<Di
 /// `update_report`.
 pub fn patch_report(st: &mut State, p: PatchParams) -> Result<UpdateReport, Vec<Diagnostic>> {
     bounded("source", &p.source)?;
+    bounded("path", &p.path)?;
     let at = p.at.as_deref();
+    if let Some(at) = at {
+        bounded("at", at)?;
+    }
     if p.dry_run {
         let (updated, checks) = dry(
             st,

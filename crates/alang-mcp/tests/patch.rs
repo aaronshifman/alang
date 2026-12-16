@@ -197,6 +197,13 @@ fn a_read_only_library_is_refused_as_update_refuses_it() {
         ),
         "lib.read_only"
     );
+    assert_eq!(
+        f.err(
+            "update",
+            json!({"name": "lib.geo.area", "source": "(def area (fn (r) r))"}),
+        ),
+        "lib.read_only"
+    );
 }
 
 #[test]

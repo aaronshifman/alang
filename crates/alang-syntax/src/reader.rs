@@ -175,12 +175,14 @@ struct Reader<'a> {
 }
 
 /// Where a node read from a source sits (W1b fixes): its byte range, and one kid per item of a
-/// list, except where the reader builds a list that is not in the text (an interpolated
-/// string), whose kids then don't line up with its items.
+/// list written in the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SpanNode {
     pub(crate) start: usize,
     pub(crate) end: usize,
+    /// The node is a list the reader built, not one in the text (an interpolated string's
+    /// `string-append`s): its items have no spans, and `kids` is empty.
+    pub(crate) synthetic: bool,
     pub(crate) kids: Vec<SpanNode>,
 }
 
@@ -287,10 +289,20 @@ impl Reader<'_> {
     #[inline(never)]
     fn span_close(&mut self, start: usize, ok: bool) {
         let end = self.pos;
+        // `read_interpolated` is the only reader of a list that is not in the text.
+        let synthetic = self.src[start..].starts_with("#f\"");
         if let Some(st) = &mut self.spans {
-            let kids = st.pop().unwrap_or_default();
+            let mut kids = st.pop().unwrap_or_default();
+            if synthetic {
+                kids.clear();
+            }
             if let (true, Some(parent)) = (ok, st.last_mut()) {
-                parent.push(SpanNode { start, end, kids });
+                parent.push(SpanNode {
+                    start,
+                    end,
+                    synthetic,
+                    kids,
+                });
             }
         }
     }

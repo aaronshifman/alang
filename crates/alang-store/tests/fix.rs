@@ -103,3 +103,37 @@ fn no_fix_for_arity_or_type_mismatch_or_no_candidate() {
         assert!(ds.iter().all(|d| d.fix.is_none()), "{src}: {ds:#?}");
     }
 }
+
+#[test]
+fn an_update_naming_its_target_relative_to_its_namespace_gets_an_edit() {
+    let mut c = cb("(namespace geo)\n(def frobnicate (fn (x) x))\n(def f (fn (y) y))");
+    let src = "(def f (fn (y) (frobnicat y)))";
+    let ds = c.update("geo.f", src).unwrap_err();
+    let fixed = apply(src, edit(&ds));
+    c.update("geo.f", &fixed)
+        .unwrap_or_else(|d| panic!("{fixed}: {d:#?}"));
+}
+
+#[test]
+fn edit_offsets_are_utf8_bytes() {
+    let mut c = cb("(def frobnicate (fn (x) x))");
+    let src = "; héllo wörld ✓\n(def f (fn (y) (do \"ünï\" (frobnicat y))))";
+    let ds = c.define(src).unwrap_err();
+    let e = edit(&ds);
+    assert_eq!(&src[e.offset..e.offset + e.length], "frobnicat");
+    assert_eq!(e.offset, src.find("frobnicat").unwrap());
+    c.define(&apply(src, e))
+        .unwrap_or_else(|d| panic!("{d:#?}"));
+}
+
+#[test]
+fn an_unknown_effect_gets_an_edit() {
+    let mut c = cb("(effect Ask (ask : (-> Int)))");
+    let src = "(def f : (-> Unit (! [Akk] Int)) (fn (u) 1))";
+    let ds = c.define(src).unwrap_err();
+    assert_eq!(ds[0].code, "type.unknown_effect", "{ds:#?}");
+    let fixed = apply(src, edit(&ds));
+    assert!(fixed.contains("[Ask]"), "{fixed}");
+    c.define(&fixed)
+        .unwrap_or_else(|d| panic!("{fixed}: {d:#?}"));
+}

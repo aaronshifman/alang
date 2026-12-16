@@ -8,6 +8,18 @@ pub(crate) fn with_edit_fixes(source: &str, ds: Vec<Diagnostic>) -> Vec<Diagnost
     edits(ds, |paths| alang_syntax::locate_paths(source, paths))
 }
 
+/// `with_edit_fixes` for an `update` of `name`, whose source may name it relative to its
+/// namespace.
+pub(crate) fn with_update_edit_fixes(
+    name: &str,
+    source: &str,
+    ds: Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    edits(ds, |paths| {
+        alang_syntax::locate_update_paths(source, name, paths)
+    })
+}
+
 /// `with_edit_fixes` for a `patch`'s `source`, one expression placed at `root`.
 pub(crate) fn with_patch_edit_fixes(
     root: &str,

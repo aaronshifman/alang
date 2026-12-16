@@ -293,3 +293,21 @@ fn a_name_from_a_failed_define_gets_no_fix() {
     assert!(hint.contains("failed") && hint.contains("`foo`"), "{ds:#?}");
     assert!(ds[0].fix.is_none(), "{ds:#?}");
 }
+
+#[test]
+fn a_dry_run_update_or_patch_carries_the_same_fix_json() {
+    let f = fx("(def frobnicate (fn (x) x))\n(def g (fn (y) y))");
+    let upd = json!({"name": "g", "source": "(def g (fn (y) (frobnicat y)))"});
+    let pat = json!({"name": "g", "path": "g/body/fn-body", "source": "(frobnicat y)"});
+    for (tool, input, offset) in [("update", upd, 16), ("patch", pat, 1)] {
+        let real = errors(&f, tool, input.clone());
+        let mut dry_input = input;
+        dry_input["dry_run"] = json!(true);
+        let dry = errors(&f, tool, dry_input);
+        let want = json!({"edit": {"offset": offset, "length": 9, "replace_with": "frobnicate"}});
+        for ds in [&real, &dry] {
+            let j = serde_json::to_value(&ds[0]).unwrap();
+            assert_eq!(j["fix"], want, "{tool}: {j}");
+        }
+    }
+}

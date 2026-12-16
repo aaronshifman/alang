@@ -38,7 +38,7 @@ pub use holes::{has_hole_segment, hole_label, holes_in, is_hole_token, number_ho
 mod spans;
 mod steps;
 
-pub use spans::{Located, locate_paths, locate_paths_in_expr};
+pub use spans::{Located, locate_paths, locate_paths_in_expr, locate_update_paths};
 
 pub use steps::{BadStep, expr_at_path, expr_at_path_mut, expr_steps};
 mod unparse;

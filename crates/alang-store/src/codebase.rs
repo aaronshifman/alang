@@ -2901,7 +2901,7 @@ impl Codebase {
     /// old version) can be absorbed and make the update fail. Workaround: fix that name first.
     pub fn update(&mut self, name: &str, source: &str) -> Res<Updated> {
         self.update_unfixed(name, source)
-            .map_err(|ds| crate::fix::with_edit_fixes(source, ds))
+            .map_err(|ds| crate::fix::with_update_edit_fixes(name, source, ds))
     }
 
     /// `update`, with the checker's repairs left on its diagnostics and no `fix` (W1b): for

@@ -117,7 +117,11 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, *const Sex
             RECORD.with(|r| r.borrow_mut().take());
         }
     }
-    RECORD.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    RECORD.with(|r| {
+        let mut r = r.borrow_mut();
+        debug_assert!(r.is_none(), "a path recorder is already running");
+        *r = Some(Vec::new());
+    });
     let off = Off;
     let out = f();
     let rec = RECORD.with(|r| r.borrow_mut().take()).unwrap_or_default();

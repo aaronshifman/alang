@@ -484,6 +484,7 @@ fn splice_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
 
 const CLAUSE_SHAPE: &str = "(OP (ARG ... resume) EXPR)";
 const RETURN_SHAPE: &str = "(return (x) EXPR)";
+const HANDLE_SHAPE: &str = "(handle BODY (OP (ARG ... resume) EXPR) ... [(return (x) EXPR)])";
 
 /// A handler clause's binder at `path`: a variable name or `_`. A keyword is
 /// `parse.reserved_word`; a hole token is `bad()`'s code with `hole_binder`'s message; anything
@@ -515,11 +516,7 @@ fn hole_binder(code: &str, n: &str, path: &AstPath) -> Diagnostic {
 /// to n + 1 nested lambdas, so its body is that many levels down.
 fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnostic> {
     let [body, items @ ..] = rest else {
-        return Err(bad_form(
-            "handle",
-            "(handle BODY (OP (ARG ... resume) EXPR) ... [(return (x) EXPR)])",
-            path,
-        ));
+        return Err(bad_form("handle", HANDLE_SHAPE, path));
     };
     if items.len() > MAX_WIDTH {
         return Err(too_large(
@@ -550,7 +547,17 @@ fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
             };
             let x = binder(x, &rpath.param(0), bad)?;
             if i + 1 != items.len() {
-                return Err(bad());
+                let again = items[i + 1..].iter().any(|it| {
+                    matches!(it, Sexpr::List(p) if matches!(p.first(), Some(Sexpr::Symbol(h)) if h == "return"))
+                });
+                let message = if again {
+                    "a `handle` has at most one `return` clause"
+                } else {
+                    "`return` must be the last clause of a `handle`"
+                };
+                return Err(Diagnostic::new("parse.bad_form", message)
+                    .at_path(&rpath)
+                    .expected(HANDLE_SHAPE));
             }
             ret = Some(RetClause {
                 param: x.to_string(),
@@ -563,6 +570,18 @@ fn handle_from(rest: &[Sexpr], path: &AstPath, d: usize) -> Result<Expr, Diagnos
         let Sexpr::List(parts) = item else {
             return Err(bad());
         };
+        // `((op a k) BODY)`: the op and its binders written as one pattern (DX1 §2).
+        if let [Sexpr::List(head), _] = parts.as_slice()
+            && let [Sexpr::Symbol(op), args @ ..] = head.as_slice()
+            && is_var_name(op)
+            && !args.is_empty()
+        {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let args = args.join(" ");
+            return Err(bad().hint(format!(
+                "write ({op} ({args}) BODY), not (({op} {args}) BODY)"
+            )));
+        }
         let [Sexpr::Symbol(op), Sexpr::List(names), e] = parts.as_slice() else {
             return Err(bad());
         };

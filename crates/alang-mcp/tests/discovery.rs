@@ -122,3 +122,22 @@ fn and_or_list_and_catch_get_hints_without_a_fix() {
         assert!(d.fix.is_none(), "{src}: {d:#?}");
     }
 }
+
+#[test]
+fn a_nullary_call_of_a_definition_and_a_misplaced_return_over_mcp() {
+    let f = fx();
+    f.ok("define", json!({ "source": "(def pi 3)" }));
+    let d = f.define_err("(def g (pi))");
+    assert_eq!(d.code, "type.not_a_function");
+    assert_eq!(
+        d.hint.as_deref(),
+        Some("`pi` is a value: write `pi`, not `(pi)`")
+    );
+    f.ok(
+        "define",
+        json!({ "source": "(effect Ask (ask : (-> Int)))" }),
+    );
+    let d = f.define_err("(def h (handle (ask) (return (x) x) (ask (k) (k 1))))");
+    assert_eq!(d.code, "parse.bad_form");
+    assert_eq!(d.message, "`return` must be the last clause of a `handle`");
+}

@@ -286,3 +286,18 @@ fn foreign_keywords_get_alang_hints_and_no_repair() {
         assert!(ds[0].repair.is_none(), "{src}");
     }
 }
+
+/// DX1 §2 (OPEN-7): `(n)` on a value says to drop the parentheses.
+#[test]
+fn a_value_called_with_no_arguments_says_to_drop_the_parentheses() {
+    let ds = check_expr(&env(), &parse_expr("(let ((n 1)) (n))").unwrap()).expect_err("(n)");
+    assert_eq!(ds[0].code, "type.not_a_function");
+    assert_eq!(
+        ds[0].hint.as_deref(),
+        Some("`n` is a value: write `n`, not `(n)`")
+    );
+    // With an argument it is a different mistake: no such hint.
+    let ds = check_expr(&env(), &parse_expr("(let ((n 1)) (n 2))").unwrap()).expect_err("(n 2)");
+    assert_eq!(ds[0].code, "type.not_a_function");
+    assert!(ds[0].hint.is_none(), "{:?}", ds[0].hint);
+}

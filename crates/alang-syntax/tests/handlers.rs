@@ -185,3 +185,29 @@ fn a_keyword_anywhere_a_name_is_bound_is_a_reserved_word() {
     // `_` stays a binder where it was one.
     parse_forms("(def f (fn (_) (let ((_ 1)) 2)))").unwrap();
 }
+
+/// DX1 §2 (OPEN-6): the message names what is wrong, not just "malformed".
+#[test]
+fn handler_clause_errors_name_the_problem() {
+    let handle_shape = "(handle BODY (OP (ARG ... resume) EXPR) ... [(return (x) EXPR)])";
+    let d = &parse_forms("(def f (handle 1 (return (x) x) (ask (k) 1)))").unwrap_err()[0];
+    assert_eq!(d.code, "parse.bad_form");
+    assert_eq!(d.message, "`return` must be the last clause of a `handle`");
+    assert_eq!(d.expected.as_deref(), Some(handle_shape));
+    assert_eq!(d.path.as_deref(), Some("f/body/return"));
+    let d = &parse_forms("(def f (handle 1 (return (x) x) (return (y) y)))").unwrap_err()[0];
+    assert_eq!(d.message, "a `handle` has at most one `return` clause");
+    assert_eq!(d.path.as_deref(), Some("f/body/return"));
+    // A pattern-style clause, as other languages' handlers look.
+    let d = &parse_forms("(def f (handle 1 ((ask n k) (k n))))").unwrap_err()[0];
+    assert_eq!(d.code, "parse.bad_form");
+    assert_eq!(d.message, "malformed `handle`");
+    assert_eq!(d.path.as_deref(), Some("f/body/clause[0]"));
+    assert_eq!(
+        d.hint.as_deref(),
+        Some("write (ask (n k) BODY), not ((ask n k) BODY)")
+    );
+    // Other malformed clauses get no such hint.
+    let d = &parse_forms("(def f (handle 1 (ask () 1)))").unwrap_err()[0];
+    assert!(d.hint.is_none(), "{d:?}");
+}

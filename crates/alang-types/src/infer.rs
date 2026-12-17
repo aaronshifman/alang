@@ -1010,6 +1010,16 @@ impl<'e> Checker<'e> {
             let apath = if zero_args { path.clone() } else { path.arg(i) };
             let (param, row, res) = match self.split_fun(&fty, &apath) {
                 Ok(x) => x,
+                // `(X)` on a value (DX1 §2): zero arguments are a call with `unit`.
+                Err(d)
+                    if d.code == "type.not_a_function"
+                        && zero_args
+                        && let Expr::Var(name) = f =>
+                {
+                    return Err(d.hint(format!(
+                        "`{name}` is a value: write `{name}`, not `({name})`"
+                    )));
+                }
                 Err(d)
                     if d.code == "type.not_a_function"
                         && i > 0

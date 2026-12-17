@@ -133,3 +133,46 @@ async fn a_direct_call_after_an_mcp_call_logs_nulls() {
     assert_eq!(lines[1]["client"], Value::Null, "{}", lines[1]);
     assert_eq!(lines[1]["session"], Value::Null, "{}", lines[1]);
 }
+
+/// DX1 §5: a 2026-07-28 client that never sends `initialize` names itself in each request's
+/// `_meta`; that is the logged client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stateless_call_without_initialize_logs_its_client() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempdir();
+    let worker = Worker::open(image(&dir)).unwrap();
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        if let Ok(s) = AlangServer::new(worker).serve(server_io).await {
+            let _ = s.waiting().await;
+        }
+    });
+    let (read, mut write) = tokio::io::split(client_io);
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "ls", "arguments": {}, "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "stateless-test", "version": "2.0"},
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}
+    });
+    write
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(read).lines();
+    let reply = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("reply timed out")
+        .unwrap()
+        .expect("a reply line");
+    let v: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(v["id"], 1, "{v}");
+    assert!(v.get("error").is_none(), "{v}");
+    let log = read_log(&image(&dir));
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(
+        log[0]["client"],
+        json!({"name": "stateless-test", "version": "2.0"})
+    );
+}

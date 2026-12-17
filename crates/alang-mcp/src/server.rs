@@ -119,7 +119,7 @@ pub struct AlangServer {
     tool_router: ToolRouter<Self>,
     /// This connection's id in the interaction log (BM1).
     session: Arc<str>,
-    /// The client's `clientInfo`, captured from the first call's peer info (BM1).
+    /// The client's `clientInfo`, from the first call's request `_meta` or initialize (BM1, DX1).
     client: Arc<OnceLock<Value>>,
 }
 
@@ -622,10 +622,12 @@ impl ServerHandler for AlangServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        if let Some(p) = context.peer.peer_info() {
-            let _ = self.client.get_or_init(
-                || json!({"name": p.client_info.name, "version": p.client_info.version}),
-            );
+        // The request's own `_meta` clientInfo first (a 2026-07-28 client may never send
+        // `initialize`), then the initialize handshake's (DX1 §5).
+        if let Some(info) = context.client_info() {
+            let _ = self
+                .client
+                .get_or_init(|| json!({"name": info.name, "version": info.version}));
         }
         if self.tool_router.has_route(&request.name) {
             let tcc = ToolCallContext::new(self, request, context);

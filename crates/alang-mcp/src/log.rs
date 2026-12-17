@@ -59,6 +59,7 @@ static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// written). `redacted`: the call's run read an env var, so its result is logged as
 /// `{"redacted": "env-var"}` (F1 spec §6); the reply itself is not changed. `meta` names the
 /// caller: the line's `session` and `client`, `null` for a call through no MCP connection (BM1).
+/// An error line also has `diagnostics`, the full diagnostics (DX1).
 #[allow(clippy::too_many_arguments)]
 pub fn record(
     log: &Path,
@@ -74,12 +75,17 @@ pub fn record(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let (result, errors) = match reply {
-        Ok(_) if redacted => (json!({ "redacted": "env-var" }), Vec::new()),
-        Ok(v) => (bounded(v), Vec::new()),
-        Err(ds) => (Value::Null, ds.iter().map(|d| d.code.clone()).collect()),
+    let (result, errors, diagnostics) = match reply {
+        Ok(_) if redacted => (json!({ "redacted": "env-var" }), Vec::new(), None),
+        Ok(v) => (bounded(v), Vec::new(), None),
+        Err(ds) => (
+            Value::Null,
+            ds.iter().map(|d| d.code.clone()).collect(),
+            // Each diagnostic as the agent got it: message, hint, fix (DX1 §5).
+            Some(bounded(&serde_json::to_value(ds).unwrap_or(Value::Null))),
+        ),
     };
-    let line = json!({
+    let mut line = json!({
         "ts": ts as u64,
         "seq": seq,
         "tool": tool,
@@ -90,6 +96,9 @@ pub fn record(
         "session": meta.session,
         "client": meta.client,
     });
+    if let Some(d) = diagnostics {
+        line["diagnostics"] = d;
+    }
     let mut text = line.to_string();
     text.push('\n');
     let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());

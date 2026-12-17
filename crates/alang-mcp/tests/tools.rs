@@ -2659,3 +2659,24 @@ fn a_recursive_group_member_is_short_with_its_index() {
     assert_eq!(h["entries"][1]["old"], json!(member), "{h}");
     assert_eq!(h["entries"][1]["new"], m["new"], "{h}");
 }
+
+/// DX1 §5: an error line carries each diagnostic as the agent got it; `errors` stays the codes.
+#[test]
+fn an_error_is_logged_with_its_message_hint_and_fix() {
+    let f = fx();
+    f.ok("define", json!({"source": "(def frobnicate (fn (x) x))"}));
+    let _ = f.call(
+        "define",
+        json!({"source": "(def g (fn (y) (frobnicat y)))"}),
+    );
+    let lines = f.log_lines();
+    assert!(lines[0].get("diagnostics").is_none(), "{}", lines[0]);
+    let l = lines.last().unwrap();
+    assert_eq!(l["errors"], json!(["resolve.unknown_var"]), "{l}");
+    assert_eq!(l["result"], Value::Null, "{l}");
+    let d = &l["diagnostics"][0];
+    assert_eq!(d["code"], "resolve.unknown_var", "{l}");
+    assert_eq!(d["message"], "unknown variable `frobnicat`", "{l}");
+    assert_eq!(d["hint"], "did you mean `frobnicate`?", "{l}");
+    assert_eq!(d["fix"]["edit"]["replace_with"], "frobnicate", "{l}");
+}

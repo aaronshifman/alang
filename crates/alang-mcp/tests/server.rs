@@ -856,7 +856,7 @@ fn the_instructions_mention_lean_listings() {
 #[test]
 fn the_instructions_say_a_spec_restates_its_type() {
     shown(
-        "Specs first, always restating the target's type: (spec sort : (-> (List Int) (List Int))",
+        "Specs first, always with the type (`spec NAME : TYPE`): (spec sort : (-> (List Int) (List Int))",
     );
     assert_eq!(INSTRUCTIONS.lines().count(), 65);
     assert!(INSTRUCTIONS.chars().count() <= 21_000);

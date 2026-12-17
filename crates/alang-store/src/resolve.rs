@@ -777,6 +777,11 @@ impl<'a> Resolver<'a> {
         map_expr(e, &mut |s, n, _| self.site(s, n, &self.ns))
     }
 
+    /// `t` with every type name it mentions resolved (`find` patterns, DX1 §3).
+    pub fn resolve_type(&self, t: &Type) -> Result<Type, Vec<Diagnostic>> {
+        crate::walk::map_type(t, &mut |s, n, _| self.site(s, n, &self.ns))
+    }
+
     /// The shortest suffix of `full` (`full` included) that resolves back to it here with
     /// `locals` in scope, or `None` when none does. A proper suffix that is a keyword (`geo.do`'s
     /// `do`) never counts: it would read back as the keyword, so such a name is written longer.

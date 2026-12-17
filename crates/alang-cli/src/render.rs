@@ -549,6 +549,7 @@ pub fn ls_lines(r: &LsReport) -> Vec<String> {
 }
 
 /// `find`'s lines: each item's line; a docs match adds `  notes: #1 #2`, its matching notes.
+/// Matching builtins follow, as `NAME : TYPE  (builtin)` (DX1 §3).
 pub fn find_lines(r: &FindReport) -> Vec<String> {
     r.items
         .iter()
@@ -560,6 +561,11 @@ pub fn find_lines(r: &FindReport) -> Vec<String> {
                 format!("{}  notes: {}", item_line(i), ids.join(" "))
             }
         })
+        .chain(
+            r.builtins
+                .iter()
+                .map(|(b, _)| format!("{} : {}  (builtin)", b.name, b.type_text)),
+        )
         .collect()
 }
 

@@ -1752,6 +1752,7 @@ fn find_in_applies_the_same_filters() {
     let names = |pat: &str, l: &Listing| -> Vec<String> {
         c.find_in(pat, l)
             .unwrap()
+            .0
             .into_iter()
             .map(|i| i.name)
             .collect()

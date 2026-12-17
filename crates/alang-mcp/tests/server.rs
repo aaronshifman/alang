@@ -81,6 +81,14 @@ fn the_guide_says_find_matches_names() {
     assert!(INSTRUCTIONS.contains("by type or name"));
 }
 
+/// DX1 T4: `find` resolves short type names, so INSTRUCTIONS no longer says it needs full ones.
+#[test]
+fn the_instructions_no_longer_say_find_needs_full_names() {
+    assert!(!INSTRUCTIONS.contains("`find` patterns need full names"));
+    shown("`find` (by type or name, builtins included, or note text with docs: true)");
+    assert_eq!(INSTRUCTIONS.lines().count(), 65);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lists_tools_and_advertises_them() {
     let f = fx().await;

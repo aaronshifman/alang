@@ -46,7 +46,7 @@ pub use assume::Assumption;
 pub use batch::{HashError, HashedBatch, NoExternal, Resolve, hash_batch};
 pub use breakat::{BreakAt, BreakTarget, debug_break_in};
 pub use codebase::{
-    Codebase, Defined, Item, Moved, Refinement, Source, Stale, TodoItem, Updated, Viewed,
+    Builtin, Codebase, Defined, Item, Moved, Refinement, Source, Stale, TodoItem, Updated, Viewed,
 };
 pub use context::{EvalContext, edge_wrap};
 pub use db::{

@@ -67,6 +67,14 @@ pub struct Codebase {
     pub(crate) lib_watch: Option<std::collections::HashSet<MemberRef>>,
 }
 
+/// A builtin that `find` matched (DX1 §3): it has no hash and lives in no namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Builtin {
+    pub name: String,
+    /// Its type as `type_text` prints it.
+    pub type_text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub kind: Kind,
@@ -4242,13 +4250,20 @@ impl Codebase {
         Ok(items)
     }
 
-    /// `find` limited to the names `l` shows.
-    pub fn find_in(&self, pattern: &str, l: &crate::libs::Listing) -> Res<Vec<Item>> {
-        Ok(self
-            .find(pattern)?
-            .into_iter()
-            .filter(|i| l.shows(i.kind, &i.name))
-            .collect())
+    /// `find_typed` with its items limited to the names `l` shows.
+    pub fn find_in(
+        &self,
+        pattern: &str,
+        l: &crate::libs::Listing,
+    ) -> Res<(Vec<Item>, Vec<Builtin>)> {
+        let (items, builtins) = self.find_typed(pattern)?;
+        Ok((
+            items
+                .into_iter()
+                .filter(|i| l.shows(i.kind, &i.name))
+                .collect(),
+            builtins,
+        ))
     }
 
     /// The definitions with holes that the term `main` reaches (itself included), each with
@@ -4342,13 +4357,21 @@ impl Codebase {
     /// name, sorted by name. Leading `forall`s on the pattern are ignored, so a printed type can
     /// be used as a pattern; a nested `forall` is an error. The pattern's type variables are
     /// rigid, but they can be flagged first-order, as annotation variables are, so `(-> a String)`
-    /// matches a definition that needs a first-order `a`. Built-ins are not searched.
+    /// matches a definition that needs a first-order `a`. Type names resolve as in `define`: a
+    /// unique suffix such as `Shape` is enough.
     pub fn find(&self, pattern: &str) -> Res<Vec<Item>> {
+        Ok(self.find_typed(pattern)?.0)
+    }
+
+    /// `find`, with the builtins whose type matches too, in name order (DX1 §3).
+    pub fn find_typed(&self, pattern: &str) -> Res<(Vec<Item>, Vec<Builtin>)> {
         let mut pat = parse_type(pattern).map_err(one)?;
         while let SType::Forall(_, body) = pat {
             pat = *body;
         }
         let view = load_view(&self.conn, &[]).map_err(one)?;
+        let scope = Scope::from_env(&view.env);
+        let pat = crate::resolve::resolver_in(&scope, "").resolve_type(&pat)?;
         let vars = var_kinds(&view.env, &pat);
         let path = AstPath::root("pattern");
         if let Some((v, _)) = vars
@@ -4396,7 +4419,32 @@ impl Codebase {
                 out.push(self.item(&view, m, Kind::Term, Some(name)).map_err(one)?);
             }
         }
-        Ok(out)
+        let mut builtins = Vec::new();
+        for (name, scheme) in &view.env.builtins {
+            let mut tvs = Tvs::new();
+            let pat_ty = convert(&mut tvs).map_err(one)?;
+            let (inst, _) = tvs.instantiate(scheme, 1);
+            if tvs.unify(&view.env, &inst, &pat_ty).is_ok() {
+                builtins.push(Builtin {
+                    name: name.clone(),
+                    type_text: type_text(&scheme.to_surface()),
+                });
+            }
+        }
+        Ok((out, builtins))
+    }
+
+    /// The builtins whose name contains `needle` (case-sensitive), by name (DX1 §3).
+    pub fn builtins_named(&self, needle: &str) -> Vec<Builtin> {
+        Env::new()
+            .builtins
+            .iter()
+            .filter(|(n, _)| n.contains(needle))
+            .map(|(n, s)| Builtin {
+                name: n.clone(),
+                type_text: type_text(&s.to_surface()),
+            })
+            .collect()
     }
 
     /// Current names with a note containing `text` (case-sensitive), sorted by name. Each item

@@ -37,7 +37,6 @@ impl Fx {
             .unwrap_or_else(|ds| panic!("{tool}: {ds:#?}"))
     }
 
-    #[allow(dead_code)] // for the later DX1 tests (T4, T5)
     fn err(&self, tool: &str, input: Value) -> String {
         match self.call(tool, input) {
             Ok(v) => panic!("{tool}: expected an error, got {v}"),
@@ -53,7 +52,6 @@ impl Fx {
     }
 }
 
-#[allow(dead_code)] // for the later DX1 tests (T4, T5)
 fn names(items: &Value) -> Vec<String> {
     items
         .as_array()
@@ -140,4 +138,57 @@ fn a_nullary_call_of_a_definition_and_a_misplaced_return_over_mcp() {
     let d = f.define_err("(def h (handle (ask) (return (x) x) (ask (k) (k 1))))");
     assert_eq!(d.code, "parse.bad_form");
     assert_eq!(d.message, "`return` must be the last clause of a `handle`");
+}
+
+#[test]
+fn find_takes_bare_list_and_finds_builtins() {
+    let f = fx();
+    let r = f.ok(
+        "find",
+        json!({ "pattern": "(-> (List a) Int)", "include_libs": true }),
+    );
+    assert!(
+        names(&r["items"]).contains(&"lib.std.list.length".to_string()),
+        "{r}"
+    );
+    let r = f.ok("find", json!({ "pattern": "catch" }));
+    let b = &r["builtins"][0];
+    assert_eq!(b["name"], "catch-fault", "{r}");
+    assert_eq!(b["matched"], "name", "{r}");
+    assert!(b.get("hash").is_none(), "{r}");
+    assert!(b["type"].as_str().unwrap().starts_with("(forall"), "{r}");
+    let r = f.ok("find", json!({ "pattern": "(-> String String String)" }));
+    let bs = r["builtins"].as_array().unwrap();
+    let sa = bs
+        .iter()
+        .find(|b| b["name"] == "string-append")
+        .expect("string-append");
+    assert!(sa.get("matched").is_none(), "{r}");
+    // Builtins live in no namespace.
+    let r = f.ok("find", json!({ "pattern": "catch", "namespace": "geo" }));
+    assert!(r.get("builtins").is_none(), "{r}");
+    // Nothing matched: no key.
+    let r = f.ok("find", json!({ "pattern": "zzzz-nothing" }));
+    assert!(r.get("builtins").is_none(), "{r}");
+    // A type name that resolves to nothing is still an error.
+    assert_eq!(
+        f.err("find", json!({ "pattern": "(-> Strng Int)" })),
+        "resolve.unknown_type"
+    );
+}
+
+/// A user's own `foldl` is an ordinary name: the std alias hint never gets in its way.
+#[test]
+fn a_user_defined_foldl_resolves_normally() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": "(def foldl (fn (f acc xs) (lib.std.list.fold f acc xs)))" }),
+    );
+    f.ok(
+        "define",
+        json!({ "source": "(def total (fn (xs) (foldl (fn (a x) (+ a x)) 0 xs)))" }),
+    );
+    let r = f.ok("find", json!({ "pattern": "total" }));
+    assert_eq!(names(&r["items"]), ["total"], "{r}");
 }

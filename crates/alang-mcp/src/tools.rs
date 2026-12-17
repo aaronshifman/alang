@@ -21,8 +21,8 @@ use alang_interp::{
     Config, EvalOutcome, Evaluated, FsPolicy, Halt, NetPolicy, Prepared, expansion, prepare_eval,
 };
 use alang_store::{
-    Codebase, HCore, Hash, HoleInfo, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved, Note,
-    Stale, TodoItem,
+    Builtin, Codebase, HCore, Hash, HoleInfo, Item, Kind, Lib, Listing, LogEntry, MemberRef, Moved,
+    Note, Stale, TodoItem,
 };
 use alang_syntax::{Diagnostic, parse_eval};
 use alang_types::type_text;
@@ -186,7 +186,8 @@ pub struct NameParams {
 pub struct FindParams {
     /// A type in parentheses, e.g. `(-> (List a) Int)`: returns the current definitions whose
     /// type can be instantiated to it. Type variables in the pattern match any type the
-    /// definition allows. Type names must be written in full, e.g. `(-> geo.Shape Float)`.
+    /// definition allows. Type names resolve as in `define`: a unique short name such as `Shape`
+    /// or `List` is enough. Builtins that match are listed under `builtins`.
     /// A bare word is a name search instead: every current name containing it (case-sensitive),
     /// marked `"matched": "name"`; a bare capitalised type name such as `Int` searches both, type
     /// matches first. A lone type variable must be parenthesised to search by type, e.g.
@@ -2202,6 +2203,8 @@ pub struct FindReport {
     pub items: Vec<Item>,
     /// Items matched by name rather than by type; `find_json` marks them `"matched": "name"`.
     pub by_name: HashSet<(Kind, String)>,
+    /// Builtins matched (DX1 §3), each with whether by name; none when `namespace` is given.
+    pub builtins: Vec<(Builtin, bool)>,
 }
 
 /// A pattern with no whitespace or brackets (C6 spec §4).
@@ -2226,6 +2229,7 @@ pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diag
         return Ok(FindReport {
             items: st.cb.find_notes(&p.pattern).map_err(one)?,
             by_name: HashSet::new(),
+            builtins: Vec::new(),
         });
     }
     let pattern = p.pattern.trim();
@@ -2235,23 +2239,42 @@ pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diag
         include_libs: p.include_libs,
     }
     .implied(pattern);
+    // Builtins live in no namespace.
+    let with_builtins = l.namespace.is_none();
+    let by_type = |(items, builtins): (Vec<Item>, Vec<Builtin>)| {
+        let builtins = if with_builtins {
+            builtins.into_iter().map(|b| (b, false)).collect()
+        } else {
+            Vec::new()
+        };
+        (items, builtins)
+    };
     if !bare_token(pattern) {
+        let (items, builtins) = by_type(st.cb.find_in(pattern, &l)?);
         return Ok(FindReport {
-            items: st.cb.find_in(pattern, &l)?,
+            items,
             by_name: HashSet::new(),
+            builtins,
         });
     }
     let last = pattern.rsplit('.').next().unwrap_or(pattern);
-    let mut items = if last.starts_with(|c: char| c.is_ascii_uppercase()) {
+    let (mut items, mut builtins) = if last.starts_with(|c: char| c.is_ascii_uppercase()) {
         match st.cb.find_in(pattern, &l) {
-            Ok(items) => items,
+            Ok(found) => by_type(found),
             // Not a type after all: the name search alone answers.
-            Err(ds) if ds.iter().all(not_a_type) => Vec::new(),
+            Err(ds) if ds.iter().all(not_a_type) => (Vec::new(), Vec::new()),
             Err(ds) => return Err(ds),
         }
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
+    if with_builtins {
+        for b in st.cb.builtins_named(pattern) {
+            if !builtins.iter().any(|(t, _)| t.name == b.name) {
+                builtins.push((b, true));
+            }
+        }
+    }
     let by_type: HashSet<(Kind, String)> = items.iter().map(|i| (i.kind, i.name.clone())).collect();
     let mut by_name = HashSet::new();
     for i in st.cb.find_names(pattern, &l).map_err(one)? {
@@ -2261,7 +2284,11 @@ pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diag
             items.push(i);
         }
     }
-    Ok(FindReport { items, by_name })
+    Ok(FindReport {
+        items,
+        by_name,
+        builtins,
+    })
 }
 
 /// The `find` tool's reply for a report: an item matched by name says `"matched": "name"`.
@@ -2276,6 +2303,20 @@ pub fn find_json(r: &FindReport) -> Value {
         if r.by_name.contains(&(i.kind, i.name.clone())) {
             v["matched"] = json!("name");
         }
+    }
+    if !r.builtins.is_empty() {
+        out["builtins"] = json!(
+            r.builtins
+                .iter()
+                .map(|(b, by_name)| {
+                    let mut v = json!({ "name": b.name, "type": b.type_text });
+                    if *by_name {
+                        v["matched"] = json!("name");
+                    }
+                    v
+                })
+                .collect::<Vec<_>>()
+        );
     }
     out
 }

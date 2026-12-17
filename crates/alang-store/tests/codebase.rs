@@ -677,6 +677,43 @@ fn find_accepts_top_level_forall() {
     );
 }
 
+/// DX1 §3: a pattern's type names resolve as `define`'s do (a unique suffix, no `use`).
+#[test]
+fn find_resolves_short_type_names_as_define_does() {
+    let mut c = cb();
+    c.define(
+        "(namespace geo)\n(data Shape (Circle Float))\n\
+         (def area (fn (s) (match s ((Circle r) (*. r r)))))",
+    )
+    .unwrap();
+    let names = |c: &Codebase, p: &str| -> Vec<String> {
+        c.find(p).unwrap().into_iter().map(|i| i.name).collect()
+    };
+    assert_eq!(names(&c, "(-> Shape Float)"), ["geo.area"]);
+    assert_eq!(names(&c, "(-> geo.Shape Float)"), ["geo.area"]);
+    c.define("(namespace art)\n(data Shape (Blob))").unwrap();
+    assert_eq!(code(c.find("(-> Shape Float)")), "resolve.ambiguous");
+}
+
+/// DX1 §3: builtins are found by type and by name, beside the stored definitions.
+#[test]
+fn find_lists_matching_builtins() {
+    let c = cb();
+    let (items, builtins) = c.find_typed("(-> String String String)").unwrap();
+    assert!(items.is_empty(), "{items:?}");
+    let b = builtins
+        .iter()
+        .find(|b| b.name == "string-append")
+        .unwrap_or_else(|| panic!("{builtins:?}"));
+    assert!(b.type_text.starts_with("(-> String String"), "{b:?}");
+    let named: Vec<String> = c
+        .builtins_named("catch")
+        .into_iter()
+        .map(|b| b.name)
+        .collect();
+    assert_eq!(named, ["catch-fault"]);
+}
+
 #[test]
 fn find_reports_every_alias_and_respects_first_order() {
     let mut c = cb();

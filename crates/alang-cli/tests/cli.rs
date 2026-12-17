@@ -4046,6 +4046,56 @@ fn json_output_equals_the_mcp_result() {
     drop(w);
 }
 
+/// DX1: `--json` prints what the MCP tools reply for lean listings, summaries and builtins.
+#[test]
+fn dx1_listings_json_equal_the_mcp_result() {
+    use serde_json::{Value, json};
+    let (_dir, db) = gadt_codebase("dx1-json");
+    let runs: Vec<(Vec<&str>, &str, Value)> = vec![
+        (
+            vec!["ls", "lib.std.list."],
+            "ls",
+            json!({ "prefix": "lib.std.list." }),
+        ),
+        (
+            vec!["ls", "--kinds", "law,internal", "lib.std.bytes."],
+            "ls",
+            json!({ "prefix": "lib.std.bytes.", "kinds": ["law", "internal"] }),
+        ),
+        (
+            vec!["ls", "lib.std."],
+            "ls",
+            json!({ "prefix": "lib.std." }),
+        ),
+        (vec!["find", "catch"], "find", json!({ "pattern": "catch" })),
+        (
+            vec!["find", "(-> (List a) Int)"],
+            "find",
+            json!({ "pattern": "(-> (List a) Int)" }),
+        ),
+        (
+            vec!["find", "--include-libs", "(-> (List a) Int)"],
+            "find",
+            json!({ "pattern": "(-> (List a) Int)", "include_libs": true }),
+        ),
+    ];
+    let mut cli = Vec::new();
+    for (args, _, _) in &runs {
+        let mut a = vec![args[0], "--json", "--codebase", &db];
+        a.extend(&args[1..]);
+        let o = alang(&a);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", stderr(&o));
+        cli.push(serde_json::from_str::<Value>(stdout(&o).trim()).unwrap());
+    }
+    let w = alang_mcp::Worker::open(PathBuf::from(&db)).unwrap();
+    for ((args, tool, input), from_cli) in runs.into_iter().zip(cli) {
+        let tool = tool.to_string();
+        let reply = w.call_blocking(move |st| alang_mcp::tools::dispatch(st, &tool, input));
+        assert_eq!(reply.unwrap(), from_cli, "{args:?}");
+    }
+    drop(w);
+}
+
 /// `--json` prints short hashes; `--full-hashes` goes with `--json` only (A1 T9).
 #[test]
 fn json_hashes_are_short_unless_full_hashes() {

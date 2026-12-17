@@ -199,8 +199,8 @@ pub struct FindParams {
     /// list the ids of the matching notes in `matched_notes`; use `notes` to read them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub docs: bool,
-    /// Only names in this namespace, at any depth; inside a library or an internal namespace,
-    /// its hidden names too.
+    /// Only names in this namespace, at any depth; inside an internal namespace, its hidden
+    /// names too (in a library, `kinds` lists them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// Also list names under `lib.`, hidden by default (a library's own dependencies,
@@ -224,8 +224,8 @@ pub struct LsParams {
     /// A prefix starting with `lib.` includes libraries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
-    /// Only names in this namespace, at any depth; inside a library or an internal namespace,
-    /// its hidden names too.
+    /// Only names in this namespace, at any depth; inside an internal namespace, its hidden
+    /// names too (in a library, `kinds` lists them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// Also list names under `lib.`, hidden by default (a library's own dependencies,

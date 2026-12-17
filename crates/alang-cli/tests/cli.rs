@@ -3823,6 +3823,18 @@ fn ls_hides_library_laws_with_a_count_line_and_kinds_lists_them() {
     assert!(!stdout(&o).trim().is_empty());
     let o = alang(&["ls", "--codebase", &db, "--kinds", "spek", "lib.std.list."]);
     status(&o, 2);
+    // An empty `--kinds` would list nothing: a usage error, for `ls` and `find`.
+    for cmd in ["ls", "find"] {
+        let o = alang(&[cmd, "--codebase", &db, "--kinds", "", "fold"]);
+        status(&o, 2);
+        assert!(
+            stderr(&o).contains("`--kinds` needs at least one of"),
+            "{}",
+            stderr(&o)
+        );
+    }
+    let o = alang(&["ls", "--codebase", &db, "--kinds", " , ", "lib.std.list."]);
+    status(&o, 2);
     let o = alang(&["view", "--codebase", &db, "--kinds", "law", "f"]);
     status(&o, 2);
     assert!(

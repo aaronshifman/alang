@@ -1052,6 +1052,11 @@ fn kinds(a: &Args) -> Result<Option<Vec<tools::ListKind>>, ExitCode> {
         .map(str::trim)
         .filter(|w| !w.is_empty())
         .collect();
+    if words.is_empty() {
+        return Err(usage(
+            "`--kinds` needs at least one of term, data, effect, spec, law, assumption, internal (comma-separated)",
+        ));
+    }
     serde_json::from_value(serde_json::json!(words))
         .map(Some)
         .map_err(|_| {

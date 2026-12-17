@@ -140,6 +140,24 @@ fn a_nullary_call_of_a_definition_and_a_misplaced_return_over_mcp() {
     assert_eq!(d.message, "`return` must be the last clause of a `handle`");
 }
 
+/// OPEN-7: a namespaced global is named in full, whether written in full or by a `use`d short
+/// name.
+#[test]
+fn a_nullary_call_of_a_namespaced_global_names_it_in_full() {
+    let f = fx();
+    f.ok(
+        "define",
+        json!({ "source": "(namespace geo)\n(def origin 0)" }),
+    );
+    let want = Some("`geo.origin` is a value: write `geo.origin`, not `(geo.origin)`");
+    let d = f.define_err("(def g (geo.origin))");
+    assert_eq!(d.code, "type.not_a_function");
+    assert_eq!(d.hint.as_deref(), want);
+    let d = f.define_err("(use geo)\n(def h (origin))");
+    assert_eq!(d.code, "type.not_a_function");
+    assert_eq!(d.hint.as_deref(), want);
+}
+
 #[test]
 fn find_takes_bare_list_and_finds_builtins() {
     let f = fx();
@@ -246,6 +264,15 @@ fn library_listings_hide_specs_laws_and_internal_names_and_count_them() {
     assert!(names(&r["items"]).contains(&"inc-adds".to_string()), "{r}");
     assert!(r.get("hidden").is_none(), "{r}");
     assert_eq!(f.err("ls", json!({ "kinds": ["spek"] })), "mcp.bad_params");
+    // An empty `kinds` would list nothing: refused, for `ls` and `find`.
+    for (tool, input) in [
+        ("ls", json!({ "kinds": [] })),
+        ("find", json!({ "pattern": "fold", "kinds": [] })),
+    ] {
+        let ds = f.call(tool, input).expect_err(tool);
+        assert_eq!(ds[0].code, "mcp.bad_params", "{ds:#?}");
+        assert!(ds[0].message.contains("`kinds` is empty"), "{ds:#?}");
+    }
 }
 
 #[test]

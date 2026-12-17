@@ -2309,6 +2309,27 @@ impl Hidden {
     }
 }
 
+/// Refuses `kinds: []`, which would list nothing (`mcp.bad_params`).
+fn no_empty_kinds(kinds: Option<&[ListKind]>) -> Result<(), Vec<Diagnostic>> {
+    match kinds {
+        Some([]) => Err(one(Diagnostic::new(
+            "mcp.bad_params",
+            "`kinds` is empty: name at least one of term, data, effect, spec, law, assumption, \
+             internal, or omit it",
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The name `i` is judged by: a spec row's (or a law row's) `target` in `target/prop`, split at
+/// the last `/` as the store does (`spec_target`); any other item's own name, `/` and all.
+fn row_target(i: &Item) -> &str {
+    match i.kind {
+        Kind::Spec | Kind::Law => i.name.rsplit_once('/').map_or(&i.name, |(t, _)| t),
+        _ => &i.name,
+    }
+}
+
 /// `items` (listed with `internal: true`) as `kinds` asks, and what a default listing hid
 /// (DX1 §4, OPEN-10/11): by default an item under `lib.` shows only as a term, data type or
 /// effect, and not as an internal name; the user's items keep the old rule (an internal name
@@ -2319,7 +2340,7 @@ fn lean(items: Vec<Item>, kinds: Option<&[ListKind]>, ns: &str) -> (Vec<Item>, H
     for i in items {
         let k = ListKind::of(i.kind);
         // A spec row `target/prop` is judged by its target.
-        let target = i.name.split('/').next().unwrap_or(&i.name);
+        let target = row_target(&i);
         let in_lib = target.starts_with("lib.");
         let internal = alang_syntax::owner(target).is_some();
         let user_visible = !internal || alang_syntax::visible(target, ns);
@@ -2358,7 +2379,7 @@ fn summarise(items: Vec<Item>, scope: &str) -> (Vec<Item>, Vec<(String, usize)>)
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut out = Vec::new();
     for i in items {
-        let target = i.name.split('/').next().unwrap_or(&i.name);
+        let target = row_target(&i);
         let ns = alang_syntax::namespace_of(target);
         if target.starts_with("lib.") && ns != scope {
             *counts.entry(ns.to_string()).or_default() += 1;
@@ -2401,6 +2422,7 @@ fn not_a_type(d: &Diagnostic) -> bool {
 /// Any other pattern is a type search only. Items are then filtered as `kinds` asks (`lean`);
 /// without `include_libs`, the matches in libraries are counted (OPEN-13).
 pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diagnostic>> {
+    no_empty_kinds(p.kinds.as_deref())?;
     if p.docs {
         return Ok(FindReport {
             items: st.cb.find_notes(&p.pattern).map_err(one)?,
@@ -2459,18 +2481,18 @@ fn find_matches(
         return Ok((items, HashSet::new(), builtins));
     }
     let last = pattern.rsplit('.').next().unwrap_or(pattern);
-    let (mut items, mut builtins) = if last.starts_with(|c: char| c.is_ascii_uppercase()) {
-        match st.cb.find_in(pattern, l) {
-            Ok(found) => by_type(found),
-            // Not a type after all: the name search alone answers.
-            Err(ds) if ds.iter().all(not_a_type) => (Vec::new(), Vec::new()),
-            Err(ds) => return Err(ds),
-        }
-    } else {
-        (Vec::new(), Vec::new())
+    // One view load answers both the type search and the builtins by name.
+    let typed = last.starts_with(|c: char| c.is_ascii_uppercase());
+    let bare = st.cb.find_bare_in(pattern, l, typed).map_err(one)?;
+    let (mut items, mut builtins) = match bare.typed {
+        Some(Ok(found)) => by_type(found),
+        // Not a type after all: the name search alone answers.
+        Some(Err(ds)) if ds.iter().all(not_a_type) => (Vec::new(), Vec::new()),
+        Some(Err(ds)) => return Err(ds),
+        None => (Vec::new(), Vec::new()),
     };
     if with_builtins {
-        for b in st.cb.builtins_named(pattern).map_err(one)? {
+        for b in bare.named {
             if !builtins.iter().any(|(t, _)| t.name == b.name) {
                 builtins.push((b, true));
             }
@@ -2544,6 +2566,7 @@ pub struct LsReport {
 /// Lists the items under `p.prefix`, with each property's cached status. Items are filtered as
 /// `kinds` asks (`lean`), and a broad scope counts library namespaces instead (`summarise`).
 pub fn ls_report(st: &mut State, p: LsParams) -> Result<LsReport, Vec<Diagnostic>> {
+    no_empty_kinds(p.kinds.as_deref())?;
     let l = Listing {
         prefix: p.prefix.unwrap_or_default(),
         namespace: p.namespace,
@@ -3531,5 +3554,51 @@ mod fs_policy_tests {
         assert!(s.resolve("/etc/hosts", Access::Read).is_ok());
         let r = s.resolve(db.to_str().unwrap(), Access::Write);
         assert_eq!(r, Err(Verdict::Protected));
+    }
+}
+
+#[cfg(test)]
+mod row_target_tests {
+    use super::*;
+
+    fn item(kind: Kind, name: &str) -> Item {
+        Item {
+            kind,
+            name: name.to_string(),
+            hash: Hash([0; 32]),
+            idx: 0,
+            type_text: String::new(),
+            notes: 0,
+            matched_notes: Vec::new(),
+        }
+    }
+
+    /// DX1 review: a name with a `/` is split only for spec and law rows, and at the last `/`.
+    #[test]
+    fn only_spec_and_law_rows_split_at_their_last_slash() {
+        assert_eq!(row_target(&item(Kind::Term, "lib.p.a/b.f")), "lib.p.a/b.f");
+        assert_eq!(
+            row_target(&item(Kind::Spec, "lib.p.a/b.f/ok")),
+            "lib.p.a/b.f"
+        );
+        assert_eq!(
+            row_target(&item(Kind::Law, "lib.p.a/b.f/ok")),
+            "lib.p.a/b.f"
+        );
+        assert_eq!(row_target(&item(Kind::Law, "lib.p.law")), "lib.p.law");
+        // A term in the namespace `lib.p.a/b` is counted there, not kept as one of `lib.p`'s.
+        let (items, counts) = summarise(
+            vec![
+                item(Kind::Term, "lib.p.a/b.f"),
+                item(Kind::Spec, "lib.p.a/b.f/ok"),
+                item(Kind::Term, "lib.p.g"),
+            ],
+            "lib.p",
+        );
+        assert_eq!(
+            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["lib.p.g"]
+        );
+        assert_eq!(counts, [("lib.p.a/b".to_string(), 2)]);
     }
 }

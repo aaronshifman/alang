@@ -67,6 +67,25 @@ pub struct Codebase {
     pub(crate) lib_watch: Option<std::collections::HashSet<MemberRef>>,
 }
 
+/// A bare-token `find` from one view load ([`Codebase::find_bare_in`]).
+#[derive(Debug, Clone)]
+pub struct BareFind {
+    /// The type search's answer, when asked for: the items `l` shows and the builtins.
+    pub typed: Option<Res<(Vec<Item>, Vec<Builtin>)>>,
+    /// The builtins whose name contains the pattern, by name.
+    pub named: Vec<Builtin>,
+}
+
+/// The builtins of `view` whose name contains `needle` (case-sensitive), by name.
+fn builtins_named_in(view: &View, needle: &str) -> Vec<Builtin> {
+    view.env
+        .builtins
+        .iter()
+        .filter(|(n, _)| n.contains(needle))
+        .map(|(n, s)| Builtin::new(n, s))
+        .collect()
+}
+
 /// A builtin that `find` matched (DX1 §3): it has no hash and lives in no namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Builtin {
@@ -4266,8 +4285,35 @@ impl Codebase {
         pattern: &str,
         l: &crate::libs::Listing,
     ) -> Res<(Vec<Item>, Vec<Builtin>)> {
+        let view = load_view(&self.conn, &[]).map_err(one)?;
+        self.find_shown(&view, pattern, l)
+    }
+
+    /// A bare-token `find` (DX1 §3) over one view load: with `typed`, `find_in`'s answer for
+    /// `pattern` (kept as a result, since a bare word may not read as a type), and the builtins
+    /// whose name contains it, as `builtins_named`. Errs only if the view does not load.
+    pub fn find_bare_in(
+        &self,
+        pattern: &str,
+        l: &crate::libs::Listing,
+        typed: bool,
+    ) -> Result<BareFind, Diagnostic> {
+        let view = load_view(&self.conn, &[])?;
+        Ok(BareFind {
+            typed: typed.then(|| self.find_shown(&view, pattern, l)),
+            named: builtins_named_in(&view, pattern),
+        })
+    }
+
+    /// `find_in` over `view`.
+    fn find_shown(
+        &self,
+        view: &View,
+        pattern: &str,
+        l: &crate::libs::Listing,
+    ) -> Res<(Vec<Item>, Vec<Builtin>)> {
         let (items, builtins) =
-            self.find_typed_in(pattern, l.namespace.as_deref().unwrap_or(""))?;
+            self.find_typed_view(view, pattern, l.namespace.as_deref().unwrap_or(""))?;
         Ok((
             items
                 .into_iter()
@@ -4382,11 +4428,21 @@ impl Codebase {
     /// `find_typed` with the pattern's type names resolved as code in namespace `ns` would
     /// resolve them (`""` for the root).
     fn find_typed_in(&self, pattern: &str, ns: &str) -> Res<(Vec<Item>, Vec<Builtin>)> {
+        let view = load_view(&self.conn, &[]).map_err(one)?;
+        self.find_typed_view(&view, pattern, ns)
+    }
+
+    /// `find_typed_in` over `view`.
+    fn find_typed_view(
+        &self,
+        view: &View,
+        pattern: &str,
+        ns: &str,
+    ) -> Res<(Vec<Item>, Vec<Builtin>)> {
         let mut pat = parse_type(pattern).map_err(one)?;
         while let SType::Forall(_, body) = pat {
             pat = *body;
         }
-        let view = load_view(&self.conn, &[]).map_err(one)?;
         let scope = Scope::from_env(&view.env);
         let pat = crate::resolve::resolver_in(&scope, ns).resolve_type(&pat)?;
         let vars = var_kinds(&view.env, &pat);
@@ -4433,7 +4489,7 @@ impl Codebase {
             let pat_ty = convert(&mut tvs).map_err(one)?;
             let (inst, _) = tvs.instantiate(scheme, 1);
             if tvs.unify(&view.env, &inst, &pat_ty).is_ok() {
-                out.push(self.item(&view, m, Kind::Term, Some(name)).map_err(one)?);
+                out.push(self.item(view, m, Kind::Term, Some(name)).map_err(one)?);
             }
         }
         let mut builtins = Vec::new();
@@ -4451,14 +4507,7 @@ impl Codebase {
     /// The builtins whose name contains `needle` (case-sensitive), by name (DX1 §3).
     /// Its builtins are those `find_typed` unifies against: the image view's.
     pub fn builtins_named(&self, needle: &str) -> Result<Vec<Builtin>, Diagnostic> {
-        let view = load_view(&self.conn, &[])?;
-        Ok(view
-            .env
-            .builtins
-            .iter()
-            .filter(|(n, _)| n.contains(needle))
-            .map(|(n, s)| Builtin::new(n, s))
-            .collect())
+        Ok(builtins_named_in(&load_view(&self.conn, &[])?, needle))
     }
 
     /// Current names with a note containing `text` (case-sensitive), sorted by name. Each item

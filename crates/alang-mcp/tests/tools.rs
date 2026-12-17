@@ -1543,8 +1543,15 @@ fn library_tools() {
     let ls = f.ok("ls", json!({}));
     assert!(!ls.to_string().contains("lib.geo.area"), "{ls}");
     assert!(names(&ls["items"]).contains(&"big".to_string()), "{ls}");
+    // A broad listing counts each library namespace instead (DX1 §4).
     let ls = f.ok("ls", json!({"include_libs": true}));
-    assert!(ls.to_string().contains("lib.geo.area"), "{ls}");
+    assert!(
+        ls["namespaces"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": "lib.geo", "items": 1})),
+        "{ls}"
+    );
     let ls = f.ok("ls", json!({"namespace": "lib.geo"}));
     assert_eq!(names(&ls["items"]), vec!["lib.geo.area"], "{ls}");
     // find too.

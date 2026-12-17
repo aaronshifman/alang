@@ -1679,6 +1679,7 @@ fn lst(prefix: &str, ns: Option<&str>, libs: bool) -> Listing {
         prefix: prefix.into(),
         namespace: ns.map(Into::into),
         include_libs: libs,
+        internal: false,
     }
 }
 

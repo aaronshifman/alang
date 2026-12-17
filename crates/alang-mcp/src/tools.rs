@@ -207,6 +207,11 @@ pub struct FindParams {
     /// `lib.NAME.lib.…`, stay hidden unless `namespace` is inside one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_libs: bool,
+    /// Only these kinds: `term`, `data`, `effect`, `spec`, `law`, `assumption`, and
+    /// `internal` for internal names. By default, names under `lib.` show only terms, data
+    /// types and effects, not internal names, and `hidden` counts the rest (DX1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<ListKind>>,
     /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_hashes: Option<bool>,
@@ -227,6 +232,11 @@ pub struct LsParams {
     /// `lib.NAME.lib.…`, stay hidden unless `namespace` is inside one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_libs: bool,
+    /// Only these kinds: `term`, `data`, `effect`, `spec`, `law`, `assumption`, and
+    /// `internal` for internal names. By default, names under `lib.` show only terms, data
+    /// types and effects, not internal names, and `hidden` counts the rest (DX1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<ListKind>>,
     /// Return full 64-hex hashes instead of the shortest unambiguous prefixes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_hashes: Option<bool>,
@@ -2197,6 +2207,168 @@ pub fn context(st: &mut State, p: NameParams) -> Reply {
     Ok(context_json(&context_report(st, p)?))
 }
 
+/// A `kinds` value of `ls`/`find` (DX1 §4): an item kind, or `internal` for internal names.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+#[schemars(crate = "rmcp::schemars")]
+pub enum ListKind {
+    Term,
+    Data,
+    Effect,
+    Spec,
+    Law,
+    Assumption,
+    Internal,
+}
+
+impl ListKind {
+    fn of(k: Kind) -> ListKind {
+        match k {
+            Kind::Term => ListKind::Term,
+            Kind::Data => ListKind::Data,
+            Kind::Effect => ListKind::Effect,
+            Kind::Spec => ListKind::Spec,
+            Kind::Law => ListKind::Law,
+            Kind::Assumption => ListKind::Assumption,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ListKind::Term => "term",
+            ListKind::Data => "data",
+            ListKind::Effect => "effect",
+            ListKind::Spec => "spec",
+            ListKind::Law => "law",
+            ListKind::Assumption => "assumption",
+            ListKind::Internal => "internal",
+        }
+    }
+}
+
+/// What a default listing left out (DX1 §4): per class (spec, law, assumption, internal, in
+/// `ListKind` order), and for `find` without `include_libs`, the matches in libraries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hidden {
+    pub kinds: BTreeMap<ListKind, usize>,
+    pub libs: usize,
+}
+
+impl Hidden {
+    fn counts(&self) -> String {
+        let parts: Vec<String> = self
+            .kinds
+            .iter()
+            .map(|(k, n)| format!("{n} {}", k.as_str()))
+            .collect();
+        parts.join(", ")
+    }
+
+    /// The MCP `hidden` text (OPEN-12, OPEN-13), or `None` when nothing was left out.
+    pub fn note(&self) -> Option<String> {
+        if !self.kinds.is_empty() {
+            let list: Vec<String> = self
+                .kinds
+                .keys()
+                .map(|k| format!("\"{}\"", k.as_str()))
+                .collect();
+            Some(format!(
+                "not listed: {}; kinds: [{}] lists them",
+                self.counts(),
+                list.join(", ")
+            ))
+        } else if self.libs > 0 {
+            Some(format!(
+                "not listed: {} in libraries; include_libs: true lists them",
+                self.libs
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// The CLI's last line for the same.
+    pub fn line(&self) -> Option<String> {
+        if !self.kinds.is_empty() {
+            let list: Vec<&str> = self.kinds.keys().map(|k| k.as_str()).collect();
+            Some(format!(
+                "(not listed: {}; --kinds {} lists them)",
+                self.counts(),
+                list.join(",")
+            ))
+        } else if self.libs > 0 {
+            Some(format!(
+                "(not listed: {} in libraries; --include-libs lists them)",
+                self.libs
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// `items` (listed with `internal: true`) as `kinds` asks, and what a default listing hid
+/// (DX1 §4, OPEN-10/11): by default an item under `lib.` shows only as a term, data type or
+/// effect, and not as an internal name; the user's items keep the old rule (an internal name
+/// only inside its owner's namespace `ns`).
+fn lean(items: Vec<Item>, kinds: Option<&[ListKind]>, ns: &str) -> (Vec<Item>, Hidden) {
+    let mut hidden = Hidden::default();
+    let mut out = Vec::new();
+    for i in items {
+        let k = ListKind::of(i.kind);
+        // A spec row `target/prop` is judged by its target.
+        let target = i.name.split('/').next().unwrap_or(&i.name);
+        let in_lib = target.starts_with("lib.");
+        let internal = alang_syntax::owner(target).is_some();
+        let user_visible = !internal || alang_syntax::visible(target, ns);
+        let keep = match kinds {
+            Some(ks) => {
+                // Only `internal` named: every item kind.
+                let any_kind = ks.iter().all(|k| *k == ListKind::Internal);
+                (any_kind || ks.contains(&k))
+                    && (!internal || ks.contains(&ListKind::Internal) || (!in_lib && user_visible))
+            }
+            None if !in_lib => user_visible,
+            None if matches!(k, ListKind::Spec | ListKind::Law | ListKind::Assumption) => {
+                *hidden.kinds.entry(k).or_default() += 1;
+                false
+            }
+            None if internal => {
+                *hidden.kinds.entry(ListKind::Internal).or_default() += 1;
+                false
+            }
+            None => true,
+        };
+        if keep {
+            out.push(i);
+        }
+    }
+    (out, hidden)
+}
+
+/// For `ls` over a broad scope (OPEN-14: `namespace`, else `prefix`, of at most 2 segments):
+/// the items under `lib.` outside the scope's own namespace, counted per namespace instead.
+fn summarise(items: Vec<Item>, scope: &str) -> (Vec<Item>, Vec<(String, usize)>) {
+    let scope = scope.trim_end_matches('.');
+    if scope.split('.').filter(|s| !s.is_empty()).count() > 2 {
+        return (items, Vec::new());
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Vec::new();
+    for i in items {
+        let target = i.name.split('/').next().unwrap_or(&i.name);
+        let ns = alang_syntax::namespace_of(target);
+        if target.starts_with("lib.") && ns != scope {
+            *counts.entry(ns.to_string()).or_default() += 1;
+        } else {
+            out.push(i);
+        }
+    }
+    (out, counts.into_iter().collect())
+}
+
 /// What `find` matched.
 #[derive(Debug, Clone)]
 pub struct FindReport {
@@ -2205,6 +2377,9 @@ pub struct FindReport {
     pub by_name: HashSet<(Kind, String)>,
     /// Builtins matched (DX1 §3), each with whether by name; none when `namespace` is given.
     pub builtins: Vec<(Builtin, bool)>,
+    /// What the listing left out (DX1 §4): library specs, laws and internal names, or, without
+    /// `include_libs`, the matches in libraries.
+    pub hidden: Hidden,
 }
 
 /// A pattern with no whitespace or brackets (C6 spec §4).
@@ -2223,13 +2398,15 @@ fn not_a_type(d: &Diagnostic) -> bool {
 /// Finds the items matching `p.pattern`, or with `p.docs` those whose notes do (C6 spec §4).
 /// A bare token is a name search: every listed name containing it. If its last dotted segment
 /// starts uppercase and it reads as a type, the type search runs too and its matches come first.
-/// Any other pattern is a type search only.
+/// Any other pattern is a type search only. Items are then filtered as `kinds` asks (`lean`);
+/// without `include_libs`, the matches in libraries are counted (OPEN-13).
 pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diagnostic>> {
     if p.docs {
         return Ok(FindReport {
             items: st.cb.find_notes(&p.pattern).map_err(one)?,
             by_name: HashSet::new(),
             builtins: Vec::new(),
+            hidden: Hidden::default(),
         });
     }
     let pattern = p.pattern.trim();
@@ -2237,8 +2414,36 @@ pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diag
         prefix: String::new(),
         namespace: p.namespace,
         include_libs: p.include_libs,
+        internal: true,
     }
     .implied(pattern);
+    let ns = l.namespace.clone().unwrap_or_default();
+    // Search libraries too, so that a search without them can say what they hold.
+    let wide = Listing {
+        include_libs: true,
+        ..l.clone()
+    };
+    let (found, by_name, builtins) = find_matches(st, pattern, &wide)?;
+    let (shown, libs): (Vec<Item>, Vec<Item>) =
+        found.into_iter().partition(|i| l.shows(i.kind, &i.name));
+    let (items, mut hidden) = lean(shown, p.kinds.as_deref(), &ns);
+    hidden.libs = lean(libs, p.kinds.as_deref(), &ns).0.len();
+    Ok(FindReport {
+        items,
+        by_name,
+        builtins,
+        hidden,
+    })
+}
+
+/// `find_report`'s search over the names `l` shows: the items (type matches first), those of
+/// them matched by name only, and the builtins matched.
+#[allow(clippy::type_complexity)]
+fn find_matches(
+    st: &mut State,
+    pattern: &str,
+    l: &Listing,
+) -> Result<(Vec<Item>, HashSet<(Kind, String)>, Vec<(Builtin, bool)>), Vec<Diagnostic>> {
     // Builtins live in no namespace.
     let with_builtins = l.namespace.is_none();
     let by_type = |(items, builtins): (Vec<Item>, Vec<Builtin>)| {
@@ -2250,16 +2455,12 @@ pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diag
         (items, builtins)
     };
     if !bare_token(pattern) {
-        let (items, builtins) = by_type(st.cb.find_in(pattern, &l)?);
-        return Ok(FindReport {
-            items,
-            by_name: HashSet::new(),
-            builtins,
-        });
+        let (items, builtins) = by_type(st.cb.find_in(pattern, l)?);
+        return Ok((items, HashSet::new(), builtins));
     }
     let last = pattern.rsplit('.').next().unwrap_or(pattern);
     let (mut items, mut builtins) = if last.starts_with(|c: char| c.is_ascii_uppercase()) {
-        match st.cb.find_in(pattern, &l) {
+        match st.cb.find_in(pattern, l) {
             Ok(found) => by_type(found),
             // Not a type after all: the name search alone answers.
             Err(ds) if ds.iter().all(not_a_type) => (Vec::new(), Vec::new()),
@@ -2277,18 +2478,14 @@ pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diag
     }
     let by_type: HashSet<(Kind, String)> = items.iter().map(|i| (i.kind, i.name.clone())).collect();
     let mut by_name = HashSet::new();
-    for i in st.cb.find_names(pattern, &l).map_err(one)? {
+    for i in st.cb.find_names(pattern, l).map_err(one)? {
         let key = (i.kind, i.name.clone());
         if !by_type.contains(&key) {
             by_name.insert(key);
             items.push(i);
         }
     }
-    Ok(FindReport {
-        items,
-        by_name,
-        builtins,
-    })
+    Ok((items, by_name, builtins))
 }
 
 /// The `find` tool's reply for a report: an item matched by name says `"matched": "name"`.
@@ -2318,6 +2515,9 @@ pub fn find_json(r: &FindReport) -> Value {
                 .collect::<Vec<_>>()
         );
     }
+    if let Some(h) = r.hidden.note() {
+        out["hidden"] = json!(h);
+    }
     out
 }
 
@@ -2334,17 +2534,27 @@ pub struct LsReport {
     /// keyed by (kind, name): only spec and law items have one, and a law may share a spec
     /// row's name.
     pub check: HashMap<(Kind, String), String>,
+    /// Over a broad scope (OPEN-14), each library namespace's count of the items not listed
+    /// one by one, sorted by name.
+    pub namespaces: Vec<(String, usize)>,
+    /// What the listing left out (DX1 §4): library specs, laws and internal names.
+    pub hidden: Hidden,
 }
 
-/// Lists the items under `p.prefix`, with each property's cached status.
+/// Lists the items under `p.prefix`, with each property's cached status. Items are filtered as
+/// `kinds` asks (`lean`), and a broad scope counts library namespaces instead (`summarise`).
 pub fn ls_report(st: &mut State, p: LsParams) -> Result<LsReport, Vec<Diagnostic>> {
     let l = Listing {
         prefix: p.prefix.unwrap_or_default(),
         namespace: p.namespace,
         include_libs: p.include_libs,
+        internal: true,
     }
     .implied("");
-    let items = st.cb.list(&l).map_err(one)?;
+    let ns = l.namespace.clone().unwrap_or_default();
+    let (items, hidden) = lean(st.cb.list(&l).map_err(one)?, p.kinds.as_deref(), &ns);
+    let scope = l.namespace.as_deref().unwrap_or(&l.prefix);
+    let (items, namespaces) = summarise(items, scope);
     let mut check = HashMap::new();
     // Properties show their cached status with its evidence, e.g. "passed (exhaustive ≤4)".
     // Listing never fails over it: if the results cannot be read, `check` is left out.
@@ -2385,7 +2595,12 @@ pub fn ls_report(st: &mut State, p: LsParams) -> Result<LsReport, Vec<Diagnostic
             }
         }
     }
-    Ok(LsReport { items, check })
+    Ok(LsReport {
+        items,
+        check,
+        namespaces,
+        hidden,
+    })
 }
 
 /// The `ls` tool's reply for a report.
@@ -2400,6 +2615,17 @@ pub fn ls_json(r: &LsReport) -> Value {
         if let Some(s) = r.check.get(&(i.kind, i.name.clone())) {
             v["check"] = json!(s);
         }
+    }
+    if !r.namespaces.is_empty() {
+        out["namespaces"] = json!(
+            r.namespaces
+                .iter()
+                .map(|(n, c)| json!({ "name": n, "items": c }))
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some(h) = r.hidden.note() {
+        out["hidden"] = json!(h);
     }
     out
 }

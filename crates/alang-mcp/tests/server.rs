@@ -841,3 +841,13 @@ fn the_instructions_mention_context() {
     }
     assert_eq!(INSTRUCTIONS.lines().count(), 65);
 }
+
+/// DX1 T5 (OPEN-15): the one clause on lean library listings.
+#[test]
+fn the_instructions_mention_lean_listings() {
+    shown(
+        "In libraries, `ls`/`find` skip specs, laws and internal names and say how many; `kinds` lists them.",
+    );
+    assert_eq!(INSTRUCTIONS.lines().count(), 65);
+    assert!(INSTRUCTIONS.chars().count() <= 21_000);
+}

@@ -708,6 +708,7 @@ fn find_in_a_namespace_resolves_its_internal_types() {
         prefix: String::new(),
         namespace: Some("geo".into()),
         include_libs: false,
+        internal: false,
     };
     let names = |p: &str| -> Vec<String> {
         c.find_in(p, &l)

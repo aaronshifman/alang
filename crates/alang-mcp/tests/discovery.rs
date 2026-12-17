@@ -192,3 +192,113 @@ fn a_user_defined_foldl_resolves_normally() {
     let r = f.ok("find", json!({ "pattern": "total" }));
     assert_eq!(names(&r["items"]), ["total"], "{r}");
 }
+
+fn kinds_of(r: &Value) -> Vec<String> {
+    r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn library_listings_hide_specs_laws_and_internal_names_and_count_them() {
+    let f = fx();
+    let r = f.ok("ls", json!({ "prefix": "lib.std.list." }));
+    let ks = kinds_of(&r);
+    assert!(!ks.is_empty(), "{r}");
+    assert!(
+        ks.iter()
+            .all(|k| ["term", "data", "effect"].contains(&k.as_str())),
+        "{r}"
+    );
+    let hidden = r["hidden"].as_str().expect("a count line");
+    assert!(hidden.starts_with("not listed: "), "{hidden}");
+    assert!(hidden.contains(" law"), "{hidden}");
+    assert!(hidden.ends_with("lists them"), "{hidden}");
+    // `kinds` lists exactly those kinds, and no count line.
+    let r = f.ok("ls", json!({ "prefix": "lib.std.list.", "kinds": ["law"] }));
+    assert!(!kinds_of(&r).is_empty(), "{r}");
+    assert!(kinds_of(&r).iter().all(|k| k == "law"), "{r}");
+    assert!(r.get("hidden").is_none(), "{r}");
+    // Internal names: hidden even inside their owner's namespace, listed with kinds.
+    let r = f.ok("ls", json!({ "namespace": "lib.std.bytes" }));
+    assert!(
+        names(&r["items"]).iter().all(|n| !n.contains(".internal.")),
+        "{r}"
+    );
+    assert!(r["hidden"].as_str().unwrap().contains(" internal"), "{r}");
+    let r = f.ok(
+        "ls",
+        json!({ "namespace": "lib.std.bytes", "kinds": ["term", "internal"] }),
+    );
+    assert!(
+        names(&r["items"]).iter().any(|n| n.contains(".internal.")),
+        "{r}"
+    );
+    // The user's own laws are listed as before (OPEN-11).
+    f.ok(
+        "define",
+        json!({ "source": "(def inc (fn (x) (+ x 1)))\n(law inc-adds (fn (x) (eq (inc x) (+ x 1))))" }),
+    );
+    let r = f.ok("ls", json!({}));
+    assert!(names(&r["items"]).contains(&"inc-adds".to_string()), "{r}");
+    assert!(r.get("hidden").is_none(), "{r}");
+    assert_eq!(f.err("ls", json!({ "kinds": ["spek"] })), "mcp.bad_params");
+}
+
+#[test]
+fn a_broad_library_prefix_lists_namespaces_with_counts() {
+    let f = fx();
+    let r = f.ok("ls", json!({ "prefix": "lib.std." }));
+    let ns = r["namespaces"].as_array().expect("namespaces");
+    let list = ns
+        .iter()
+        .find(|n| n["name"] == "lib.std.list")
+        .expect("lib.std.list");
+    // Only names directly in lib.std stay items.
+    assert!(
+        names(&r["items"])
+            .iter()
+            .all(|n| alang_syntax::namespace_of(n) == "lib.std"),
+        "{r}"
+    );
+    let one = f.ok("ls", json!({ "prefix": "lib.std.list." }));
+    assert!(one.get("namespaces").is_none(), "{one}");
+    assert_eq!(
+        list["items"].as_u64().unwrap() as usize,
+        one["items"].as_array().unwrap().len()
+    );
+    // No prefix: the user's names listed, libraries summarised.
+    f.ok("define", json!({ "source": "(def one 1)" }));
+    let r = f.ok("ls", json!({ "include_libs": true }));
+    assert_eq!(names(&r["items"]), ["one"], "{r}");
+    assert!(
+        r["namespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "lib.std.list"),
+        "{r}"
+    );
+}
+
+#[test]
+fn find_hides_the_same_and_counts_library_matches() {
+    let f = fx();
+    let r = f.ok("find", json!({ "pattern": "lib.std.list." }));
+    assert!(
+        kinds_of(&r).iter().all(|k| k != "law" && k != "spec"),
+        "{r}"
+    );
+    assert!(r["hidden"].as_str().unwrap().contains(" law"), "{r}");
+    // OPEN-13: without include_libs, a type search says what libraries hold.
+    let r = f.ok("find", json!({ "pattern": "(-> (List a) Int)" }));
+    assert!(r["items"].as_array().unwrap().is_empty(), "{r}");
+    let h = r["hidden"].as_str().unwrap();
+    assert!(
+        h.starts_with("not listed: ") && h.contains(" in libraries; include_libs: true lists them"),
+        "{h}"
+    );
+}

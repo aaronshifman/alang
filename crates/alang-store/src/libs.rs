@@ -1687,6 +1687,9 @@ pub struct Listing {
     pub prefix: String,
     pub namespace: Option<String>,
     pub include_libs: bool,
+    /// List `internal` names wherever `prefix`/`namespace` reach them (DX1 `kinds`), not only inside
+    /// their owner.
+    pub internal: bool,
 }
 
 impl Listing {
@@ -1700,7 +1703,7 @@ impl Listing {
     }
 
     /// Whether the row `name` of `kind` is listed. A spec row is judged by its target.
-    pub(crate) fn shows(&self, kind: Kind, name: &str) -> bool {
+    pub fn shows(&self, kind: Kind, name: &str) -> bool {
         let n = if kind == Kind::Spec {
             spec_target(name)
         } else {
@@ -1712,7 +1715,7 @@ impl Listing {
         name.starts_with(&self.prefix)
             && (ns.is_empty() || under(ns, n))
             && (!crate::resolve::transitive(n) || crate::resolve::transitive(&probe))
-            && crate::resolve::visible(n, ns)
+            && (self.internal || crate::resolve::visible(n, ns))
             && (!under("lib", n) || self.include_libs || under("lib", &probe))
     }
 }

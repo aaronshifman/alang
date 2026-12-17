@@ -3772,7 +3772,12 @@ fn ls_browses_std_by_prefix() {
         out.lines().any(|l| l.starts_with("lib.std.map.map-put : ")),
         "{out}"
     );
-    assert!(out.lines().all(|l| l.contains("lib.std.map.")), "{out}");
+    assert!(
+        out.lines()
+            .filter(|l| !l.starts_with("(not listed"))
+            .all(|l| l.contains("lib.std.map.")),
+        "{out}"
+    );
     // A data type's line is its head and then its options (L1), as in MCP `ls`.
     let map =
         "(lib.std.map.Map a b) (opaque) (generate-via map-from-list) (canonical-via map-to-list)";
@@ -3797,6 +3802,43 @@ fn ls_browses_std_by_prefix() {
     );
     let o = alang(&["ls", "--codebase", &db, "a", "b"]);
     status(&o, 2);
+}
+
+/// DX1 §4: the CLI's count line, `--kinds`, and the per-namespace summary.
+#[test]
+fn ls_hides_library_laws_with_a_count_line_and_kinds_lists_them() {
+    let (_dir, db) = gadt_codebase("dx1-ls");
+    let o = alang(&["ls", "--codebase", &db, "lib.std.list."]);
+    status(&o, 0);
+    let out = stdout(&o);
+    let last = out.lines().last().unwrap();
+    assert!(
+        last.starts_with("(not listed: ") && last.ends_with(" lists them)"),
+        "{out}"
+    );
+    assert!(last.contains("--kinds "), "{last}");
+    let o = alang(&["ls", "--codebase", &db, "--kinds", "law", "lib.std.list."]);
+    status(&o, 0);
+    assert!(!stdout(&o).contains("(not listed"), "{}", stdout(&o));
+    assert!(!stdout(&o).trim().is_empty());
+    let o = alang(&["ls", "--codebase", &db, "--kinds", "spek", "lib.std.list."]);
+    status(&o, 2);
+    let o = alang(&["view", "--codebase", &db, "--kinds", "law", "f"]);
+    status(&o, 2);
+    assert!(
+        stderr(&o).contains("only `ls` and `find` take `--kinds`"),
+        "{}",
+        stderr(&o)
+    );
+    let o = alang(&["ls", "--codebase", &db, "lib.std."]);
+    status(&o, 0);
+    assert!(
+        stdout(&o)
+            .lines()
+            .any(|l| l.starts_with("lib.std.list  (") && l.ends_with(" names)")),
+        "{}",
+        stdout(&o)
+    );
 }
 
 #[test]

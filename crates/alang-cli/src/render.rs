@@ -532,8 +532,11 @@ pub fn context_lines(r: &ContextReport) -> Vec<String> {
 
 /// `ls`'s lines (C6 spec §5.3): each item's line, then `  [CHECK]` for a spec property or law
 /// with a cached status, then `  (notes: N)` when the name has notes.
+/// A broad scope then lists each library namespace as `NAME  (N names)`, and a last line says what
+/// was left out (DX1 §4).
 pub fn ls_lines(r: &LsReport) -> Vec<String> {
-    r.items
+    let mut out: Vec<String> = r
+        .items
         .iter()
         .map(|i| {
             let mut s = item_line(i);
@@ -545,11 +548,19 @@ pub fn ls_lines(r: &LsReport) -> Vec<String> {
             }
             s
         })
-        .collect()
+        .collect();
+    out.extend(
+        r.namespaces
+            .iter()
+            .map(|(n, c)| format!("{n}  ({c} names)")),
+    );
+    out.extend(r.hidden.line());
+    out
 }
 
 /// `find`'s lines: each item's line; a docs match adds `  notes: #1 #2`, its matching notes.
-/// Matching builtins follow, as `NAME : TYPE  (builtin)` (DX1 §3).
+/// Matching builtins follow, as `NAME : TYPE  (builtin)` (DX1 §3). A last line says what was left
+/// out (DX1 §4).
 pub fn find_lines(r: &FindReport) -> Vec<String> {
     r.items
         .iter()
@@ -566,6 +577,7 @@ pub fn find_lines(r: &FindReport) -> Vec<String> {
                 .iter()
                 .map(|(b, _)| format!("{} : {}  (builtin)", b.name, b.type_text)),
         )
+        .chain(r.hidden.line())
         .collect()
 }
 
@@ -783,6 +795,8 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            namespaces: Vec::new(),
+            hidden: Default::default(),
         };
         assert_eq!(
             ls_lines(&r),

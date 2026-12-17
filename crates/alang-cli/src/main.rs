@@ -25,9 +25,9 @@
 //! alang note   rm   --codebase <file> <name> <id>
 //! alang view   --codebase <file> <name> [--json [--full-hashes]]
 //! alang context --codebase <file> <name> [--json [--full-hashes]]
-//! alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json [--full-hashes]]
+//! alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--kinds K,…] [--json [--full-hashes]]
 //! alang typeof --codebase <file> '<expr>' [--json [--full-hashes]]
-//! alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json [--full-hashes]] <pattern>
+//! alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--kinds K,…] [--json [--full-hashes]] <pattern>
 //! alang build  --codebase <file> --main <name> -o <out>
 //! alang export --codebase <file> <dir>
 //! alang import --codebase <file> <dir>
@@ -92,9 +92,9 @@ const USAGE: &str = "usage:
   alang note   rm   --codebase <file> <name> <id>
   alang view   --codebase <file> <name> [--json [--full-hashes]]
   alang context --codebase <file> <name> [--json [--full-hashes]]
-  alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--json [--full-hashes]]
+  alang ls     --codebase <file> [prefix] [--namespace <ns>] [--include-libs] [--kinds K,…] [--json [--full-hashes]]
   alang typeof --codebase <file> '<expr>' [--json [--full-hashes]]
-  alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--json [--full-hashes]] <pattern>
+  alang find   --codebase <file> [--docs] [--namespace <ns>] [--include-libs] [--kinds K,…] [--json [--full-hashes]] <pattern>
   alang build  --codebase <file> --main <name> -o <out>
   alang export --codebase <file> <dir>
   alang import --codebase <file> <dir>
@@ -189,6 +189,9 @@ the tool gives them (the shortest unambiguous prefix, 8+ hex digits); `--full-ha
 `find` with a bare word matches names (substring), with a parenthesised pattern types; a bare
 capitalised type name does both. A prefix or pattern starting with `lib.` includes libraries;
 `--include-libs` includes them always.
+Under `lib.`, specs, laws, assumptions and internal names are left out and counted on a last
+line; `--kinds` lists the kinds named. A broad prefix (`lib.std.`) lists each library namespace
+with its count.
 
 `export` writes one source file per name under <dir> (for git; a namespaced name under a `(namespace …)` header with short names), and notes as
 Markdown under <dir>/docs, and locks in <dir>/locks.txt; each installed library goes to
@@ -275,6 +278,8 @@ struct Args {
     namespace: Option<String>,
     /// `--include-libs` was given (`ls` and `find` also look in installed libraries).
     include_libs: bool,
+    /// `--kinds a,b` (`ls`, `find`): the kinds to list.
+    kinds: Option<String>,
     positional: Vec<String>,
     /// `-h` or `--help` was given.
     help: bool,
@@ -336,6 +341,7 @@ fn parse(rest: &[String]) -> Result<Args, String> {
             "--full-hashes" if flags => a.full_hashes = true,
             "--namespace" if flags => a.namespace = Some(value(arg)?),
             "--include-libs" if flags => a.include_libs = true,
+            "--kinds" if flags => a.kinds = Some(value(arg)?),
             "-o" if flags => a.out = Some(value(arg)?.into()),
             "--trials" if flags => {
                 let v = value(arg)?;
@@ -1038,11 +1044,27 @@ fn context(codebase: PathBuf, name: String, out: Out) -> Result<ExitCode, ExitCo
     )
 }
 
+/// `--kinds a,b` as the tools' `kinds` (a usage error names the values).
+fn kinds(a: &Args) -> Result<Option<Vec<tools::ListKind>>, ExitCode> {
+    let Some(s) = &a.kinds else { return Ok(None) };
+    let words: Vec<&str> = s
+        .split(',')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .collect();
+    serde_json::from_value(serde_json::json!(words))
+        .map(Some)
+        .map_err(|_| {
+            usage("`--kinds` takes term, data, effect, spec, law, assumption, internal (comma-separated)")
+        })
+}
+
 fn ls(codebase: PathBuf, prefix: Option<String>, a: &Args) -> Result<ExitCode, ExitCode> {
     let p = LsParams {
         prefix,
         namespace: a.namespace.clone(),
         include_libs: a.include_libs,
+        kinds: kinds(a)?,
         full_hashes: None,
     };
     report_command(
@@ -1077,6 +1099,7 @@ fn find(codebase: PathBuf, pattern: String, a: &Args) -> Result<ExitCode, ExitCo
         docs: a.docs,
         namespace: a.namespace.clone(),
         include_libs: a.include_libs,
+        kinds: kinds(a)?,
         full_hashes: None,
     };
     report_command(
@@ -1611,6 +1634,9 @@ fn run(argv: &[String]) -> Result<ExitCode, ExitCode> {
         return Err(usage(
             "only `ls` and `find` take `--namespace` and `--include-libs`",
         ));
+    }
+    if a.kinds.is_some() && !matches!(cmd.as_str(), "ls" | "find") {
+        return Err(usage("only `ls` and `find` take `--kinds`"));
     }
     if cmd == "migrate" {
         if a.codebase.is_some()

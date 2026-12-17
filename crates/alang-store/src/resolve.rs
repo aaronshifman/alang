@@ -1159,8 +1159,20 @@ pub(crate) fn with_std_hints(env: &Env, ds: Vec<Diagnostic>) -> Vec<Diagnostic> 
         .collect()
 }
 
+/// What other languages call std's list functions (DX1 §2): rule 0 of `std_suggestion`.
+/// `catch`/`try` are the checker's (alang-types `unknown_name`): `catch-fault` is a builtin.
+const STD_ALIASES: &[(&str, &str)] = &[
+    ("foldl", "lib.std.list.fold"),
+    ("fold-left", "lib.std.list.fold"),
+    ("reduce", "lib.std.list.fold"),
+    ("foldr", "lib.std.list.fold-right"),
+    ("list-map", "lib.std.list.map"),
+    ("mapcar", "lib.std.list.map"),
+];
+
 /// A hint naming the std names among `cands` (`std_names`) that `unknown` probably meant, or
 /// `None` to keep the diagnostic's `current` hint. Matches, deduplicated, at most 3:
+/// 0. an alias other languages use (`STD_ALIASES`, `foldl` → `fold`), also written `list.X`;
 /// 1. `M.REST` where std has `M.M-REST`, std's own naming (`map.get` → `lib.std.map.map-get`);
 /// 2. `M-REST` or `M.REST` where std has `M.REST` (`string-split`).
 ///
@@ -1202,6 +1214,13 @@ fn std_suggestion(
         .filter_map(|sep| written.split_once(sep))
         .collect();
     let mut hits: Vec<String> = Vec::new();
+    // 0. An alias, written bare or in its module (`list.foldl`), when std has its target.
+    let bare = written.strip_prefix("list.").unwrap_or(written);
+    if let Some((_, to)) = STD_ALIASES.iter().find(|(a, _)| *a == bare)
+        && cands.contains(to)
+    {
+        hits.push(to.to_string());
+    }
     for &(m, rest) in &splits {
         let shorts = in_module(m);
         let dashed = format!("{m}-{rest}");
@@ -1991,5 +2010,53 @@ mod tests {
             .check_expr(&cx.resolve_expr(&Directives::default(), &e).unwrap())
             .unwrap_err();
         assert_eq!(ds[0].hint, Some(split), "{ds:?}");
+    }
+
+    /// DX1 §2 (OPEN-3): what other languages call std's list functions.
+    #[test]
+    fn std_aliases_name_the_std_function_and_offer_it() {
+        let cands = [
+            "lib.std.list.fold",
+            "lib.std.list.fold-right",
+            "lib.std.list.map",
+            "lib.std.list.any",
+        ];
+        for (x, to, short) in [
+            ("foldl", "lib.std.list.fold", "fold"),
+            ("fold-left", "lib.std.list.fold", "fold"),
+            ("reduce", "lib.std.list.fold", "fold"),
+            ("list.foldl", "lib.std.list.fold", "fold"),
+            ("std.list.reduce", "lib.std.list.fold", "fold"),
+            ("foldr", "lib.std.list.fold-right", "fold-right"),
+            ("list-map", "lib.std.list.map", "map"),
+            ("mapcar", "lib.std.list.map", "map"),
+        ] {
+            assert_eq!(
+                std_suggestion(&cands, x, None),
+                Some((one(to, "std.list", short), Some(to.to_string()))),
+                "{x}"
+            );
+        }
+        // The alias beats the checker's near-miss std name.
+        assert_eq!(
+            std_suggestion(&cands, "foldr", Some("did you mean `lib.std.list.fold`?")),
+            Some((
+                one("lib.std.list.fold-right", "std.list", "fold-right"),
+                Some("lib.std.list.fold-right".to_string())
+            ))
+        );
+        // A non-std suggestion (a local, a user name) comes first; the alias follows, no fix.
+        assert_eq!(
+            std_suggestion(&cands, "reduce", Some("did you mean `reducer`?")),
+            Some((
+                format!(
+                    "did you mean `reducer`? Or {}",
+                    one("lib.std.list.fold", "std.list", "fold")
+                ),
+                None
+            ))
+        );
+        // No such std name: no alias.
+        assert_eq!(std_suggestion(&["lib.std.list.map"], "foldl", None), None);
     }
 }

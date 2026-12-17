@@ -248,3 +248,41 @@ fn check_expr_exposes_definition_wide_tyvars() {
     assert!(d.scheme.vars.is_empty());
     assert_eq!(d.tyvars.len(), 1);
 }
+
+/// DX1 §2 (OPEN-4, OPEN-5): words from other languages get alang's way, not a near-miss std
+/// name (`and` → `any`, `list` → `last`), and no repair.
+#[test]
+fn foreign_keywords_get_alang_hints_and_no_repair() {
+    let mut env = env();
+    let int = Scheme::mono(Ty::Con("Int".into(), vec![]));
+    for n in ["lib.std.list.any", "lib.std.list.last"] {
+        env.globals.insert(n.to_string(), int.clone());
+    }
+    let catch = |n: &str| {
+        format!(
+            "alang has no `{n}`: (catch-fault (fn () BODY)) gives (Ok v), or (Err (Pair code message)) if BODY faults"
+        )
+    };
+    for (src, hint) in [
+        (
+            "(and true false)",
+            "alang has no `and`: write (if a b false)".to_string(),
+        ),
+        (
+            "(or true false)",
+            "alang has no `or`: write (if a true b)".to_string(),
+        ),
+        (
+            "(list 1 2)",
+            "alang has no `list`: build a list with Cons … Nil, e.g. (Cons 1 (Cons 2 (Nil)))"
+                .to_string(),
+        ),
+        ("(catch (fn () 1))", catch("catch")),
+        ("(try 1)", catch("try")),
+    ] {
+        let ds = check_expr(&env, &parse_expr(src).unwrap()).expect_err(src);
+        assert_eq!(ds[0].code, "resolve.unknown_var", "{src}");
+        assert_eq!(ds[0].hint.as_deref(), Some(hint.as_str()), "{src}");
+        assert!(ds[0].repair.is_none(), "{src}");
+    }
+}

@@ -324,6 +324,17 @@ pub(crate) fn unknown_name<'a>(
             "begin" | "progn" => Some(format!(
                 "alang has no `{name}`: sequence with (do E1 … En), whose value is the last one's"
             )),
+            // DX1 §2: what other languages write, said the alang way, with no repair (the
+            // near-miss std names `any` and `last` would be wrong).
+            "and" => Some("alang has no `and`: write (if a b false)".to_string()),
+            "or" => Some("alang has no `or`: write (if a true b)".to_string()),
+            "list" => Some(
+                "alang has no `list`: build a list with Cons … Nil, e.g. (Cons 1 (Cons 2 (Nil)))"
+                    .to_string(),
+            ),
+            "catch" | "try" => Some(format!(
+                "alang has no `{name}`: (catch-fault (fn () BODY)) gives (Ok v), or (Err (Pair code message)) if BODY faults"
+            )),
             _ => None,
         };
         if let Some(h) = hint {

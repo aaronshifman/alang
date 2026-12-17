@@ -851,3 +851,13 @@ fn the_instructions_mention_lean_listings() {
     assert_eq!(INSTRUCTIONS.lines().count(), 65);
     assert!(INSTRUCTIONS.chars().count() <= 21_000);
 }
+
+/// DX1b: a spec restates its target's type (`spec NAME : TYPE`); agents dropped the `: TYPE`.
+#[test]
+fn the_instructions_say_a_spec_restates_its_type() {
+    shown(
+        "Specs first, always restating the target's type: (spec sort : (-> (List Int) (List Int))",
+    );
+    assert_eq!(INSTRUCTIONS.lines().count(), 65);
+    assert!(INSTRUCTIONS.chars().count() <= 21_000);
+}

@@ -2250,6 +2250,12 @@ impl ListKind {
 
 /// What a default listing left out (DX1 §4): per class (spec, law, assumption, internal, in
 /// `ListKind` order), and for `find` without `include_libs`, the matches in libraries.
+///
+/// `note()`/`line()` report the kinds count or else the library count, never both: both are
+/// never non-zero together. `kinds` counts only rows under `lib.` that the listing showed, which
+/// needs libraries visible (`include_libs`, implied by a `lib.` pattern, or a `namespace` under
+/// `lib.`); `libs` (set only by `find`) counts the rows that listing hid because libraries were
+/// not visible, so it is 0 whenever `kinds` can be non-zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hidden {
     pub kinds: BTreeMap<ListKind, usize>,

@@ -695,6 +695,34 @@ fn find_resolves_short_type_names_as_define_does() {
     assert_eq!(code(c.find("(-> Shape Float)")), "resolve.ambiguous");
 }
 
+/// DX1 §3: inside `namespace`, a pattern resolves as `define` there does, so the namespace's
+/// internal types resolve, in full or by a unique suffix.
+#[test]
+fn find_in_a_namespace_resolves_its_internal_types() {
+    let mut c = cb();
+    c.define("(namespace geo.internal)\n(data Hid (MkHid Int))")
+        .unwrap();
+    c.define("(namespace geo)\n(def hide (fn (n) (internal.MkHid n)))")
+        .unwrap();
+    let l = Listing {
+        prefix: String::new(),
+        namespace: Some("geo".into()),
+        include_libs: false,
+    };
+    let names = |p: &str| -> Vec<String> {
+        c.find_in(p, &l)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|i| i.name)
+            .collect()
+    };
+    assert_eq!(names("(-> Int geo.internal.Hid)"), ["geo.hide"]);
+    assert_eq!(names("(-> Int Hid)"), ["geo.hide"]);
+    // Outside geo the internal type stays private, as in `define`.
+    assert_eq!(code(c.find("(-> Int geo.internal.Hid)")), "resolve.private");
+}
+
 /// DX1 §3: builtins are found by type and by name, beside the stored definitions.
 #[test]
 fn find_lists_matching_builtins() {
@@ -708,6 +736,7 @@ fn find_lists_matching_builtins() {
     assert!(b.type_text.starts_with("(-> String String"), "{b:?}");
     let named: Vec<String> = c
         .builtins_named("catch")
+        .unwrap()
         .into_iter()
         .map(|b| b.name)
         .collect();

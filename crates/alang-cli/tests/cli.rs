@@ -3890,6 +3890,20 @@ fn find_by_name_from_the_cli() {
     );
 }
 
+/// DX1 §3: matching builtins follow the items as `NAME : TYPE  (builtin)`.
+#[test]
+fn find_prints_matching_builtins() {
+    let (_dir, db) = gadt_codebase("findbuiltin");
+    let o = alang(&["find", "--codebase", &db, "catch"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("catch-fault : (forall") && l.ends_with("  (builtin)")),
+        "{out}"
+    );
+}
+
 /// `--json` prints exactly what the MCP tool replies for the same image.
 #[test]
 fn json_output_equals_the_mcp_result() {

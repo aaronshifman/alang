@@ -2269,7 +2269,7 @@ pub fn find_report(st: &mut State, p: FindParams) -> Result<FindReport, Vec<Diag
         (Vec::new(), Vec::new())
     };
     if with_builtins {
-        for b in st.cb.builtins_named(pattern) {
+        for b in st.cb.builtins_named(pattern).map_err(one)? {
             if !builtins.iter().any(|(t, _)| t.name == b.name) {
                 builtins.push((b, true));
             }

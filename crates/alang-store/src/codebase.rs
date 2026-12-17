@@ -75,6 +75,15 @@ pub struct Builtin {
     pub type_text: String,
 }
 
+impl Builtin {
+    fn new(name: &str, scheme: &alang_types::Scheme) -> Builtin {
+        Builtin {
+            name: name.to_string(),
+            type_text: type_text(&scheme.to_surface()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub kind: Kind,
@@ -4250,13 +4259,15 @@ impl Codebase {
         Ok(items)
     }
 
-    /// `find_typed` with its items limited to the names `l` shows.
+    /// `find_typed` with its items limited to the names `l` shows. The pattern's type names
+    /// resolve as in `define` inside `l.namespace` (so its internal names resolve there too).
     pub fn find_in(
         &self,
         pattern: &str,
         l: &crate::libs::Listing,
     ) -> Res<(Vec<Item>, Vec<Builtin>)> {
-        let (items, builtins) = self.find_typed(pattern)?;
+        let (items, builtins) =
+            self.find_typed_in(pattern, l.namespace.as_deref().unwrap_or(""))?;
         Ok((
             items
                 .into_iter()
@@ -4365,13 +4376,19 @@ impl Codebase {
 
     /// `find`, with the builtins whose type matches too, in name order (DX1 §3).
     pub fn find_typed(&self, pattern: &str) -> Res<(Vec<Item>, Vec<Builtin>)> {
+        self.find_typed_in(pattern, "")
+    }
+
+    /// `find_typed` with the pattern's type names resolved as code in namespace `ns` would
+    /// resolve them (`""` for the root).
+    fn find_typed_in(&self, pattern: &str, ns: &str) -> Res<(Vec<Item>, Vec<Builtin>)> {
         let mut pat = parse_type(pattern).map_err(one)?;
         while let SType::Forall(_, body) = pat {
             pat = *body;
         }
         let view = load_view(&self.conn, &[]).map_err(one)?;
         let scope = Scope::from_env(&view.env);
-        let pat = crate::resolve::resolver_in(&scope, "").resolve_type(&pat)?;
+        let pat = crate::resolve::resolver_in(&scope, ns).resolve_type(&pat)?;
         let vars = var_kinds(&view.env, &pat);
         let path = AstPath::root("pattern");
         if let Some((v, _)) = vars
@@ -4425,26 +4442,23 @@ impl Codebase {
             let pat_ty = convert(&mut tvs).map_err(one)?;
             let (inst, _) = tvs.instantiate(scheme, 1);
             if tvs.unify(&view.env, &inst, &pat_ty).is_ok() {
-                builtins.push(Builtin {
-                    name: name.clone(),
-                    type_text: type_text(&scheme.to_surface()),
-                });
+                builtins.push(Builtin::new(name, scheme));
             }
         }
         Ok((out, builtins))
     }
 
     /// The builtins whose name contains `needle` (case-sensitive), by name (DX1 §3).
-    pub fn builtins_named(&self, needle: &str) -> Vec<Builtin> {
-        Env::new()
+    /// Its builtins are those `find_typed` unifies against: the image view's.
+    pub fn builtins_named(&self, needle: &str) -> Result<Vec<Builtin>, Diagnostic> {
+        let view = load_view(&self.conn, &[])?;
+        Ok(view
+            .env
             .builtins
             .iter()
             .filter(|(n, _)| n.contains(needle))
-            .map(|(n, s)| Builtin {
-                name: n.clone(),
-                type_text: type_text(&s.to_surface()),
-            })
-            .collect()
+            .map(|(n, s)| Builtin::new(n, s))
+            .collect())
     }
 
     /// Current names with a note containing `text` (case-sensitive), sorted by name. Each item

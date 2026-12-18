@@ -357,6 +357,68 @@ impl Prim {
                     | TlsInfo
             )
     }
+
+    /// Whether the result is always an Int, Bool, Char or Unit word: exactly the builtins whose
+    /// result type is one of those (P1's `scalars`; a test pins it to `alang_types::BUILTINS`).
+    pub fn scalar_result(self) -> bool {
+        use Prim::*;
+        matches!(
+            self,
+            Add | Sub
+                | Mul
+                | Div
+                | Rem
+                | Lt
+                | Le
+                | Gt
+                | Ge
+                | BitAnd
+                | BitOr
+                | BitXor
+                | BitNot
+                | BitCount
+                | ShiftLeft
+                | ShiftRight
+                | ShiftRightLogical
+                | FLt
+                | FLe
+                | FGt
+                | FGe
+                | FloatToInt
+                | IsNan
+                | IsInfinite
+                | IsFinite
+                | Not
+                | Eq
+                | Compare
+                | Hash
+                | StringLength
+                | StringCharAt
+                | CharToInt
+                | IntToChar
+                | BytesLength
+                | BytesGet
+                | ArrayLength
+                | ArraySet
+                | ArrayPush
+                | RefSet
+                | Print
+                | Println
+                | Eprint
+                | Eprintln
+                | Sleep
+                | NowMs
+                | WallMs
+                | RandomSeed
+                | TcpClose
+                | ListenerClose
+                | TlsClose
+                | Cancel
+                | Yield
+                | Send
+                | Close
+        )
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +469,33 @@ mod tests {
                 ls.contains(&"async"),
                 "async: `{name}`: {ty}"
             );
+        }
+    }
+
+    /// `scalar_result` is exactly the builtins whose result type is Int, Bool, Char or Unit.
+    #[test]
+    fn scalar_result_is_the_builtin_result_types() {
+        for (name, prim, _) in PRIMS {
+            let ty = alang_types::BUILTINS
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("`{name}` has no type"))
+                .1;
+            let mut t = parse_type(ty).unwrap();
+            while let Type::Forall(_, b) = t {
+                t = *b;
+            }
+            let res = match t {
+                Type::Fun(_, r) => *r,
+                t => t,
+            };
+            let res = match res {
+                Type::Eff(_, r) => *r,
+                r => r,
+            };
+            let scalar = matches!(&res, Type::Con(n, a)
+                if a.is_empty() && ["Int", "Bool", "Char", "Unit"].contains(&n.as_str()));
+            assert_eq!(prim.scalar_result(), scalar, "`{name}`: {ty}");
         }
     }
 }

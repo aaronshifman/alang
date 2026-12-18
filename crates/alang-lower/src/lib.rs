@@ -12,6 +12,7 @@ mod prelude;
 mod prims;
 mod quote;
 mod rc;
+mod scalars;
 mod validate;
 
 pub use collect::{Canonical, Collected, Member, Source, collect};
@@ -21,6 +22,7 @@ pub use lower::{EXTENSION_ENTRY, LowerOptions, lower, lower_collected, lower_ext
 pub use prelude::{PRELUDE_CTORS, PreludeCtor};
 pub use prims::PRIMS;
 pub use rc::{liveness, owned_at, owned_between};
+pub use scalars::{Scalars, scalars};
 
 use alang_syntax::Diagnostic;
 

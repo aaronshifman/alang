@@ -133,8 +133,10 @@ fn alloc_arity_must_fit_16_bits() {
     let with_fields = |n: usize| {
         let mut p = program("", "1");
         let f = &mut p.funs[p.entry as usize];
+        let v = f.vars;
+        f.vars += 1;
         f.blocks[0].stmts.push(Stmt::Let(
-            f.vars,
+            v,
             Op::Alloc {
                 ctor: 0,
                 fields: vec![0; n],
@@ -309,4 +311,23 @@ fn div_and_rem_are_inline_with_a_faulting_slow_path() {
     ] {
         assert!(text.contains(kept), "no {kept} in\n{text}");
     }
+}
+
+/// P1 F3: `eq` with an Int, Bool, Char or Unit operand is an `icmp`, with no landing pad. `eq`
+/// on Strings still invokes the runtime.
+#[test]
+fn eq_on_scalars_is_an_icmp() {
+    let p = program(
+        "(def p (fn (n d) (eq (% n d) 0)))\n(def q (fn (x y) (eq x y)))",
+        "(let ((a (p 7 2))) (q \"a\" \"b\"))",
+    );
+    let ll = emit(&p).unwrap();
+    let at = |name: &str| p.funs.iter().position(|f| f.name == name).unwrap();
+    let pt = fun_text(&ll, at("p"));
+    assert!(
+        !pt.contains("@rt_p_eq(") && pt.contains("icmp eq i64"),
+        "{pt}"
+    );
+    let qt = fun_text(&ll, at("q"));
+    assert!(qt.contains("invoke i64 @rt_p_eq("), "{qt}");
 }

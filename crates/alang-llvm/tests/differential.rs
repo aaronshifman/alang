@@ -416,7 +416,7 @@ fn same_results(exprs: &[String]) {
             .map(|(i, e)| {
                 format!(
                     "(u{i} (let ((r {e})) (println (string-append \"{label} \" (string-append (show r) (string-append \" \" (show (hash r))))))))",
-                    label = e.replace('"', "\\\"")
+                    label = e.replace('\\', "\\\\").replace('"', "\\\"")
                 )
             })
             .collect();
@@ -1524,4 +1524,24 @@ fn eq_on_nullary_ctors_without_canonical_via_matches_the_interpreter() {
            (u4 (println (show (eq (Y) (Y)))))) unit)))",
     );
     assert_eq!(out, "false\ntrue\nfalse\ntrue\n");
+}
+
+/// P1 F3: `eq` with only one scalar operand (the other an unknown parameter) is an icmp, and
+/// agrees with the interpreter for Int, Char and Bool.
+#[test]
+fn eq_with_one_scalar_operand_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines = Vec::new();
+    for x in INT_EDGES {
+        for y in INT_EDGES {
+            lines.push(format!("((fn (a b) (eq (+ a 0) b)) {x} {y})"));
+        }
+    }
+    lines.push("((fn (c) (eq (int->char 97) c)) #\\a)".into());
+    lines.push("((fn (c) (eq (int->char 98) c)) #\\a)".into());
+    lines.push("((fn (b) (eq (not b) false)) true)".into());
+    lines.push("((fn (b) (eq (not b) false)) false)".into());
+    same_results(&lines);
 }

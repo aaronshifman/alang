@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use alang_lower::{
-    BlockId, Const, Fun, FunId, Global, Op, Prim, Program, Stmt, Term, Var, liveness, owned_at,
+    BlockId, Const, Fun, FunId, Global, Op, Prim, Program, Scalars, Stmt, Term, Var, liveness,
+    owned_at, scalars,
 };
 
 /// Heap tags from here up are the runtime's own object kinds (14-bit tags; the header's top two
@@ -99,7 +100,10 @@ pub fn emit(p: &Program) -> Result<String, String> {
             p.ctors.len()
         ));
     }
-    let mut e = Emitter::default();
+    let mut e = Emitter {
+        sc: scalars(p),
+        ..Emitter::default()
+    };
     for (i, f) in p.funs.iter().enumerate() {
         e.fun(i as FunId, f)?;
     }
@@ -117,6 +121,8 @@ struct Emitter {
     tmp: usize,
     /// The current function's landing pads, appended before its closing brace.
     pads: String,
+    /// Which variables always hold an Int, Bool, Char or Unit word (P1).
+    sc: Scalars,
 }
 
 /// The most words any `handle` (its clauses) or `perform` (its arguments) of `f` passes by
@@ -136,6 +142,26 @@ fn hargs_len(f: &Fun) -> usize {
 }
 
 impl Emitter {
+    /// `eq`'s operands have one type: when either is a scalar word, both are, and equal words
+    /// mean equal values (P1 F3).
+    fn scalar_eq(&self, fid: FunId, args: &[Var]) -> bool {
+        args.iter().any(|&a| self.sc.get(fid, a))
+    }
+
+    /// Whether `st` is emitted as an invoke: `may_unwind`, except an `eq` that is an `icmp`.
+    fn invokes(&self, fid: FunId, st: &Stmt) -> bool {
+        match st {
+            Stmt::Let(
+                _,
+                Op::Prim {
+                    prim: Prim::Eq,
+                    args,
+                },
+            ) if self.scalar_eq(fid, args) => false,
+            _ => may_unwind(st),
+        }
+    }
+
     fn t(&mut self) -> String {
         self.tmp += 1;
         format!("%t{}", self.tmp)
@@ -156,12 +182,19 @@ impl Emitter {
             .blocks
             .iter()
             .enumerate()
-            .map(|(bi, b)| match b.stmts.iter().rposition(may_unwind) {
-                Some(j) => format!("b{bi}_{j}"),
-                None => format!("b{bi}"),
-            })
+            .map(
+                |(bi, b)| match b.stmts.iter().rposition(|st| self.invokes(id, st)) {
+                    Some(j) => format!("b{bi}_{j}"),
+                    None => format!("b{bi}"),
+                },
+            )
             .collect();
-        let pers = if f.blocks.iter().flat_map(|b| &b.stmts).any(may_unwind) {
+        let pers = if f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|st| self.invokes(id, st))
+        {
             " personality ptr @__gcc_personality_v0"
         } else {
             ""
@@ -200,7 +233,7 @@ impl Emitter {
                 let _ = writeln!(self.out, "  %hargs = alloca [{hargs} x i64], align 8");
             }
             for (j, st) in b.stmts.iter().enumerate() {
-                let site = may_unwind(st).then_some(Site { block: bi, stmt: j });
+                let site = self.invokes(id, st).then_some(Site { block: bi, stmt: j });
                 if let Some(s) = &site {
                     self.pad(s, &owned_at(f, &live, bi as BlockId, j + 1));
                 }
@@ -472,6 +505,15 @@ impl Emitter {
             }
             Prim::Not => {
                 let _ = writeln!(o, "  %v{v} = xor i64 {}, {}", a(0), tw ^ fw);
+            }
+            Prim::Eq if self.scalar_eq(fid, args) => {
+                let c = self.t();
+                let _ = writeln!(
+                    o,
+                    "  {c} = icmp eq i64 {}, {}\n  %v{v} = select i1 {c}, i64 {tw}, i64 {fw}",
+                    a(0),
+                    a(1)
+                );
             }
             Prim::Div | Prim::Rem => {
                 let s = site.expect("`/` and `%` may unwind, so they always have a site");

@@ -438,7 +438,14 @@ impl Emitter {
                 } else {
                     let a = Self::args(args);
                     let sep = if a.is_empty() { "" } else { ", " };
-                    let callee = format!("i64 @{}(i32 {fid}{sep}{a})", prim_symbol(*prim));
+                    let sym = match prim {
+                        // P1 F6: storing a scalar word: the old element is one too.
+                        Prim::ArraySet if self.sc.get(fid, args[1]) => {
+                            "rt_p_array_set_imm".to_string()
+                        }
+                        _ => prim_symbol(*prim),
+                    };
+                    let callee = format!("i64 @{sym}(i32 {fid}{sep}{a})");
                     Self::call(o, v, &callee, site);
                 }
             }
@@ -944,5 +951,6 @@ declare i64 @rt_take_return(ptr)
 declare i64 @rt_take_k(ptr)
 declare i64 @rt_take_clause(ptr)
 declare void @rt_unwound(ptr) noreturn
+declare i64 @rt_p_array_set_imm(i32, i64, i64, i64)
 declare i32 @__gcc_personality_v0(...)
 ";

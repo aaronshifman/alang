@@ -351,3 +351,20 @@ fn scalar_variables_get_no_reference_counting() {
         "{twice}"
     );
 }
+
+/// P1 F6: storing a scalar calls rt_p_array_set_imm; storing a String keeps rt_p_array_set.
+#[test]
+fn array_set_of_a_scalar_skips_the_old_element() {
+    let p = program(
+        "(def m (fn (a j) (array-set! j false a)))\n(def w (fn (a j) (array-set! j \"x\" a)))",
+        "(let ((u (m (array-new 3 true) 1))) (w (array-new 2 \"y\") 0))",
+    );
+    let ll = emit(&p).unwrap();
+    let at = |name: &str| p.funs.iter().position(|f| f.name == name).unwrap();
+    assert!(fun_text(&ll, at("m")).contains("@rt_p_array_set_imm(i32 "));
+    let wt = fun_text(&ll, at("w"));
+    assert!(
+        wt.contains("@rt_p_array_set(i32 ") && !wt.contains("_imm"),
+        "{wt}"
+    );
+}

@@ -3091,6 +3091,13 @@ W rt_p_array_set(int32_t fid, W i, W v, W a) {
     rt_dec(old);
     return UNIT;
 }
+/* array-set! of an Int, Bool, Char or Unit (P1 F6, chosen by the emitter): the array's elements
+ * are all such words, so neither the new value nor the old one needs counting. */
+W rt_p_array_set_imm(int32_t fid, W i, W v, W a) {
+    Arr *x = want_arr(fid, a);
+    x->buf[index_in(fid, x->len, want_int(fid, i))] = v;
+    return UNIT;
+}
 W rt_p_array_push(int32_t fid, W v, W a) {
     Arr *x = want_arr(fid, a);
     if (x->len + 1 > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "an array of %lld is larger than the limit of %lld", (long long)(x->len + 1), MAX_ALLOC);

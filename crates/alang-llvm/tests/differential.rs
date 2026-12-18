@@ -150,6 +150,11 @@ fn faults_match_the_interpreter() {
             false,
         ),
         (
+            "(def main (fn () (let ((x (array-set! 9 false (array-new 1 true)))) unit)))",
+            "eval.index_out_of_bounds",
+            false,
+        ),
+        (
             "(def main (fn () (let ((x (array-get 5 (array-new 1 0)))) unit)))",
             "eval.index_out_of_bounds",
             false,
@@ -1546,4 +1551,19 @@ fn eq_with_one_scalar_operand_matches_the_interpreter() {
     lines.push("((fn (b) (eq (not b) false)) true)".into());
     lines.push("((fn (b) (eq (not b) false)) false)".into());
     same_results(&lines);
+}
+
+/// P1 F6: arrays of Bools set through the scalar path, and of Strings through the counting one,
+/// agree with the interpreter and leak nothing.
+#[test]
+fn array_set_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    same_output(
+        "(def clear (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i false a))) (clear a (+ i 2))))))\n\
+         (def name (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (show i) a))) (name a (+ i 2))))))\n\
+         (def main (fn () (let ((b (array-new 5 true)) (u (clear b 1)) (s (array-new 4 \"x\")) (v (name s 0)) \
+           (w (println (show (Pair b s))))) unit)))",
+    );
 }

@@ -577,6 +577,26 @@ fn bitwise_ops_match_the_interpreter() {
     same_results(&lines);
 }
 
+/// P1 F3: Int `+ - *`, comparisons, `eq` and `not` agree with the interpreter over the Int edge
+/// corpus, including the wrap at ±2^62, through a lambda so that nothing is constant-folded.
+#[test]
+fn int_arithmetic_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines = Vec::new();
+    for x in INT_EDGES {
+        lines.push(format!("((fn (a) (not (< a 0))) {x})"));
+        for y in INT_EDGES {
+            for f in ["+", "-", "*", "<", "<=", ">", ">="] {
+                lines.push(format!("((fn (a b) ({f} a b)) {x} {y})"));
+            }
+            lines.push(format!("((fn (a b) (eq (+ a 0) (+ b 0))) {x} {y})"));
+        }
+    }
+    same_results(&lines);
+}
+
 /// A23: every NaN is one value to `eq`, `compare` and `hash` in both backends, ordered after
 /// `#inf`; `-0.0` and `0.0` stay distinct.
 #[test]

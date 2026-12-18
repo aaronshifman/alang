@@ -21,6 +21,11 @@ fn imm_word(kind: u64, payload: u64) -> i64 {
     ((payload << 5) | (kind << 2) | 0b10) as i64
 }
 
+/// The word of a Bool (runtime.c's `mk_bool`: true is 38, false is 6).
+fn bool_word(b: bool) -> i64 {
+    imm_word(1, b as u64)
+}
+
 /// The word of an immediate constant (`None` for strings and floats, which allocate).
 pub fn const_word(c: &Const) -> Option<i64> {
     Some(match c {
@@ -388,14 +393,79 @@ impl Emitter {
                     .into(),
             ),
             Op::Prim { prim, args } => {
-                let a = Self::args(args);
-                let sep = if a.is_empty() { "" } else { ", " };
-                let callee = format!("i64 @{}(i32 {fid}{sep}{a})", prim_symbol(*prim));
-                Self::call(o, v, &callee, site);
+                if let Some(ir) = self.inline_prim(v, *prim, args) {
+                    o.push_str(&ir);
+                } else {
+                    let a = Self::args(args);
+                    let sep = if a.is_empty() { "" } else { ", " };
+                    let callee = format!("i64 @{}(i32 {fid}{sep}{a})", prim_symbol(*prim));
+                    Self::call(o, v, &callee, site);
+                }
             }
         }
         self.out.push_str(o);
         Ok(())
+    }
+
+    /// An Int or Bool primitive as IR on the tagged words (P1 F3), or `None` when it stays a
+    /// runtime call. No tag is checked: the builtins' types (`+` is `(-> Int Int Int)`, `not` is
+    /// `(-> Bool Bool)`) make the type checker guarantee the operands. Each result is
+    /// bit-identical to runtime.c's: an Int is `n<<1|1`, so `a+b-1` is `(x+y)<<1|1` with the
+    /// 64-bit wrap `mk_int` has, and `2x+1 < 2y+1` exactly when `x < y`.
+    fn inline_prim(&mut self, v: Var, prim: Prim, args: &[Var]) -> Option<String> {
+        let mut o = String::new();
+        let a = |k: usize| format!("%v{}", args[k]);
+        let (tw, fw) = (bool_word(true), bool_word(false));
+        match prim {
+            Prim::Add => {
+                let s = self.t();
+                let _ = writeln!(
+                    o,
+                    "  {s} = add i64 {}, {}\n  %v{v} = sub i64 {s}, 1",
+                    a(0),
+                    a(1)
+                );
+            }
+            Prim::Sub => {
+                let s = self.t();
+                let _ = writeln!(
+                    o,
+                    "  {s} = sub i64 {}, {}\n  %v{v} = add i64 {s}, 1",
+                    a(0),
+                    a(1)
+                );
+            }
+            // x * 2y = 2xy, then the tag bit.
+            Prim::Mul => {
+                let (x, y, m) = (self.t(), self.t(), self.t());
+                let _ = writeln!(
+                    o,
+                    "  {x} = ashr i64 {}, 1\n  {y} = sub i64 {}, 1\n  {m} = mul i64 {x}, {y}\n  %v{v} = or i64 {m}, 1",
+                    a(0),
+                    a(1)
+                );
+            }
+            Prim::Lt | Prim::Le | Prim::Gt | Prim::Ge => {
+                let pred = match prim {
+                    Prim::Lt => "slt",
+                    Prim::Le => "sle",
+                    Prim::Gt => "sgt",
+                    _ => "sge",
+                };
+                let c = self.t();
+                let _ = writeln!(
+                    o,
+                    "  {c} = icmp {pred} i64 {}, {}\n  %v{v} = select i1 {c}, i64 {tw}, i64 {fw}",
+                    a(0),
+                    a(1)
+                );
+            }
+            Prim::Not => {
+                let _ = writeln!(o, "  %v{v} = xor i64 {}, {}", a(0), tw ^ fw);
+            }
+            _ => return None,
+        }
+        Some(o)
     }
 
     /// Stores `vs` into `%hargs` and returns the pointer operand (`ptr null` when empty).
@@ -465,8 +535,14 @@ impl Emitter {
                 arms,
                 default,
             } => {
-                let p = self.t();
-                let _ = writeln!(self.out, "  {p} = call i64 @rt_payload(i64 %v{scrut})");
+                // rt_payload, inline (P1 F3): an Int's value, else a Char's or Bool's payload.
+                let (lo, int, ip, op, p) = (self.t(), self.t(), self.t(), self.t(), self.t());
+                let _ = writeln!(
+                    self.out,
+                    "  {lo} = and i64 %v{scrut}, 1\n  {int} = icmp ne i64 {lo}, 0\n  \
+                     {ip} = ashr i64 %v{scrut}, 1\n  {op} = lshr i64 %v{scrut}, 5\n  \
+                     {p} = select i1 {int}, i64 {ip}, i64 {op}"
+                );
                 let arms: Vec<String> = arms
                     .iter()
                     .map(|(n, b)| format!("i64 {n}, label %b{b}"))

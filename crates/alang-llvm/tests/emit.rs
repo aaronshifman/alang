@@ -52,7 +52,7 @@ fn emits_functions_calls_joins_and_tables() {
         "tail call tailcc i64 @f",
         "phi i64",
         "call i64 @rt_ctor_tag(",
-        "call i64 @rt_p_add(",
+        "= add i64 %v",
         "call i64 @rt_str_lit(",
         "define internal tailcc i64 @global0(i32 %fid)",
         "invoke tailcc i64 @global0(i32 ",
@@ -187,7 +187,7 @@ fn calls_that_can_unwind_get_landing_pads() {
     assert!(ll.contains("personality ptr @__gcc_personality_v0"), "{ll}");
     assert!(ll.contains("invoke tailcc i64 @f"), "{ll}");
     assert!(ll.contains("invoke i64 @rt_p_div("), "{ll}");
-    assert!(ll.contains("call i64 @rt_p_le("), "{ll}");
+    assert!(ll.contains("icmp sle i64"), "{ll}");
     assert!(
         ll.contains("landingpad { ptr, i32 }\n          cleanup"),
         "{ll}"
@@ -260,4 +260,31 @@ fn fun_text(ll: &str, id: usize) -> &str {
         .find(&format!("define internal tailcc i64 @f{id}("))
         .unwrap();
     &ll[start..start + ll[start..].find("\n}\n").unwrap()]
+}
+
+/// P1 F3: Int arithmetic, comparisons, `not` and the `if` payload are inline IR, not runtime
+/// calls.
+#[test]
+fn int_primitives_are_inline_ir() {
+    let p = program(
+        "(def f (fn (a b) (if (not (< a b)) (+ (* a b) (- a b)) (if (>= a b) 1 2))))",
+        "(f 7 2)",
+    );
+    let ll = emit(&p).unwrap();
+    let id = p.funs.iter().position(|f| f.name == "f").unwrap();
+    let text = fun_text(&ll, id);
+    for gone in [
+        "@rt_p_add(",
+        "@rt_p_sub(",
+        "@rt_p_mul(",
+        "@rt_p_lt(",
+        "@rt_p_ge(",
+        "@rt_p_not(",
+        "@rt_payload(",
+    ] {
+        assert!(!text.contains(gone), "{gone} in\n{text}");
+    }
+    for kept in ["icmp slt i64", "icmp sge i64", "mul i64", "xor i64"] {
+        assert!(text.contains(kept), "no {kept} in\n{text}");
+    }
 }

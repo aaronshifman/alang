@@ -180,6 +180,203 @@ fn toplevel() -> impl Strategy<Value = TopLevel> {
     ]
 }
 
+fn distinct<'a>(names: impl IntoIterator<Item = &'a String>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().all(|n| seen.insert(n))
+}
+
+/// `expr()` plus the forms it doesn't generate: `letrec` and `handle` (PP1).
+fn rich_expr() -> impl Strategy<Value = Expr> {
+    let fun = (prop::collection::vec(binder(), 0..3), expr())
+        .prop_map(|(ps, b)| Expr::Fn(ps, Box::new(b)));
+    let letrec =
+        (
+            prop::collection::vec(
+                (var_name(), proptest::option::of(ty()), fun)
+                    .prop_map(|(name, ann, value)| RecBind { name, ann, value }),
+                1..3,
+            )
+            .prop_filter("distinct names", |bs| distinct(bs.iter().map(|b| &b.name))),
+            expr(),
+        )
+            .prop_map(|(binds, body)| Expr::LetRec(Box::new(LetRec { binds, body })));
+    let clause = (
+        var_name(),
+        prop::collection::vec(var_name(), 0..2),
+        var_name(),
+        expr(),
+    )
+        .prop_filter("distinct binders", |(_, ps, k, _)| {
+            distinct(ps.iter().chain([k]))
+        })
+        .prop_map(|(op, params, resume, body)| Clause {
+            op,
+            params,
+            resume,
+            body,
+        });
+    let handle = (
+        expr(),
+        prop::collection::vec(clause, 0..3)
+            .prop_filter("distinct ops", |cs| distinct(cs.iter().map(|c| &c.op))),
+        proptest::option::of(
+            (var_name(), expr()).prop_map(|(param, body)| RetClause { param, body }),
+        ),
+    )
+        .prop_map(|(body, clauses, ret)| Expr::Handle(Box::new(Handle { body, clauses, ret })));
+    prop_oneof![3 => expr(), 1 => letrec, 1 => handle].prop_map(|mut e| {
+        number_holes(&mut e);
+        e
+    })
+}
+
+/// Law, spec and property names: plain lowercase words.
+fn plain_name() -> impl Strategy<Value = String> {
+    "[a-z][a-z0-9-]{0,5}".prop_filter("valid plain name", |s| valid_name(s) && is_var_name(s))
+}
+
+/// Every form kind `pretty_form` has its own layout for, plus the generic ones.
+fn form() -> impl Strategy<Value = Form> {
+    // Holes go only in definition bodies.
+    let no_holes = |e: &Expr| holes_in(e).is_empty();
+    let law = (plain_name(), rich_expr().prop_filter("no holes", no_holes))
+        .prop_map(|(name, body)| LawDecl { name, body });
+    let fun_ty = (prop::collection::vec(ty(), 0..3), ty())
+        .prop_map(|(args, res)| Type::Fun(args, Box::new(res)));
+    let effect = (
+        ctor_name(),
+        prop::collection::vec(tvar_name(), 0..2),
+        prop::collection::vec(
+            (var_name(), fun_ty).prop_map(|(name, sig)| OpDecl { name, sig }),
+            0..3,
+        ),
+    )
+        .prop_map(|(name, params, ops)| {
+            TopLevel::Effect(EffectDecl {
+                name,
+                params,
+                ops,
+                laws: vec![],
+            })
+        });
+    let spec = (
+        plain_name(),
+        ty(),
+        prop::collection::vec(
+            (plain_name(), expr().prop_filter("no holes", no_holes))
+                .prop_map(|(name, body)| RequiresDecl { name, body }),
+            0..2,
+        ),
+        prop::collection::vec(
+            (plain_name(), expr().prop_filter("no holes", no_holes))
+                .prop_map(|(name, body)| PropDecl { name, body }),
+            1..3,
+        ),
+    )
+        .prop_map(|(name, ty, mut requires, mut props)| {
+            // Row names are unique within a spec.
+            for (i, r) in requires.iter_mut().enumerate() {
+                r.name = format!("{}-r{i}", r.name);
+            }
+            for (i, p) in props.iter_mut().enumerate() {
+                p.name = format!("{}-p{i}", p.name);
+            }
+            Form::Spec(SpecDecl {
+                name,
+                ty,
+                requires,
+                props,
+            })
+        });
+    let def = (var_name(), proptest::option::of(ty()), rich_expr())
+        .prop_map(|(name, ann, body)| TopLevel::Def(DefDecl { name, ann, body }));
+    prop_oneof![
+        3 => def.prop_map(Form::Top),
+        1 => toplevel().prop_map(Form::Top),
+        1 => effect.prop_map(Form::Top),
+        1 => law.prop_map(Form::Law),
+        1 => spec,
+    ]
+}
+
+/// The text's tokens: parens and brackets, and atoms (strings, chars, bytes and symbols kept
+/// whole), each with its column.
+fn tokens(line: &str) -> Vec<(usize, String)> {
+    let cs: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < cs.len() {
+        let start = i;
+        match cs[i] {
+            ' ' => {
+                i += 1;
+                continue;
+            }
+            '(' | ')' | '[' | ']' => i += 1,
+            '"' => i = string_end(&cs, i + 1),
+            '#' if cs.get(i + 1) == Some(&'x') && cs.get(i + 2) == Some(&'"') => {
+                i = string_end(&cs, i + 3)
+            }
+            '#' if cs.get(i + 1) == Some(&'\\') => {
+                i += 3;
+                while i < cs.len() && !" ()[]".contains(cs[i]) {
+                    i += 1;
+                }
+            }
+            _ => {
+                while i < cs.len() && !" ()[]".contains(cs[i]) {
+                    i += 1;
+                }
+            }
+        }
+        out.push((start, cs[start..i.min(cs.len())].iter().collect()));
+    }
+    out
+}
+
+/// The index just past the closing quote of a string whose body starts at `i`.
+fn string_end(cs: &[char], mut i: usize) -> usize {
+    while i < cs.len() && cs[i] != '"' {
+        i += if cs[i] == '\\' { 2 } else { 1 };
+    }
+    i + 1
+}
+
+/// A line over the width is allowed only when nothing on it could have moved down: past its
+/// indent and before its closing parens it is opening parens, the headers the layout keeps on
+/// one line (keywords with their first argument, `NAME :` before a signature, a `fn`'s
+/// parameters, a `data` header with its options) and one last atom that doesn't fit.
+fn overflow_is_forced(line: &str) -> bool {
+    if line.starts_with("(data ") {
+        return true;
+    }
+    let toks = tokens(line);
+    let mut end = toks.len();
+    while end > 0 && matches!(toks[end - 1].1.as_str(), ")" | "]") {
+        end -= 1;
+    }
+    let atoms: Vec<&str> = toks[..end]
+        .iter()
+        .map(|(_, t)| t.as_str())
+        .filter(|t| !matches!(*t, "(" | "[" | ")" | "]"))
+        .collect();
+    let keyword = |t: &str| {
+        matches!(
+            t,
+            "def" | "law" | "spec" | "effect" | "if" | "match" | "handle" | "let" | "letrec"
+        )
+    };
+    for (i, a) in atoms.iter().enumerate().take(atoms.len().saturating_sub(1)) {
+        if *a == "fn" {
+            return true;
+        }
+        if !(keyword(a) || *a == ":" || atoms[i + 1] == ":") {
+            return false;
+        }
+    }
+    true
+}
+
 proptest! {
     #[test]
     fn holes_are_numbered_one_to_n(e in expr()) {
@@ -232,5 +429,30 @@ proptest! {
             .map_err(|d| TestCaseError::fail(format!("{d:?}\n{text}")))?;
         prop_assert_eq!(&reparsed, &t, "text: {}", text);
         prop_assert_eq!(reparsed.to_sexpr().to_string(), text);
+    }
+
+    #[test]
+    fn pretty_form_round_trips(f in form(), width in 0usize..100) {
+        let text = pretty_form(&f, width);
+        let reparsed = parse_forms(&text)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}\n{text}")))?;
+        prop_assert_eq!(&reparsed, &vec![f.clone()], "text:\n{}", text);
+        prop_assert_eq!(pretty_form(&reparsed[0], width), text);
+    }
+
+    #[test]
+    fn pretty_form_at_unlimited_width_is_the_flat_text(f in form()) {
+        prop_assert_eq!(pretty_form(&f, usize::MAX), f.to_sexpr().to_string());
+    }
+
+    #[test]
+    fn pretty_form_lines_fit_unless_an_atom_forces_them(f in form(), w in 30usize..=WIDTH) {
+        let text = pretty_form(&f, w);
+        for line in text.lines() {
+            prop_assert!(
+                line.chars().count() <= w || overflow_is_forced(line),
+                "line over {} columns:\n{}\n\nin:\n{}", w, line, text
+            );
+        }
     }
 }

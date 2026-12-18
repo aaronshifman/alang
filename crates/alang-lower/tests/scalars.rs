@@ -125,3 +125,109 @@ fn join_parameters_meet_their_jumps() {
     assert!(!pick.is_empty() && pick.iter().all(|&b| b), "{pick:?}");
     assert!(!word.is_empty() && word.iter().all(|&b| !b), "{word:?}");
 }
+
+/// Every `Let` of `op`'s kind in the program, with whether it is claimed scalar.
+fn lets(p: &Program, pick: impl Fn(&Op) -> bool) -> Vec<bool> {
+    let s = scalars(p);
+    p.funs
+        .iter()
+        .enumerate()
+        .flat_map(|(i, f)| {
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .map(move |st| (i as FunId, st))
+        })
+        .filter_map(|(i, st)| match st {
+            Stmt::Let(v, op) if pick(op) => Some(s.get(i, *v)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn canonical_functions_have_unknown_parameters() {
+    let p = lowered(
+        "(data D (canonical-via d-rep) (D Int))\n(def d-rep (fn (d) (match d ((D n) (bit-and n 1)))))",
+        "(eq (D 1) (D 3))",
+    );
+    assert!(!p.canon.is_empty());
+    let s = scalars(&p);
+    for c in &p.canon {
+        let f = &p.funs[c.fun as usize];
+        // The runtime enters it from `eq`, `compare`, `hash` and `show`, not through a call.
+        assert!(
+            f.params.iter().all(|&v| !s.get(c.fun, v)),
+            "{}: {f:#?}",
+            f.name
+        );
+    }
+}
+
+#[test]
+fn handle_and_perform_results_are_never_scalar() {
+    let p = lowered(
+        "(effect Ask (ask : (-> Int)))\n(def twice (fn () (+ (ask) (ask))))",
+        "(handle (+ (twice) 1) (ask (k) (k 20)))",
+    );
+    let handles = lets(&p, |op| matches!(op, Op::Handle { .. }));
+    let performs = lets(&p, |op| matches!(op, Op::Perform { .. }));
+    assert!(
+        !handles.is_empty() && handles.iter().all(|&b| !b),
+        "{handles:?}"
+    );
+    assert!(
+        !performs.is_empty() && performs.iter().all(|&b| !b),
+        "{performs:?}"
+    );
+}
+
+#[test]
+fn tail_calls_pass_on_the_callee_s_return() {
+    let p = lowered(
+        "(def sq (fn (x) (* x x)))\n(def via (fn (x) (sq x)))\n\
+         (def name (fn (x) (show x)))\n(def via-name (fn (x) (name x)))",
+        "(let ((a (via 3)) (b (via-name 4))) (+ a (string-length b)))",
+    );
+    for f in ["via", "via-name"] {
+        let (_, fun) = fun(&p, f);
+        assert!(
+            fun.blocks
+                .iter()
+                .any(|b| matches!(b.term, Term::TailCall { .. })),
+            "{f} should end in a tail call: {fun:#?}"
+        );
+    }
+    let s = scalars(&p);
+    let (via, _) = fun(&p, "via");
+    let (via_name, _) = fun(&p, "via-name");
+    let calls: Vec<(FunId, bool)> = p.funs[p.entry as usize]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .filter_map(|st| match st {
+            Stmt::Let(v, Op::Call { fun, .. }) => Some((*fun, s.get(p.entry, *v))),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        calls.contains(&(via, true)) && calls.contains(&(via_name, false)),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn mutual_recursion_keeps_int_parameters_and_drops_mixed_ones() {
+    let p = lowered(
+        "(def ev (fn (n) (if (<= n 0) true (od (- n 1)))))\n\
+         (def od (fn (n) (if (<= n 0) false (ev (- n 1)))))\n\
+         (def keep (fn (x n) (if (<= n 0) x (pass x (- n 1)))))\n\
+         (def pass (fn (x n) (keep x (- n 1))))",
+        "(if (ev 10) (string-length (keep \"s\" 3)) 0)",
+    );
+    assert_eq!(scalar_params(&p, "ev"), [true]);
+    assert_eq!(scalar_params(&p, "od"), [true]);
+    // `x` is a String from the outside call; `n` stays an Int around the cycle.
+    assert_eq!(scalar_params(&p, "keep"), [false, true]);
+    assert_eq!(scalar_params(&p, "pass"), [false, true]);
+}

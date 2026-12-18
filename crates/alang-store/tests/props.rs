@@ -761,3 +761,47 @@ fn specs_and_laws_take_no_notes_and_a_rename_carries_the_definitions() {
     assert!(c.view("reverse/twice").is_ok());
     assert_eq!(c.all_notes().unwrap().len(), 1);
 }
+
+#[test]
+fn view_lays_out_a_long_def_and_its_spec() {
+    let mut c = cb();
+    c.define(
+        "(def sum-three : (-> Int Int Int Int) (fn (first-argument second-argument third-argument) \
+         (+ first-argument (+ second-argument third-argument)))) \
+         (spec sum-three : (-> Int Int Int Int) (prop commutes-in-the-first-two \
+         (fn (first-argument second-argument third-argument) \
+         (eq (sum-three first-argument second-argument third-argument) \
+         (sum-three second-argument first-argument third-argument)))))",
+    )
+    .unwrap();
+    let v = c.view("sum-three").unwrap();
+    assert_eq!(
+        v.source,
+        "(def sum-three : (-> Int Int Int Int)\n  \
+         (fn (first-argument second-argument third-argument)\n    \
+         (+ first-argument (+ second-argument third-argument))))"
+    );
+    assert_eq!(
+        v.spec.as_deref(),
+        Some(
+            "(spec sum-three : (-> Int Int Int Int)\n  \
+             (prop commutes-in-the-first-two\n    \
+             (fn (first-argument second-argument third-argument)\n      \
+             (eq (sum-three first-argument second-argument third-argument)\n        \
+             (sum-three second-argument first-argument third-argument)))))"
+        )
+    );
+    let stored = c.stored_source(Kind::Term, "sum-three").unwrap().unwrap();
+    assert!(!stored.contains('\n'), "{stored}");
+    assert_eq!(
+        stored,
+        "(def sum-three : (-> Int Int Int Int) \
+         (fn (first-argument second-argument third-argument) \
+         (+ first-argument (+ second-argument third-argument))))"
+    );
+    let row = c
+        .stored_source(Kind::Spec, "sum-three/commutes-in-the-first-two")
+        .unwrap()
+        .unwrap();
+    assert!(!row.contains('\n'), "{row}");
+}

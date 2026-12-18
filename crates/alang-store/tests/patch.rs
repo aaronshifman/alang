@@ -155,3 +155,20 @@ fn a_refines_law_has_no_body_to_patch() {
     assert_eq!(e[0].code, "patch.bad_path", "{e:?}");
     assert!(e[0].hint.as_deref().unwrap().contains("update"), "{e:?}");
 }
+
+#[test]
+fn patching_a_wrapped_def_stores_one_line_source() {
+    let mut c = cb(
+        "(def sum-three : (-> Int Int Int Int) (fn (first-argument second-argument third-argument) \
+         (+ first-argument (+ second-argument third-argument))))",
+    );
+    assert!(source(&c, "sum-three").contains('\n'));
+    c.patch("sum-three", "sum-three/body/fn-body/arg[0]", "1", None)
+        .unwrap();
+    assert_eq!(
+        c.stored_source(Kind::Term, "sum-three").unwrap().unwrap(),
+        "(def sum-three : (-> Int Int Int Int) \
+         (fn (first-argument second-argument third-argument) \
+         (+ 1 (+ second-argument third-argument))))"
+    );
+}

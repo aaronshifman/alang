@@ -341,7 +341,7 @@ fn view_and_sources_print_short_names_under_a_header() {
         .unwrap();
     assert_eq!(
         c.view("geo.area").unwrap().source,
-        "(namespace geo)\n(def area (fn (s) (match s ((Circle r) (*. 3.0 (*. r r))) ((Rect w h) (*. w h)))))"
+        "(namespace geo)\n(def area\n  (fn (s) (match s ((Circle r) (*. 3.0 (*. r r))) ((Rect w h) (*. w h)))))"
     );
     assert_eq!(
         c.view("geo.Shape").unwrap().source,
@@ -727,11 +727,11 @@ fn rename_namespace_rewrites_dependents_outside_it() {
         ("util.Box", "(namespace util)\n(data Box (B shapes.Shape))"),
         (
             "peek",
-            "(def peek : (-> Box Float) (fn (b) (match b ((B (shapes.Circle r)) r) ((B _) 0.0))))",
+            "(def peek : (-> Box Float)\n  (fn (b) (match b ((B (shapes.Circle r)) r) ((B _) 0.0))))",
         ),
         (
             "peek/p",
-            "(spec peek : (-> Box Float) (prop p (fn (r) (>=. (peek (B (shapes.Circle r))) (-. 0.0 1.0)))))",
+            "(spec peek : (-> Box Float)\n  (prop p (fn (r) (>=. (peek (B (shapes.Circle r))) (-. 0.0 1.0)))))",
         ),
         (
             "lroot",
@@ -743,7 +743,7 @@ fn rename_namespace_rewrites_dependents_outside_it() {
         ),
         (
             "size/q",
-            "(spec size : (-> shapes.Shape Float) (prop q (fn (r) (>=. (size (shapes.Circle r)) 0.0))))",
+            "(spec size : (-> shapes.Shape Float)\n  (prop q (fn (r) (>=. (size (shapes.Circle r)) 0.0))))",
         ),
     ];
     for (n, w) in want {

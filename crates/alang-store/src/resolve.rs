@@ -1025,13 +1025,14 @@ pub(crate) fn display_source_in(scope: &Scope, name: &str, form: &Form) -> (Stri
     (print_in(&shown, &ns), ns)
 }
 
-/// `form`'s text written in namespace `ns`: under a `(namespace ns)` header, or bare at the
-/// root (`ns` empty).
+/// `form`'s text written in namespace `ns`, laid out by the pretty-printer: under a
+/// `(namespace ns)` header, or bare at the root (`ns` empty).
 pub(crate) fn print_in(form: &Form, ns: &str) -> String {
+    let text = alang_syntax::pretty_form(form, alang_syntax::WIDTH);
     if ns.is_empty() {
-        form.to_sexpr().to_string()
+        text
     } else {
-        format!("(namespace {ns})\n{}", form.to_sexpr())
+        format!("(namespace {ns})\n{text}")
     }
 }
 

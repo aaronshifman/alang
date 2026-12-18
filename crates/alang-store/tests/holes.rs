@@ -648,3 +648,23 @@ fn a_candidate_that_reaches_the_definition_is_dropped() {
             .unwrap_or_else(|e| panic!("filling with {c}: {e:?}"));
     }
 }
+
+#[test]
+fn a_hole_in_a_wrapped_term_is_found_on_its_line() {
+    let (_dir, mut cb) = fresh();
+    cb.define(
+        "(def g : (-> Int Int Int Int) (fn (first-argument second-argument third-argument) \
+         (+ first-argument (+ second-argument (* third-argument ?h)))))",
+    )
+    .unwrap();
+    let v = cb.view("g").unwrap();
+    assert!(v.source.contains('\n'), "{}", v.source);
+    let h = &v.holes[0];
+    assert_eq!(h.label, "?h");
+    let sp = &h.spans[0];
+    assert_eq!(&v.source[sp.start..sp.end], "?h");
+    assert!(sp.line > 1, "{sp:?} in {}", v.source);
+    let line = v.source.lines().nth(sp.line as usize - 1).unwrap();
+    let col = sp.column as usize - 1;
+    assert_eq!(&line[col..col + 2], "?h");
+}

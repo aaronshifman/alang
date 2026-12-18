@@ -668,3 +668,26 @@ fn a_hole_in_a_wrapped_term_is_found_on_its_line() {
     let col = sp.column as usize - 1;
     assert_eq!(&line[col..col + 2], "?h");
 }
+
+/// In a namespace, `view`'s text opens with a `(namespace ns)` header line, and a hole's span,
+/// line and column count from the start of that text (PP1 review).
+#[test]
+fn a_hole_in_a_wrapped_namespaced_term_counts_the_header_line() {
+    let (_dir, mut cb) = fresh();
+    cb.define(
+        "(namespace ns) (def g : (-> Int Int Int Int) \
+         (fn (first-argument second-argument third-argument) \
+         (+ first-argument (+ second-argument (* third-argument ?h)))))",
+    )
+    .unwrap();
+    let v = cb.view("ns.g").unwrap();
+    assert_eq!(
+        v.source,
+        "(namespace ns)\n(def g : (-> Int Int Int Int)\n  \
+         (fn (first-argument second-argument third-argument)\n    \
+         (+ first-argument (+ second-argument (* third-argument ?h)))))"
+    );
+    let sp = &v.holes[0].spans[0];
+    assert_eq!(&v.source[sp.start..sp.end], "?h");
+    assert_eq!((sp.line, sp.column), (4, 60), "{sp:?}");
+}

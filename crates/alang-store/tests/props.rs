@@ -803,5 +803,11 @@ fn view_lays_out_a_long_def_and_its_spec() {
         .stored_source(Kind::Spec, "sum-three/commutes-in-the-first-two")
         .unwrap()
         .unwrap();
-    assert!(!row.contains('\n'), "{row}");
+    assert_eq!(
+        row,
+        "(spec sum-three : (-> Int Int Int Int) (prop commutes-in-the-first-two \
+         (fn (first-argument second-argument third-argument) \
+         (eq (sum-three first-argument second-argument third-argument) \
+         (sum-three second-argument first-argument third-argument)))))"
+    );
 }

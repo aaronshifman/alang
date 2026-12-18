@@ -1237,3 +1237,28 @@ fn viewing_an_old_member_by_hash_pretty_prints_it() {
     assert_eq!(by_hash.source, before.source);
     assert_eq!(by_hash.item.hash, before.item.hash);
 }
+
+/// A namespaced old member viewed by hash is written with its full stored names and no
+/// namespace header, and laid out like a current one (PP1 review).
+#[test]
+fn viewing_a_namespaced_old_member_by_hash_pretty_prints_full_names() {
+    let mut c = cb();
+    c.define(&format!(
+        "(namespace geo)\n{LIST}\n(def total (fn (xs) (match xs ((Nil) 0) \
+         ((Cons x r) (let ((rest (total r)) (doubled (* 2 x))) (+ doubled rest))))))"
+    ))
+    .unwrap();
+    c.update("geo.total", "(def geo.total (fn (xs) 0))")
+        .unwrap();
+    let old = c.history("geo.total").unwrap()[0].new.unwrap();
+    let by_hash = c.view(&old.hash.to_string()).unwrap();
+    assert_eq!(
+        by_hash.source,
+        "(def geo.total\n  \
+         (fn (xs)\n    \
+         (match xs\n      \
+         ((geo.Nil) 0)\n      \
+         ((geo.Cons x r)\n        \
+         (let ((rest (geo.total r)) (doubled (* 2 x))) (+ doubled rest))))))"
+    );
+}

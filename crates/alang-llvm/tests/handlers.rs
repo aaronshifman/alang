@@ -563,6 +563,13 @@ fn recursion_in_a_body_goes_as_deep_as_outside_it() {
     if !have_clang() {
         return;
     }
+    // Eight million frames only just fit in main's 1 GiB, and a sanitized build's frames are
+    // bigger, so under ALANG_SANITIZE the first run would overflow too. Not a sanitizer test
+    // (sanitizer_skip would fail it under ALANG_REQUIRE_SANITIZERS), so a plain skip.
+    if std::env::var_os("ALANG_SANITIZE").is_some() {
+        eprintln!("warning: ALANG_SANITIZE is set; skipping the 8M-frame recursion test");
+        return;
+    }
     // A body in the root task gets a root-size stack, and one in a spawned task a task-size one
     // (I4): eight million frames fit in main's (1 GiB), not in a task's (64 MiB, at least 16
     // bytes a frame). Native only: the interpreter's frame limit is a million.

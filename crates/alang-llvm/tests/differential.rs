@@ -632,6 +632,29 @@ fn int_arithmetic_matches_the_interpreter() {
     same_results(&lines);
 }
 
+/// P1: a polymorphic wrapper around `array-set!` or `eq`, called at both Int and String, has
+/// arguments the scalars analysis can't call scalar (the join is unknown), so the scalar fast
+/// paths (F3 icmp, F6 skipping the old element) must not fire inside it. Replacing a String
+/// element twice checks the old one is still released and the new one kept.
+#[test]
+fn polymorphic_array_set_and_eq_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    same_output(
+        "(def put (fn (a i v) (array-set! i v a)))\n\
+         (def same (fn (x y) (eq x y)))\n\
+         (def main (fn () (let ((ai (array-new 3 0)) (u1 (put ai 1 42)) (u2 (put ai 1 7)) \
+           (as (array-new 2 \"a\")) (u3 (put as 0 (string-append \"hel\" \"lo\"))) \
+           (u4 (put as 0 (string-append \"wor\" \"ld\"))) \
+           (p1 (println (show (array-get 1 ai)))) (p2 (println (array-get 0 as))) \
+           (p3 (println (array-get 1 as))) \
+           (p4 (println (show (same 7 (array-get 1 ai))))) (p5 (println (show (same 1 2)))) \
+           (p6 (println (show (same \"world\" (array-get 0 as))))) \
+           (p7 (println (show (same \"a\" \"b\"))))) unit)))",
+    );
+}
+
 /// A23: every NaN is one value to `eq`, `compare` and `hash` in both backends, ordered after
 /// `#inf`; `-0.0` and `0.0` stay distinct.
 #[test]

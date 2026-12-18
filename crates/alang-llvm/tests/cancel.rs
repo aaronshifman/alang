@@ -222,7 +222,10 @@ fn tasks_spawned_into_a_cancelled_scope_start_cancelled() {
     if !have_clang() {
         return;
     }
-    // `hash` is a runtime call, so LLVM cannot fold the spin away.
+    // `hash` is a call to rt_p_hash, an external in runtime.c that LLVM sees only as an opaque
+    // declaration, so it cannot fold the spin away or hoist the calls out of it. 60M of them
+    // take about 2.5 s a run (measured P1, debug and release test builds, load ~20): far
+    // under LIMIT, and long enough that the cancel lands while `k` is still spinning.
     let src = "(def spin (fn (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc (hash n))))))\n\
         (def main (fn () (let ((c (the (Chan Int) (chan 0))) \
           (n (scope (fn (s) (let ((t (spawn (fn () (scope (fn (s2) \

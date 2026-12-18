@@ -44,7 +44,7 @@ use crate::refs::{
 };
 use crate::rename::{effect_renamer, rename_in_prop, rename_term, rename_type};
 use crate::resolve::{
-    Resolver, Scope, batch_opaque, binder_names, display_source, display_source_in,
+    Resolver, Scope, batch_opaque, binder_names, display_source, display_source_in, print_in,
     qualify_binders, reserved,
 };
 use crate::suggest_name;
@@ -4188,10 +4188,16 @@ impl Codebase {
                 text
             }
             Some(n) => display_form(&self.conn, &scope, kind, n)?,
+            // Laid out as `view` lays out a current name's text, but with the stored full names
+            // (it has no name to shorten against); the raw text if it does not parse.
             None => {
-                member(&self.conn, m)?
+                let src = member(&self.conn, m)?
                     .ok_or_else(|| internal("missing member row"))?
-                    .source
+                    .source;
+                match parse_forms(&src).as_deref() {
+                    Ok([form]) => print_in(form, ""),
+                    _ => src,
+                }
             }
         };
         let notes = match &current {

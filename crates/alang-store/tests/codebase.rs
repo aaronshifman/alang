@@ -1219,3 +1219,21 @@ fn a_display_name_ambiguity_lists_at_most_10() {
     assert_eq!(d.message.matches(" (f").count(), 10, "{d:?}");
     assert!(d.message.ends_with(", and more"), "{d:?}");
 }
+
+/// An old member viewed by hash is laid out like a current one (PP1).
+#[test]
+fn viewing_an_old_member_by_hash_pretty_prints_it() {
+    let mut c = cb();
+    c.define(&format!(
+        "{LIST}\n(def total (fn (xs) (match xs ((Nil) 0) \
+         ((Cons x r) (let ((rest (total r)) (doubled (* 2 x))) (+ doubled rest))))))"
+    ))
+    .unwrap();
+    let before = c.view("total").unwrap();
+    assert!(before.source.lines().count() > 1, "{}", before.source);
+    c.update("total", "(def total (fn (xs) 0))").unwrap();
+    let old = c.history("total").unwrap()[0].new.unwrap();
+    let by_hash = c.view(&old.hash.to_string()).unwrap();
+    assert_eq!(by_hash.source, before.source);
+    assert_eq!(by_hash.item.hash, before.item.hash);
+}

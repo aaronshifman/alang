@@ -196,8 +196,9 @@ fn calls_that_can_unwind_get_landing_pads() {
     );
     assert!(ll.contains("resume { ptr, i32 }"), "{ll}");
     assert!(ll.contains("attributes #0 = { uwtable }"), "{ll}");
-    // Each pad decs exactly owned_at at its call site.
+    // Each pad decs exactly owned_at, scalars aside, at its call site.
     let (mut pads, mut decing) = (0, 0);
+    let sc = alang_lower::scalars(&p);
     for (fid, f) in p.funs.iter().enumerate() {
         let live = alang_lower::liveness(f);
         let text = fun_text(&ll, fid);
@@ -215,11 +216,11 @@ fn calls_that_can_unwind_get_landing_pads() {
                     .map(|r| r.trim_end_matches(')').parse().unwrap())
                     .collect();
                 decs.sort();
-                assert_eq!(
-                    decs,
-                    alang_lower::owned_at(f, &live, bi as u32, j + 1),
-                    "f{fid} lp{bi}_{j}"
-                );
+                let want: Vec<u32> = alang_lower::owned_at(f, &live, bi as u32, j + 1)
+                    .into_iter()
+                    .filter(|&v| !sc.get(fid as u32, v))
+                    .collect();
+                assert_eq!(decs, want, "f{fid} lp{bi}_{j}");
                 pads += 1;
                 decing += usize::from(!decs.is_empty());
             }
@@ -330,4 +331,23 @@ fn eq_on_scalars_is_an_icmp() {
     );
     let qt = fun_text(&ll, at("q"));
     assert!(qt.contains("invoke i64 @rt_p_eq("), "{qt}");
+}
+
+/// P1 F4: a loop over Ints does no reference counting; a String parameter keeps its counting.
+#[test]
+fn scalar_variables_get_no_reference_counting() {
+    let p = program(
+        "(def go (fn (i n acc) (if (>= i n) acc (go (+ i 1) n (+ acc i)))))\n\
+         (def twice (fn (s n) (if (<= n 0) s (twice (string-append s s) (- n 1)))))",
+        "(let ((a (go 0 10 0))) (twice \"x\" 2))",
+    );
+    let ll = emit(&p).unwrap();
+    let at = |name: &str| p.funs.iter().position(|f| f.name == name).unwrap();
+    let go = fun_text(&ll, at("go"));
+    assert!(!go.contains("@rt_inc(") && !go.contains("@rt_dec("), "{go}");
+    let twice = fun_text(&ll, at("twice"));
+    assert!(
+        twice.contains("@rt_dec(") || twice.contains("@rt_inc("),
+        "{twice}"
+    );
 }

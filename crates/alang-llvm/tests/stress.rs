@@ -128,7 +128,8 @@ fn stack_overflow_inside_a_task() {
         return;
     }
     let b = build_main(&codebase(
-        "(def f (fn (n) (+ 1 (f n))))\n\
+        // Not `(+ 1 (f n))`: LLVM turns that into a constant-stack loop (P1 F4).
+        "(def f (fn (n) (string-append \"x\" (f n))))\n\
          (def main (fn () (let ((x (scope (fn (s) (await (spawn (fn () (f 0)) s)))))) unit)))",
     ));
     for threads in [8, 1] {

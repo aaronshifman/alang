@@ -222,10 +222,11 @@ fn tasks_spawned_into_a_cancelled_scope_start_cancelled() {
     if !have_clang() {
         return;
     }
-    let src = "(def spin (fn (n) (if (<= n 0) 0 (spin (- n 1)))))\n\
+    // `hash` is a runtime call, so LLVM cannot fold the spin away.
+    let src = "(def spin (fn (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc (hash n))))))\n\
         (def main (fn () (let ((c (the (Chan Int) (chan 0))) \
           (n (scope (fn (s) (let ((t (spawn (fn () (scope (fn (s2) \
-            (let ((k (spawn (fn () (let ((y (send 1 c)) (x (spin 300000000)) \
+            (let ((k (spawn (fn () (let ((y (send 1 c)) (x (spin 60000000 0)) \
               (q (spawn (fn () (println \"late\")) s2)) (r (spawn (fn () (+ x 1)) s2))) unit)) s2))) 1)))) s)) \
             (y (recv c)) (v (cancel t))) 7))))) (println (show n)))))";
     let b = build_main(&codebase(src));

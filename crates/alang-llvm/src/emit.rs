@@ -235,7 +235,12 @@ impl Emitter {
             for (j, st) in b.stmts.iter().enumerate() {
                 let site = self.invokes(id, st).then_some(Site { block: bi, stmt: j });
                 if let Some(s) = &site {
-                    self.pad(s, &owned_at(f, &live, bi as BlockId, j + 1));
+                    // P1 F4: a scalar needs no release when unwinding.
+                    let owned: Vec<Var> = owned_at(f, &live, bi as BlockId, j + 1)
+                        .into_iter()
+                        .filter(|&v| !self.sc.get(id, v))
+                        .collect();
+                    self.pad(s, &owned);
                 }
                 self.stmt(id, st, site.as_ref())?;
             }
@@ -253,8 +258,8 @@ impl Emitter {
         Ok(())
     }
 
-    /// The cleanup pad of `s`: dec what the frame owns while paused in that call, then resume
-    /// unwinding.
+    /// The cleanup pad of `s`: dec what the frame owns while paused in that call, scalars aside,
+    /// then resume unwinding.
     fn pad(&mut self, s: &Site, owned: &[Var]) {
         let (b, j) = (s.block, s.stmt);
         let _ = writeln!(
@@ -286,6 +291,8 @@ impl Emitter {
 
     fn stmt(&mut self, fid: FunId, st: &Stmt, site: Option<&Site>) -> Result<(), String> {
         match st {
+            // P1 F4: inc and dec are no-ops on a scalar word.
+            Stmt::Inc(v) | Stmt::Dec(v) if self.sc.get(fid, *v) => {}
             Stmt::Inc(v) => {
                 let _ = writeln!(self.out, "  call void @rt_inc(i64 %v{v})");
             }

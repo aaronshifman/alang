@@ -50,7 +50,8 @@ fn root_fiber_overflow_is_reported_on_any_worker() {
         return;
     }
     let b = build_main(&codebase(
-        "(def f (fn (n) (+ 1 (f n))))\n\
+        // Not `(+ 1 (f n))`: LLVM turns that into a constant-stack loop (P1 F4).
+        "(def f (fn (n) (string-append \"x\" (f n))))\n\
          (def main (fn () (let ((u (println \"before\")) (x (f 0))) unit)))",
     ));
     for threads in [1, 2, 8] {

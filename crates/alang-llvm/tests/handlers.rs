@@ -564,20 +564,22 @@ fn recursion_in_a_body_goes_as_deep_as_outside_it() {
         return;
     }
     // A body in the root task gets a root-size stack, and one in a spawned task a task-size one
-    // (I4): two million frames fit in main's, not in a task's. Native only: the interpreter's
-    // frame limit is a million.
-    let deep = format!("{ASK}(def deep (fn (n) (if (<= n 0) 0 (+ 1 (deep (- n 1))))))\n");
+    // (I4): eight million frames fit in main's (1 GiB), not in a task's (64 MiB, at least 16
+    // bytes a frame). Native only: the interpreter's frame limit is a million.
+    // The `ref` keeps LLVM from turning `(+ 1 (deep …))` into a constant-stack loop (P1 F4).
+    let deep =
+        format!("{ASK}(def deep (fn (n) (if (<= n 0) 0 (+ 1 (ref-get (ref (deep (- n 1))))))))\n");
     let c = codebase(&format!(
-        "{deep}(def main (fn () (println (show (handle (+ (ask) (deep 2000000)) (ask (k) (k 1)))))))"
+        "{deep}(def main (fn () (println (show (handle (+ (ask) (deep 8000000)) (ask (k) (k 1)))))))"
     ));
     let r = run_with_timeout(&build_main(&c).path, 2, &here(), LIMIT);
     assert_eq!(
         (r.stdout.as_str(), r.stderr.as_str(), r.code),
-        ("2000001\n", "", 0)
+        ("8000001\n", "", 0)
     );
     let c = codebase(&format!(
         "{deep}(def main (fn () (println (show (scope (fn (s) (await (spawn (fn () \
-         (handle (+ (ask) (deep 2000000)) (ask (k) (k 1)))) s))))))))"
+         (handle (+ (ask) (deep 8000000)) (ask (k) (k 1)))) s))))))))"
     ));
     let r = run_with_timeout(&build_main(&c).path, 2, &here(), LIMIT);
     assert!(

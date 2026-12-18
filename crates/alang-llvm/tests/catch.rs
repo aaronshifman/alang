@@ -591,7 +591,8 @@ fn a_stack_overflow_under_catch_fault_ends_the_run_in_both_backends() {
         return;
     }
     let m = faults_alike(
-        "(def deep (fn (n) (+ 1 (deep n))))\n\
+        // A String result: LLVM turns `(+ 1 (deep n))` into a constant-stack loop (P1 F4).
+        "(def deep (fn (n) (string-length (string-append \"x\" (show (deep n))))))\n\
          (def main (fn () (println (show (match (catch-fault (fn () (deep 0))) \
            ((Ok n) \"ok\") ((Err (Pair c m)) c))))))",
         "eval.stack_overflow",

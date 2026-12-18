@@ -186,7 +186,9 @@ fn faults_match_the_interpreter() {
             false,
         ),
         (
-            "(def f (fn (n) (+ 1 (f n))))\n(def main (fn () (let ((x (f 0))) unit)))",
+            // Not `(+ 1 (f n))`: with no counting on Ints (P1 F4), LLVM turns that recursion
+            // into a loop with an accumulator, which runs forever in constant stack.
+            "(def f (fn (n) (string-append \"x\" (f n))))\n(def main (fn () (let ((x (f 0))) unit)))",
             "eval.stack_overflow",
             false,
         ),

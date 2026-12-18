@@ -265,3 +265,76 @@ fn an_atom_wider_than_the_line_overflows_alone() {
         format!("(def f\n  (g\n    \"{long}\"))")
     );
 }
+
+#[test]
+fn refines_breaks_by_the_generic_rule() {
+    let src = "(refines sort-agrees-with-the-model sort-implementation-fast sort-model-slow \
+               via abstraction-fn when invariant)";
+    assert_eq!(
+        pretty(src),
+        "\
+(refines sort-agrees-with-the-model
+  sort-implementation-fast
+  sort-model-slow
+  via
+  abstraction-fn
+  when
+  invariant)"
+    );
+}
+
+#[test]
+fn conforms_breaks_by_the_generic_rule() {
+    let src = "(conforms state-handler-with-a-long-name State-Effect-With-Long-Name \
+               get-then-put-is-identity)";
+    assert_eq!(
+        pretty(src),
+        "\
+(conforms state-handler-with-a-long-name
+  State-Effect-With-Long-Name
+  get-then-put-is-identity)"
+    );
+}
+
+#[test]
+fn effect_law_breaks_by_the_generic_rule() {
+    let src = "(effect-law State get-put-round-trip (fn (s) (== (run-state (do (put s) (get)) \
+               initial-state) s)))";
+    assert_eq!(
+        pretty(src),
+        "\
+(effect-law State
+  get-put-round-trip
+  (fn (s) (== (run-state (do (put s) (get)) initial-state) s)))"
+    );
+}
+
+#[test]
+fn assume_total_moves_a_long_name_below() {
+    let src = "(assume-total \
+               a-really-long-definition-name-that-the-checker-cannot-prove-terminates-at-all)";
+    assert_eq!(
+        pretty(src),
+        "\
+(assume-total
+  a-really-long-definition-name-that-the-checker-cannot-prove-terminates-at-all)"
+    );
+}
+
+#[test]
+fn an_effect_row_keeps_its_tail_with_the_bar() {
+    let forms =
+        parse_forms("(def f : (! [IO (State Int) (Reader Config) | e] Int) (g 1))").unwrap();
+    let out = pretty_form(&forms[0], 30);
+    assert_eq!(
+        out,
+        "\
+(def f : (!
+           [IO (State Int)
+             (Reader Config)
+             | e]
+           Int)
+  (g 1))"
+    );
+    assert_eq!(parse_forms(&out).unwrap(), forms);
+}

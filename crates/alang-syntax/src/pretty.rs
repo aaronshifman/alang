@@ -176,7 +176,16 @@ fn doc(s: &Sexpr) -> Doc {
             _ => {}
         }
     }
-    generic(open, items, close)
+    let mut kids: Vec<Doc> = items.iter().map(doc).collect();
+    // An effect row's `| TAIL` is one unit: the `|` never sits alone on a line.
+    if let [.., Sexpr::Symbol(bar), tail] = items.as_slice()
+        && open == "["
+        && bar == "|"
+    {
+        kids.truncate(kids.len() - 2);
+        kids.push(text(format!("| {tail}")));
+    }
+    generic(open, kids, close)
 }
 
 /// `(KW FIRST REST…)`: FIRST stays on the keyword's line, each of REST on its own line at +2.
@@ -225,15 +234,16 @@ fn signed_binding(name: &Sexpr, ty: &Sexpr, value: &Sexpr) -> Doc {
 /// Applications, constructors, types, patterns, effect rows and the remaining forms: HEAD and
 /// the first argument on the first line (unless together they don't fit flat, when the first
 /// argument also moves down), then each remaining argument on its own line at +2.
-fn generic(open: &str, items: &[Sexpr], close: &str) -> Doc {
-    match items {
-        [] => text(format!("{open}{close}")),
-        [only] => Doc::Concat(vec![text(open), doc(only), text(close)]),
-        [h, first, rest @ ..] => node(vec![
+fn generic(open: &str, items: Vec<Doc>, close: &str) -> Doc {
+    let mut items = items.into_iter();
+    match (items.next(), items.next()) {
+        (None, _) => text(format!("{open}{close}")),
+        (Some(only), None) => Doc::Concat(vec![text(open), only, text(close)]),
+        (Some(h), Some(first)) => node(vec![
             text(open),
-            doc(h),
-            group(nest(Doc::Concat(vec![Doc::Line, doc(first)]))),
-            lines_after(rest),
+            h,
+            group(nest(Doc::Concat(vec![Doc::Line, first]))),
+            nest(Doc::Concat(items.flat_map(|d| [Doc::Line, d]).collect())),
             text(close),
         ]),
     }

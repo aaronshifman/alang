@@ -230,6 +230,15 @@ fn rich_expr() -> impl Strategy<Value = Expr> {
     })
 }
 
+/// A law: holes go only in definition bodies.
+fn law() -> impl Strategy<Value = LawDecl> {
+    (
+        plain_name(),
+        rich_expr().prop_filter("no holes", |e| holes_in(e).is_empty()),
+    )
+        .prop_map(|(name, body)| LawDecl { name, body })
+}
+
 /// Law, spec and property names: plain lowercase words.
 fn plain_name() -> impl Strategy<Value = String> {
     "[a-z][a-z0-9-]{0,5}".prop_filter("valid plain name", |s| valid_name(s) && is_var_name(s))
@@ -237,10 +246,7 @@ fn plain_name() -> impl Strategy<Value = String> {
 
 /// Every form kind `pretty_form` has its own layout for, plus the generic ones.
 fn form() -> impl Strategy<Value = Form> {
-    // Holes go only in definition bodies.
     let no_holes = |e: &Expr| holes_in(e).is_empty();
-    let law = (plain_name(), rich_expr().prop_filter("no holes", no_holes))
-        .prop_map(|(name, body)| LawDecl { name, body });
     let fun_ty = (prop::collection::vec(ty(), 0..3), ty())
         .prop_map(|(args, res)| Type::Fun(args, Box::new(res)));
     let effect = (
@@ -250,13 +256,18 @@ fn form() -> impl Strategy<Value = Form> {
             (var_name(), fun_ty).prop_map(|(name, sig)| OpDecl { name, sig }),
             0..3,
         ),
+        prop::collection::vec(law(), 0..2),
     )
-        .prop_map(|(name, params, ops)| {
+        .prop_map(|(name, params, ops, mut laws)| {
+            // Law names are unique within an effect.
+            for (i, l) in laws.iter_mut().enumerate() {
+                l.name = format!("{}-l{i}", l.name);
+            }
             TopLevel::Effect(EffectDecl {
                 name,
                 params,
                 ops,
-                laws: vec![],
+                laws,
             })
         });
     let spec = (
@@ -290,12 +301,47 @@ fn form() -> impl Strategy<Value = Form> {
         });
     let def = (var_name(), proptest::option::of(ty()), rich_expr())
         .prop_map(|(name, ann, body)| TopLevel::Def(DefDecl { name, ann, body }));
+    let refines = (
+        plain_name(),
+        var_name(),
+        var_name(),
+        proptest::option::of((var_name(), proptest::option::of(var_name()))),
+    )
+        .prop_map(|(name, imp, model, via)| {
+            let (via, when) = match via {
+                Some((v, w)) => (Some(v), w),
+                None => (None, None),
+            };
+            Form::Refines(RefinesDecl {
+                name,
+                imp,
+                model,
+                via,
+                when,
+            })
+        });
+    let assume = var_name().prop_map(|name| Form::AssumeTotal(AssumeDecl { name }));
+    let effect_law = (ctor_name(), law())
+        .prop_map(|(effect, law)| Form::EffectLaw(EffectLawDecl { effect, law }));
+    let conforms = (var_name(), ctor_name(), proptest::option::of(plain_name())).prop_map(
+        |(handler, effect, law)| {
+            Form::Conforms(ConformsDecl {
+                handler,
+                effect,
+                law,
+            })
+        },
+    );
     prop_oneof![
         3 => def.prop_map(Form::Top),
         1 => toplevel().prop_map(Form::Top),
         1 => effect.prop_map(Form::Top),
-        1 => law.prop_map(Form::Law),
+        1 => law().prop_map(Form::Law),
         1 => spec,
+        1 => refines,
+        1 => assume,
+        1 => effect_law,
+        1 => conforms,
     ]
 }
 
@@ -344,37 +390,71 @@ fn string_end(cs: &[char], mut i: usize) -> usize {
 
 /// A line over the width is allowed only when nothing on it could have moved down: past its
 /// indent and before its closing parens it is opening parens, the headers the layout keeps on
-/// one line (keywords with their first argument, `NAME :` before a signature, a `fn`'s
-/// parameters, a `data` header with its options) and one last atom that doesn't fit.
+/// one line (keywords with their first argument, `NAME :` before a signature, a `fn` and its
+/// parameter list) and one last atom that doesn't fit; or it is a `data` header with its
+/// options and nothing else.
 fn overflow_is_forced(line: &str) -> bool {
-    if line.starts_with("(data ") {
+    let toks = tokens(line);
+    if is_data_header(&toks) {
         return true;
     }
-    let toks = tokens(line);
     let mut end = toks.len();
     while end > 0 && matches!(toks[end - 1].1.as_str(), ")" | "]") {
         end -= 1;
     }
-    let atoms: Vec<&str> = toks[..end]
-        .iter()
-        .map(|(_, t)| t.as_str())
-        .filter(|t| !matches!(*t, "(" | "[" | ")" | "]"))
-        .collect();
+    let body: Vec<&str> = toks[..end].iter().map(|(_, t)| t.as_str()).collect();
+    let paren = |t: &str| matches!(t, "(" | "[" | ")" | "]");
     let keyword = |t: &str| {
         matches!(
             t,
             "def" | "law" | "spec" | "effect" | "if" | "match" | "handle" | "let" | "letrec"
         )
     };
-    for (i, a) in atoms.iter().enumerate().take(atoms.len().saturating_sub(1)) {
-        if *a == "fn" {
-            return true;
+    let atoms: Vec<(usize, &str)> = body
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !paren(t))
+        .map(|(i, t)| (i, *t))
+        .collect();
+    for (k, &(i, a)) in atoms.iter().enumerate().take(atoms.len().saturating_sub(1)) {
+        // `fn (PARAMS…`: the parameter list runs to the end of the line.
+        if a == "fn" {
+            return body.get(i + 1) == Some(&"(") && body[i + 2..].iter().all(|t| !paren(t));
         }
-        if !(keyword(a) || *a == ":" || atoms[i + 1] == ":") {
+        if !(keyword(a) || a == ":" || atoms[k + 1].1 == ":") {
             return false;
         }
     }
     true
+}
+
+/// `(data HEAD OPTION…` with nothing else on the line but, when there are no constructors, the
+/// closing paren: the header and its options never break.
+fn is_data_header(toks: &[(usize, String)]) -> bool {
+    let t: Vec<&str> = toks.iter().map(|(_, t)| t.as_str()).collect();
+    let [open, data, rest @ ..] = t.as_slice() else {
+        return false;
+    };
+    if (*open, *data) != ("(", "data") {
+        return false;
+    }
+    // HEAD: `NAME` or `(NAME PARAM…)`.
+    let mut rest = match rest {
+        ["(", more @ ..] => match more.iter().position(|t| *t == ")") {
+            Some(p) => &more[p + 1..],
+            None => return false,
+        },
+        [name, more @ ..] if !matches!(*name, "(" | ")") => more,
+        _ => return false,
+    };
+    loop {
+        rest = match rest {
+            [] | [")"] => return true,
+            ["(", "opaque", ")", more @ ..] => more,
+            ["(", "generate-via" | "canonical-via", _, ")", more @ ..] => more,
+            _ => return false,
+        };
+    }
 }
 
 proptest! {

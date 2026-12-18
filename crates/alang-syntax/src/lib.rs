@@ -44,6 +44,7 @@ pub use steps::{BadStep, expr_at_path, expr_at_path_mut, expr_steps};
 mod unparse;
 
 pub use unparse::print_program;
+
 mod pretty;
 
 pub use pretty::{WIDTH, pretty_form};

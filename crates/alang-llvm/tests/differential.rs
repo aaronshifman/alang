@@ -1191,6 +1191,7 @@ fn native_bench_timing() {
         );
     }
 }
+
 /// Four native seeds are not all equal. Native only: the values can't match the interpreter's.
 #[test]
 fn random_seed_varies_natively() {
@@ -1506,4 +1507,21 @@ fn eq_on_immediates_matches_the_interpreter() {
            (u6 (println (show (same true false)))) (u7 (println (show (same unit unit))))) unit)))",
     );
     assert_eq!(out, "true\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\n");
+}
+
+/// `eq` on nullary constructors in a program with no canonical-via type: `rt_p_eq`'s immediate
+/// fast path compares them by identity, as the interpreter does.
+#[test]
+fn eq_on_nullary_ctors_without_canonical_via_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(
+        "(data E (X) (Y))\n\
+         (def same (fn (a b) (eq a b)))\n\
+         (def main (fn () (let ((u1 (println (show (same (X) (Y))))) \
+           (u2 (println (show (same (X) (X))))) (u3 (println (show (eq (X) (Y))))) \
+           (u4 (println (show (eq (Y) (Y)))))) unit)))",
+    );
+    assert_eq!(out, "false\ntrue\nfalse\ntrue\n");
 }

@@ -5511,7 +5511,14 @@ static int compare_words(int32_t fid, W a0, W b0, const char *op) {
     }
     return 0;
 }
-W rt_p_eq(int32_t fid, W a, W b) { return mk_bool(compare_words(fid, a, b, "eq") == 0); }
+/* P1 F2: two Int, Char, Bool or Unit words are equal exactly when they are the same word (Float
+ * is boxed, and at one type a pointer never equals an immediate). A nullary constructor may have
+ * a canonical function, so it takes the walk unless the program has none. */
+W rt_p_eq(int32_t fid, W a, W b) {
+    if (!IS_PTR(a) && !IS_PTR(b) && (IS_INT(a) || imm_kind(a) != K_CTOR || alang_canon_count == 0))
+        return mk_bool(a == b);
+    return mk_bool(compare_words(fid, a, b, "eq") == 0);
+}
 W rt_p_compare(int32_t fid, W a, W b) { return mk_int(compare_words(fid, a, b, "compare")); }
 
 static void fnv_bytes(uint64_t *fnv, const void *p, size_t n) {

@@ -1437,3 +1437,25 @@ fn deep_paths_match_the_interpreter() {
         );
     }
 }
+
+/// `eq` on immediates in both backends. The nullary constructors of a canonical-via type compare
+/// through the canonical function (both map to 0, so `A` equals `B`); those of a plain type
+/// compare by identity. `same`'s parameters are polymorphic, so every row goes through
+/// `rt_p_eq`.
+#[test]
+fn eq_on_immediates_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let out = same_output(
+        "(def c-rep (fn (c) (match c ((A) 0) ((B) 0))))\n\
+         (data C (canonical-via c-rep) (A) (B))\n\
+         (data E (X) (Y))\n\
+         (def same (fn (a b) (eq a b)))\n\
+         (def main (fn () (let ((u1 (println (show (same (A) (B))))) \
+           (u2 (println (show (same (X) (Y))))) (u3 (println (show (same (X) (X))))) \
+           (u4 (println (show (same 3 3)))) (u5 (println (show (same #\\a #\\b)))) \
+           (u6 (println (show (same true false)))) (u7 (println (show (same unit unit))))) unit)))",
+    );
+    assert_eq!(out, "true\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\n");
+}

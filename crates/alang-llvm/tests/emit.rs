@@ -288,3 +288,25 @@ fn int_primitives_are_inline_ir() {
         assert!(text.contains(kept), "no {kept} in\n{text}");
     }
 }
+
+/// P1 F3: `/` and `%` are `sdiv`/`srem` on the untagged values. Only a zero divisor calls the
+/// runtime, which faults through the site's landing pad.
+#[test]
+fn div_and_rem_are_inline_with_a_faulting_slow_path() {
+    let p = program(
+        "(def f (fn (s a b) (let ((q (/ a b)) (r (% a b))) (string-append s (show (+ q r))))))",
+        "(f \"x\" 7 2)",
+    );
+    let ll = emit(&p).unwrap();
+    let id = p.funs.iter().position(|f| f.name == "f").unwrap();
+    let text = fun_text(&ll, id);
+    for kept in [
+        "sdiv i64",
+        "srem i64",
+        "invoke i64 @rt_p_div(i32 ",
+        "invoke i64 @rt_p_rem(i32 ",
+        "unreachable",
+    ] {
+        assert!(text.contains(kept), "no {kept} in\n{text}");
+    }
+}

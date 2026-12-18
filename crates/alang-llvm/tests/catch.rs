@@ -673,3 +673,19 @@ fn within_expired_while_suspended_unwinds_at_recv() {
 fn within_zero_dropped() {
     check("within_zero_dropped");
 }
+
+/// P1 F3: an inline `/` whose divisor is zero at run time faults through the site's landing
+/// pad, which releases the frame's String: caught, with no leak under 1 and 8 workers.
+#[test]
+fn inline_division_by_zero_releases_the_frame() {
+    if !have_clang() {
+        return;
+    }
+    same_output(
+        &program(
+            "(def dz (fn (s n) (let ((k (/ 10 n))) (string-append s (show k)))))\n",
+            "(catch-fault (fn () (dz \"x\" 0)))",
+        ),
+        "(Err (Pair \"eval.div_by_zero\" \"division by zero\"))",
+    );
+}

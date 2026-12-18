@@ -140,6 +140,16 @@ fn faults_match_the_interpreter() {
             false,
         ),
         (
+            "(def main (fn () (let ((x ((fn (a b) (/ a b)) 7 0))) unit)))",
+            "eval.div_by_zero",
+            false,
+        ),
+        (
+            "(def main (fn () (let ((x ((fn (a b) (% a b)) -7 0))) unit)))",
+            "eval.div_by_zero",
+            false,
+        ),
+        (
             "(def main (fn () (let ((x (array-get 5 (array-new 1 0)))) unit)))",
             "eval.index_out_of_bounds",
             false,
@@ -571,6 +581,24 @@ fn bitwise_ops_match_the_interpreter() {
         for k in ["0", "1", "61", "62"] {
             for f in ["shift-left", "shift-right", "shift-right-logical"] {
                 lines.push(format!("({f} {k} {x})"));
+            }
+        }
+    }
+    same_results(&lines);
+}
+
+/// P1 F3: `/` and `%` agree with the interpreter over the Int edge corpus with every non-zero
+/// divisor: negative operands, and `-2^62 / -1` (which wraps to -2^62).
+#[test]
+fn int_division_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines = Vec::new();
+    for x in INT_EDGES {
+        for y in INT_EDGES.iter().filter(|y| **y != "0") {
+            for f in ["/", "%"] {
+                lines.push(format!("((fn (a b) ({f} a b)) {x} {y})"));
             }
         }
     }

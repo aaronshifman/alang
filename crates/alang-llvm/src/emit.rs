@@ -393,7 +393,7 @@ impl Emitter {
                     .into(),
             ),
             Op::Prim { prim, args } => {
-                if let Some(ir) = self.inline_prim(v, *prim, args) {
+                if let Some(ir) = self.inline_prim(fid, v, *prim, args, site) {
                     o.push_str(&ir);
                 } else {
                     let a = Self::args(args);
@@ -412,7 +412,14 @@ impl Emitter {
     /// `(-> Bool Bool)`) make the type checker guarantee the operands. Each result is
     /// bit-identical to runtime.c's: an Int is `n<<1|1`, so `a+b-1` is `(x+y)<<1|1` with the
     /// 64-bit wrap `mk_int` has, and `2x+1 < 2y+1` exactly when `x < y`.
-    fn inline_prim(&mut self, v: Var, prim: Prim, args: &[Var]) -> Option<String> {
+    fn inline_prim(
+        &mut self,
+        fid: FunId,
+        v: Var,
+        prim: Prim,
+        args: &[Var],
+        site: Option<&Site>,
+    ) -> Option<String> {
         let mut o = String::new();
         let a = |k: usize| format!("%v{}", args[k]);
         let (tw, fw) = (bool_word(true), bool_word(false));
@@ -463,9 +470,57 @@ impl Emitter {
             Prim::Not => {
                 let _ = writeln!(o, "  %v{v} = xor i64 {}, {}", a(0), tw ^ fw);
             }
+            Prim::Div | Prim::Rem => self.div_rem(&mut o, fid, v, prim, args, site),
             _ => return None,
         }
         Some(o)
+    }
+
+    /// `/` or `%` (P1 F3): `sdiv`/`srem` on the untagged values, retagged. A zero divisor takes
+    /// the runtime call, which raises `eval.div_by_zero` with its message through the site's
+    /// landing pad and never returns. The fast path continues at the site's label
+    /// (`b{block}_{stmt}`), which the phis after it name. `-2^62 / -1` is 2^62, which fits in i64
+    /// and wraps when retagged, as runtime.c's `mk_int` does.
+    fn div_rem(
+        &mut self,
+        o: &mut String,
+        fid: FunId,
+        v: Var,
+        prim: Prim,
+        args: &[Var],
+        site: Option<&Site>,
+    ) {
+        let (a, b) = (format!("%v{}", args[0]), format!("%v{}", args[1]));
+        let (x, y, z, r, q, sh) = (self.t(), self.t(), self.t(), self.t(), self.t(), self.t());
+        let (op, sym) = if prim == Prim::Div {
+            ("sdiv", "rt_p_div")
+        } else {
+            ("srem", "rt_p_rem")
+        };
+        let n = self.tmp; // unique in the module: names this site's extra blocks
+        let fast = site.map_or(format!("dzok{n}"), |s| format!("b{}_{}", s.block, s.stmt));
+        let _ = writeln!(
+            o,
+            "  {x} = ashr i64 {a}, 1\n  {y} = ashr i64 {b}, 1\n  {z} = icmp eq i64 {y}, 0\n  \
+             br i1 {z}, label %dz{n}, label %{fast}\ndz{n}:"
+        );
+        let callee = format!("i64 @{sym}(i32 {fid}, i64 {a}, i64 {b})");
+        match site {
+            Some(s) => {
+                let _ = writeln!(
+                    o,
+                    "  {r} = invoke {callee}\n          to label %dzu{n} unwind label %lp{}_{}\ndzu{n}:\n  unreachable",
+                    s.block, s.stmt
+                );
+            }
+            None => {
+                let _ = writeln!(o, "  {r} = call {callee}\n  unreachable");
+            }
+        }
+        let _ = writeln!(
+            o,
+            "{fast}:\n  {q} = {op} i64 {x}, {y}\n  {sh} = shl i64 {q}, 1\n  %v{v} = or i64 {sh}, 1"
+        );
     }
 
     /// Stores `vs` into `%hargs` and returns the pointer operand (`ptr null` when empty).

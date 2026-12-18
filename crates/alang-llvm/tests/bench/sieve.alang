@@ -1,0 +1,4 @@
+(def mark (fn (a j step n) (if (>= j n) unit (let ((u (array-set! j false a))) (mark a (+ j step) step n)))))
+(def outer (fn (a i n) (if (> (* i i) n) unit (let ((u (if (array-get i a) (mark a (* i i) i n) unit))) (outer a (+ i 1) n)))))
+(def tally (fn (a i n acc) (if (>= i n) acc (tally a (+ i 1) n (if (array-get i a) (+ acc 1) acc)))))
+(def sieve (fn (n) (let ((a (array-new n true)) (u (array-set! 0 false a)) (v (array-set! 1 false a)) (w (outer a 2 n))) (tally a 0 n 0))))

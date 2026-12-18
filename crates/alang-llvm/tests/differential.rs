@@ -1054,6 +1054,95 @@ fn native_corpus_timing() {
     );
 }
 
+/// P1's benchmark kernels (tests/bench): (name, kernel, the timed `main`'s expression, what it
+/// prints, a small expression the interpreter runs quickly).
+const BENCHES: [(&str, &str, &str, &str, &str); 3] = [
+    (
+        "loop",
+        include_str!("bench/loop.alang"),
+        "(go 0 300000000 1000003 0)",
+        "149969006501250",
+        "(go 0 20000 1003 0)",
+    ),
+    (
+        "sieve",
+        include_str!("bench/sieve.alang"),
+        "(sieve 50000000)",
+        "3001134",
+        "(sieve 20000)",
+    ),
+    (
+        "conc",
+        include_str!("bench/conc.alang"),
+        "(par-count 3000000)",
+        "216816",
+        "(par-count 5000)",
+    ),
+];
+
+/// A `main` printing `expr`.
+fn bench_main(expr: &str) -> String {
+    format!("(def main (fn () (println (show {expr}))))")
+}
+
+/// The benchmark kernels, at small sizes, print what the interpreter prints, natively and
+/// without leaks.
+#[test]
+fn bench_kernels_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    for (_, src, _, _, small) in BENCHES {
+        same_output(&format!("{src}\n{}", bench_main(small)));
+    }
+}
+
+/// P1's benchmarks (spec "Benchmarks"): each kernel is built once with its full-size `main` and
+/// run once untimed. The best of 3 wall-clock runs is then printed. It never fails on time; the
+/// C baselines are in the P1 findings doc. Run with
+/// `cargo test --release -p alang-llvm --test differential -- --ignored --nocapture native_bench_timing`.
+#[test]
+#[ignore]
+fn native_bench_timing() {
+    if !have_clang() {
+        return;
+    }
+    let d = tempfile::Builder::new()
+        .prefix("alang-diff-bench-")
+        .tempdir()
+        .unwrap();
+    for (name, src, big, want, _) in BENCHES {
+        let c = codebase(&format!("{src}\n{}", bench_main(big)));
+        let out = d.path().join(name);
+        build(&c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+        let run = || {
+            let o = Command::new(&out).output().unwrap();
+            assert!(
+                o.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout),
+                format!("{want}\n"),
+                "{name}"
+            );
+        };
+        run();
+        let best = (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                run();
+                t.elapsed()
+            })
+            .min()
+            .unwrap();
+        println!(
+            "{:>10.1} ms  {name} (best of 3)",
+            best.as_secs_f64() * 1000.0
+        );
+    }
+}
 /// Four native seeds are not all equal. Native only: the values can't match the interpreter's.
 #[test]
 fn random_seed_varies_natively() {

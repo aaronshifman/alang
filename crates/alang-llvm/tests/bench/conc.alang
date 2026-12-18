@@ -1,0 +1,4 @@
+(def prime? (fn (n) (if (< n 2) false (prime-go n 2))))
+(def prime-go (fn (n d) (if (> (* d d) n) true (if (eq (% n d) 0) false (prime-go n (+ d 1))))))
+(def count-range (fn (lo hi acc) (if (>= lo hi) acc (count-range (+ lo 1) hi (if (prime? lo) (+ acc 1) acc)))))
+(def par-count (fn (n) (scope (fn (s) (await (spawn (fn () (count-range 0 n 0)) s))))))

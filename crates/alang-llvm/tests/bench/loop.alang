@@ -1,0 +1,1 @@
+(def go (fn (i n k acc) (if (>= i n) acc (go (+ i 1) n k (+ acc (% (* i i) k))))))

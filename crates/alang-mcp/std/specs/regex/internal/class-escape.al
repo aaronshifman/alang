@@ -1,2 +1,12 @@
 (namespace regex.internal)
-(spec class-escape : (-> Int (! [] (Option (Pair Bool (List (Pair Int Int)))))) (prop examples (fn () (list.all (fn (b) b) (Cons (eq (class-escape 100) (Some (Pair false digit-ranges))) (Cons (eq (class-escape 68) (Some (Pair true digit-ranges))) (Cons (eq (class-escape 119) (Some (Pair false word-ranges))) (Cons (eq (class-escape 87) (Some (Pair true word-ranges))) (Cons (eq (class-escape 115) (Some (Pair false space-ranges))) (Cons (eq (class-escape 83) (Some (Pair true space-ranges))) (Cons (eq (class-escape 98) (None)) (Nil))))))))))))
+(spec class-escape : (-> Int (! [] (Option (Pair Bool (List (Pair Int Int))))))
+  (prop examples
+    (fn ()
+      (list.all (fn (b) b)
+        (Cons (eq (class-escape 100) (Some (Pair false digit-ranges)))
+          (Cons (eq (class-escape 68) (Some (Pair true digit-ranges)))
+            (Cons (eq (class-escape 119) (Some (Pair false word-ranges)))
+              (Cons (eq (class-escape 87) (Some (Pair true word-ranges)))
+                (Cons (eq (class-escape 115) (Some (Pair false space-ranges)))
+                  (Cons (eq (class-escape 83) (Some (Pair true space-ranges)))
+                    (Cons (eq (class-escape 98) (None)) (Nil))))))))))))

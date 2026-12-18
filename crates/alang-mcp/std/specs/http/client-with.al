@@ -1,2 +1,16 @@
 (namespace http)
-(spec client-with : (-> (Option Bytes) Int Int Int (! [async] Client)) (prop examples (fn () (match (client-with (Some #x"2d") 1 2 3) ((HttpClient e a b c _) (eq (Pair e (Pair a (Pair b c))) (Pair (Some #x"2d") (Pair 1 (Pair 2 3)))))))) (prop fields (fn (ca r b n) (match (client-with ca r b n) ((HttpClient ca2 r2 b2 n2 m) (if (eq (Pair ca (Pair r (Pair b n))) (Pair ca2 (Pair r2 (Pair b2 n2)))) (eq (idle-count (HttpClient ca2 r2 b2 n2 m)) 0) false))))))
+(spec client-with : (-> (Option Bytes) Int Int Int (! [async] Client))
+  (prop examples
+    (fn ()
+      (match (client-with (Some #x"2d") 1 2 3)
+        ((HttpClient e a b c _)
+          (eq (Pair e (Pair a (Pair b c)))
+            (Pair (Some #x"2d") (Pair 1 (Pair 2 3))))))))
+  (prop fields
+    (fn (ca r b n)
+      (match (client-with ca r b n)
+        ((HttpClient ca2 r2 b2 n2 m)
+          (if (eq (Pair ca (Pair r (Pair b n)))
+                (Pair ca2 (Pair r2 (Pair b2 n2))))
+            (eq (idle-count (HttpClient ca2 r2 b2 n2 m)) 0)
+            false))))))

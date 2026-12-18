@@ -1,2 +1,21 @@
 (namespace regex.internal)
-(spec no-pcs : (-> Int (! [exn] (Tree Int))) (prop examples (fn () (list.all (fn (x) x) (Cons (eq (no-pcs 3) (TLeaf 0)) (Cons (eq (no-pcs 62) (TLeaf 0)) (Cons (eq (no-pcs 63) (TNode 1 (TLeaf 0) (TLeaf 0))) (Cons (eq (no-pcs 124) (TNode 1 (TLeaf 0) (TLeaf 0))) (Cons (eq (no-pcs 125) (TNode 1 (TLeaf 0) (TNode 2 (TLeaf 0) (TLeaf 0)))) (Nil))))))))) (prop marks (fn (k p q) (let ((size (+ 3 (abs (% k 300)))) (a (abs (% p size))) (b (abs (% q size)))) (match (visit a (no-pcs size)) ((Some t) (eq (is-some (visit b t)) (not (eq a b)))) ((None) false))))))
+(spec no-pcs : (-> Int (! [exn] (Tree Int)))
+  (prop examples
+    (fn ()
+      (list.all (fn (x) x)
+        (Cons (eq (no-pcs 3) (TLeaf 0))
+          (Cons (eq (no-pcs 62) (TLeaf 0))
+            (Cons (eq (no-pcs 63) (TNode 1 (TLeaf 0) (TLeaf 0)))
+              (Cons (eq (no-pcs 124) (TNode 1 (TLeaf 0) (TLeaf 0)))
+                (Cons
+                  (eq (no-pcs 125)
+                    (TNode 1 (TLeaf 0) (TNode 2 (TLeaf 0) (TLeaf 0))))
+                  (Nil)))))))))
+  (prop marks
+    (fn (k p q)
+      (let ((size (+ 3 (abs (% k 300))))
+            (a (abs (% p size)))
+            (b (abs (% q size))))
+        (match (visit a (no-pcs size))
+          ((Some t) (eq (is-some (visit b t)) (not (eq a b))))
+          ((None) false))))))

@@ -1,2 +1,12 @@
 (namespace hashmap)
-(spec hm-remove : (forall (k v) (-> k (HashMap k v) (! [st exn div] Unit))) (prop model (fn (kvs k) (let ((kvs (small kvs)) (k (% k 5))) (let ((m (hm-from-list kvs)) (model (map-remove k (map-from-list kvs)))) (let ((done (hm-remove k m))) (if (eq (hm-to-sorted-list m) (map-to-list model)) (if (eq (hm-get k m) (None)) (if (eq (hm-size m) (map-size model)) (valid m) false) false) false)))))))
+(spec hm-remove : (forall (k v) (-> k (HashMap k v) (! [st exn div] Unit)))
+  (prop model
+    (fn (kvs k)
+      (let ((kvs (small kvs)) (k (% k 5)))
+        (let ((m (hm-from-list kvs)) (model (map-remove k (map-from-list kvs))))
+          (let ((done (hm-remove k m)))
+            (if (eq (hm-to-sorted-list m) (map-to-list model))
+              (if (eq (hm-get k m) (None))
+                (if (eq (hm-size m) (map-size model)) (valid m) false)
+                false)
+              false)))))))

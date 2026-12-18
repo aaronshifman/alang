@@ -1,2 +1,21 @@
 (namespace hashtrie.internal)
-(def remove-in : (forall (k v) (-> (-> k (! [] Bool)) (List Int) Int (List (Pair Int (TrieNode k v))) (! [] (Option (List (Pair Int (TrieNode k v))))))) (fn (hit cks c cs) (match cs ((Nil) (None)) ((Cons p r) (match p ((Pair j n) (if (eq j c) (match (remove hit cks n) ((None) (None)) ((Some (None)) (Some r)) ((Some (Some n2)) (Some (Cons (set-child p n2) r)))) (match (remove-in hit cks c r) ((None) (None)) ((Some r2) (Some (Cons p r2)))))))))))
+(def remove-in : (forall (k v)
+                   (-> (-> k (! [] Bool))
+                     (List Int)
+                     Int
+                     (List (Pair Int (TrieNode k v)))
+                     (! [] (Option (List (Pair Int (TrieNode k v)))))))
+  (fn (hit cks c cs)
+    (match cs
+      ((Nil) (None))
+      ((Cons p r)
+        (match p
+          ((Pair j n)
+            (if (eq j c)
+              (match (remove hit cks n)
+                ((None) (None))
+                ((Some (None)) (Some r))
+                ((Some (Some n2)) (Some (Cons (set-child p n2) r))))
+              (match (remove-in hit cks c r)
+                ((None) (None))
+                ((Some r2) (Some (Cons p r2)))))))))))

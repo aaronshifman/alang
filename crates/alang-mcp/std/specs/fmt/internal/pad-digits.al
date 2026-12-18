@@ -1,2 +1,17 @@
 (namespace fmt.internal)
-(spec pad-digits : (-> Int (List Int) (! [] (List Int))) (prop examples (fn () (all (fn (b) b) (Cons (eq (pad-digits 3 (ds "5")) (ds "005")) (Cons (eq (pad-digits 2 (ds "15")) (ds "15")) (Cons (eq (pad-digits 1 (ds "123")) (ds "123")) (Cons (eq (pad-digits 2 (Nil)) (ds "00")) (Cons (eq (pad-digits -1 (Nil)) (Nil)) (Nil))))))))) (prop pads (fn (wi xs) (let ((w (abs (% wi 20))) (ds (gen-digits xs))) (let ((r (pad-digits w ds)) (z (- w (length ds)))) (if (> z 0) (eq r (append (map (fn (_) 0) (range 0 z)) ds)) (eq r ds)))))))
+(spec pad-digits : (-> Int (List Int) (! [] (List Int)))
+  (prop examples
+    (fn ()
+      (all (fn (b) b)
+        (Cons (eq (pad-digits 3 (ds "5")) (ds "005"))
+          (Cons (eq (pad-digits 2 (ds "15")) (ds "15"))
+            (Cons (eq (pad-digits 1 (ds "123")) (ds "123"))
+              (Cons (eq (pad-digits 2 (Nil)) (ds "00"))
+                (Cons (eq (pad-digits -1 (Nil)) (Nil)) (Nil)))))))))
+  (prop pads
+    (fn (wi xs)
+      (let ((w (abs (% wi 20))) (ds (gen-digits xs)))
+        (let ((r (pad-digits w ds)) (z (- w (length ds))))
+          (if (> z 0)
+            (eq r (append (map (fn (_) 0) (range 0 z)) ds))
+            (eq r ds)))))))

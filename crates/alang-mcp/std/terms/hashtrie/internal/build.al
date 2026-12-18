@@ -1,2 +1,5 @@
 (namespace hashtrie.internal)
-(def build : (forall (k v) (-> (TrieKeys k) (List (Pair k v)) (! [] (HashTrie k v)))) (fn (ks kvs) (fold (fn (t p) (match p ((Pair x y) (trie-put ks x y t)))) ht-empty kvs)))
+(def build : (forall (k v)
+               (-> (TrieKeys k) (List (Pair k v)) (! [] (HashTrie k v))))
+  (fn (ks kvs)
+    (fold (fn (t p) (match p ((Pair x y) (trie-put ks x y t)))) ht-empty kvs)))

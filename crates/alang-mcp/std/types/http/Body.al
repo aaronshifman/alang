@@ -1,2 +1,4 @@
 (namespace http)
-(data (Body e) (BodyFull Bytes) (BodyChunks (-> Unit (! [div exn | e] (Option Bytes)))))
+(data (Body e)
+  (BodyFull Bytes)
+  (BodyChunks (-> Unit (! [div exn | e] (Option Bytes)))))

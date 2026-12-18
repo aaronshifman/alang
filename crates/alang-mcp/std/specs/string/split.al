@@ -1,2 +1,31 @@
 (namespace string)
-(spec split : (-> String String (! [exn] (List String))) (prop absent (fn (s c) (eq (split (string-append s (char->string c)) s) (Cons s (Nil))))) (prop count (fn (a c b) (let ((s (string-append a (string-append (char->string c) b)))) (eq (length (split (char->string c) s)) (+ 1 (count c s)))))) (prop empty-sep (fn (s) (eq (split "" s) (Cons s (Nil))))) (prop examples (fn () (if (eq (split "," "a,b,,c") (Cons "a" (Cons "b" (Cons "" (Cons "c" (Nil)))))) (if (eq (split "," ",é,") (Cons "" (Cons "é" (Cons "" (Nil))))) (if (eq (split "," "") (Cons "" (Nil))) (if (eq (split "--" "a--b---c") (Cons "a" (Cons "b" (Cons "-c" (Nil))))) (eq (split "aa" "aaa") (Cons "" (Cons "a" (Nil)))) false) false) false) false))) (prop fields (fn (c p ps) (let ((parts (map (fn (x) (without c x)) (Cons p ps)))) (eq (split (char->string c) (join (char->string c) parts)) parts)))) (prop rejoins (fn (s sep) (eq (join sep (split sep s)) s))) (prop rejoins-planted (fn (a sep b) (let ((s (string-append a (string-append sep (string-append a b))))) (eq (join sep (split sep s)) s)))))
+(spec split : (-> String String (! [exn] (List String)))
+  (prop absent
+    (fn (s c) (eq (split (string-append s (char->string c)) s) (Cons s (Nil)))))
+  (prop count
+    (fn (a c b)
+      (let ((s (string-append a (string-append (char->string c) b))))
+        (eq (length (split (char->string c) s)) (+ 1 (count c s))))))
+  (prop empty-sep (fn (s) (eq (split "" s) (Cons s (Nil)))))
+  (prop examples
+    (fn ()
+      (if (eq (split "," "a,b,,c")
+            (Cons "a" (Cons "b" (Cons "" (Cons "c" (Nil))))))
+        (if (eq (split "," ",é,") (Cons "" (Cons "é" (Cons "" (Nil)))))
+          (if (eq (split "," "") (Cons "" (Nil)))
+            (if (eq (split "--" "a--b---c")
+                  (Cons "a" (Cons "b" (Cons "-c" (Nil)))))
+              (eq (split "aa" "aaa") (Cons "" (Cons "a" (Nil))))
+              false)
+            false)
+          false)
+        false)))
+  (prop fields
+    (fn (c p ps)
+      (let ((parts (map (fn (x) (without c x)) (Cons p ps))))
+        (eq (split (char->string c) (join (char->string c) parts)) parts))))
+  (prop rejoins (fn (s sep) (eq (join sep (split sep s)) s)))
+  (prop rejoins-planted
+    (fn (a sep b)
+      (let ((s (string-append a (string-append sep (string-append a b)))))
+        (eq (join sep (split sep s)) s)))))

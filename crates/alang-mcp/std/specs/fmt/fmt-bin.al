@@ -1,2 +1,25 @@
 (namespace fmt)
-(spec fmt-bin : (-> Int (! [exn] String)) (prop examples (fn () (all (fn (b) b) (Cons (eq (fmt-bin 5) "101") (Cons (eq (fmt-bin -2) "-10") (Cons (eq (fmt-bin 0) "0") (Cons (eq (string-length (fmt-bin 4611686018427387903)) 62) (Cons (eq (fmt-bin -4611686018427387904) (string-append "-1" (repeat 62 "0"))) (Nil))))))))) (prop no-leading-zero (fn (n) (let ((s (magnitude-text (fmt-bin n)))) (if (eq s "0") (eq n 0) (not (starts-with "0" s)))))) (prop value (fn (n) (let ((s (fmt-bin n))) (if (< n 0) (if (starts-with "-" s) (eq (digits-value 2 (magnitude-text s)) (- 0 n)) false) (eq (digits-value 2 s) n))))))
+(spec fmt-bin : (-> Int (! [exn] String))
+  (prop examples
+    (fn ()
+      (all (fn (b) b)
+        (Cons (eq (fmt-bin 5) "101")
+          (Cons (eq (fmt-bin -2) "-10")
+            (Cons (eq (fmt-bin 0) "0")
+              (Cons (eq (string-length (fmt-bin 4611686018427387903)) 62)
+                (Cons
+                  (eq (fmt-bin -4611686018427387904)
+                    (string-append "-1" (repeat 62 "0")))
+                  (Nil)))))))))
+  (prop no-leading-zero
+    (fn (n)
+      (let ((s (magnitude-text (fmt-bin n))))
+        (if (eq s "0") (eq n 0) (not (starts-with "0" s))))))
+  (prop value
+    (fn (n)
+      (let ((s (fmt-bin n)))
+        (if (< n 0)
+          (if (starts-with "-" s)
+            (eq (digits-value 2 (magnitude-text s)) (- 0 n))
+            false)
+          (eq (digits-value 2 s) n))))))

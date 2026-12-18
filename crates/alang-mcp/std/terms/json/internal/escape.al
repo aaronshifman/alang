@@ -1,2 +1,25 @@
 (namespace json.internal)
-(def escape : (-> Bytes Int (! [exn] (Result (Pair String Int) JsonError))) (fn (b i) (match (hex4 b (+ i 1)) ((None) (fail (- i 1) "bad \\u escape")) ((Some u) (if (if (<= 55296 u) (<= u 56319) false) (match (if (if (eq (bytes-get (+ i 5) b) 92) (eq (bytes-get (+ i 6) b) 117) false) (hex4 b (+ i 7)) (None)) ((Some l) (if (if (<= 56320 l) (<= l 57343) false) (Ok (Pair (char->string (int->char (+ 65536 (+ (* 1024 (- u 55296)) (- l 56320))))) (+ i 11))) (fail (- i 1) "lone surrogate"))) ((None) (fail (- i 1) "lone surrogate"))) (if (if (<= 56320 u) (<= u 57343) false) (fail (- i 1) "lone surrogate") (Ok (Pair (char->string (int->char u)) (+ i 5)))))))))
+(def escape : (-> Bytes Int (! [exn] (Result (Pair String Int) JsonError)))
+  (fn (b i)
+    (match (hex4 b (+ i 1))
+      ((None) (fail (- i 1) "bad \\u escape"))
+      ((Some u)
+        (if (if (<= 55296 u) (<= u 56319) false)
+          (match (if (if (eq (bytes-get (+ i 5) b) 92)
+                       (eq (bytes-get (+ i 6) b) 117)
+                       false)
+                   (hex4 b (+ i 7))
+                   (None))
+            ((Some l)
+              (if (if (<= 56320 l) (<= l 57343) false)
+                (Ok
+                  (Pair
+                    (char->string
+                      (int->char
+                        (+ 65536 (+ (* 1024 (- u 55296)) (- l 56320)))))
+                    (+ i 11)))
+                (fail (- i 1) "lone surrogate")))
+            ((None) (fail (- i 1) "lone surrogate")))
+          (if (if (<= 56320 u) (<= u 57343) false)
+            (fail (- i 1) "lone surrogate")
+            (Ok (Pair (char->string (int->char u)) (+ i 5)))))))))

@@ -1,2 +1,20 @@
 (namespace fmt.internal)
-(spec signed : (-> Int Int Int (! [exn] String)) (prop examples (fn () (all (fn (b) b) (Cons (eq (signed 4 16 -255) "-ff") (Cons (eq (signed 4 16 255) "ff") (Cons (eq (signed 4 16 0) "0") (Cons (eq (signed 1 63 -1) "-1") (Cons (eq (signed 4 16 -4611686018427387904) "-4000000000000000") (Nil))))))))) (prop value (fn (hex n) (let ((s (if hex (signed 4 16 n) (signed 1 63 n))) (base (if hex 16 2))) (if (< n 0) (if (starts-with "-" s) (eq (digits-value base (magnitude-text s)) (- 0 n)) false) (eq (digits-value base s) n))))))
+(spec signed : (-> Int Int Int (! [exn] String))
+  (prop examples
+    (fn ()
+      (all (fn (b) b)
+        (Cons (eq (signed 4 16 -255) "-ff")
+          (Cons (eq (signed 4 16 255) "ff")
+            (Cons (eq (signed 4 16 0) "0")
+              (Cons (eq (signed 1 63 -1) "-1")
+                (Cons
+                  (eq (signed 4 16 -4611686018427387904) "-4000000000000000")
+                  (Nil)))))))))
+  (prop value
+    (fn (hex n)
+      (let ((s (if hex (signed 4 16 n) (signed 1 63 n))) (base (if hex 16 2)))
+        (if (< n 0)
+          (if (starts-with "-" s)
+            (eq (digits-value base (magnitude-text s)) (- 0 n))
+            false)
+          (eq (digits-value base s) n))))))

@@ -375,6 +375,32 @@ fn snapshot(db: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// Defines `prog` into a fresh image under `dir`, exports it, imports the tree into a second fresh
+/// image, and asserts the two images list the same names, hashes and types and that re-exporting
+/// gives byte-identical files. Returns the first exported tree.
+fn round_trip(dir: &Path, stem: &str, prog: &Path) -> String {
+    let p = |name: String| dir.join(name).to_string_lossy().into_owned();
+    let db = p(format!("{stem}.db"));
+    let o = alang(&["define", "--codebase", &db, prog.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+    let tree = p(format!("{stem}-src"));
+    let o = alang(&["export", "--codebase", &db, &tree]);
+    assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+    let db2 = p(format!("{stem}2.db"));
+    let o = alang(&["import", "--codebase", &db2, &tree]);
+    assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+    assert_eq!(snapshot(&db), snapshot(&db2), "{stem}");
+    let tree2 = p(format!("{stem}-src2"));
+    let o = alang(&["export", "--codebase", &db2, &tree2]);
+    assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+    assert_eq!(
+        tree_files(Path::new(&tree)),
+        tree_files(Path::new(&tree2)),
+        "{stem}"
+    );
+    tree
+}
+
 /// Every corpus program survives export then import with identical names, hashes and types, and
 /// re-exporting gives byte-identical files.
 #[test]
@@ -396,55 +422,51 @@ fn export_import_round_trips_the_corpus() {
     );
     for prog in programs {
         let stem = prog.file_stem().unwrap().to_string_lossy().into_owned();
-        let db = dir
-            .join(format!("{stem}.db"))
-            .to_string_lossy()
-            .into_owned();
-        let o = alang(&["define", "--codebase", &db, prog.to_str().unwrap()]);
-        assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
-        let tree = dir
-            .join(format!("{stem}-src"))
-            .to_string_lossy()
-            .into_owned();
-        let o = alang(&["export", "--codebase", &db, &tree]);
-        assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
+        let tree = round_trip(dir, &stem, &prog);
         if stem == "namespaces" {
             for rel in ["terms/geo/area.al", "types/geo/Shape.al"] {
                 let text = std::fs::read_to_string(Path::new(&tree).join(rel)).unwrap();
                 assert!(text.starts_with("(namespace geo)\n"), "{rel}: {text}");
             }
         }
-        let db2 = dir
-            .join(format!("{stem}2.db"))
-            .to_string_lossy()
-            .into_owned();
-        let o = alang(&["import", "--codebase", &db2, &tree]);
-        assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
-        assert_eq!(snapshot(&db), snapshot(&db2), "{stem}");
-        let tree2 = dir
-            .join(format!("{stem}-src2"))
-            .to_string_lossy()
-            .into_owned();
-        let o = alang(&["export", "--codebase", &db2, &tree2]);
-        assert_eq!(o.status.code(), Some(0), "{stem}: {}", stderr(&o));
-        let files = |root: &str| {
-            let mut v = Vec::new();
-            let mut stack = vec![PathBuf::from(root)];
-            while let Some(d) = stack.pop() {
-                for e in std::fs::read_dir(&d).unwrap() {
-                    let p = e.unwrap().path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else {
-                        let rel = p.strip_prefix(root).unwrap().to_path_buf();
-                        v.push((rel, std::fs::read(&p).unwrap()));
-                    }
-                }
-            }
-            v.sort();
-            v
-        };
-        assert_eq!(files(&tree), files(&tree2), "{stem}");
+    }
+}
+
+/// Forms wider than 80 columns (a def with match and let, a handle, a data type with several
+/// constructors, a spec with several props) export as multi-line pretty text, and that text
+/// imports to the same hashes and re-exports byte-identically (PP1).
+#[test]
+fn export_import_round_trips_wrapped_forms() {
+    let tmp = temp_dir("roundtrip-wrapped");
+    let dir = tmp.path();
+    let prog = dir.join("wide.alang");
+    std::fs::write(
+        &prog,
+        "(data (List a) (Nil) (Cons a (List a)))\n\
+         (data Shape (Circle Int) (Rect Int Int) (Triangle Int Int Int) (Polygon (List Int)) (Blank))\n\
+         (def sum-list (fn (xs) (match xs ((Nil) 0) ((Cons x r) (+ x (sum-list r))))))\n\
+         (def shape-score (fn (s) (match s \
+           ((Circle r) (let ((area (* 3 (* r r))) (perimeter (* 6 r))) (+ area perimeter))) \
+           ((Rect w h) (let ((area (* w h)) (perimeter (* 2 (+ w h)))) (+ area perimeter))) \
+           ((Triangle a b c) (+ a (+ b c))) ((Polygon xs) (sum-list xs)) ((Blank) 0))))\n\
+         (effect Counter (bump : (-> Int Int)))\n\
+         (def run-counter-from (fn (start f) (handle (f) \
+           (bump (n k) (k (+ n start))) (return (x) (+ x 1000)))))\n\
+         (spec sum-list : (-> (List Int) Int) \
+           (prop singleton-is-itself (fn (x) (eq (sum-list (Cons x (Nil))) x))) \
+           (prop cons-adds-the-head (fn (x xs) (eq (sum-list (Cons x xs)) (+ x (sum-list xs))))))\n",
+    )
+    .unwrap();
+    let tree = round_trip(dir, "wide", &prog);
+    for rel in [
+        "types/Shape.al",
+        "terms/shape-score.al",
+        "terms/run-counter-from.al",
+        "specs/sum-list.al",
+    ] {
+        let text = std::fs::read_to_string(Path::new(&tree).join(rel)).unwrap();
+        assert!(text.trim_end().lines().count() > 1, "{rel}: {text}");
+        assert!(text.lines().all(|l| l.len() <= 80), "{rel}: {text}");
     }
 }
 
@@ -2159,6 +2181,41 @@ fn export_and_import_keep_mounted_libraries() {
         0,
     );
     assert_eq!(tree_files(&tree), tree_files(&tree2));
+}
+
+/// A fresh image exports std as the embedded bundle, whose files are the multi-line pretty text,
+/// and importing that tree gives every name, std's included, the same hash (PP1).
+#[test]
+fn std_round_trips_through_export_and_import() {
+    let tmp = temp_dir("export-std");
+    let dir = tmp.path().canonicalize().unwrap();
+    let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (db, db2) = (p("code.db"), p("code2.db"));
+    std::fs::write(dir.join("one.al"), "(def one 1)").unwrap();
+    status(&alang(&["define", "--codebase", &db, &p("one.al")]), 0);
+    let tree = dir.join("src");
+    status(
+        &alang(&["export", "--codebase", &db, &tree.to_string_lossy()]),
+        0,
+    );
+    let embedded = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alang-mcp/std");
+    let exported = tree_files(&tree.join("libs/lib/std"));
+    assert_eq!(exported, tree_files(&embedded));
+    let multi = exported
+        .iter()
+        .filter(|(rel, bytes)| {
+            rel.extension().is_some_and(|x| x == "al")
+                && String::from_utf8_lossy(bytes).trim_end().lines().count() > 1
+        })
+        .count();
+    assert!(multi > 0, "no std file wraps");
+    status(
+        &alang(&["import", "--codebase", &db2, &tree.to_string_lossy()]),
+        0,
+    );
+    let (a, b) = (snapshot(&db), snapshot(&db2));
+    assert!(a.iter().any(|(n, _, _)| n == "lib.std.version"), "{a:?}");
+    assert_eq!(a, b);
 }
 
 #[test]

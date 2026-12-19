@@ -438,14 +438,7 @@ impl Emitter {
                 } else {
                     let a = Self::args(args);
                     let sep = if a.is_empty() { "" } else { ", " };
-                    let sym = match prim {
-                        // P1 F6: storing a scalar word: the old element is one too.
-                        Prim::ArraySet if self.sc.get(fid, args[1]) => {
-                            "rt_p_array_set_imm".to_string()
-                        }
-                        _ => prim_symbol(*prim),
-                    };
-                    let callee = format!("i64 @{sym}(i32 {fid}{sep}{a})");
+                    let callee = format!("i64 @{}(i32 {fid}{sep}{a})", prim_symbol(*prim));
                     Self::call(o, v, &callee, site);
                 }
             }
@@ -533,6 +526,26 @@ impl Emitter {
                 let s = site.expect("`/` and `%` may unwind, so they always have a site");
                 self.div_rem(&mut o, fid, v, prim, args, s);
             }
+            // P2: runtime.c's Arr: `len` at +8.
+            Prim::ArrayLength => {
+                let (p, lp, len, sh) = (self.t(), self.t(), self.t(), self.t());
+                let _ = writeln!(
+                    o,
+                    "  {p} = inttoptr i64 {} to ptr\n  {lp} = getelementptr inbounds i8, ptr {p}, i64 8\n  \
+                     {len} = load i64, ptr {lp}, align 8\n  {sh} = shl i64 {len}, 1\n  %v{v} = or i64 {sh}, 1",
+                    a(0)
+                );
+            }
+            Prim::ArrayGet => {
+                let s = site.expect("array-get may unwind, so it always has a site");
+                self.array_get(&mut o, fid, v, args, s);
+            }
+            // P1 F6: a scalar value means scalar elements, so neither it nor the old one is
+            // counted. Any other value keeps the call, which counts and handles both layouts.
+            Prim::ArraySet if self.sc.get(fid, args[1]) => {
+                let s = site.expect("array-set! may unwind, so it always has a site");
+                self.array_set_scalar(&mut o, fid, v, args, s);
+            }
             _ => return None,
         }
         Some(o)
@@ -567,6 +580,125 @@ impl Emitter {
         let _ = writeln!(
             o,
             "{fast}:\n  {q} = {op} i64 {x}, {y}\n  {sh} = shl i64 {q}, 1\n  %v{v} = or i64 {sh}, 1"
+        );
+    }
+
+    /// P2: the start of an inline `array-get`/`array-set!` on index `i` and array `arr`: untag
+    /// the index, load `len` (runtime.c's Arr: `len` at +8), and one unsigned compare, which
+    /// also catches a negative index. A failure goes to rt_array_oob, which raises
+    /// `eval.index_out_of_bounds` with its message through the site's landing pad and never
+    /// returns. Then it loads `buf` (+24) and branches on the layout (the u16 at +6: 0 words,
+    /// 1 bits) to `apk{n}` (packed) or `awd{n}` (words). Returns `(n, index, buf)`.
+    fn array_access(
+        &mut self,
+        o: &mut String,
+        fid: FunId,
+        i: Var,
+        arr: Var,
+        s: &Site,
+    ) -> (usize, String, String) {
+        let (ix, p, lp, len, ok) = (self.t(), self.t(), self.t(), self.t(), self.t());
+        let (fp, fl, pk, bp, buf) = (self.t(), self.t(), self.t(), self.t(), self.t());
+        let n = self.tmp; // unique in the module: names this site's extra blocks
+        let _ = writeln!(
+            o,
+            "  {ix} = ashr i64 %v{i}, 1\n  {p} = inttoptr i64 %v{arr} to ptr\n  \
+             {lp} = getelementptr inbounds i8, ptr {p}, i64 8\n  {len} = load i64, ptr {lp}, align 8\n  \
+             {ok} = icmp ult i64 {ix}, {len}\n  br i1 {ok}, label %ain{n}, label %aob{n}, !prof !0\naob{n}:"
+        );
+        let _ = writeln!(
+            o,
+            "  invoke void @rt_array_oob(i32 {fid}, i64 {ix}, i64 {len})\n          \
+             to label %aobu{n} unwind label %lp{}_{}\naobu{n}:\n  unreachable\nain{n}:",
+            s.block, s.stmt
+        );
+        let _ = writeln!(
+            o,
+            "  {fp} = getelementptr inbounds i8, ptr {p}, i64 6\n  {fl} = load i16, ptr {fp}, align 2\n  \
+             {bp} = getelementptr inbounds i8, ptr {p}, i64 24\n  {buf} = load ptr, ptr {bp}, align 8\n  \
+             {pk} = icmp ne i16 {fl}, 0\n  br i1 {pk}, label %apk{n}, label %awd{n}\napk{n}:"
+        );
+        (n, ix, buf)
+    }
+
+    /// The byte of bit `ix` in a packed `buf`, and the bit's shift within it, as an i8.
+    fn packed_byte(&mut self, o: &mut String, ix: &str, buf: &str) -> (String, String, String) {
+        let (by, bp, b, sh, sh8) = (self.t(), self.t(), self.t(), self.t(), self.t());
+        let _ = writeln!(
+            o,
+            "  {by} = lshr i64 {ix}, 3\n  {bp} = getelementptr inbounds i8, ptr {buf}, i64 {by}\n  \
+             {b} = load i8, ptr {bp}, align 1\n  {sh} = and i64 {ix}, 7\n  {sh8} = trunc i64 {sh} to i8"
+        );
+        (bp, b, sh8)
+    }
+
+    /// P2: `array-get` inline. Packed: the bit as a Bool word (`bit << 5 | 6`, runtime.c's
+    /// `mk_bool`). Words: the word, counted (rt_inc is a no-op on a scalar word; it is skipped
+    /// when the scalars pass knows the result is one). Only bits below `len` are read: the rest
+    /// of the last byte is unspecified. Ends at the site's label, which the phis after it name.
+    fn array_get(&mut self, o: &mut String, fid: FunId, v: Var, args: &[Var], s: &Site) {
+        let (n, ix, buf) = self.array_access(o, fid, args[0], args[1], s);
+        let (_, b, sh8) = self.packed_byte(o, &ix, &buf);
+        let (bb, bit, bz, w1, wp, ep, ww) = (
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+        );
+        let fast = format!("b{}_{}", s.block, s.stmt);
+        let _ = writeln!(
+            o,
+            "  {bb} = lshr i8 {b}, {sh8}\n  {bit} = and i8 {bb}, 1\n  {bz} = zext i8 {bit} to i64\n  \
+             {w1} = shl i64 {bz}, 5\n  {wp} = or i64 {w1}, {}\n  br label %{fast}\nawd{n}:",
+            bool_word(false)
+        );
+        let _ = writeln!(
+            o,
+            "  {ep} = getelementptr inbounds i64, ptr {buf}, i64 {ix}\n  {ww} = load i64, ptr {ep}, align 8"
+        );
+        if !self.sc.get(fid, v) {
+            let _ = writeln!(o, "  call void @rt_inc(i64 {ww})");
+        }
+        let _ = writeln!(
+            o,
+            "  br label %{fast}\n{fast}:\n  %v{v} = phi i64 [ {wp}, %apk{n} ], [ {ww}, %awd{n} ]"
+        );
+    }
+
+    /// P2: `array-set!` of a scalar inline. Packed: rewrite the element's bit of its byte with
+    /// the value's payload bit (`v >> 5 & 1`). Words: a plain store (P1 F6: nothing to count).
+    /// Yields `unit`.
+    fn array_set_scalar(&mut self, o: &mut String, fid: FunId, v: Var, args: &[Var], s: &Site) {
+        let (n, ix, buf) = self.array_access(o, fid, args[0], args[2], s);
+        let (bp, b, sh8) = self.packed_byte(o, &ix, &buf);
+        let (m, nm, cl, vb, vb1, vb8, vs, nb, ep) = (
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+            self.t(),
+        );
+        let x = args[1];
+        let fast = format!("b{}_{}", s.block, s.stmt);
+        let _ = writeln!(
+            o,
+            "  {m} = shl i8 1, {sh8}\n  {nm} = xor i8 {m}, -1\n  {cl} = and i8 {b}, {nm}\n  \
+             {vb} = lshr i64 %v{x}, 5\n  {vb1} = and i64 {vb}, 1\n  {vb8} = trunc i64 {vb1} to i8\n  \
+             {vs} = shl i8 {vb8}, {sh8}\n  {nb} = or i8 {cl}, {vs}\n  store i8 {nb}, ptr {bp}, align 1\n  \
+             br label %{fast}\nawd{n}:"
+        );
+        let _ = writeln!(
+            o,
+            "  {ep} = getelementptr inbounds i64, ptr {buf}, i64 {ix}\n  store i64 %v{x}, ptr {ep}, align 8\n  \
+             br label %{fast}\n{fast}:\n  %v{v} = add i64 0, {}",
+            const_word(&Const::Unit).expect("unit is immediate")
         );
     }
 
@@ -870,6 +1002,8 @@ impl Emitter {
         }
         // Every alang frame can be unwound through (C4: faults and cancellation unwind).
         m.push_str("\nattributes #0 = { uwtable }\n");
+        // P2: an inline array bounds check almost never fails.
+        m.push_str("\n!0 = !{!\"branch_weights\", i32 1048575, i32 1}\n");
         m
     }
 }
@@ -951,7 +1085,6 @@ declare i64 @rt_take_return(ptr)
 declare i64 @rt_take_k(ptr)
 declare i64 @rt_take_clause(ptr)
 declare void @rt_unwound(ptr) noreturn
-declare i64 @rt_p_array_set_imm(i32, i64, i64, i64)
 declare void @rt_array_oob(i32, i64, i64) noreturn
 declare i32 @__gcc_personality_v0(...)
 ";

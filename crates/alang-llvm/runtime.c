@@ -102,7 +102,8 @@ typedef struct { Hdr h; int64_t len; unsigned char b[]; } Byt;
  * array-new, holds element i at bit i & 7 of byte i >> 3 of `buf` (1 = true), and so holds no
  * references. `cap` counts elements either way. emit.rs hard-codes `len` at +8, `cap` at +16,
  * `buf` at +24 and the layout as the u16 at +6 (tests/rt/arrays.c pins them). Every element
- * access goes through arr_load/arr_store or branches on the layout itself. */
+ * access goes through arr_load/arr_store or branches on the layout itself. In the last byte of a
+ * packed buffer, the bits at and past `len` are unspecified: nothing may read them. */
 enum { ARR_WORDS = 0, ARR_BITS = 1 };
 typedef struct { Hdr h; int64_t len, cap; void *buf; } Arr;
 typedef struct { Hdr h; W v; } RefO;
@@ -3076,9 +3077,11 @@ static inline W arr_load(Arr *a, int64_t i) {
     if (a->h.arity == ARR_BITS) return mk_bool((((unsigned char *)a->buf)[i >> 3] >> (i & 7)) & 1);
     return ((W *)a->buf)[i];
 }
-/* Stores `v` (not counted) as element i of `a`; in a packed array, `v` is a Bool. */
-static inline void arr_store(Arr *a, int64_t i, W v) {
+/* Stores `v` (not counted) as element i of `a`; in a packed array, `v` must be a Bool. The
+ * emitter's inline array-set! (P2) does the same for a scalar value without this check. */
+static inline void arr_store(int32_t fid, Arr *a, int64_t i, W v) {
     if (a->h.arity == ARR_BITS) {
+        if (!is_bool_word(v)) INTERNAL(fid, "a non-Bool stored in a packed array");
         unsigned char *b = (unsigned char *)a->buf + (i >> 3), m = (unsigned char)(1u << (i & 7));
         *b = (unsigned char)(imm_payload(v) & 1 ? *b | m : *b & ~m);
     } else ((W *)a->buf)[i] = v;
@@ -3122,18 +3125,11 @@ W rt_p_array_get(int32_t fid, W i, W a) {
 W rt_p_array_set(int32_t fid, W i, W v, W a) {
     Arr *x = want_arr(fid, a);
     int64_t k = index_in(fid, x->len, want_int(fid, i));
-    if (x->h.arity == ARR_BITS) { arr_store(x, k, v); return UNIT; } /* a Bool: not counted */
+    if (x->h.arity == ARR_BITS) { arr_store(fid, x, k, v); return UNIT; } /* a Bool: not counted */
     W old = ((W *)x->buf)[k];
     ((W *)x->buf)[k] = v;
     rt_inc(v); /* before the dec: storing a value over itself must not free it */
     rt_dec(old);
-    return UNIT;
-}
-/* array-set! of an Int, Bool, Char or Unit (P1 F6, chosen by the emitter): the array's elements
- * are all such words, so neither the new value nor the old one needs counting. */
-W rt_p_array_set_imm(int32_t fid, W i, W v, W a) {
-    Arr *x = want_arr(fid, a);
-    arr_store(x, index_in(fid, x->len, want_int(fid, i)), v);
     return UNIT;
 }
 W rt_p_array_push(int32_t fid, W v, W a) {
@@ -3147,7 +3143,7 @@ W rt_p_array_push(int32_t fid, W v, W a) {
         x->buf = grown;
         x->cap *= 2;
     }
-    arr_store(x, x->len++, v);
+    arr_store(fid, x, x->len++, v);
     rt_inc(v);
     return UNIT;
 }

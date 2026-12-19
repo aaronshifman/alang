@@ -284,6 +284,27 @@ fn faults_match_the_interpreter() {
             "eval.index_out_of_bounds",
             true,
         ),
+        // P2: the inline bounds check on word arrays (Int and String), at both ends and far out.
+        (
+            "(def main (fn () (let ((x (array-get -4611686018427387904 (array-new 3 7)))) unit)))",
+            "eval.index_out_of_bounds",
+            true,
+        ),
+        (
+            "(def main (fn () (let ((x (array-get 3 (array-new 3 \"s\")))) unit)))",
+            "eval.index_out_of_bounds",
+            true,
+        ),
+        (
+            "(def main (fn () (let ((x (array-set! -1 5 (array-new 3 7)))) unit)))",
+            "eval.index_out_of_bounds",
+            true,
+        ),
+        (
+            "(def main (fn () (let ((x (array-set! 4611686018427387903 \"t\" (array-new 3 \"s\")))) unit)))",
+            "eval.index_out_of_bounds",
+            true,
+        ),
         // Doubling one byte 27 times: the last append, 2^27 bytes, is over the limit of 10^8.
         (
             "(def dbl (fn (b k) (if (<= k 0) b (dbl (bytes-append b b) (- k 1)))))\n\
@@ -1758,4 +1779,73 @@ fn array_set_matches_the_interpreter() {
          (def main (fn () (let ((b (array-new 5 true)) (u (clear b 1)) (s (array-new 4 \"x\")) (v (name s 0)) \
            (w (println (show (Pair b s))))) unit)))",
     );
+}
+
+/// P2: the inline array-get/array-set! bounds check inside a try region (a `catch-fault` body,
+/// and under a user handler): packed, Int and String arrays at negative, `len` and huge indexes
+/// give the interpreter's code and message, release what the frame holds (the leak check) and
+/// leave the array as it was. In-bounds Int and String reads and writes through the inline paths
+/// agree too.
+#[test]
+fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines = Vec::new();
+    for (arr, val) in [
+        ("(array-new 9 true)", "false"),
+        ("(array-new 3 7)", "-2"),
+        ("(array-new 3 \"s\")", "\"t\""),
+    ] {
+        for i in [
+            "-1",
+            "-4611686018427387904",
+            "(array-length a)",
+            "9",
+            "4611686018427387903",
+        ] {
+            // `h`, a String, is held across each site: the landing pad must release it.
+            lines.push(format!(
+                "(let ((a {arr}) (r (catch-fault (fn () (let ((h (show a)) (x (array-get {i} a))) (Pair h x)))))) (Pair r a))"
+            ));
+            lines.push(format!(
+                "(let ((a {arr}) (r (catch-fault (fn () (let ((h (show a)) (u (array-set! {i} {val} a))) h))))) (Pair r a))"
+            ));
+            lines.push(format!(
+                "(let ((a {arr}) (r (catch-fault (fn () (get-in a (Cons \"held\" (Nil)) {i}))))) (Pair r a))"
+            ));
+            lines.push(format!(
+                "(let ((a {arr}) (r (catch-fault (fn () (set-in a (Cons \"held\" (Nil)) {i} {val}))))) (Pair r a))"
+            ));
+            lines.push(format!(
+                "(let ((a {arr})) (handle (catch-fault (fn () (let ((k (ask))) (array-get (+ k {i}) a)))) (ask (k) (k 0))))"
+            ));
+        }
+        lines.push(format!(
+            "(let ((a {arr}) (u (array-set! 1 {val} a)) (x (array-get 1 a)) (y (array-get 0 a))) (Pair (Pair x y) a))"
+        ));
+        lines.push(format!(
+            "(let ((a {arr}) (u (set-in a (Nil) 2 {val})) (v (set-in a (Nil) 0 (get-in a (Nil) 1)))) (Pair (get-in a (Nil) 2) a))"
+        ));
+    }
+    for chunk in lines.chunks(100) {
+        let body: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                format!(
+                    "(u{i} (let ((r {e})) (println (string-append \"{label} \" (show r)))))",
+                    label = e.replace('"', "\\\"")
+                )
+            })
+            .collect();
+        same_output(&format!(
+            "(data (List a) (Nil) (Cons a (List a)))\n\
+             (effect Ask (ask : (-> Int)))\n\
+             (def get-in (fn (a held i) (let ((x (array-get i a))) (match held ((Nil) x) ((Cons _ _) x)))))\n\
+             (def set-in (fn (a held i v) (let ((u (array-set! i v a))) (match held ((Nil) u) ((Cons _ _) u)))))\n\
+             (def main (fn () (let ({}) unit)))",
+            body.join(" ")
+        ));
+    }
 }

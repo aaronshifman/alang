@@ -60,10 +60,10 @@ int main(void) {
     CHECK(bits[0] == 0xFF && bits[1] == 0xFF && (bits[2] & 7) == 7);
     CHECK(rt_p_array_get(0, mk_int(18), b) == mk_bool(1));
 
-    /* element i is bit i & 7 of byte i >> 3; set and set_imm write the bit */
+    /* element i is bit i & 7 of byte i >> 3; set writes the bit */
     rt_p_array_set(0, mk_int(0), mk_bool(0), b);
-    rt_p_array_set_imm(0, mk_int(9), mk_bool(0), b);
-    rt_p_array_set_imm(0, mk_int(17), mk_bool(0), b);
+    rt_p_array_set(0, mk_int(9), mk_bool(0), b);
+    rt_p_array_set(0, mk_int(17), mk_bool(0), b);
     CHECK(bits[0] == 0xFE && bits[1] == 0xFD && (bits[2] & 7) == 5);
     CHECK(rt_p_array_get(0, mk_int(0), b) == mk_bool(0) && rt_p_array_get(0, mk_int(1), b) == mk_bool(1));
     CHECK(rt_p_array_get(0, mk_int(9), b) == mk_bool(0) && rt_p_array_get(0, mk_int(17), b) == mk_bool(0));
@@ -123,7 +123,7 @@ int main(void) {
     after_fault();
     CHECK(exit_code == 101);
     exit_code = 0;
-    if (!setjmp(ended)) { rt_p_array_set_imm(0, mk_int(-1), mk_bool(0), o); CHECK(!"set before the start"); }
+    if (!setjmp(ended)) { rt_p_array_set(0, mk_int(-1), mk_bool(0), o); CHECK(!"set before the start"); }
     after_fault();
     CHECK(exit_code == 101 && AS(Arr, o)->buf && ((unsigned char *)AS(Arr, o)->buf)[0] == 0xFF);
     exit_code = 0;

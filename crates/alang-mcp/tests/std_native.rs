@@ -876,3 +876,28 @@ fn a_main_leaving_fs_and_ask_unhandled_is_refused() {
         "{hint}"
     );
 }
+
+/// P2: the real std.array functions over bit-packed `(Array Bool)`s (array-from-list,
+/// array-to-list, array-map, array-fold, array-fill), at lengths around the byte boundary, and
+/// the inline get/set on what they return, agree natively and in the interpreter.
+#[test]
+fn std_array_over_bool_arrays_matches_natively() {
+    let src = "(namespace t)
+(use std.list)
+(use std.array)
+(def pr (fn (x) (println (string-append (show x) (string-append \" \" (show (hash x)))))))
+(def bools (fn (n) (map (fn (i) (eq 1 (% i 3))) (range 0 n))))
+(def count (fn (a) (array-fold (fn (n b) (if b (+ n 1) n)) 0 a)))
+(def each (fn (n) (match (array-from-list (bools n))
+  ((None) (pr n))
+  ((Some a) (let ((u (pr a)) (v (pr (array-to-list a))) (k (pr (count a)))
+                  (m (pr (array-map (fn (b) (not b)) a))) (i (pr (array-map (fn (b) (if b 1 0)) a)))
+                  (w (array-set! (- n 1) true a)) (x (pr (array-get (- n 1) a)))
+                  (f (array-fill false a)) (y (pr a)) (z (pr (count a))))
+              unit)))))
+(def main (fn () (let ((u (map each (Cons 0 (Cons 1 (Cons 7 (Cons 8 (Cons 9 (Cons 17 (Cons 64 (Cons 65 (Nil)))))))))))
+                       (b (array-new 10 true)) (v (pr (array-map (fn (x) (> x 0)) (array-new 3 1))))
+                       (w (pr (array-to-list b))))
+  unit)))";
+    same_output("std_array_over_bool_arrays_matches_natively", src);
+}

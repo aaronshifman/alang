@@ -352,19 +352,88 @@ fn scalar_variables_get_no_reference_counting() {
     );
 }
 
-/// P1 F6: storing a scalar calls rt_p_array_set_imm; storing a String keeps rt_p_array_set.
+/// P2: a direct `array-get`, `array-length` and `array-set!` of a scalar are inline IR (an
+/// unsigned bounds check, then the packed and word layouts); `array-set!` of a String keeps the
+/// counting call to rt_p_array_set.
 #[test]
-fn array_set_of_a_scalar_skips_the_old_element() {
+fn array_get_and_set_are_inline() {
     let p = program(
-        "(def m (fn (a j) (array-set! j false a)))\n(def w (fn (a j) (array-set! j \"x\" a)))",
-        "(let ((u (m (array-new 3 true) 1))) (w (array-new 2 \"y\") 0))",
+        "(def m (fn (a j) (array-set! j false a)))\n(def w (fn (a j) (array-set! j \"x\" a)))\n\
+         (def g (fn (a j) (array-get j a)))\n(def n (fn (a) (array-length a)))",
+        "(let ((u (m (array-new 3 true) 1)) (x (g (array-new 2 \"y\") 0)) (k (n (array-new 2 0)))) \
+         (w (array-new 2 \"y\") 0))",
     );
     let ll = emit(&p).unwrap();
     let at = |name: &str| p.funs.iter().position(|f| f.name == name).unwrap();
-    assert!(fun_text(&ll, at("m")).contains("@rt_p_array_set_imm(i32 "));
-    let wt = fun_text(&ll, at("w"));
-    assert!(
-        wt.contains("@rt_p_array_set(i32 ") && !wt.contains("_imm"),
-        "{wt}"
+    let (mt, gt, nt) = (
+        fun_text(&ll, at("m")),
+        fun_text(&ll, at("g")),
+        fun_text(&ll, at("n")),
     );
+    for (t, gone) in [
+        (mt, "@rt_p_array_set_imm("),
+        (mt, "@rt_p_array_set("),
+        (gt, "@rt_p_array_get("),
+        (nt, "@rt_p_array_length("),
+    ] {
+        assert!(!t.contains(gone), "{gone} in\n{t}");
+    }
+    for t in [mt, gt] {
+        for kept in [
+            "icmp ult i64",
+            "load i16",
+            "@rt_array_oob(i32 ",
+            "unreachable",
+        ] {
+            assert!(t.contains(kept), "no {kept} in\n{t}");
+        }
+    }
+    // The packed get makes a Bool word (bit << 5 | 6); the word get counts what it read.
+    assert!(gt.contains("shl i64") && gt.contains("or i64"), "{gt}");
+    assert!(gt.contains("call void @rt_inc(i64 "), "{gt}");
+    // The packed set rewrites one byte; the word set of a scalar is a plain store.
+    assert!(
+        mt.contains("store i8 ") && mt.contains("store i64 "),
+        "{mt}"
+    );
+    let wt = fun_text(&ll, at("w"));
+    assert!(wt.contains("invoke i64 @rt_p_array_set(i32 "), "{wt}");
+}
+
+/// P2: inside a try region (a `catch-fault` body) the failed bounds check invokes rt_array_oob,
+/// unwinding through the site's landing pad, which releases what the frame owns there.
+#[test]
+fn array_bounds_failure_unwinds_through_the_sites_pad() {
+    let p = program(
+        "(def f (fn (s a i) (let ((x (array-get i a)) (u (array-set! i true a))) (string-append s (show x)))))",
+        "(catch-fault (fn () (f \"x\" (array-new 2 false) 5)))",
+    );
+    let ll = emit(&p).unwrap();
+    let id = p.funs.iter().position(|f| f.name == "f").unwrap();
+    let text = fun_text(&ll, id);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut oobs = 0;
+    for (k, l) in lines.iter().enumerate() {
+        if !l.contains("@rt_array_oob(") {
+            continue;
+        }
+        assert!(
+            l.trim_start().starts_with("invoke void @rt_array_oob(i32 "),
+            "{l}\n{text}"
+        );
+        let pad = lines[k + 1]
+            .split("unwind label %")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no unwind label after {l}\n{text}"));
+        let pad_at = text
+            .find(&format!("\n{pad}:\n"))
+            .unwrap_or_else(|| panic!("no pad {pad}\n{text}"));
+        let body = &text[pad_at..];
+        let body = &body[..body.find("resume").unwrap()];
+        assert!(body.contains("landingpad"), "{body}");
+        // `s` is owned across both array sites.
+        assert!(body.contains("call void @rt_dec(i64 "), "{body}");
+        oobs += 1;
+    }
+    assert_eq!(oobs, 2, "{text}");
 }

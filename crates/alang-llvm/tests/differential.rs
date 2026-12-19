@@ -1875,3 +1875,27 @@ fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
         ));
     }
 }
+
+/// P3: the same arrays reached by monomorphic sites (one layout, no flag check) and by polymorphic
+/// ones (the flag branch): Bool, Int, Char and String elements, gets and sets, in loops and
+/// across byte boundaries, agree with the interpreter and leak nothing. Out-of-bounds at
+/// monomorphic sites is covered by
+/// `inline_array_bounds_faults_in_try_regions_match_the_interpreter`, whose direct
+/// `array-get`/`array-set!` sites are monomorphic (and its `get-in`/`set-in` polymorphic).
+#[test]
+fn monomorphic_and_polymorphic_array_sites_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    same_output(
+        "(def pget (fn (a i) (array-get i a)))\n(def pset (fn (a i x) (array-set! i x a)))\n\
+         (def flip (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (not (array-get i a)) a))) (flip a (+ i 3))))))\n\
+         (def bump (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (+ 1 (array-get i a)) a))) (bump a (+ i 1))))))\n\
+         (def up (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (int->char (- (char->int (array-get i a)) 32)) a))) (up a (+ i 1))))))\n\
+         (def dup (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (string-append (array-get i a) (array-get i a)) a))) (dup a (+ i 1))))))\n\
+         (def main (fn () (let ((b (array-new 19 false)) (u1 (flip b 0)) (u2 (pset b 9 true)) (p1 (println (show (Pair (pget b 3) b)))) \
+           (i (array-new 5 7)) (u3 (bump i 0)) (u4 (pset i 2 0)) (p2 (println (show (Pair (pget i 4) i)))) \
+           (c (array-new 3 #\\a)) (u5 (up c 0)) (u6 (pset c 1 #\\z)) (p3 (println (show c))) \
+           (s (array-new 3 \"x\")) (u7 (dup s 0)) (u8 (pset s 0 \"q\")) (p4 (println (show (Pair (pget s 1) s))))) unit)))",
+    );
+}

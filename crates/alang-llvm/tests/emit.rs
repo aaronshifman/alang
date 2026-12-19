@@ -354,7 +354,8 @@ fn scalar_variables_get_no_reference_counting() {
 
 /// P2: a direct `array-get`, `array-length` and `array-set!` of a scalar are inline IR (an
 /// unsigned bounds check, then the packed and word layouts); `array-set!` of a String keeps the
-/// counting call to rt_p_array_set.
+/// counting call to rt_p_array_set. P3: `m` is a Bool site, so it has only the packed path; `g`
+/// is polymorphic and keeps the layout-flag branch.
 #[test]
 fn array_get_and_set_are_inline() {
     let p = program(
@@ -379,25 +380,85 @@ fn array_get_and_set_are_inline() {
         assert!(!t.contains(gone), "{gone} in\n{t}");
     }
     for t in [mt, gt] {
-        for kept in [
-            "icmp ult i64",
-            "load i16",
-            "@rt_array_oob(i32 ",
-            "unreachable",
-        ] {
+        for kept in ["icmp ult i64", "@rt_array_oob(i32 ", "unreachable"] {
             assert!(t.contains(kept), "no {kept} in\n{t}");
         }
     }
+    assert!(gt.contains("load i16"), "{gt}");
+    assert!(!mt.contains("load i16"), "{mt}");
     // The packed get makes a Bool word (bit << 5 | 6); the word get counts what it read.
     assert!(gt.contains("shl i64") && gt.contains("or i64"), "{gt}");
     assert!(gt.contains("call void @rt_inc(i64 "), "{gt}");
-    // The packed set rewrites one byte; the word set of a scalar is a plain store.
+    // The packed set rewrites one byte; a Bool site has no word store.
     assert!(
-        mt.contains("store i8 ") && mt.contains("store i64 "),
+        mt.contains("store i8 ") && !mt.contains("store i64 "),
         "{mt}"
     );
     let wt = fun_text(&ll, at("w"));
     assert!(wt.contains("invoke i64 @rt_p_array_set(i32 "), "{wt}");
+}
+
+/// P3: a site whose element type is known emits one layout: Bool sites only the packed path, Int
+/// sites only the word path without rt_inc (`si2`'s value is not known scalar: its function is
+/// entered through a closure, yet the Int site stores it inline), String sites the word path with
+/// rt_inc (and the counting call for a non-scalar set); no flag load at any of them. A
+/// polymorphic site keeps P2's flag branch.
+#[test]
+fn known_element_types_skip_the_layout_flag() {
+    let p = program(
+        "(def gb (fn (a) (if (array-get 0 a) 1 0)))\n(def sb (fn (a) (array-set! 0 false a)))\n\
+         (def gi (fn (a) (+ 1 (array-get 0 a))))\n(def si (fn (a x) (array-set! 0 (+ x 1) a)))\n\
+         (def si2 (fn (a x) (if (< x 0) unit (array-set! 0 x a))))\n\
+         (def gs (fn (a) (string-append \"\" (array-get 0 a))))\n\
+         (def ss (fn (a s) (array-set! 0 (string-append \"\" s) a)))\n(def gp (fn (a i) (array-get i a)))",
+        "(let ((b (array-new 1 true)) (x (gb b)) (y (sb b)) (i (array-new 1 0)) (z (gi i)) (w (si i 2)) \
+           (w2 ((fn (f) (f i 3)) si2)) (s (array-new 1 \"s\")) (v (gs s)) (u (ss s \"t\")) (t (gp b 0))) unit)",
+    );
+    let ll = emit(&p).unwrap();
+    let at = |name: &str| fun_text(&ll, p.funs.iter().position(|f| f.name == name).unwrap());
+    for name in ["gb", "sb", "gi", "si", "si2", "gs", "ss"] {
+        let t = at(name);
+        assert!(!t.contains("load i16"), "flag load in {name}\n{t}");
+        assert!(
+            !t.contains("%apk") && !t.contains("%awd"),
+            "layout branch in {name}\n{t}"
+        );
+        if name == "ss" {
+            continue; // a String set keeps the counting call, which checks the bounds itself
+        }
+        assert!(
+            t.contains("icmp ult i64") && t.contains("@rt_array_oob(i32 "),
+            "{name}\n{t}"
+        );
+    }
+    for name in ["gb", "sb"] {
+        assert!(
+            !at(name).contains("getelementptr inbounds i64, ptr"),
+            "word path in {name}"
+        );
+    }
+    for name in ["gi", "si", "si2", "gs", "ss"] {
+        assert!(
+            !at(name).contains("load i8") && !at(name).contains("store i8"),
+            "packed path in {name}"
+        );
+    }
+    assert!(!at("gi").contains("@rt_inc("), "{}", at("gi"));
+    assert!(!at("gb").contains("@rt_p_array_get("), "{}", at("gb"));
+    for name in ["si", "si2"] {
+        assert!(!at(name).contains("@rt_p_array_set"), "{}", at(name));
+    }
+    assert!(at("gs").contains("call void @rt_inc(i64 "), "{}", at("gs"));
+    assert!(
+        at("ss").contains("invoke i64 @rt_p_array_set(i32 "),
+        "{}",
+        at("ss")
+    );
+    let gp = at("gp");
+    assert!(
+        gp.contains("load i16") && gp.contains("call void @rt_inc(i64 "),
+        "{gp}"
+    );
 }
 
 /// P2: inside a try region (a `catch-fault` body) the failed bounds check invokes rt_array_oob,

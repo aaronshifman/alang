@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use alang_lower::{
-    BlockId, Const, Fun, FunId, Global, Op, Prim, Program, Scalars, Stmt, Term, Var, liveness,
-    owned_at, scalars,
+    BlockId, Const, Elem, Fun, FunId, Global, Op, Prim, Program, Scalars, Stmt, Term, Var,
+    liveness, owned_at, scalars,
 };
 
 /// Heap tags from here up are the runtime's own object kinds (14-bit tags; the header's top two
@@ -433,8 +433,8 @@ impl Emitter {
                 "a typed hole reached native code generation; build.has_holes should have refused it"
                     .into(),
             ),
-            Op::Prim { prim, args, .. } => {
-                if let Some(ir) = self.inline_prim(fid, v, *prim, args, site) {
+            Op::Prim { prim, args, elem } => {
+                if let Some(ir) = self.inline_prim(fid, v, *prim, args, *elem, site) {
                     o.push_str(&ir);
                 } else {
                     let a = Self::args(args);
@@ -461,12 +461,16 @@ impl Emitter {
     /// bounds check stays, failing through rt_array_oob). Like the scalar prims they rely on
     /// typing: they drop runtime.c's `want_arr` check on the array and `want_int` on the index,
     /// so an ill-typed word there is read as an array or an index unchecked.
+    ///
+    /// P3: `elem` is the site's static element type. A known one (`Bool`, `Imm`, `Word`) emits
+    /// only the live layout, with no layout-flag load or branch; `Any` keeps P2's flag branch.
     fn inline_prim(
         &mut self,
         fid: FunId,
         v: Var,
         prim: Prim,
         args: &[Var],
+        elem: Elem,
         site: Option<&Site>,
     ) -> Option<String> {
         let mut o = String::new();
@@ -544,13 +548,16 @@ impl Emitter {
             }
             Prim::ArrayGet => {
                 let s = site.expect("array-get may unwind, so it always has a site");
-                self.array_get(&mut o, fid, v, args, s);
+                self.array_get(&mut o, fid, v, args, elem, s);
             }
             // P1 F6: a scalar value means scalar elements, so neither it nor the old one is
             // counted. Any other value keeps the call, which counts and handles both layouts.
-            Prim::ArraySet if self.sc.get(fid, args[1]) => {
+            // P3: so does a Bool or Imm site, whatever the scalars pass knows of the value.
+            Prim::ArraySet
+                if matches!(elem, Elem::Bool | Elem::Imm) || self.sc.get(fid, args[1]) =>
+            {
                 let s = site.expect("array-set! may unwind, so it always has a site");
-                self.array_set_scalar(&mut o, fid, v, args, s);
+                self.array_set_scalar(&mut o, fid, v, args, elem, s);
             }
             _ => return None,
         }
@@ -593,18 +600,21 @@ impl Emitter {
     /// the index, load `len` (runtime.c's Arr: `len` at +8), and one unsigned compare, which
     /// also catches a negative index. A failure goes to rt_array_oob, which raises
     /// `eval.index_out_of_bounds` with its message through the site's landing pad and never
-    /// returns. Then it loads `buf` (+24) and branches on the layout (the u16 at +6: 0 words,
-    /// 1 bits) to `apk{n}` (packed) or `awd{n}` (words). Returns `(n, index, buf)`.
+    /// returns. Then it loads `buf` (+24) and, for `Elem::Any`, branches on the layout (the u16
+    /// at +6: 0 words, 1 bits) to `apk{n}` (packed) or `awd{n}` (words). P3: a known `elem` has
+    /// one layout, so there is no flag load or branch and the caller's body follows `ain{n}`
+    /// straight-line. Returns `(n, index, buf)`.
     fn array_access(
         &mut self,
         o: &mut String,
         fid: FunId,
         i: Var,
         arr: Var,
+        elem: Elem,
         s: &Site,
     ) -> (usize, String, String) {
         let (ix, p, lp, len, ok) = (self.t(), self.t(), self.t(), self.t(), self.t());
-        let (fp, fl, pk, bp, buf) = (self.t(), self.t(), self.t(), self.t(), self.t());
+        let (bp, buf) = (self.t(), self.t());
         let n = self.tmp; // unique in the module: names this site's extra blocks
         let _ = writeln!(
             o,
@@ -620,10 +630,16 @@ impl Emitter {
         );
         let _ = writeln!(
             o,
-            "  {fp} = getelementptr inbounds i8, ptr {p}, i64 6\n  {fl} = load i16, ptr {fp}, align 2\n  \
-             {bp} = getelementptr inbounds i8, ptr {p}, i64 24\n  {buf} = load ptr, ptr {bp}, align 8\n  \
-             {pk} = icmp ne i16 {fl}, 0\n  br i1 {pk}, label %apk{n}, label %awd{n}\napk{n}:"
+            "  {bp} = getelementptr inbounds i8, ptr {p}, i64 24\n  {buf} = load ptr, ptr {bp}, align 8"
         );
+        if elem == Elem::Any {
+            let (fp, fl, pk) = (self.t(), self.t(), self.t());
+            let _ = writeln!(
+                o,
+                "  {fp} = getelementptr inbounds i8, ptr {p}, i64 6\n  {fl} = load i16, ptr {fp}, align 2\n  \
+                 {pk} = icmp ne i16 {fl}, 0\n  br i1 {pk}, label %apk{n}, label %awd{n}\napk{n}:"
+            );
+        }
         (n, ix, buf)
     }
 
@@ -642,46 +658,107 @@ impl Emitter {
     /// `mk_bool`). Words: the word, counted (rt_inc is a no-op on a scalar word; it is skipped
     /// when the scalars pass knows the result is one). Only bits below `len` are read: the rest
     /// of the last byte is unspecified. Ends at the site's label, which the phis after it name.
-    fn array_get(&mut self, o: &mut String, fid: FunId, v: Var, args: &[Var], s: &Site) {
-        let (n, ix, buf) = self.array_access(o, fid, args[0], args[1], s);
-        let (_, b, sh8) = self.packed_byte(o, &ix, &buf);
-        let (bb, bit, bz, w1, wp, ep, ww) = (
-            self.t(),
-            self.t(),
-            self.t(),
-            self.t(),
-            self.t(),
-            self.t(),
-            self.t(),
-        );
+    ///
+    /// P3: a `Bool` site emits only the packed path and an `Imm`/`Word` site only the word path,
+    /// defining the result directly (no phi); an `Imm` element is never counted.
+    fn array_get(
+        &mut self,
+        o: &mut String,
+        fid: FunId,
+        v: Var,
+        args: &[Var],
+        elem: Elem,
+        s: &Site,
+    ) {
+        let (n, ix, buf) = self.array_access(o, fid, args[0], args[1], elem, s);
         let fast = format!("b{}_{}", s.block, s.stmt);
+        let dst = format!("%v{v}");
+        // An `Imm` element is scalar by its type: this holds without the scalars pass.
+        let counted = elem != Elem::Imm && !self.sc.get(fid, v);
+        match elem {
+            Elem::Any => {
+                let (wp, ww) = (self.t(), self.t());
+                self.get_packed(o, &ix, &buf, &wp);
+                let _ = writeln!(o, "  br label %{fast}\nawd{n}:");
+                self.get_word(o, &ix, &buf, &ww, counted);
+                let _ = writeln!(
+                    o,
+                    "  br label %{fast}\n{fast}:\n  {dst} = phi i64 [ {wp}, %apk{n} ], [ {ww}, %awd{n} ]"
+                );
+            }
+            Elem::Bool => {
+                self.get_packed(o, &ix, &buf, &dst);
+                let _ = writeln!(o, "  br label %{fast}\n{fast}:");
+            }
+            Elem::Imm | Elem::Word => {
+                self.get_word(o, &ix, &buf, &dst, counted);
+                let _ = writeln!(o, "  br label %{fast}\n{fast}:");
+            }
+        }
+    }
+
+    /// The packed `array-get` body: bit `ix` of `buf` as a Bool word, into `dst`.
+    fn get_packed(&mut self, o: &mut String, ix: &str, buf: &str, dst: &str) {
+        let (_, b, sh8) = self.packed_byte(o, ix, buf);
+        let (bb, bit, bz, w1) = (self.t(), self.t(), self.t(), self.t());
         let _ = writeln!(
             o,
             "  {bb} = lshr i8 {b}, {sh8}\n  {bit} = and i8 {bb}, 1\n  {bz} = zext i8 {bit} to i64\n  \
-             {w1} = shl i64 {bz}, 5\n  {wp} = or i64 {w1}, {}\n  br label %{fast}\nawd{n}:",
+             {w1} = shl i64 {bz}, 5\n  {dst} = or i64 {w1}, {}",
             bool_word(false)
-        );
-        let _ = writeln!(
-            o,
-            "  {ep} = getelementptr inbounds i64, ptr {buf}, i64 {ix}\n  {ww} = load i64, ptr {ep}, align 8"
-        );
-        if !self.sc.get(fid, v) {
-            let _ = writeln!(o, "  call void @rt_inc(i64 {ww})");
-        }
-        let _ = writeln!(
-            o,
-            "  br label %{fast}\n{fast}:\n  %v{v} = phi i64 [ {wp}, %apk{n} ], [ {ww}, %awd{n} ]"
         );
     }
 
-    /// P2: `array-set!` of a scalar inline. Packed: rewrite the element's bit of its byte with
-    /// the value's payload bit (`v >> 5 & 1`). Words: a plain store (P1 F6: nothing to count).
+    /// The word `array-get` body: word `ix` of `buf` into `dst`, counted when `counted`.
+    fn get_word(&mut self, o: &mut String, ix: &str, buf: &str, dst: &str, counted: bool) {
+        let ep = self.t();
+        let _ = writeln!(
+            o,
+            "  {ep} = getelementptr inbounds i64, ptr {buf}, i64 {ix}\n  {dst} = load i64, ptr {ep}, align 8"
+        );
+        if counted {
+            let _ = writeln!(o, "  call void @rt_inc(i64 {dst})");
+        }
+    }
+
+    /// P2: `array-set!` of a scalar (known by the scalars pass, or by a Bool/Imm element type)
+    /// inline. Packed: rewrite the element's bit of its byte with the value's payload bit (`v >> 5 & 1`). Words: a plain store (P1 F6: nothing to count).
     /// Yields `unit`.
-    fn array_set_scalar(&mut self, o: &mut String, fid: FunId, v: Var, args: &[Var], s: &Site) {
-        let (n, ix, buf) = self.array_access(o, fid, args[0], args[2], s);
-        let (bp, b, sh8) = self.packed_byte(o, &ix, &buf);
-        let (m, nm, cl, vb, vb1, vb8, vs, nb, ep) = (
-            self.t(),
+    ///
+    /// P3: a `Bool` site emits only the packed path; an `Imm` site, or a `Word` site whose value
+    /// the scalars pass knows is scalar, only the word store.
+    fn array_set_scalar(
+        &mut self,
+        o: &mut String,
+        fid: FunId,
+        v: Var,
+        args: &[Var],
+        elem: Elem,
+        s: &Site,
+    ) {
+        let (n, ix, buf) = self.array_access(o, fid, args[0], args[2], elem, s);
+        let x = format!("%v{}", args[1]);
+        let fast = format!("b{}_{}", s.block, s.stmt);
+        match elem {
+            Elem::Any => {
+                self.set_packed(o, &ix, &buf, &x);
+                let _ = writeln!(o, "  br label %{fast}\nawd{n}:");
+                self.set_word(o, &ix, &buf, &x);
+            }
+            Elem::Bool => self.set_packed(o, &ix, &buf, &x),
+            Elem::Imm | Elem::Word => self.set_word(o, &ix, &buf, &x),
+        }
+        let _ = writeln!(
+            o,
+            "  br label %{fast}\n{fast}:\n  %v{v} = add i64 0, {}",
+            const_word(&Const::Unit).expect("unit is immediate")
+        );
+    }
+
+    /// The packed `array-set!` body: bit `ix` of `buf` becomes Bool word `x`'s payload bit.
+    fn set_packed(&mut self, o: &mut String, ix: &str, buf: &str, x: &str) {
+        let (bp, b, sh8) = self.packed_byte(o, ix, buf);
+        let (m, nm, cl, vb, vb1, vb8, vs, nb) = (
             self.t(),
             self.t(),
             self.t(),
@@ -691,20 +768,20 @@ impl Emitter {
             self.t(),
             self.t(),
         );
-        let x = args[1];
-        let fast = format!("b{}_{}", s.block, s.stmt);
         let _ = writeln!(
             o,
             "  {m} = shl i8 1, {sh8}\n  {nm} = xor i8 {m}, -1\n  {cl} = and i8 {b}, {nm}\n  \
-             {vb} = lshr i64 %v{x}, 5\n  {vb1} = and i64 {vb}, 1\n  {vb8} = trunc i64 {vb1} to i8\n  \
-             {vs} = shl i8 {vb8}, {sh8}\n  {nb} = or i8 {cl}, {vs}\n  store i8 {nb}, ptr {bp}, align 1\n  \
-             br label %{fast}\nawd{n}:"
+             {vb} = lshr i64 {x}, 5\n  {vb1} = and i64 {vb}, 1\n  {vb8} = trunc i64 {vb1} to i8\n  \
+             {vs} = shl i8 {vb8}, {sh8}\n  {nb} = or i8 {cl}, {vs}\n  store i8 {nb}, ptr {bp}, align 1"
         );
+    }
+
+    /// The word `array-set!` body: a plain store of `x` into word `ix` of `buf`.
+    fn set_word(&mut self, o: &mut String, ix: &str, buf: &str, x: &str) {
+        let ep = self.t();
         let _ = writeln!(
             o,
-            "  {ep} = getelementptr inbounds i64, ptr {buf}, i64 {ix}\n  store i64 %v{x}, ptr {ep}, align 8\n  \
-             br label %{fast}\n{fast}:\n  %v{v} = add i64 0, {}",
-            const_word(&Const::Unit).expect("unit is immediate")
+            "  {ep} = getelementptr inbounds i64, ptr {buf}, i64 {ix}\n  store i64 {x}, ptr {ep}, align 8"
         );
     }
 

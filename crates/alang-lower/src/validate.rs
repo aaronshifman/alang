@@ -513,6 +513,32 @@ mod tests {
         assert!(e.contains("elem"), "{e}");
     }
 
+    /// P3: an element type on an array-get is accepted.
+    #[test]
+    fn accepts_an_elem_on_an_array_get() {
+        let p = prog(
+            vec![block(
+                vec![],
+                vec![
+                    (0, Op::Const(Const::Int(1))),
+                    (1, Op::Const(Const::Bool(true))),
+                    (2, Op::prim(Prim::ArrayNew, vec![0, 1])),
+                    (
+                        3,
+                        Op::Prim {
+                            prim: Prim::ArrayGet,
+                            args: vec![0, 2],
+                            elem: Elem::Bool,
+                        },
+                    ),
+                ],
+                Term::Ret(3),
+            )],
+            4,
+        );
+        p.validate().unwrap_or_else(|e| panic!("{e}"));
+    }
+
     #[test]
     fn rejects_use_before_definition_and_bad_arities() {
         let p = prog(

@@ -1303,16 +1303,23 @@ fn elems(p: &Program, name: &str, prim: Prim) -> Vec<Elem> {
 #[test]
 fn array_sites_record_their_element_type() {
     let p = lowered(
-        "(def gb (fn (a) (array-get 0 a)))\n(def sb (fn (a) (array-set! 0 false a)))\n\
+        "(def sb (fn (a) (array-set! 0 false a)))\n\
          (def gi (fn (a) (+ 1 (array-get 0 a))))\n(def sc (fn (a) (array-set! 0 #\\x a)))\n\
          (def gs (fn (a) (string-append \"\" (array-get 0 a))))\n\
          (def sa (fn (a) (array-set! 0 (array-new 1 true) a)))\n\
          (def gp (fn (a i) (array-get i a)))\n(def sp (fn (a x) (array-set! 0 x a)))\n\
-         (def gb2 (fn (a) (if (array-get 0 a) 1 0)))",
+         (def gb2 (fn (a) (if (array-get 0 a) 1 0)))\n\
+         (def su (fn (a) (array-set! 0 unit a)))\n\
+         (def gf (fn (a) ((array-get 0 a) 1)))\n\
+         (def go (fn (a) (match (array-get 0 a) ((Some n) n) ((None) 0))))",
         "(let ((b (array-new 1 true)) (x (gb2 b)) (y (sb b)) (z (gi (array-new 1 0))) \
            (w (sc (array-new 1 #\\y))) (v (gs (array-new 1 \"s\"))) (u (sa (array-new 1 (array-new 1 false)))) \
-           (t (gp b 0)) (s (sp b true))) unit)",
+           (t (gp b 0)) (s (sp b true)) (r (su (array-new 1 unit))) \
+           (q (gf (array-new 1 (fn (n) (+ n 1))))) (o (go (array-new 1 (Some 2))))) unit)",
     );
+    assert_eq!(elems(&p, "su", Prim::ArraySet), [Elem::Imm]);
+    assert_eq!(elems(&p, "gf", Prim::ArrayGet), [Elem::Word]);
+    assert_eq!(elems(&p, "go", Prim::ArrayGet), [Elem::Word]);
     assert_eq!(elems(&p, "gb2", Prim::ArrayGet), [Elem::Bool]);
     assert_eq!(elems(&p, "sb", Prim::ArraySet), [Elem::Bool]);
     assert_eq!(elems(&p, "gi", Prim::ArrayGet), [Elem::Imm]);
@@ -1321,6 +1328,19 @@ fn array_sites_record_their_element_type() {
     assert_eq!(elems(&p, "sa", Prim::ArraySet), [Elem::Word]);
     assert_eq!(elems(&p, "gp", Prim::ArrayGet), [Elem::Any]);
     assert_eq!(elems(&p, "sp", Prim::ArraySet), [Elem::Any]);
+}
+
+/// P3: a let-generalised local function's site is polymorphic, so it stays `Any` even though
+/// every use instantiates it. `g` is used at an `(Array Bool)` and an `(Array Int)`, which
+/// type-checks only because the `let` generalises it.
+#[test]
+fn a_let_polymorphic_local_site_stays_any() {
+    let p = lowered(
+        "(def h (fn (b c) (let ((g (fn (a) (array-get 0 a)))) (Pair (g b) (g c)))))",
+        "(h (array-new 1 true) (array-new 1 0))",
+    );
+    assert_eq!(elems(&p, "h/fn1", Prim::ArrayGet), [Elem::Any]);
+    assert_eq!(elems(&p, "h", Prim::ArrayGet), []);
 }
 
 /// P3: a curried array prim (its `/curryK` wrapper) and every other prim stay `Any`.

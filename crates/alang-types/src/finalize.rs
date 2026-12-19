@@ -233,6 +233,7 @@ fn map_ty(t: &Ty, map: &HashMap<TvRef, u32>, rows: Option<&HashMap<TvRef, u32>>)
     match t {
         Ty::Var(v) => match map.get(&TvRef::Var(*v)) {
             Some(i) => Ty::Gen(*i),
+            // `alang_lower::Elem::of` relies on this default (an array of it is `Elem::Imm`).
             None => Ty::unit(),
         },
         Ty::Skolem(id, n) => match map.get(&TvRef::Skolem(*id)) {

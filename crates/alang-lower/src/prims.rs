@@ -154,6 +154,10 @@ impl Elem {
         match inst.first() {
             Some(HTy::Con(TyRef::Builtin(n), args)) if args.is_empty() => match n.as_str() {
                 "Bool" => Elem::Bool,
+                // `Unit` may come from the type finalizer defaulting an unconstrained,
+                // non-generalised variable to Unit (alang-types finalize.rs, `map_ty`). `Imm` is
+                // still sound: no Bool can reach such an array without fixing the variable.
+                // Existential skolems must never be defaulted like that.
                 "Int" | "Char" | "Unit" => Elem::Imm,
                 _ => Elem::Word,
             },

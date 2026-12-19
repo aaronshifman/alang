@@ -60,6 +60,13 @@ fn a_failed_array_growth_keeps_the_array() {
     rt_test("grow", &[], &[]);
 }
 
+/// P2: the array field offsets and layout flag emit.rs relies on, and bit-packed (Array Bool)
+/// reads, writes, growth, freeing, show, eq, compare and hash.
+#[test]
+fn packed_bool_arrays_and_the_array_layout() {
+    rt_test("arrays", &[], &[]);
+}
+
 /// A1: the cycle check's path stays exact past its linear scan (hash set inserts and deletes).
 #[test]
 fn a_walks_path_matches_a_model() {

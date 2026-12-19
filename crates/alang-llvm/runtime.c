@@ -97,7 +97,14 @@ typedef struct { Hdr h; W f[]; } Ctor;
 typedef struct { Hdr h; int64_t len; char b[]; } Str;
 typedef struct { Hdr h; double x; } Flt;
 typedef struct { Hdr h; int64_t len; unsigned char b[]; } Byt;
-typedef struct { Hdr h; int64_t len, cap; W *buf; } Arr;
+/* An array (P2). Its layout, fixed when it is made, is in `h.arity` (unused otherwise for an
+ * array): ARR_WORDS holds one word per element in `buf`; ARR_BITS, an (Array Bool) made by
+ * array-new, holds element i at bit i & 7 of byte i >> 3 of `buf` (1 = true), and so holds no
+ * references. `cap` counts elements either way. emit.rs hard-codes `len` at +8, `cap` at +16,
+ * `buf` at +24 and the layout as the u16 at +6 (tests/rt/arrays.c pins them). Every element
+ * access goes through arr_load/arr_store or branches on the layout itself. */
+enum { ARR_WORDS = 0, ARR_BITS = 1 };
+typedef struct { Hdr h; int64_t len, cap; void *buf; } Arr;
 typedef struct { Hdr h; W v; } RefO;
 typedef struct { Hdr h; void *fn; W c[]; } Clo;
 /* Task handles and scopes are born shared (A6), with arity 0: rt_dec frees them by tag. */
@@ -476,7 +483,8 @@ static __attribute__((noinline)) void rt_dec_free(Hdr *h) {
         case T_FLOAT: break;
         case T_ARRAY: {
             Arr *a = (Arr *)h;
-            for (int64_t i = 0; i < a->len; i++) dpush(t, a->buf[i]);
+            if (h->arity == ARR_WORDS)
+                for (int64_t i = 0; i < a->len; i++) dpush(t, ((W *)a->buf)[i]);
             free(a->buf);
             break;
         }
@@ -558,7 +566,8 @@ static void mark_shared(W w) {
         case T_CONT: break; /* never reached: a continuation is never shared */
         case T_ARRAY: {
             Arr *a = (Arr *)h;
-            for (int64_t i = 0; i < a->len; i++) mpush(t, a->buf[i]);
+            if (h->arity == ARR_WORDS) /* a packed array holds no references */
+                for (int64_t i = 0; i < a->len; i++) mpush(t, ((W *)a->buf)[i]);
             break;
         }
         case T_REF: mpush(t, ((RefO *)h)->v); break;
@@ -3053,40 +3062,69 @@ static Arr *want_arr(int32_t fid, W w) {
     if (!IS_PTR(w) || HDR(w)->tag != T_ARRAY) INTERNAL(fid, "expected an Array");
     return AS(Arr, w);
 }
+/* The out-of-line failure of an array bounds check, inline in the IR (P2) or below. */
+__attribute__((noreturn)) void rt_array_oob(int32_t fid, int64_t i, int64_t len) {
+    rt_fault(fid, "eval.index_out_of_bounds", "index %lld is out of bounds for length %lld", (long long)i, (long long)len);
+}
 static int64_t index_in(int32_t fid, int64_t len, int64_t i) {
-    if (i < 0 || i >= len)
-        rt_fault(fid, "eval.index_out_of_bounds", "index %lld is out of bounds for length %lld", (long long)i, (long long)len);
+    if (i < 0 || i >= len) rt_array_oob(fid, i, len);
     return i;
 }
-static W mk_array(int32_t fid, int64_t n) {
-    Arr *a = obj_new(fid, T_ARRAY, 0, sizeof(Arr));
+static inline int is_bool_word(W w) { return (w & 31) == (W)mk_bool(0); }
+/* Element i of `a`, as a word (not counted). */
+static inline W arr_load(Arr *a, int64_t i) {
+    if (a->h.arity == ARR_BITS) return mk_bool((((unsigned char *)a->buf)[i >> 3] >> (i & 7)) & 1);
+    return ((W *)a->buf)[i];
+}
+/* Stores `v` (not counted) as element i of `a`; in a packed array, `v` is a Bool. */
+static inline void arr_store(Arr *a, int64_t i, W v) {
+    if (a->h.arity == ARR_BITS) {
+        unsigned char *b = (unsigned char *)a->buf + (i >> 3), m = (unsigned char)(1u << (i & 7));
+        *b = (unsigned char)(imm_payload(v) & 1 ? *b | m : *b & ~m);
+    } else ((W *)a->buf)[i] = v;
+}
+/* The bytes (ARR_BITS) or words a buffer of `cap` elements takes. */
+static size_t arr_bytes(uint16_t layout, int64_t cap) {
+    return layout == ARR_BITS ? ((size_t)cap + 7) / 8 : (size_t)cap * sizeof(W);
+}
+static W mk_array_of(int32_t fid, int64_t n, uint16_t layout) {
+    Arr *a = obj_new(fid, T_ARRAY, layout, sizeof(Arr));
     a->len = n;
     a->cap = n > 0 ? n : 4;
-    a->buf = malloc((size_t)a->cap * sizeof(W));
+    a->buf = malloc(arr_bytes(layout, a->cap));
     if (!a->buf) rt_fault(fid, "eval.out_of_memory", "allocating an array of %lld failed", (long long)n);
     return (W)(intptr_t)a;
 }
+/* A word array of n elements, to be filled through arr_words. */
+static W mk_array(int32_t fid, int64_t n) { return mk_array_of(fid, n, ARR_WORDS); }
+static inline W *arr_words(W a) { return (W *)AS(Arr, a)->buf; }
 W rt_p_array_new(int32_t fid, W n, W x) {
     int64_t k = want_int(fid, n);
     if (k < 0) rt_fault(fid, "eval.index_out_of_bounds", "cannot make an array of length %lld", (long long)k);
     if (k > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "an array of %lld is larger than the limit of %lld", (long long)k, MAX_ALLOC);
+    if (is_bool_word(x)) { /* every element of the array is a Bool, for its whole life */
+        W a = mk_array_of(fid, k, ARR_BITS);
+        memset(AS(Arr, a)->buf, imm_payload(x) ? 0xFF : 0, arr_bytes(ARR_BITS, AS(Arr, a)->cap));
+        return a;
+    }
     W a = mk_array(fid, k);
-    for (int64_t i = 0; i < k; i++) AS(Arr, a)->buf[i] = x;
+    for (int64_t i = 0; i < k; i++) arr_words(a)[i] = x;
     inc_by(x, (uint64_t)k);
     return a;
 }
 W rt_p_array_length(int32_t fid, W a) { return mk_int(want_arr(fid, a)->len); }
 W rt_p_array_get(int32_t fid, W i, W a) {
     Arr *x = want_arr(fid, a);
-    W v = x->buf[index_in(fid, x->len, want_int(fid, i))];
+    W v = arr_load(x, index_in(fid, x->len, want_int(fid, i)));
     rt_inc(v);
     return v;
 }
 W rt_p_array_set(int32_t fid, W i, W v, W a) {
     Arr *x = want_arr(fid, a);
     int64_t k = index_in(fid, x->len, want_int(fid, i));
-    W old = x->buf[k];
-    x->buf[k] = v;
+    if (x->h.arity == ARR_BITS) { arr_store(x, k, v); return UNIT; } /* a Bool: not counted */
+    W old = ((W *)x->buf)[k];
+    ((W *)x->buf)[k] = v;
     rt_inc(v); /* before the dec: storing a value over itself must not free it */
     rt_dec(old);
     return UNIT;
@@ -3095,7 +3133,7 @@ W rt_p_array_set(int32_t fid, W i, W v, W a) {
  * are all such words, so neither the new value nor the old one needs counting. */
 W rt_p_array_set_imm(int32_t fid, W i, W v, W a) {
     Arr *x = want_arr(fid, a);
-    x->buf[index_in(fid, x->len, want_int(fid, i))] = v;
+    arr_store(x, index_in(fid, x->len, want_int(fid, i)), v);
     return UNIT;
 }
 W rt_p_array_push(int32_t fid, W v, W a) {
@@ -3104,12 +3142,12 @@ W rt_p_array_push(int32_t fid, W v, W a) {
     if (x->len == x->cap) {
         /* The array keeps its old buffer until the new one exists: a fault must not leave it
          * with a NULL one that a later decrement would walk (R14). */
-        W *grown = realloc(x->buf, (size_t)x->cap * 2 * sizeof(W));
+        void *grown = realloc(x->buf, arr_bytes(x->h.arity, x->cap * 2));
         if (!grown) rt_fault(fid, "eval.out_of_memory", "growing an array failed");
         x->buf = grown;
         x->cap *= 2;
     }
-    x->buf[x->len++] = v;
+    arr_store(x, x->len++, v);
     rt_inc(v);
     return UNIT;
 }
@@ -3190,19 +3228,19 @@ W rt_p_bytes_from_array(int32_t fid, W a) {
     Arr *x = want_arr(fid, a);
     if (x->len > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "a byte string of %lld is larger than the limit of %lld", (long long)x->len, MAX_ALLOC);
     for (int64_t k = 0; k < x->len; k++) {
-        int64_t v = want_int(fid, x->buf[k]);
+        int64_t v = want_int(fid, arr_load(x, k)); /* an (Array Int): words */
         if (v < 0 || v > 255) rt_fault(fid, "eval.bad_byte", "element %lld is %lld, which is not a byte (0..=255)", (long long)k, (long long)v);
     }
     Byt *s = obj_new(fid, T_BYTES, 0, sizeof(Byt) + (size_t)x->len);
     s->len = x->len;
-    for (int64_t k = 0; k < x->len; k++) s->b[k] = (unsigned char)int_of(x->buf[k]);
+    for (int64_t k = 0; k < x->len; k++) s->b[k] = (unsigned char)int_of(arr_load(x, k));
     return (W)(intptr_t)s;
 }
 W rt_p_bytes_to_array(int32_t fid, W a) {
     Byt *x = want_bytes(fid, a);
     if (x->len > MAX_ALLOC) rt_fault(fid, "eval.out_of_memory", "an array of %lld is larger than the limit of %lld", (long long)x->len, MAX_ALLOC);
     W r = mk_array(fid, x->len);
-    for (int64_t k = 0; k < x->len; k++) AS(Arr, r)->buf[k] = mk_int(x->b[k]);
+    for (int64_t k = 0; k < x->len; k++) arr_words(r)[k] = mk_int(x->b[k]);
     return r;
 }
 
@@ -3654,7 +3692,7 @@ W rt_p_list_dir(int32_t fid, W p) {
     else {
         if (n > 1) qsort(names, n, sizeof *names, cmp_cstr);
         W a = mk_array(fid, (int64_t)n);
-        for (size_t i = 0; i < n; i++) AS(Arr, a)->buf[i] = mk_str(fid, names[i], (int64_t)strlen(names[i]));
+        for (size_t i = 0; i < n; i++) arr_words(a)[i] = mk_str(fid, names[i], (int64_t)strlen(names[i]));
         r = mk_ctor1(fid, P_OK, a);
     }
     for (size_t i = 0; i < n; i++) free(names[i]);
@@ -4464,7 +4502,7 @@ W rt_p_net_resolve(int32_t fid, W h) {
     if (e) return net_err(fid, e);
     W a = mk_array(fid, (int64_t)n);
     char ip[48];
-    for (size_t i = 0; i < n; i++) AS(Arr, a)->buf[i] = mk_str(fid, ip_text(&v[i], ip), (int64_t)strlen(ip));
+    for (size_t i = 0; i < n; i++) arr_words(a)[i] = mk_str(fid, ip_text(&v[i], ip), (int64_t)strlen(ip));
     return net_ok(fid, a);
 }
 /* Plan A12: binds the first resolved address. */
@@ -5077,7 +5115,7 @@ W rt_p_args(int32_t fid, W u) {
     (void)u;
     int64_t n = g_argc > 1 ? g_argc - 1 : 0;
     W a = mk_array(fid, n);
-    for (int64_t i = 0; i < n; i++) AS(Arr, a)->buf[i] = mk_str(fid, g_argv[i + 1], (int64_t)strlen(g_argv[i + 1]));
+    for (int64_t i = 0; i < n; i++) arr_words(a)[i] = mk_str(fid, g_argv[i + 1], (int64_t)strlen(g_argv[i + 1]));
     return a;
 }
 /* The message is written by length: an embedded NUL must not cut it short. */
@@ -5501,7 +5539,7 @@ static int compare_words(int32_t fid, W a0, W b0, const char *op) {
                 cpush(t, fid, (CItem){0, 0, 0, 0, CMP_LEAVE}); /* once the contents are compared */
                 cpush(t, fid, (CItem){0, 0, x->len, y->len, CMP_LENGTHS});
                 int64_t m = x->len < y->len ? x->len : y->len;
-                for (int64_t i = m - 1; i >= 0; i--) cpush(t, fid, (CItem){x->buf[i], y->buf[i], 0, 0, CMP_PAIR});
+                for (int64_t i = m - 1; i >= 0; i--) cpush(t, fid, (CItem){arr_load(x, i), arr_load(y, i), 0, 0, CMP_PAIR});
                 o = 0;
                 break;
             }
@@ -5588,7 +5626,7 @@ W rt_p_hash(int32_t fid, W w0) {
             fnv_word(&fnv, 8);
             fnv_word(&fnv, (uint64_t)a->len);
             HPUSH(HASH_LEAVE); /* once the elements are hashed */
-            for (int64_t i = a->len - 1; i >= 0; i--) HPUSH(a->buf[i]);
+            for (int64_t i = a->len - 1; i >= 0; i--) HPUSH(arr_load(a, i));
             break;
         }
         case T_REF:
@@ -5879,6 +5917,7 @@ W rt_p_show(int32_t fid, W w0) {
         }
         Hdr *h = HDR(w);
         W *items = NULL;
+        Arr *arr = NULL; /* an array's elements, read through arr_load (P2) */
         int64_t n = 0;
         switch (h->tag) {
         case T_STR: show_str(&out, AS(Str, w)); continue;
@@ -5929,13 +5968,13 @@ W rt_p_show(int32_t fid, W w0) {
         case T_REF:
             if (!path_enter(fid, &g.p, w)) { puts_(&out, "<cycle>"); continue; }
             SPUSH(SHOW_LEAVE, ""); /* below the `)`: once the contents are shown */
-            if (h->tag == T_ARRAY) { puts_(&out, "(array"); items = AS(Arr, w)->buf; n = AS(Arr, w)->len; }
+            if (h->tag == T_ARRAY) { puts_(&out, "(array"); arr = AS(Arr, w); n = arr->len; }
             else { puts_(&out, "(ref"); items = &AS(RefO, w)->v; n = 1; }
             break;
         default: puts_(&out, "("); puts_(&out, alang_ctor_names[h->tag]); items = AS(Ctor, w)->f; n = h->arity;
         }
         SPUSH(0, ")");
-        for (int64_t i = n - 1; i >= 0; i--) { SPUSH(items[i], NULL); SPUSH(0, " "); }
+        for (int64_t i = n - 1; i >= 0; i--) { SPUSH(arr ? arr_load(arr, i) : items[i], NULL); SPUSH(0, " "); }
     }
 #undef SPUSH
     return mk_str(fid, out.b ? out.b : "", (int64_t)out.n);

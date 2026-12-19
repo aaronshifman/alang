@@ -257,6 +257,33 @@ fn faults_match_the_interpreter() {
             "eval.bad_byte",
             true,
         ),
+        // P2: out of bounds on a bit-packed (Array Bool), below 0, at the length, far past it
+        // and past a pushed element, gives the word array's code and message.
+        (
+            "(def main (fn () (let ((x (array-get -1 (array-new 9 true)))) unit)))",
+            "eval.index_out_of_bounds",
+            true,
+        ),
+        (
+            "(def main (fn () (let ((x (array-get 9 (array-new 9 true)))) unit)))",
+            "eval.index_out_of_bounds",
+            true,
+        ),
+        (
+            "(def main (fn () (let ((x (array-set! 4611686018427387903 false (array-new 9 true)))) unit)))",
+            "eval.index_out_of_bounds",
+            true,
+        ),
+        (
+            "(def main (fn () (let ((a (array-new 8 false)) (u (array-push! true a)) (x (array-set! 9 true a))) unit)))",
+            "eval.index_out_of_bounds",
+            true,
+        ),
+        (
+            "(def main (fn () (let ((x (array-get -4611686018427387904 (array-new 0 false)))) unit)))",
+            "eval.index_out_of_bounds",
+            true,
+        ),
         // Doubling one byte 27 times: the last append, 2^27 bytes, is over the limit of 10^8.
         (
             "(def dbl (fn (b k) (if (<= k 0) b (dbl (bytes-append b b) (- k 1)))))\n\
@@ -1602,6 +1629,120 @@ fn eq_with_one_scalar_operand_matches_the_interpreter() {
     lines.push("((fn (b) (eq (not b) false)) true)".into());
     lines.push("((fn (b) (eq (not b) false)) false)".into());
     same_results(&lines);
+}
+
+/// Copies of std.list's List and helpers and of std.array's polymorphic functions (this crate's
+/// tests have no std): each works on an `(Array a)` without knowing it holds Bools.
+const STD_ARRAY_DEFS: &str = "\
+    (data (List a) (Nil) (Cons a (List a)))\n\
+    (def map : (forall (a b e) (-> (-> a (! e b)) (List a) (! e (List b)))) (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (let ((y (f x))) (Cons y (map f r)))))))\n\
+    (def fold : (forall (a b e) (-> (-> b a (! e b)) b (List a) (! e b))) (fn (f acc xs) (match xs ((Nil) acc) ((Cons x r) (fold f (f acc x) r)))))\n\
+    (def range : (-> Int Int (! [div] (List Int))) (fn (lo hi) (if (>= lo hi) (Nil) (Cons lo (range (+ lo 1) hi)))))\n\
+    (assume-total range)\n\
+    (def array-to-list : (forall (a) (-> (Array a) (! [st exn div] (List a)))) (fn (a) (map (fn (i) (array-get i a)) (range 0 (array-length a)))))\n\
+    (def array-from-list : (forall (a) (-> (List a) (! [st exn] (Option (Array a))))) (fn (xs) (match xs \
+      ((Nil) (None)) \
+      ((Cons x r) (let ((a (array-new 1 x))) (let ((u (fold (fn (v y) (array-push! y a)) unit r))) (Some a)))))))\n\
+    (def array-map : (forall (a b e) (-> (-> a (! e b)) (Array a) (! [st exn div | e] (Option (Array b))))) \
+      (fn (f a) (array-from-list (map f (array-to-list a)))))\n\
+    (def array-fold : (forall (a b e) (-> (-> b a (! e b)) b (Array a) (! [st exn div | e] b))) \
+      (fn (f init a) (fold f init (array-to-list a))))\n\
+    (def array-fill : (forall (a) (-> a (Array a) (! [st exn] Unit))) (fn (x a) (fold (fn (u i) (array-set! i x a)) unit (range 0 (array-length a)))))\n\
+    (def pr (fn (x) (println (string-append (show x) (string-append \" \" (show (hash x)))))))\n";
+
+/// P2: bit-packed `(Array Bool)` through the polymorphic std array functions and user functions
+/// over `(Array a)`, at lengths around the byte and word boundaries, agrees with the interpreter
+/// (show and hash of each result) and leaks nothing.
+#[test]
+fn packed_bool_arrays_through_polymorphic_code_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    same_output(&format!(
+        "{STD_ARRAY_DEFS}\
+         (def every-third (fn (a) (array-fold (fn (n i) (let ((u (array-set! i (eq 0 (% i 3)) a))) (+ n 1))) 0 \
+           (match (array-from-list (range 0 (array-length a))) ((Some ix) ix) ((None) (array-new 0 0))))))\n\
+         (def swap (fn (a i j) (let ((x (array-get i a)) (u (array-set! i (array-get j a) a))) (array-set! j x a))))\n\
+         (def count (fn (a) (array-fold (fn (n b) (if b (+ n 1) n)) 0 a)))\n\
+         (def main (fn () (do \
+           (pr (map (fn (n) (let ((a (array-new n false)) (k (every-third a))) (Pair k a))) \
+             (Cons 0 (Cons 1 (Cons 7 (Cons 8 (Cons 9 (Cons 63 (Cons 64 (Cons 65 (Nil)))))))))))\
+           (pr (map (fn (n) (count (array-new n true))) (Cons 0 (Cons 8 (Cons 65 (Nil))))))\
+           (pr (array-map (fn (b) (not b)) (array-new 10 true)))\
+           (pr (array-map (fn (b) (if b 1 0)) (array-new 3 true)))\
+           (pr (array-map (fn (n) (> n 1)) (array-new 3 2)))\
+           (pr (array-from-list (Cons true (Cons false (Cons false (Cons true (Cons true (Cons false (Cons true (Cons false (Cons true (Nil))))))))))))\
+           (pr (match (array-from-list (Cons false (Cons true (Nil)))) ((Some a) (array-to-list a)) ((None) (Nil))))\
+           (let ((a (array-new 17 false))) (do (array-fill true a) (swap a 0 16) (array-set! 3 false a) (swap a 3 9) (pr a) \
+             (array-fill false a) (pr (array-to-list a))))\
+           (let ((a (array-new 4 1))) (do (array-fill 9 a) (swap a 0 1) (array-set! 2 (array-get 0 a) a) (pr a))))))"
+    ));
+}
+
+/// P2: `array-push!` on a bit-packed `(Array Bool)` across the initial capacity (4) and the 8- and
+/// 64-element boundaries, from an empty array and from non-empty ones, agrees with the
+/// interpreter at each step.
+#[test]
+fn packed_bool_array_push_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    same_output(&format!(
+        "{STD_ARRAY_DEFS}\
+         (def grow (fn (a i n) (if (>= i n) unit (let ((u (array-push! (eq 1 (% i 3)) a)) \
+           (v (if (< i 10) (pr a) (if (if (>= i 62) (<= i 66) false) (pr a) (if (eq i 129) (pr a) unit))))) (grow a (+ i 1) n)))))\n\
+         (def main (fn () (let ((e (array-new 0 true)) (u (grow e 0 130)) (v (array-set! 64 true e)) (w (pr (array-get 64 e))) \
+           (a (array-new 3 true)) (u2 (grow a 0 70)) (b (array-new 8 false)) (u3 (grow b 0 1)) (u4 (pr b)) \
+           (c (array-new 64 true)) (u5 (array-push! false c)) (u6 (pr c))) unit)))"
+    ));
+}
+
+/// P2: show, eq, compare and hash of bit-packed `(Array Bool)`s, alone, nested in arrays and held
+/// in records and constructors, agree with the interpreter (hash values included).
+#[test]
+fn packed_bool_array_show_eq_compare_hash_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines = Vec::new();
+    let arrays = [
+        "(array-new 0 true)",
+        "(array-new 1 false)",
+        "(array-new 3 true)",
+        "(let ((a (array-new 3 true))) (do (array-set! 1 false a) a))",
+        "(let ((a (array-new 9 false))) (do (array-set! 8 true a) a))",
+        "(let ((a (array-new 3 true))) (do (array-push! false a) a))",
+    ];
+    for x in arrays {
+        lines.push(x.to_string());
+        lines.push(format!("(array-new 2 {x})"));
+        lines.push(format!("(Pair {x} (Some (array-new 2 {x})))"));
+        lines.push(format!("(Box {x})"));
+        for y in arrays {
+            lines.push(format!("(eq {x} {y})"));
+            lines.push(format!("(compare {x} {y})"));
+            lines.push(format!("(compare (array-new 1 {x}) (array-new 1 {y}))"));
+            lines.push(format!("(eq (Box {x}) (Box {y}))"));
+            lines.push(format!("(eq (hash {x}) (hash {y}))"));
+        }
+    }
+    // same_results with a record type in scope
+    for chunk in lines.chunks(100) {
+        let body: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                format!(
+                    "(u{i} (let ((r {e})) (println (string-append \"{label} \" (string-append (show r) (string-append \" \" (show (hash r))))))))",
+                    label = e.replace('"', "\\\"")
+                )
+            })
+            .collect();
+        same_output(&format!(
+            "(data (Box a) (Box a))\n(def main (fn () (let ({}) unit)))",
+            body.join(" ")
+        ));
+    }
 }
 
 /// P1 F6: arrays of Bools set through the scalar path, and of Strings through the counting one,

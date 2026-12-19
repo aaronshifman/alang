@@ -952,5 +952,6 @@ declare i64 @rt_take_k(ptr)
 declare i64 @rt_take_clause(ptr)
 declare void @rt_unwound(ptr) noreturn
 declare i64 @rt_p_array_set_imm(i32, i64, i64, i64)
+declare void @rt_array_oob(i32, i64, i64) noreturn
 declare i32 @__gcc_personality_v0(...)
 ";

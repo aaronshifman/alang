@@ -1311,11 +1311,13 @@ fn array_sites_record_their_element_type() {
          (def gb2 (fn (a) (if (array-get 0 a) 1 0)))\n\
          (def su (fn (a) (array-set! 0 unit a)))\n\
          (def gf (fn (a) ((array-get 0 a) 1)))\n\
-         (def go (fn (a) (match (array-get 0 a) ((Some n) n) ((None) 0))))",
+         (def go (fn (a) (match (array-get 0 a) ((Some n) n) ((None) 0))))\n\
+         (def gc (fn (a) (char->int (array-get 0 a))))",
         "(let ((b (array-new 1 true)) (x (gb2 b)) (y (sb b)) (z (gi (array-new 1 0))) \
            (w (sc (array-new 1 #\\y))) (v (gs (array-new 1 \"s\"))) (u (sa (array-new 1 (array-new 1 false)))) \
            (t (gp b 0)) (s (sp b true)) (r (su (array-new 1 unit))) \
-           (q (gf (array-new 1 (fn (n) (+ n 1))))) (o (go (array-new 1 (Some 2))))) unit)",
+           (q (gf (array-new 1 (fn (n) (+ n 1))))) (o (go (array-new 1 (Some 2)))) \
+           (k (gc (array-new 1 #\\z)))) unit)",
     );
     assert_eq!(elems(&p, "su", Prim::ArraySet), [Elem::Imm]);
     assert_eq!(elems(&p, "gf", Prim::ArrayGet), [Elem::Word]);
@@ -1323,7 +1325,8 @@ fn array_sites_record_their_element_type() {
     assert_eq!(elems(&p, "gb2", Prim::ArrayGet), [Elem::Bool]);
     assert_eq!(elems(&p, "sb", Prim::ArraySet), [Elem::Bool]);
     assert_eq!(elems(&p, "gi", Prim::ArrayGet), [Elem::Imm]);
-    assert_eq!(elems(&p, "sc", Prim::ArraySet), [Elem::Imm]);
+    assert_eq!(elems(&p, "sc", Prim::ArraySet), [Elem::Char]);
+    assert_eq!(elems(&p, "gc", Prim::ArrayGet), [Elem::Char]);
     assert_eq!(elems(&p, "gs", Prim::ArrayGet), [Elem::Word]);
     assert_eq!(elems(&p, "sa", Prim::ArraySet), [Elem::Word]);
     assert_eq!(elems(&p, "gp", Prim::ArrayGet), [Elem::Any]);

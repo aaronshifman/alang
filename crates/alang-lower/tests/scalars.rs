@@ -252,19 +252,21 @@ fn array_gets(p: &Program, name: &str) -> Vec<bool> {
         .collect()
 }
 
-/// P3: an `array-get` of an Int or Bool element is a scalar by its type; one of a String or
+/// P3: an `array-get` of an Int, Bool or Char element is a scalar by its type; one of a String or
 /// of an unknown element type is not.
 #[test]
 fn array_get_results_follow_the_element_type() {
     let p = lowered(
         "(def gi (fn (a) (+ 1 (array-get 0 a))))\n(def gb (fn (a) (if (array-get 0 a) 1 0)))\n\
          (def gs (fn (a) (string-append \"\" (array-get 0 a))))\n\
-         (def gp (fn (a i) (array-get i a)))",
+         (def gp (fn (a i) (array-get i a)))\n(def gc (fn (a) (char->int (array-get 0 a))))",
         "(let ((x (gi (array-new 1 0))) (y (gb (array-new 1 true))) \
-           (z (gs (array-new 1 \"s\"))) (w (gp (array-new 1 0) 0))) unit)",
+           (z (gs (array-new 1 \"s\"))) (w (gp (array-new 1 0) 0)) \
+           (v (gc (array-new 1 #\\a)))) unit)",
     );
     assert_eq!(array_gets(&p, "gi"), [true]);
     assert_eq!(array_gets(&p, "gb"), [true]);
     assert_eq!(array_gets(&p, "gs"), [false]);
     assert_eq!(array_gets(&p, "gp"), [false]);
+    assert_eq!(array_gets(&p, "gc"), [true]);
 }

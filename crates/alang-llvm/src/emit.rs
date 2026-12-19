@@ -462,8 +462,9 @@ impl Emitter {
     /// typing: they drop runtime.c's `want_arr` check on the array and `want_int` on the index,
     /// so an ill-typed word there is read as an array or an index unchecked.
     ///
-    /// P3: `elem` is the site's static element type. A known one (`Bool`, `Imm`, `Word`) emits
-    /// only the live layout, with no layout-flag load or branch; `Any` keeps P2's flag branch.
+    /// P3: `elem` is the site's static element type. A known one (`Bool`, `Char`, `Imm`, `Word`)
+    /// emits only the live layout, with no layout-flag load or branch; `Any` keeps P2's flag
+    /// branch.
     fn inline_prim(
         &mut self,
         fid: FunId,
@@ -552,9 +553,10 @@ impl Emitter {
             }
             // P1 F6: a scalar value means scalar elements, so neither it nor the old one is
             // counted. Any other value keeps the call, which counts and handles both layouts.
-            // P3: so does a Bool or Imm site, whatever the scalars pass knows of the value.
+            // P3: so does a Bool, Char or Imm site, whatever the scalars pass knows of the value.
             Prim::ArraySet
-                if matches!(elem, Elem::Bool | Elem::Imm) || self.sc.get(fid, args[1]) =>
+                if matches!(elem, Elem::Bool | Elem::Char | Elem::Imm)
+                    || self.sc.get(fid, args[1]) =>
             {
                 let s = site.expect("array-set! may unwind, so it always has a site");
                 self.array_set_scalar(&mut o, fid, v, args, elem, s);
@@ -659,8 +661,8 @@ impl Emitter {
     /// when the scalars pass knows the result is one). Only bits below `len` are read: the rest
     /// of the last byte is unspecified. Ends at the site's label, which the phis after it name.
     ///
-    /// P3: a `Bool` site emits only the packed path and an `Imm`/`Word` site only the word path,
-    /// defining the result directly (no phi); an `Imm` element is never counted.
+    /// P3: a `Bool` site emits only the packed path and a `Char`/`Imm`/`Word` site only the word
+    /// path, defining the result directly (no phi); a `Char` or `Imm` element is never counted.
     fn array_get(
         &mut self,
         o: &mut String,
@@ -673,8 +675,8 @@ impl Emitter {
         let (n, ix, buf) = self.array_access(o, fid, args[0], args[1], elem, s);
         let fast = format!("b{}_{}", s.block, s.stmt);
         let dst = format!("%v{v}");
-        // An `Imm` element is scalar by its type: this holds without the scalars pass.
-        let counted = elem != Elem::Imm && !self.sc.get(fid, v);
+        // A `Char` or `Imm` element is scalar by its type: this holds without the scalars pass.
+        let counted = !matches!(elem, Elem::Char | Elem::Imm) && !self.sc.get(fid, v);
         match elem {
             Elem::Any => {
                 let (wp, ww) = (self.t(), self.t());
@@ -690,7 +692,7 @@ impl Emitter {
                 self.get_packed(o, &ix, &buf, &dst);
                 let _ = writeln!(o, "  br label %{fast}\n{fast}:");
             }
-            Elem::Imm | Elem::Word => {
+            Elem::Char | Elem::Imm | Elem::Word => {
                 self.get_word(o, &ix, &buf, &dst, counted);
                 let _ = writeln!(o, "  br label %{fast}\n{fast}:");
             }
@@ -721,12 +723,12 @@ impl Emitter {
         }
     }
 
-    /// P2: `array-set!` of a scalar (known by the scalars pass, or by a Bool/Imm element type)
+    /// P2: `array-set!` of a scalar (known by the scalars pass, or by a Bool/Char/Imm element type)
     /// inline. Packed: rewrite the element's bit of its byte with the value's payload bit
     /// (`v >> 5 & 1`). Words: a plain store (P1 F6: nothing to count). Yields `unit`.
     ///
-    /// P3: a `Bool` site emits only the packed path; an `Imm` site, or a `Word` site whose value
-    /// the scalars pass knows is scalar, only the word store.
+    /// P3: a `Bool` site emits only the packed path; a `Char` or `Imm` site, or a `Word` site
+    /// whose value the scalars pass knows is scalar, only the word store.
     fn array_set_scalar(
         &mut self,
         o: &mut String,
@@ -746,7 +748,7 @@ impl Emitter {
                 self.set_word(o, &ix, &buf, &x);
             }
             Elem::Bool => self.set_packed(o, &ix, &buf, &x),
-            Elem::Imm | Elem::Word => self.set_word(o, &ix, &buf, &x),
+            Elem::Char | Elem::Imm | Elem::Word => self.set_word(o, &ix, &buf, &x),
         }
         let _ = writeln!(
             o,

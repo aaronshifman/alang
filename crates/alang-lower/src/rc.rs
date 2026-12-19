@@ -325,13 +325,7 @@ mod tests {
 
     #[test]
     fn borrowed_values_are_dropped_after_their_last_use() {
-        let len = Stmt::Let(
-            1,
-            Op::Prim {
-                prim: Prim::StringLength,
-                args: vec![0],
-            },
-        );
+        let len = Stmt::Let(1, Op::prim(Prim::StringLength, vec![0]));
         let f = fun(
             vec![0],
             vec![block(vec![], vec![len.clone()], Term::Ret(1))],
@@ -349,13 +343,7 @@ mod tests {
                 fields: vec![0, 0],
             },
         );
-        let len = Stmt::Let(
-            2,
-            Op::Prim {
-                prim: Prim::StringLength,
-                args: vec![0],
-            },
-        );
+        let len = Stmt::Let(2, Op::prim(Prim::StringLength, vec![0]));
         let f = fun(
             vec![0],
             vec![block(vec![], vec![pair.clone(), len.clone()], Term::Ret(1))],
@@ -475,13 +463,7 @@ mod tests {
             vec![block(
                 vec![],
                 vec![
-                    Stmt::Let(
-                        1,
-                        Op::Prim {
-                            prim: Prim::StringLength,
-                            args: vec![0],
-                        },
-                    ),
+                    Stmt::Let(1, Op::prim(Prim::StringLength, vec![0])),
                     Stmt::Let(
                         2,
                         Op::Call {
@@ -523,13 +505,7 @@ mod tests {
                 fields: vec![0, 0],
             },
         );
-        let len = Stmt::Let(
-            2,
-            Op::Prim {
-                prim: Prim::StringLength,
-                args: vec![0],
-            },
-        );
+        let len = Stmt::Let(2, Op::prim(Prim::StringLength, vec![0]));
         let mut b = block(vec![], vec![pair.clone(), len.clone()], Term::Ret(1));
         b.origins = vec![7, 8, 9];
         b.marks = vec![
@@ -624,13 +600,7 @@ mod tests {
             vec![block(
                 vec![],
                 vec![
-                    Stmt::Let(
-                        1,
-                        Op::Prim {
-                            prim: Prim::StringLength,
-                            args: vec![0],
-                        },
-                    ),
+                    Stmt::Let(1, Op::prim(Prim::StringLength, vec![0])),
                     Stmt::Let(
                         2,
                         Op::Call {

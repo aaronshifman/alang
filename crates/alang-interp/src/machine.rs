@@ -1234,7 +1234,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn op(&mut self, dst: Var, op: &'p Op) -> Result<Step, Fault> {
-        if let (Some(guard), Op::Prim { prim, args }) = (self.guard, op) {
+        if let (Some(guard), Op::Prim { prim, args, .. }) = (self.guard, op) {
             match guard {
                 Guard::Watch => self.note_write(*prim, args)?,
                 g => self.check_guard(*prim, args, g)?,
@@ -1361,6 +1361,7 @@ impl<'p> Machine<'p, '_, '_> {
             Op::Prim {
                 prim: Prim::Scope,
                 args,
+                ..
             } => {
                 if let Some(s) = self.yield_point()? {
                     return Ok(s);
@@ -1371,6 +1372,7 @@ impl<'p> Machine<'p, '_, '_> {
             Op::Prim {
                 prim: Prim::Timeout,
                 args,
+                ..
             } => {
                 if let Some(s) = self.yield_point()? {
                     return Ok(s);
@@ -1381,6 +1383,7 @@ impl<'p> Machine<'p, '_, '_> {
             Op::Prim {
                 prim: Prim::Race,
                 args,
+                ..
             } => {
                 if let Some(s) = self.yield_point()? {
                     return Ok(s);
@@ -1391,6 +1394,7 @@ impl<'p> Machine<'p, '_, '_> {
             Op::Prim {
                 prim: Prim::WithMutex,
                 args,
+                ..
             } => {
                 if let Some(s) = self.yield_point()? {
                     return Ok(s);
@@ -1401,6 +1405,7 @@ impl<'p> Machine<'p, '_, '_> {
             Op::Prim {
                 prim: Prim::CatchFault,
                 args,
+                ..
             } => {
                 // Not a yield point, but the thunk may be a continuation: a drop point first.
                 if self.drop_point(DropAt::Stmt)? {
@@ -1412,6 +1417,7 @@ impl<'p> Machine<'p, '_, '_> {
             Op::Prim {
                 prim: Prim::Within,
                 args,
+                ..
             } => {
                 if let Some(s) = self.yield_point()? {
                     return Ok(s);
@@ -1419,7 +1425,7 @@ impl<'p> Machine<'p, '_, '_> {
                 let (ms, f) = (self.int(self.get(args[0]))?, self.get(args[1]));
                 return self.within(dst, ms, f);
             }
-            Op::Prim { prim, args } => {
+            Op::Prim { prim, args, .. } => {
                 if prim.yields()
                     && let Some(s) = self.yield_point()?
                 {

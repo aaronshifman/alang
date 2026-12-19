@@ -710,13 +710,7 @@ fn lowered_code_is_unchanged_apart_from_debug_information() {
         f.blocks[0].stmts,
         [
             Stmt::Let(1, Op::Const(Const::Int(1))),
-            Stmt::Let(
-                2,
-                Op::Prim {
-                    prim: Prim::Add,
-                    args: vec![0, 1],
-                },
-            ),
+            Stmt::Let(2, Op::prim(Prim::Add, vec![0, 1]),),
             Stmt::Dec(0),
             Stmt::Dec(1),
         ]
@@ -1292,4 +1286,64 @@ fn an_extension_of_a_program_without_canonical_types_fills_the_table() {
             .all(Option::is_none)
     );
     assert_eq!(canon_of(&ext, "Wr").fun, fun(&ext, "canon%Wr").0);
+}
+
+fn elems(p: &Program, name: &str, prim: Prim) -> Vec<Elem> {
+    let (_, f) = fun(p, name);
+    ops(f)
+        .iter()
+        .filter_map(|o| match o {
+            Op::Prim { prim: q, elem, .. } if *q == prim => Some(*elem),
+            _ => None,
+        })
+        .collect()
+}
+
+/// P3: a direct array-get/array-set! site records what its element type says about the layout.
+#[test]
+fn array_sites_record_their_element_type() {
+    let p = lowered(
+        "(def gb (fn (a) (array-get 0 a)))\n(def sb (fn (a) (array-set! 0 false a)))\n\
+         (def gi (fn (a) (+ 1 (array-get 0 a))))\n(def sc (fn (a) (array-set! 0 #\\x a)))\n\
+         (def gs (fn (a) (string-append \"\" (array-get 0 a))))\n\
+         (def sa (fn (a) (array-set! 0 (array-new 1 true) a)))\n\
+         (def gp (fn (a i) (array-get i a)))\n(def sp (fn (a x) (array-set! 0 x a)))\n\
+         (def gb2 (fn (a) (if (array-get 0 a) 1 0)))",
+        "(let ((b (array-new 1 true)) (x (gb2 b)) (y (sb b)) (z (gi (array-new 1 0))) \
+           (w (sc (array-new 1 #\\y))) (v (gs (array-new 1 \"s\"))) (u (sa (array-new 1 (array-new 1 false)))) \
+           (t (gp b 0)) (s (sp b true))) unit)",
+    );
+    assert_eq!(elems(&p, "gb2", Prim::ArrayGet), [Elem::Bool]);
+    assert_eq!(elems(&p, "sb", Prim::ArraySet), [Elem::Bool]);
+    assert_eq!(elems(&p, "gi", Prim::ArrayGet), [Elem::Imm]);
+    assert_eq!(elems(&p, "sc", Prim::ArraySet), [Elem::Imm]);
+    assert_eq!(elems(&p, "gs", Prim::ArrayGet), [Elem::Word]);
+    assert_eq!(elems(&p, "sa", Prim::ArraySet), [Elem::Word]);
+    assert_eq!(elems(&p, "gp", Prim::ArrayGet), [Elem::Any]);
+    assert_eq!(elems(&p, "sp", Prim::ArraySet), [Elem::Any]);
+}
+
+/// P3: a curried array prim (its `/curryK` wrapper) and every other prim stay `Any`.
+#[test]
+fn wrappers_and_other_prims_have_no_element_type() {
+    let p = lowered(
+        "",
+        "(let ((a (array-new 2 true)) (g (array-get 0))) (Pair (g a) (+ 1 2)))",
+    );
+    let mut wrapped = false;
+    for f in &p.funs {
+        for o in ops(f) {
+            if let Op::Prim { prim, elem, .. } = o {
+                let wrapper = f.name.contains("/curry");
+                wrapped |= wrapper && *prim == Prim::ArrayGet;
+                assert!(
+                    *elem == Elem::Any
+                        || (!wrapper && matches!(prim, Prim::ArrayGet | Prim::ArraySet)),
+                    "{} {prim:?} {elem:?}",
+                    f.name
+                );
+            }
+        }
+    }
+    assert!(wrapped, "no array-get wrapper was lowered");
 }

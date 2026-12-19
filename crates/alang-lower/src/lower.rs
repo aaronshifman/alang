@@ -65,7 +65,8 @@ pub fn lower_extension(
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Callee {
     Fun(FunId),
-    Prim(Prim),
+    /// A primitive and, at a direct array site, its array's element type (P3).
+    Prim(Prim, Elem),
     /// Operation `index` of a user effect: a saturated call performs it (V7).
     Op(EffectId, u32),
 }
@@ -764,10 +765,7 @@ impl<'a> Lowerer<'a> {
             HCore::Hole { name, index } => {
                 let label = alang_syntax::hole_label(name.as_deref(), *index);
                 let m = fb.emit(Op::Const(Const::Str(label)));
-                let v = fb.emit(Op::Prim {
-                    prim: Prim::Hole,
-                    args: vec![m],
-                });
+                let v = fb.emit(Op::prim(Prim::Hole, vec![m]));
                 Ok(deliver(fb, v, cont))
             }
             HCore::LetRec { binds, body } => {
@@ -1019,10 +1017,10 @@ impl<'a> Lowerer<'a> {
                     Lowered::Fun { id, arity } => (Some(Callee::Fun(id)), arity, None),
                     Lowered::Caf(g) => (None, 0, Some(fb.emit(Op::Global(g)))),
                 },
-                HCore::Builtin { name, .. } => {
+                HCore::Builtin { name, inst } => {
                     let p = Prim::of(name)
                         .ok_or_else(|| LowerError::Internal(format!("unknown builtin `{name}`")))?;
-                    (Some(Callee::Prim(p)), p.arity(), None)
+                    (Some(Callee::Prim(p, Elem::of(p, inst))), p.arity(), None)
                 }
                 HCore::Op { effect, index, .. } => {
                     let e = self.effect_id(effect)?;
@@ -1057,9 +1055,10 @@ impl<'a> Lowerer<'a> {
                         fun: id,
                         args: vals,
                     }),
-                    Callee::Prim(p) => fb.emit(Op::Prim {
+                    Callee::Prim(p, elem) => fb.emit(Op::Prim {
                         prim: p,
                         args: vals,
+                        elem,
                     }),
                     Callee::Op(effect, index) => {
                         let args = self.perform_args(effect, index, vals)?;
@@ -1091,6 +1090,11 @@ impl<'a> Lowerer<'a> {
     /// Given one more argument it calls `callee` (when that completes it) or returns the closure
     /// of `W(callee, k + 1)`.
     fn wrapper(&mut self, callee: Callee, k: usize) -> Result<FunId, LowerError> {
+        // A primitive's wrappers are shared by every use, so they carry no element type (P3).
+        let callee = match callee {
+            Callee::Prim(p, _) => Callee::Prim(p, Elem::Any),
+            c => c,
+        };
         if let Some(id) = self.wrappers.get(&(callee, k)) {
             return Ok(*id);
         }
@@ -1102,7 +1106,7 @@ impl<'a> Lowerer<'a> {
                 let (name, origin, arity) = self.sigs[&f].clone();
                 (name.clone(), name, origin, arity)
             }
-            Callee::Prim(p) => (p.name().to_string(), String::new(), None, p.arity()),
+            Callee::Prim(p, _) => (p.name().to_string(), String::new(), None, p.arity()),
             Callee::Op(e, i) => {
                 let info = &self.effects[e as usize];
                 let (op, n) = &info.ops[i as usize];
@@ -1125,8 +1129,8 @@ impl<'a> Lowerer<'a> {
         if k + 1 == arity {
             match callee {
                 Callee::Fun(f) => fb.terminate(Term::TailCall { fun: f, args }),
-                Callee::Prim(p) => {
-                    let v = fb.emit(Op::Prim { prim: p, args });
+                Callee::Prim(p, _) => {
+                    let v = fb.emit(Op::prim(p, args));
                     fb.terminate(Term::Ret(v));
                 }
                 Callee::Op(effect, index) => {

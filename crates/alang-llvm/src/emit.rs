@@ -156,6 +156,7 @@ impl Emitter {
                 Op::Prim {
                     prim: Prim::Eq,
                     args,
+                    ..
                 },
             ) if self.scalar_eq(fid, args) => false,
             _ => may_unwind(st),
@@ -432,7 +433,7 @@ impl Emitter {
                 "a typed hole reached native code generation; build.has_holes should have refused it"
                     .into(),
             ),
-            Op::Prim { prim, args } => {
+            Op::Prim { prim, args, .. } => {
                 if let Some(ir) = self.inline_prim(fid, v, *prim, args, site) {
                     o.push_str(&ir);
                 } else {

@@ -170,11 +170,16 @@ impl Program {
             Op::Global(g) if *g as usize >= self.globals.len() => {
                 Err(format!("global {g} is out of range"))
             }
-            Op::Prim { prim, args } if prim.arity() != args.len() => Err(format!(
+            Op::Prim { prim, args, .. } if prim.arity() != args.len() => Err(format!(
                 "{prim:?} takes {} arguments, not {}",
                 prim.arity(),
                 args.len()
             )),
+            Op::Prim { prim, elem, .. }
+                if *elem != Elem::Any && !matches!(prim, Prim::ArrayGet | Prim::ArraySet) =>
+            {
+                Err(format!("{prim:?} cannot carry an elem ({elem:?})"))
+            }
             Op::Code { op, args } if !op.arity(args.len()) => {
                 Err(format!("{op:?} cannot take {} arguments", args.len()))
             }
@@ -483,19 +488,38 @@ mod tests {
         assert!(e.contains("variable 1"), "{e}");
     }
 
+    /// P3: only a direct array-get/array-set! may carry an element type.
+    #[test]
+    fn rejects_an_elem_on_a_non_array_prim() {
+        let p = prog(
+            vec![block(
+                vec![],
+                vec![
+                    (0, Op::Const(Const::Int(1))),
+                    (
+                        1,
+                        Op::Prim {
+                            prim: Prim::Add,
+                            args: vec![0, 0],
+                            elem: Elem::Bool,
+                        },
+                    ),
+                ],
+                Term::Ret(1),
+            )],
+            2,
+        );
+        let e = p.validate().unwrap_err();
+        assert!(e.contains("elem"), "{e}");
+    }
+
     #[test]
     fn rejects_use_before_definition_and_bad_arities() {
         let p = prog(
             vec![block(
                 vec![],
                 vec![
-                    (
-                        0,
-                        Op::Prim {
-                            prim: Prim::Not,
-                            args: vec![1],
-                        },
-                    ),
+                    (0, Op::prim(Prim::Not, vec![1])),
                     (1, Op::Const(Const::Bool(true))),
                 ],
                 Term::Ret(0),
@@ -506,13 +530,7 @@ mod tests {
         let p = prog(
             vec![block(
                 vec![],
-                vec![(
-                    0,
-                    Op::Prim {
-                        prim: Prim::Add,
-                        args: vec![],
-                    },
-                )],
+                vec![(0, Op::prim(Prim::Add, vec![]))],
                 Term::Ret(0),
             )],
             1,

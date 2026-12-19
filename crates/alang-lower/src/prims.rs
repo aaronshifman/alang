@@ -1,6 +1,8 @@
 //! The builtins as primitive operations.
 
-use crate::ir::Prim;
+use alang_store::{HTy, TyRef};
+
+use crate::ir::{Elem, Prim};
 
 /// Every builtin: its name, its primitive, and how many arguments it takes.
 pub const PRIMS: &[(&str, Prim, usize)] = &[
@@ -141,6 +143,25 @@ pub const INTERNAL_PRIMS: &[(&str, Prim, usize)] = &[
     // A typed hole reached at run time (TH1); its argument is the hole's label.
     ("<hole>", Prim::Hole, 1),
 ];
+
+impl Elem {
+    /// The `Elem` of a direct call of `prim` instantiated at `inst` (P3). `array-get` and
+    /// `array-set!` quantify one variable, the element type, so it is `inst[0]`.
+    pub fn of(prim: Prim, inst: &[HTy]) -> Elem {
+        if !matches!(prim, Prim::ArrayGet | Prim::ArraySet) {
+            return Elem::Any;
+        }
+        match inst.first() {
+            Some(HTy::Con(TyRef::Builtin(n), args)) if args.is_empty() => match n.as_str() {
+                "Bool" => Elem::Bool,
+                "Int" | "Char" | "Unit" => Elem::Imm,
+                _ => Elem::Word,
+            },
+            Some(HTy::Con(..) | HTy::Fun(..)) => Elem::Word,
+            _ => Elem::Any,
+        }
+    }
+}
 
 impl Prim {
     pub fn of(name: &str) -> Option<Prim> {

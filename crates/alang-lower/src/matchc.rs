@@ -345,10 +345,7 @@ impl Lowerer<'_> {
     ) -> Result<(), LowerError> {
         let occ = occs[col];
         let k = fb.emit(Op::Const(constant(&v)));
-        let t = fb.emit(Op::Prim {
-            prim: Prim::Eq,
-            args: vec![occ, k],
-        });
+        let t = fb.emit(Op::prim(Prim::Eq, vec![occ, k]));
         let (yes, _) = fb.block(0);
         let (no, _) = fb.block(0);
         fb.terminate(Term::SwitchInt {

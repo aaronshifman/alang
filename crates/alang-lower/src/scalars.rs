@@ -92,7 +92,11 @@ pub fn scalars(p: &Program) -> Scalars {
                             c,
                             Const::Int(_) | Const::Char(_) | Const::Bool(_) | Const::Unit
                         ),
-                        Op::Prim { prim, .. } => prim.scalar_result(),
+                        Op::Prim { prim, elem, .. } => {
+                            prim.scalar_result()
+                                || (*prim == Prim::ArrayGet
+                                    && matches!(elem, Elem::Bool | Elem::Imm))
+                        }
                         Op::Call { fun, .. } => ret[*fun as usize],
                         _ => false,
                     };

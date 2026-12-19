@@ -1264,16 +1264,16 @@ fn native_bench_timing() {
             .min()
             .unwrap();
         println!(
-            "{:>10.1} ms  {:>8.1} MB max RSS  {name} (best of 3)",
+            "{:>10.1} ms  {:>8} MB max RSS  {name} (best of 3)",
             best.as_secs_f64() * 1000.0,
-            max_rss_bytes(&out) as f64 / 1e6
+            max_rss_bytes(&out).map_or("n/a".to_string(), |b| format!("{:.1}", b as f64 / 1e6))
         );
     }
 }
 
 /// The max RSS of one run of `bin`, in bytes, from `/usr/bin/time` (`-l` on macOS, bytes; `-v`
-/// elsewhere, kbytes).
-fn max_rss_bytes(bin: &Path) -> u64 {
+/// elsewhere, kbytes), or `None` when `/usr/bin/time` can't be run.
+fn max_rss_bytes(bin: &Path) -> Option<u64> {
     let (flag, key, scale) = if cfg!(target_os = "macos") {
         ("-l", "maximum resident set size", 1)
     } else {
@@ -1283,7 +1283,7 @@ fn max_rss_bytes(bin: &Path) -> u64 {
         .arg(flag)
         .arg(bin)
         .output()
-        .unwrap();
+        .ok()?;
     assert!(o.status.success(), "{}", bin.display());
     let err = String::from_utf8_lossy(&o.stderr);
     let line = err
@@ -1295,7 +1295,7 @@ fn max_rss_bytes(bin: &Path) -> u64 {
         .trim()
         .parse()
         .unwrap_or_else(|_| panic!("bad max RSS line: {line}"));
-    n * scale
+    Some(n * scale)
 }
 
 /// Four native seeds are not all equal. Native only: the values can't match the interpreter's.
@@ -1778,6 +1778,32 @@ fn array_set_matches_the_interpreter() {
          (def name (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (show i) a))) (name a (+ i 2))))))\n\
          (def main (fn () (let ((b (array-new 5 true)) (u (clear b 1)) (s (array-new 4 \"x\")) (v (name s 0)) \
            (w (println (show (Pair b s))))) unit)))",
+    );
+}
+
+/// P2: the inline array-get and array-set! inside self-recursive loops (a count over a packed
+/// `(Array Bool)`, a sum over an `(Array Int)`, fills of both) and nested gets on
+/// `(Array (Array Bool))` and `(Array (Array Int))` agree with the interpreter and leak nothing.
+#[test]
+fn inline_array_access_in_loops_and_nested_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    same_output(
+        "(def count-true (fn (a i n) (if (>= i (array-length a)) n (count-true a (+ i 1) (if (array-get i a) (+ n 1) n)))))\n\
+         (def sum (fn (a i n) (if (>= i (array-length a)) n (sum a (+ i 1) (+ n (array-get i a))))))\n\
+         (def fill-bool (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (eq 0 (% i 3)) a))) (fill-bool a (+ i 1))))))\n\
+         (def fill-int (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (* i i) a))) (fill-int a (+ i 1))))))\n\
+         (def count-rows (fn (m i n) (if (>= i (array-length m)) n (count-rows m (+ i 1) (count-true (array-get i m) 0 n)))))\n\
+         (def main (fn () (let ((b (array-new 70 false)) (u1 (fill-bool b 0)) (p1 (println (show (count-true b 0 0)))) \
+           (x (array-new 10 0)) (u2 (fill-int x 0)) (p2 (println (show (sum x 0 0)))) \
+           (m (array-new 3 (array-new 9 true))) (u3 (array-set! 1 (array-new 5 false) m)) \
+           (u4 (array-set! 2 true (array-get 1 m))) (p3 (println (show (array-get 2 (array-get 1 m))))) \
+           (p4 (println (show (array-get 8 (array-get 0 m))))) (p5 (println (show (count-rows m 0 0)))) \
+           (mi (array-new 2 (array-new 4 3))) (u5 (array-set! 0 (array-new 3 -1) mi)) \
+           (u6 (array-set! 1 8 (array-get 0 mi))) (p6 (println (show (array-get 1 (array-get 0 mi))))) \
+           (p7 (println (show (+ (array-get 3 (array-get 1 mi)) (sum (array-get 0 mi) 0 0))))) \
+           (p8 (println (show (Pair b (Pair x (Pair m mi))))))) unit)))",
     );
 }
 

@@ -3078,7 +3078,9 @@ static inline W arr_load(Arr *a, int64_t i) {
     return ((W *)a->buf)[i];
 }
 /* Stores `v` (not counted) as element i of `a`; in a packed array, `v` must be a Bool. The
- * emitter's inline array-set! (P2) does the same for a scalar value without this check. */
+ * emitter's inline array-set! (P2) does the same for a scalar value but skips this check: it
+ * relies on the scalars pass plus typing to guarantee that a value stored in a packed array is a
+ * Bool word. */
 static inline void arr_store(int32_t fid, Arr *a, int64_t i, W v) {
     if (a->h.arity == ARR_BITS) {
         if (!is_bool_word(v)) INTERNAL(fid, "a non-Bool stored in a packed array");

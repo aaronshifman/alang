@@ -411,6 +411,7 @@ fn array_bounds_failure_unwinds_through_the_sites_pad() {
     let ll = emit(&p).unwrap();
     let id = p.funs.iter().position(|f| f.name == "f").unwrap();
     let text = fun_text(&ll, id);
+    let s_var = p.funs[id].params[0];
     let lines: Vec<&str> = text.lines().collect();
     let mut oobs = 0;
     for (k, l) in lines.iter().enumerate() {
@@ -431,9 +432,35 @@ fn array_bounds_failure_unwinds_through_the_sites_pad() {
         let body = &text[pad_at..];
         let body = &body[..body.find("resume").unwrap()];
         assert!(body.contains("landingpad"), "{body}");
-        // `s` is owned across both array sites.
-        assert!(body.contains("call void @rt_dec(i64 "), "{body}");
+        // `s` is owned across both array sites: the pad decs its variable.
+        let decs: Vec<u32> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("call void @rt_dec(i64 %v"))
+            .map(|r| r.trim_end_matches(')').parse().unwrap())
+            .collect();
+        assert!(
+            decs.contains(&s_var),
+            "s is %v{s_var}, decs {decs:?}\n{body}"
+        );
         oobs += 1;
     }
     assert_eq!(oobs, 2, "{text}");
+}
+
+/// P2: `array-length` is inline: a load of `len`, retagged as an Int (`len << 1 | 1`), with no
+/// runtime call.
+#[test]
+fn array_length_is_inline() {
+    let p = program("(def n (fn (a) (array-length a)))", "(n (array-new 2 0))");
+    let ll = emit(&p).unwrap();
+    let id = p.funs.iter().position(|f| f.name == "n").unwrap();
+    let text = fun_text(&ll, id);
+    assert!(!text.contains("@rt_p_array_length("), "{text}");
+    for kept in ["load i64, ptr ", "shl i64 ", "or i64 "] {
+        assert!(text.contains(kept), "no {kept:?} in\n{text}");
+    }
+    let shl = text.lines().find(|l| l.contains("= shl i64 ")).unwrap();
+    assert!(shl.trim_end().ends_with(", 1"), "{shl}");
+    let or = text.lines().find(|l| l.contains("= or i64 ")).unwrap();
+    assert!(or.trim_end().ends_with(", 1"), "{or}");
 }

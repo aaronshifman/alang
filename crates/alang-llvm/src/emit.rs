@@ -455,6 +455,11 @@ impl Emitter {
     ///
     /// Inlining drops runtime.c's INTERNAL "expected an Int" check (`want_int`): a lowering bug
     /// that hands one of these an ill-typed word now yields a garbage word, not a diagnostic.
+    ///
+    /// P2: `array-length`, `array-get` and `array-set!` of a scalar value are inline too (only the
+    /// bounds check stays, failing through rt_array_oob). Like the scalar prims they rely on
+    /// typing: they drop runtime.c's `want_arr` check on the array and `want_int` on the index,
+    /// so an ill-typed word there is read as an array or an index unchecked.
     fn inline_prim(
         &mut self,
         fid: FunId,

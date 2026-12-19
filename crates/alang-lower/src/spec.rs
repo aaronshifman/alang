@@ -10,12 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use alang_store::{HCore, HTy, Hash, TermRef};
 
 use crate::collect::Collected;
+use crate::ir::Prim;
 use crate::lower::lambdas;
 
 /// Per member, the indices of its scheme variables that decide an array site's class.
 pub(crate) type Relevant = BTreeMap<(Hash, u32), BTreeSet<u32>>;
 
-/// The number of a member's scheme variables (`Gen(0..n)` in its body).
+/// The number of a member's scheme variables (`Gen(0..n)` in its body). `first_order` has
+/// one entry per scheme variable (alang-store `convert.rs` builds it from the scheme's vars),
+/// so its length is that count; local generalised parameters are not in it.
 pub(crate) fn scheme_vars(c: &Collected, m: (Hash, u32)) -> u32 {
     c.terms
         .get(&m)
@@ -48,11 +51,9 @@ pub(crate) fn relevant(c: &Collected) -> Relevant {
                 };
                 match head {
                     HCore::Builtin { name, inst } => {
-                        let saturated = match name.as_str() {
-                            "array-get" => nargs >= 2,
-                            "array-set!" => nargs >= 3,
-                            _ => false,
-                        };
+                        let saturated = Prim::of(name).is_some_and(|p| {
+                            matches!(p, Prim::ArrayGet | Prim::ArraySet) && nargs >= p.arity()
+                        });
                         if saturated && let Some(g) = scheme_gen(inst.first()) {
                             found.insert(g);
                         }

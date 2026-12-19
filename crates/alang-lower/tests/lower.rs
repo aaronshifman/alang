@@ -1606,7 +1606,18 @@ fn the_clone_cap_falls_back_to_generic() {
            (fn (x y) (let ((u (array-get 0 x)) (v (array-get 0 y))) unit)))",
         &format!("(let ({binds}) unit)"),
     );
-    assert_eq!(funs_named(&p, "pg2").len(), 1 + 8);
+    let pg2s = funs_named(&p, "pg2");
+    assert_eq!(pg2s.len(), 1 + 8);
+    // Calls past the cap use the generic function.
+    let generic = pg2s
+        .iter()
+        .find(|(_, f)| fun_elems(f, Prim::ArrayGet) == [Elem::Any, Elem::Any])
+        .unwrap()
+        .0;
+    assert!(
+        p.funs.iter().any(|f| callees(f).contains(&generic)),
+        "no call of the generic pg2"
+    );
 }
 
 /// P4 §4.1: in a clone, a let-generalised local function's site is still `Any` (its element
@@ -1635,11 +1646,80 @@ fn local_generalised_functions_stay_any() {
     }
 }
 
-/// P4 §4.3: without `specialize`, nothing is cloned.
+/// P4 §4.3: without `specialize`, nothing is cloned, and the Low IR is what `lower` makes.
 #[test]
 fn without_specialize_nothing_is_cloned() {
     let p = lowered_with(PG, PG_USES, false);
     let pgs = funs_named(&p, "pg");
     assert_eq!(pgs.len(), 1);
     assert_eq!(fun_elems(pgs[0].1, Prim::ArrayGet), [Elem::Any]);
+    let (c, h) = setup(PG, PG_USES);
+    assert_eq!(p, lower(&c, &h).unwrap());
+}
+
+/// P4 §4.2: an unannotated definition's self-reference is monomorphic (its `inst` is empty);
+/// its clone's recursive call still finds the clone.
+#[test]
+fn unannotated_self_recursion_reuses_the_clone() {
+    let p = lowered_spec(
+        "(def cnt (fn (a i n) (if (>= i n) 0 \
+           (+ (cnt a (+ i 1) n) (if (eq (show (array-get i a)) \"\") 0 1)))))",
+        "(cnt (array-new 3 true) 0 3)",
+    );
+    let cnts = funs_named(&p, "cnt");
+    assert_eq!(cnts.len(), 2, "generic + Bool");
+    let (bool_id, bool_cnt) = cnts
+        .iter()
+        .find(|(_, f)| fun_elems(f, Prim::ArrayGet) == [Elem::Bool])
+        .unwrap();
+    assert_eq!(callees(bool_cnt), [*bool_id]);
+}
+
+/// P4 §4.2: a site in a non-generalised local lambda decides its definition's clones, and the
+/// lambda is lowered under the clone's classes.
+#[test]
+fn a_site_in_a_local_lambda_is_specialised() {
+    let p = lowered_spec(
+        "(def lg (fn (a) (let ((f (fn (i) (array-get i a)))) (f 0))))",
+        "(lg (array-new 1 true))",
+    );
+    assert_eq!(funs_named(&p, "lg").len(), 2, "generic + Bool");
+    let mut sites: Vec<String> = p
+        .funs
+        .iter()
+        .filter(|f| f.name.starts_with("lg/fn"))
+        .flat_map(|f| fun_elems(f, Prim::ArrayGet))
+        .map(|e| format!("{e:?}"))
+        .collect();
+    sites.sort();
+    assert_eq!(sites, ["Any", "Bool"]);
+}
+
+/// P4 §4.1: a Unit element (also the finalizer's default) is `Imm`.
+#[test]
+fn a_unit_array_gets_the_imm_clone() {
+    let p = lowered_spec(PG, "(pg (array-new 1 unit) 0)");
+    let pgs = funs_named(&p, "pg");
+    assert_eq!(sorted_elems(&pgs, Prim::ArrayGet), ["Any", "Imm"]);
+}
+
+/// P4 §4.3: an extension (the debugger's) never clones, even when asked to.
+#[test]
+fn an_extension_never_specialises() {
+    let cb = codebase(PG);
+    let base = lower_in(&cb, "(pg (array-new 1 1) 0)");
+    let entry = convert_expr(&cb, "(pg (array-new 1 true) 0)");
+    let col = collect(&cb, &entry).unwrap();
+    let ext = lower_extension(
+        &base,
+        &col,
+        &entry,
+        LowerOptions {
+            allow_quote: true,
+            specialize: true,
+        },
+    )
+    .unwrap();
+    ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
+    assert_eq!(funs_named(&ext, "pg").len(), 1);
 }

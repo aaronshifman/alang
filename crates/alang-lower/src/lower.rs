@@ -599,6 +599,20 @@ impl<'a> Lowerer<'a> {
         let Some(rel) = self.relevant.get(&m).filter(|r| !r.is_empty()) else {
             return Ok(generic);
         };
+        // An unannotated definition's reference to itself is monomorphic (its batch scheme has
+        // no variables, so `inst` is empty), yet it is at the definition's own variables: the
+        // identity instantiation, so a clone's recursion finds the clone (generic code has an
+        // empty `env`, so it stays generic). Only for the same member: another member of an
+        // unannotated batch numbers its variables differently, so unannotated mutual
+        // recursion goes through the generic functions (a known limitation; annotate to
+        // specialise it).
+        let identity: Vec<HTy>;
+        let inst = if inst.is_empty() && cx.origin == Some(m) {
+            identity = (0..cx.env.len() as u32).map(HTy::Gen).collect();
+            &identity[..]
+        } else {
+            inst
+        };
         let key: Vec<Elem> = rel
             .iter()
             .map(|&k| {
@@ -617,8 +631,11 @@ impl<'a> Lowerer<'a> {
             return Ok(generic);
         }
         *n += 1;
+        let sig =
+            self.sigs.get(&generic).cloned().ok_or_else(|| {
+                LowerError::Internal(format!("function {generic} has no signature"))
+            })?;
         let id = self.reserve();
-        let sig = self.sigs[&generic].clone();
         self.sigs.insert(id, sig);
         self.clones.insert((m, key.clone()), id);
         self.pending.push((m, key, id));
@@ -634,9 +651,20 @@ impl<'a> Lowerer<'a> {
             let member = c.terms.get(&m).ok_or_else(|| {
                 LowerError::Internal(format!("a clone of the uncollected {}", m.0.short()))
             })?;
+            let rel = self.relevant.get(&m).ok_or_else(|| {
+                LowerError::Internal(format!(
+                    "a clone of {} without relevant variables",
+                    member.name
+                ))
+            })?;
             let mut env = vec![Elem::Any; spec::scheme_vars(c, m) as usize];
-            for (&k, class) in self.relevant[&m].iter().zip(key) {
-                env[k as usize] = class;
+            for (&k, class) in rel.iter().zip(key) {
+                *env.get_mut(k as usize).ok_or_else(|| {
+                    LowerError::Internal(format!(
+                        "{}: scheme variable {k} out of range",
+                        member.name
+                    ))
+                })? = class;
             }
             let nodes = if c.expanded.contains(&m) {
                 Nodes::Fixed(0)
@@ -650,7 +678,7 @@ impl<'a> Lowerer<'a> {
                 nodes,
                 env,
             };
-            let Lowered::Fun { arity, .. } = self.known[&m] else {
+            let Some(Lowered::Fun { arity, .. }) = self.known.get(&m).copied() else {
                 return Err(LowerError::Internal(format!(
                     "a clone of the CAF {}",
                     member.name

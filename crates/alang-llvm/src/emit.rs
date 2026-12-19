@@ -722,8 +722,8 @@ impl Emitter {
     }
 
     /// P2: `array-set!` of a scalar (known by the scalars pass, or by a Bool/Imm element type)
-    /// inline. Packed: rewrite the element's bit of its byte with the value's payload bit (`v >> 5 & 1`). Words: a plain store (P1 F6: nothing to count).
-    /// Yields `unit`.
+    /// inline. Packed: rewrite the element's bit of its byte with the value's payload bit
+    /// (`v >> 5 & 1`). Words: a plain store (P1 F6: nothing to count). Yields `unit`.
     ///
     /// P3: a `Bool` site emits only the packed path; an `Imm` site, or a `Word` site whose value
     /// the scalars pass knows is scalar, only the word store.

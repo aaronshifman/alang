@@ -462,7 +462,9 @@ fn known_element_types_skip_the_layout_flag() {
 }
 
 /// P2: inside a try region (a `catch-fault` body) the failed bounds check invokes rt_array_oob,
-/// unwinding through the site's landing pad, which releases what the frame owns there.
+/// unwinding through the site's landing pad, which releases what the frame owns there. Both
+/// sites are monomorphic `Elem::Bool` sites, so this is also the emit-level check that a P3
+/// statically typed site keeps its landing pad.
 #[test]
 fn array_bounds_failure_unwinds_through_the_sites_pad() {
     let p = program(

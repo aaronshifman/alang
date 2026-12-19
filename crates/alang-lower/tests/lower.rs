@@ -710,7 +710,7 @@ fn lowered_code_is_unchanged_apart_from_debug_information() {
         f.blocks[0].stmts,
         [
             Stmt::Let(1, Op::Const(Const::Int(1))),
-            Stmt::Let(2, Op::prim(Prim::Add, vec![0, 1]),),
+            Stmt::Let(2, Op::prim(Prim::Add, vec![0, 1])),
             Stmt::Dec(0),
             Stmt::Dec(1),
         ]
@@ -1328,6 +1328,16 @@ fn array_sites_record_their_element_type() {
     assert_eq!(elems(&p, "sa", Prim::ArraySet), [Elem::Word]);
     assert_eq!(elems(&p, "gp", Prim::ArrayGet), [Elem::Any]);
     assert_eq!(elems(&p, "sp", Prim::ArraySet), [Elem::Any]);
+}
+
+/// P3: `Elem::of` reads the element type from `inst[0]`, which holds only while the
+/// `array-get` and `array-set!` schemes quantify exactly one type variable.
+#[test]
+fn array_access_schemes_quantify_only_the_element_type() {
+    let env = alang_types::Env::new();
+    for name in ["array-get", "array-set!"] {
+        assert_eq!(env.builtins[name].vars.len(), 1, "{name}");
+    }
 }
 
 /// P3: a let-generalised local function's site is polymorphic, so it stays `Any` even though

@@ -1,7 +1,7 @@
-/* P2: the array layout (P4: and packed (Array Char)). The field offsets and the layout flag are fixed (emit.rs hard-codes them
+/* P2: the array layout. The field offsets and the layout flag are fixed (emit.rs hard-codes them
  * for inline array-get/array-set!); an (Array Bool) made by array-new is bit-packed, LSB first,
  * and reads, writes, grows, frees, shows, hashes and compares exactly as a word array of the same
- * Bools does. `_exit` (where a run-ending fault ends) returns here, as in grow.c. */
+ * Bools does. P4: likewise an (Array Char) made by array-new, packed as 32-bit code points. `_exit` (where a run-ending fault ends) returns here, as in grow.c. */
 #include <setjmp.h>
 #include <stddef.h>
 #include <stdlib.h>

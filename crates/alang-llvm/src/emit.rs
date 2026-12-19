@@ -463,8 +463,8 @@ impl Emitter {
     /// so an ill-typed word there is read as an array or an index unchecked.
     ///
     /// P3: `elem` is the site's static element type. A known one (`Bool`, `Char`, `Imm`, `Word`)
-    /// emits only the live layout, with no layout-flag load or branch; `Any` keeps P2's flag
-    /// branch.
+    /// emits only the live layout, with no layout-flag load or branch; `Any` switches three ways
+    /// on the flag (P4: words, bits, 32-bit code points).
     fn inline_prim(
         &mut self,
         fid: FunId,
@@ -552,7 +552,7 @@ impl Emitter {
                 self.array_get(&mut o, fid, v, args, elem, s);
             }
             // P1 F6: a scalar value means scalar elements, so neither it nor the old one is
-            // counted. Any other value keeps the call, which counts and handles both layouts.
+            // counted. Any other value keeps the call, which counts and handles all three layouts.
             // P3: so does a Bool, Char or Imm site, whatever the scalars pass knows of the value.
             Prim::ArraySet
                 if matches!(elem, Elem::Bool | Elem::Char | Elem::Imm)
@@ -758,7 +758,8 @@ impl Emitter {
 
     /// P2: `array-set!` of a scalar (known by the scalars pass, or by a Bool/Char/Imm element type)
     /// inline. Packed: rewrite the element's bit of its byte with the value's payload bit
-    /// (`v >> 5 & 1`). Words: a plain store (P1 F6: nothing to count). Yields `unit`.
+    /// (`v >> 5 & 1`). Words: a plain store (P1 F6: nothing to count). P4: 32-bit code points:
+    /// a `store i32` of the Char's payload (`v >> 5`). Yields `unit`.
     ///
     /// P3: a `Bool` site emits only the packed path; an `Imm` site, or a `Word` site whose value
     /// the scalars pass knows is scalar, only the word store. P4: an `Any` site also has the

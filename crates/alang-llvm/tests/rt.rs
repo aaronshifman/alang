@@ -63,7 +63,7 @@ fn a_failed_array_growth_keeps_the_array() {
 /// P2: the array field offsets and layout flag emit.rs relies on, and bit-packed (Array Bool)
 /// reads, writes, growth, freeing, show, eq, compare and hash; P4: likewise packed (Array Char).
 #[test]
-fn packed_bool_arrays_and_the_array_layout() {
+fn packed_arrays_and_the_array_layout() {
     rt_test("arrays", &[], &[]);
 }
 

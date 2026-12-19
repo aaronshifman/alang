@@ -1810,8 +1810,8 @@ fn inline_array_access_in_loops_and_nested_matches_the_interpreter() {
 /// P2: the inline array-get/array-set! bounds check inside a try region (a `catch-fault` body,
 /// and under a user handler): packed, Int and String arrays at negative, `len` and huge indexes
 /// give the interpreter's code and message, release what the frame holds (the leak check) and
-/// leave the array as it was. P4: so does a packed `(Array Char)`. In-bounds Int and String reads and writes through the inline paths
-/// agree too.
+/// leave the array as it was. P4: so does a packed `(Array Char)`. In-bounds Int and String
+/// reads and writes through the inline paths agree too.
 #[test]
 fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
     if !have_clang() {

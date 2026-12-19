@@ -93,8 +93,9 @@ pub enum Const {
 
 /// What lowering knows statically about the element type of a direct `array-get` /
 /// `array-set!` site's array (P3); `Any` on every other prim and on curried wrappers. The run-time
-/// layout follows from it (runtime.c packs exactly the arrays made from a Bool): `Bool` is always
-/// packed, `Char`, `Imm` and `Word` never are (yet: P4 Task 2 packs `Char`).
+/// layout follows from it (runtime.c packs exactly the arrays `array-new` makes from a Bool, as
+/// bits, or from a Char, as 32-bit code points (P4); every other array is words): `Bool` is
+/// always bit-packed, `Char` always 32-bit packed, `Imm` and `Word` never packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Elem {
     /// Unknown (a type parameter), or not an array site: check the layout flag at run time.
@@ -102,7 +103,7 @@ pub enum Elem {
     Any,
     /// `(Array Bool)`: packed.
     Bool,
-    /// `(Array Char)`: words today; packed 32-bit from P4 Task 2.
+    /// `(Array Char)`: packed, one 32-bit code point per element (P4).
     Char,
     /// `(Array Int)` or `(Array Unit)`: words, every element a scalar.
     Imm,

@@ -101,8 +101,9 @@ typedef struct { Hdr h; int64_t len; unsigned char b[]; } Byt;
  * array): ARR_WORDS holds one word per element in `buf`; ARR_BITS, an (Array Bool) made by
  * array-new, holds element i at bit i & 7 of byte i >> 3 of `buf` (1 = true), and so holds no
  * references. ARR_U32 (P4), an (Array Char) made by array-new, holds element i as the uint32_t
- * code point at buf + 4*i, and so holds no references. `cap` counts elements in every layout. emit.rs hard-codes `len` at +8, `cap` at +16,
- * `buf` at +24 and the layout as the u16 at +6 (tests/rt/arrays.c pins them). Every element
+ * code point at buf + 4*i, and so holds no references. `cap` counts elements in every layout.
+ * emit.rs hard-codes `len` at +8, `cap` at +16, `buf` at +24 and the layout as the u16 at +6
+ * (tests/rt/arrays.c pins them). Every element
  * access goes through arr_load/arr_store or branches on the layout itself. In the last byte of a
  * packed buffer, the bits at and past `len` are unspecified: nothing may read them. */
 enum { ARR_WORDS = 0, ARR_BITS = 1, ARR_U32 = 2 };
@@ -3159,6 +3160,8 @@ W rt_p_array_push(int32_t fid, W v, W a) {
         x->buf = grown;
         x->cap *= 2;
     }
+    /* arr_store's layout check is fatal (INTERNAL), so bumping len first leaves no bad element
+     * observable. */
     arr_store(fid, x, x->len++, v);
     rt_inc(v);
     return UNIT;

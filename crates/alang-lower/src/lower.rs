@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use alang_store::{HCore, HDef, Hash, TermRef, TyRef};
+use alang_store::{HCore, HDef, HTy, Hash, TermRef, TyRef};
 use alang_syntax::Lit;
 
 use crate::LowerError;
@@ -12,18 +12,29 @@ use crate::collect::{Collected, Source, collect};
 use crate::ctors::Ctors;
 use crate::free::free_vars;
 use crate::ir::*;
+use crate::spec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LowerOptions {
     /// Whether `quote` may be lowered (false when building a native binary).
     pub allow_quote: bool,
+    /// Whether to clone polymorphic definitions per element class at direct saturated calls
+    /// (P4 spec §4.3; native builds only, everything else keeps the generic Low IR).
+    pub specialize: bool,
 }
 
 /// Lowers `entry` (an expression converted by `EvalContext::convert`) and everything it reaches.
 /// The program's entry function takes no arguments and returns the expression's value.
 pub fn lower(src: &dyn Source, entry: &HDef) -> Result<Program, LowerError> {
     let collected = collect(src, entry).map_err(LowerError::Source)?;
-    lower_collected(&collected, entry, LowerOptions { allow_quote: true })
+    lower_collected(
+        &collected,
+        entry,
+        LowerOptions {
+            allow_quote: true,
+            specialize: false,
+        },
+    )
 }
 
 /// Lowers an already collected (and, for staging, expanded) program.
@@ -48,12 +59,18 @@ pub const EXTENSION_ENTRY: &str = "expr%debug";
 ///
 /// Curry wrappers are not shared with `base`: a partial application the extension makes has a
 /// different function id than an equal one `base` made (both behave the same).
+///
+/// Extensions are interpreter-only, so `opts.specialize` is ignored: nothing is cloned.
 pub fn lower_extension(
     base: &Program,
     collected: &Collected,
     entry: &HDef,
     opts: LowerOptions,
 ) -> Result<Program, LowerError> {
+    let opts = LowerOptions {
+        specialize: false,
+        ..opts
+    };
     let mut p = Lowerer::extending(base, collected, opts).program(entry, EXTENSION_ENTRY)?;
     // `base`'s functions are already reference-counted.
     for f in &mut p.funs[base.funs.len()..] {
@@ -90,6 +107,9 @@ pub(crate) struct DefCtx {
     pub(crate) name: String,
     /// How the definition's HIR nodes are numbered.
     pub(crate) nodes: Nodes,
+    /// The element class of each of the definition's scheme variables in a specialised clone
+    /// (P4 spec §4.1); empty for generic code (every class `Any`).
+    pub(crate) env: Vec<Elem>,
 }
 
 /// How a definition's HIR nodes are numbered for origins.
@@ -208,13 +228,25 @@ pub(crate) struct Lowerer<'a> {
     /// See `Program.canon` and `Program.applied`.
     canon: Vec<CanonInfo>,
     applied: BTreeMap<(Hash, u32), FunId>,
+    /// Element-class specialisation (P4 spec §4): each member's relevant scheme variables
+    /// (empty unless `opts.specialize`), its clones by key (the classes of its relevant
+    /// variables, in index order), how many clones it has, and the clones still to lower.
+    relevant: spec::Relevant,
+    clones: HashMap<((Hash, u32), Vec<Elem>), FunId>,
+    clone_count: HashMap<(Hash, u32), usize>,
+    pending: Vec<((Hash, u32), Vec<Elem>, FunId)>,
 }
+
+/// At most this many clones per member (P4 spec §4.3): it bounds code size when a definition
+/// is used at many element classes (e.g. 4^k keys for k relevant variables). Calls past the cap
+/// use the generic function.
+const MAX_CLONES: usize = 8;
 
 /// A known function's name, origin and arity.
 type Sig = (String, Option<(Hash, u32)>, usize);
 
 /// The number of leading lambdas: a top-level definition's arity.
-fn lambdas(mut e: &HCore) -> usize {
+pub(crate) fn lambdas(mut e: &HCore) -> usize {
     let mut n = 0;
     while let HCore::Lam { body, .. } = e {
         n += 1;
@@ -314,6 +346,14 @@ impl<'a> Lowerer<'a> {
             applies: BTreeMap::new(),
             canon: Vec::new(),
             applied: BTreeMap::new(),
+            relevant: if opts.specialize {
+                spec::relevant(c)
+            } else {
+                spec::Relevant::new()
+            },
+            clones: HashMap::new(),
+            clone_count: HashMap::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -355,6 +395,11 @@ impl<'a> Lowerer<'a> {
             applies: base.applies.clone(),
             canon: base.canon.clone(),
             applied: base.applied.clone(),
+            // An extension never specialises (see `lower_extension`).
+            relevant: spec::Relevant::new(),
+            clones: HashMap::new(),
+            clone_count: HashMap::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -406,6 +451,7 @@ impl<'a> Lowerer<'a> {
                 origin: Some((*h, *i)),
                 name: m.name.clone(),
                 nodes,
+                env: Vec::new(),
             };
             match self.known[&(*h, *i)] {
                 Lowered::Fun { id, arity } => {
@@ -454,7 +500,7 @@ impl<'a> Lowerer<'a> {
         }
         // The wrapper's types are never read by lowering.
         let body = HCore::Lam {
-            param_ty: alang_store::HTy::Con(TyRef::Builtin("Int".into()), vec![]),
+            param_ty: HTy::Con(TyRef::Builtin("Int".into()), vec![]),
             body: Box::new(HCore::App(
                 Box::new(HCore::Ref {
                     target: TermRef::Def {
@@ -474,6 +520,7 @@ impl<'a> Lowerer<'a> {
             origin: None,
             name,
             nodes: Nodes::Fixed(NO_NODE),
+            env: Vec::new(),
         };
         let f = self.lam_fun(&cx, 1, &body)?;
         let id = self.reserve();
@@ -529,11 +576,90 @@ impl<'a> Lowerer<'a> {
             origin: None,
             name: name.into(),
             nodes: Nodes::of_body(&entry.body),
+            env: Vec::new(),
         };
         let f = self.body_fun(&cx, &entry.body)?;
         let id = self.reserve();
         self.funs[id as usize] = Some(f);
+        // Clones requested by members, the entry, or other clones.
+        self.define_clones()?;
         self.finish(id)
+    }
+
+    /// The function for a direct saturated call of member `m` at `inst` from code lowered
+    /// under `cx.env`: a clone for its element classes, or `generic` (P4 spec §4.3). A new
+    /// clone is only reserved here; `define_clones` lowers it.
+    fn specialised(
+        &mut self,
+        cx: &DefCtx,
+        m: (Hash, u32),
+        inst: &[HTy],
+        generic: FunId,
+    ) -> Result<FunId, LowerError> {
+        let Some(rel) = self.relevant.get(&m).filter(|r| !r.is_empty()) else {
+            return Ok(generic);
+        };
+        let key: Vec<Elem> = rel
+            .iter()
+            .map(|&k| {
+                inst.get(k as usize)
+                    .map_or(Elem::Any, |t| Elem::class(t, &cx.env))
+            })
+            .collect();
+        if key.iter().all(|e| *e == Elem::Any) {
+            return Ok(generic);
+        }
+        if let Some(id) = self.clones.get(&(m, key.clone())) {
+            return Ok(*id);
+        }
+        let n = self.clone_count.entry(m).or_default();
+        if *n >= MAX_CLONES {
+            return Ok(generic);
+        }
+        *n += 1;
+        let id = self.reserve();
+        let sig = self.sigs[&generic].clone();
+        self.sigs.insert(id, sig);
+        self.clones.insert((m, key.clone()), id);
+        self.pending.push((m, key, id));
+        Ok(id)
+    }
+
+    /// Lowers every pending clone (P4 spec §4.3): member `m`'s body, as `define_all` lowers
+    /// it, with its relevant scheme variables' classes in `env`. Lowering a clone may request
+    /// more clones, which this lowers too.
+    fn define_clones(&mut self) -> Result<(), LowerError> {
+        let c = self.c;
+        while let Some((m, key, id)) = self.pending.pop() {
+            let member = c.terms.get(&m).ok_or_else(|| {
+                LowerError::Internal(format!("a clone of the uncollected {}", m.0.short()))
+            })?;
+            let mut env = vec![Elem::Any; spec::scheme_vars(c, m) as usize];
+            for (&k, class) in self.relevant[&m].iter().zip(key) {
+                env[k as usize] = class;
+            }
+            let nodes = if c.expanded.contains(&m) {
+                Nodes::Fixed(0)
+            } else {
+                Nodes::of_body(&member.def.body)
+            };
+            let cx = DefCtx {
+                group: Some(m.0),
+                origin: Some(m),
+                name: member.name.clone(),
+                nodes,
+                env,
+            };
+            let Lowered::Fun { arity, .. } = self.known[&m] else {
+                return Err(LowerError::Internal(format!(
+                    "a clone of the CAF {}",
+                    member.name
+                )));
+            };
+            let f = self.lam_fun(&cx, arity, &member.def.body)?;
+            self.funs[id as usize] = Some(f);
+        }
+        Ok(())
     }
 
     fn finish(mut self, entry: FunId) -> Result<Program, LowerError> {
@@ -1013,14 +1139,27 @@ impl<'a> Lowerer<'a> {
             (None, 0, Some(v))
         } else {
             match head {
-                HCore::Ref { target, .. } => match self.known_of(cx, target)? {
-                    Lowered::Fun { id, arity } => (Some(Callee::Fun(id)), arity, None),
+                HCore::Ref { target, inst } => match self.known_of(cx, target)? {
+                    Lowered::Fun { id, arity } => {
+                        // A direct saturated call may use a clone (P4); a partial application
+                        // (its curry wrapper) stays generic.
+                        let id = if self.opts.specialize && args.len() >= arity {
+                            self.specialised(cx, Self::term_key(cx, target)?, inst, id)?
+                        } else {
+                            id
+                        };
+                        (Some(Callee::Fun(id)), arity, None)
+                    }
                     Lowered::Caf(g) => (None, 0, Some(fb.emit(Op::Global(g)))),
                 },
                 HCore::Builtin { name, inst } => {
                     let p = Prim::of(name)
                         .ok_or_else(|| LowerError::Internal(format!("unknown builtin `{name}`")))?;
-                    (Some(Callee::Prim(p, Elem::of(p, inst))), p.arity(), None)
+                    (
+                        Some(Callee::Prim(p, Elem::of(p, inst, &cx.env))),
+                        p.arity(),
+                        None,
+                    )
                 }
                 HCore::Op { effect, index, .. } => {
                     let e = self.effect_id(effect)?;

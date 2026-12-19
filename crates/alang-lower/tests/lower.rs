@@ -287,7 +287,14 @@ fn nested_quotes_and_runtime_quotes_are_refused() {
     let (c, h) = setup("", "(quote 1)");
     let col = collect(&c, &h).unwrap();
     assert!(matches!(
-        lower_collected(&col, &h, LowerOptions { allow_quote: false }),
+        lower_collected(
+            &col,
+            &h,
+            LowerOptions {
+                allow_quote: false,
+                specialize: false
+            }
+        ),
         Err(LowerError::QuoteAtRuntime { .. })
     ));
 }
@@ -734,7 +741,16 @@ fn an_extension_keeps_every_existing_id() {
     let base = lower_in(&cb, "(f k)");
     let entry = convert_expr(&cb, "(g (f k))");
     let col = collect(&cb, &entry).unwrap();
-    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    let ext = lower_extension(
+        &base,
+        &col,
+        &entry,
+        LowerOptions {
+            allow_quote: true,
+            specialize: false,
+        },
+    )
+    .unwrap();
     assert_eq!(&ext.funs[..base.funs.len()], &base.funs[..]);
     assert_eq!(&ext.ctors[..base.ctors.len()], &base.ctors[..]);
     assert_eq!(&ext.globals[..base.globals.len()], &base.globals[..]);
@@ -759,7 +775,16 @@ fn an_extension_quoting_a_base_member_keeps_its_code_ref() {
     // The base members are not in what the extension collected (as `prepare_extension` leaves it).
     let mut col = collect(&cb, &entry).unwrap();
     col.terms.retain(|k, _| !base.members.contains_key(k));
-    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    let ext = lower_extension(
+        &base,
+        &col,
+        &entry,
+        LowerOptions {
+            allow_quote: true,
+            specialize: false,
+        },
+    )
+    .unwrap();
     assert_eq!(&ext.code_refs[..], &base.code_refs[..]);
     ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
 }
@@ -768,7 +793,10 @@ fn an_extension_quoting_a_base_member_keeps_its_code_ref() {
 fn an_extension_reuses_prelude_ids_and_keeps_empty_types() {
     let cb = codebase("(data Void)\n(def f (fn (x) (+ x 1)))");
     let void = cb.view("Void").unwrap().item.hash;
-    let opts = LowerOptions { allow_quote: true };
+    let opts = LowerOptions {
+        allow_quote: true,
+        specialize: false,
+    };
     // The base's table has `Void` (no constructors, so the Program records nothing for it).
     let base_entry = convert_expr(&cb, "(f 2)");
     let mut col = collect(&cb, &base_entry).unwrap();
@@ -972,7 +1000,16 @@ fn an_extension_keeps_the_base_effects_and_appends_new_ones() {
     );
     let mut col = collect(&cb, &entry).unwrap();
     col.terms.retain(|k, _| !base.members.contains_key(k));
-    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    let ext = lower_extension(
+        &base,
+        &col,
+        &entry,
+        LowerOptions {
+            allow_quote: true,
+            specialize: false,
+        },
+    )
+    .unwrap();
     assert_eq!(&ext.effects[..base.effects.len()], &base.effects[..]);
     for (m, f) in &base.applies {
         assert_eq!(ext.applies.get(m), Some(f), "%apply{m}");
@@ -1102,7 +1139,16 @@ fn an_extension_appends_canonical_entries() {
     let entry = convert_expr(&cb, "(eq (Wr 1) (Wr 2))");
     let mut col = collect(&cb, &entry).unwrap();
     col.terms.retain(|k, _| !base.members.contains_key(k));
-    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    let ext = lower_extension(
+        &base,
+        &col,
+        &entry,
+        LowerOptions {
+            allow_quote: true,
+            specialize: false,
+        },
+    )
+    .unwrap();
     ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
     assert_eq!(&ext.canon[..base.canon.len()], &base.canon[..]);
     assert_eq!(
@@ -1125,7 +1171,15 @@ fn applied_members_get_one_argument_functions() {
     let (gv, wr) = (member("mk-gv"), member("mk-wr"));
     col.add_applied(&cb, gv).unwrap();
     col.add_applied(&cb, wr).unwrap();
-    let p = lower_collected(&col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    let p = lower_collected(
+        &col,
+        &entry,
+        LowerOptions {
+            allow_quote: true,
+            specialize: false,
+        },
+    )
+    .unwrap();
     p.validate().unwrap_or_else(|e| panic!("{e}\n{p:#?}"));
     assert_eq!(p.applied[&gv], fun(&p, "mk-gv").0);
     let (id, f) = fun(&p, "applied%mk-wr");
@@ -1277,7 +1331,16 @@ fn an_extension_of_a_program_without_canonical_types_fills_the_table() {
     let entry = convert_expr(&cb, "(eq (Wr 1) (Wr 2))");
     let mut col = collect(&cb, &entry).unwrap();
     col.terms.retain(|k, _| !base.members.contains_key(k));
-    let ext = lower_extension(&base, &col, &entry, LowerOptions { allow_quote: true }).unwrap();
+    let ext = lower_extension(
+        &base,
+        &col,
+        &entry,
+        LowerOptions {
+            allow_quote: true,
+            specialize: false,
+        },
+    )
+    .unwrap();
     ext.validate().unwrap_or_else(|e| panic!("{e}\n{ext:#?}"));
     assert_eq!(ext.ctor_canon.len(), ext.ctors.len());
     assert!(
@@ -1379,4 +1442,204 @@ fn wrappers_and_other_prims_have_no_element_type() {
         }
     }
     assert!(wrapped, "no array-get wrapper was lowered");
+}
+
+/// `lowered` with element-class specialisation on (P4, native builds).
+fn lowered_spec(defs: &str, expr: &str) -> Program {
+    lowered_with(defs, expr, true)
+}
+
+fn lowered_with(defs: &str, expr: &str, specialize: bool) -> Program {
+    let (c, h) = setup(defs, expr);
+    let col = collect(&c, &h).unwrap();
+    let p = lower_collected(
+        &col,
+        &h,
+        LowerOptions {
+            allow_quote: false,
+            specialize,
+        },
+    )
+    .unwrap();
+    p.validate().unwrap_or_else(|e| panic!("{e}\n{p:#?}"));
+    p
+}
+
+/// Every function named `name` (a definition's generic function and its clones), with its id.
+fn funs_named<'p>(p: &'p Program, name: &str) -> Vec<(FunId, &'p Fun)> {
+    p.funs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.name == name)
+        .map(|(i, f)| (i as FunId, f))
+        .collect()
+}
+
+fn fun_elems(f: &Fun, prim: Prim) -> Vec<Elem> {
+    ops(f)
+        .iter()
+        .filter_map(|o| match o {
+            Op::Prim { prim: q, elem, .. } if *q == prim => Some(*elem),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The functions `f` calls directly (`Call` and `TailCall`).
+fn callees(f: &Fun) -> Vec<FunId> {
+    let mut out: Vec<FunId> = ops(f)
+        .iter()
+        .filter_map(|o| match o {
+            Op::Call { fun, .. } => Some(*fun),
+            _ => None,
+        })
+        .collect();
+    for b in &f.blocks {
+        if let Term::TailCall { fun, .. } = &b.term {
+            out.push(*fun);
+        }
+    }
+    out
+}
+
+const PG: &str =
+    "(def pg : (forall (a) (-> (Array a) Int (! [st exn div] a))) (fn (a i) (array-get i a)))";
+
+const PG_USES: &str = "(let ((b (pg (array-new 1 true) 0)) (n (pg (array-new 1 1) 0)) \
+     (c (pg (array-new 1 #\\a) 0)) (s (pg (array-new 1 \"s\") 0)) (m (pg (array-new 1 2) 0))) unit)";
+
+fn sorted_elems(fs: &[(FunId, &Fun)], prim: Prim) -> Vec<String> {
+    let mut v: Vec<String> = fs
+        .iter()
+        .flat_map(|(_, f)| fun_elems(f, prim))
+        .map(|e| format!("{e:?}"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// P4 §4.3: a direct saturated call gets the clone for its element class; two calls of one
+/// class share it.
+#[test]
+fn polymorphic_array_functions_are_cloned_per_element_class() {
+    let p = lowered_spec(PG, PG_USES);
+    let pgs = funs_named(&p, "pg");
+    assert_eq!(pgs.len(), 5, "generic + Bool, Imm, Char, Word");
+    assert_eq!(
+        sorted_elems(&pgs, Prim::ArrayGet),
+        ["Any", "Bool", "Char", "Imm", "Word"]
+    );
+    // Clones keep the member's def and origin; `members` keeps the generic function.
+    let generic = pgs
+        .iter()
+        .find(|(_, f)| fun_elems(f, Prim::ArrayGet) == [Elem::Any])
+        .unwrap();
+    for (_, f) in &pgs {
+        assert_eq!(f.def, generic.1.def);
+        assert_eq!(f.origin, generic.1.origin);
+    }
+    assert!(
+        p.members
+            .values()
+            .any(|l| matches!(l, Lowered::Fun { id, .. } if *id == generic.0))
+    );
+}
+
+/// P4 §4.2: `outer` reaches an array site of `cnt` through its scheme variable, so a Bool call
+/// of `outer` clones both; `cnt`'s recursive call in its Bool clone finds that clone.
+#[test]
+fn specialisation_is_transitive_and_recursion_reuses_the_clone() {
+    let p = lowered_spec(
+        "(def cnt : (forall (a) (-> (Array a) Int Int (! [st exn div] Int))) \
+           (fn (a i n) (if (>= i n) 0 (+ (cnt a (+ i 1) n) (if (eq (show (array-get i a)) \"\") 0 1)))))\n\
+         (def outer : (forall (b) (-> (Array b) (! [st exn div] Int))) (fn (a) (cnt a 0 (array-length a))))",
+        "(outer (array-new 3 true))",
+    );
+    let cnts = funs_named(&p, "cnt");
+    assert_eq!(cnts.len(), 2, "generic + Bool");
+    assert_eq!(funs_named(&p, "outer").len(), 2, "generic + Bool");
+    let (bool_id, bool_cnt) = cnts
+        .iter()
+        .find(|(_, f)| fun_elems(f, Prim::ArrayGet) == [Elem::Bool])
+        .unwrap();
+    let (generic_id, generic_cnt) = cnts
+        .iter()
+        .find(|(_, f)| fun_elems(f, Prim::ArrayGet) == [Elem::Any])
+        .unwrap();
+    assert_eq!(callees(bool_cnt), [*bool_id]);
+    assert_eq!(callees(generic_cnt), [*generic_id]);
+    // The Bool `outer` calls the Bool `cnt`.
+    assert!(
+        funs_named(&p, "outer")
+            .iter()
+            .any(|(_, f)| callees(f) == [*bool_id])
+    );
+}
+
+/// P4 §4.3: a partial application (its curry wrapper) and a member used as a value stay
+/// generic.
+#[test]
+fn partial_and_value_uses_stay_generic() {
+    let p = lowered_spec(
+        &format!("{PG}\n(def app1 (fn (f) (f (array-new 1 true) 0)))"),
+        "(let ((f (pg (array-new 1 true))) (x (f 0)) (y (app1 pg))) unit)",
+    );
+    let pgs = funs_named(&p, "pg");
+    assert_eq!(pgs.len(), 1);
+    assert_eq!(fun_elems(pgs[0].1, Prim::ArrayGet), [Elem::Any]);
+}
+
+/// P4 §4.3: past 8 clones of a member, calls use its generic function.
+#[test]
+fn the_clone_cap_falls_back_to_generic() {
+    let vals = ["true", "1", "#\\a", "\"s\""];
+    let mut binds = String::new();
+    for (i, x) in vals.iter().enumerate() {
+        for (j, y) in vals.iter().enumerate() {
+            binds.push_str(&format!(
+                "(u{i}{j} (pg2 (array-new 1 {x}) (array-new 1 {y}))) "
+            ));
+        }
+    }
+    let p = lowered_spec(
+        "(def pg2 : (forall (a b) (-> (Array a) (Array b) (! [st exn div] Unit))) \
+           (fn (x y) (let ((u (array-get 0 x)) (v (array-get 0 y))) unit)))",
+        &format!("(let ({binds}) unit)"),
+    );
+    assert_eq!(funs_named(&p, "pg2").len(), 1 + 8);
+}
+
+/// P4 §4.1: in a clone, a let-generalised local function's site is still `Any` (its element
+/// type is the local's own parameter), while the clone's own site has its class.
+#[test]
+fn local_generalised_functions_stay_any() {
+    let p = lowered_spec(
+        "(def h (fn (b c) (let ((g (fn (a) (array-get 0 a)))) (Pair (g b) (array-get 0 c)))))",
+        "(h (array-new 1 true) (array-new 1 0))",
+    );
+    let hs = funs_named(&p, "h");
+    assert_eq!(hs.len(), 2, "generic + Imm");
+    assert_eq!(
+        sorted_elems(&hs, Prim::ArrayGet),
+        ["Any", "Imm"],
+        "the clone's own site"
+    );
+    let locals: Vec<&Fun> = p
+        .funs
+        .iter()
+        .filter(|f| f.name.starts_with("h/fn"))
+        .collect();
+    assert_eq!(locals.len(), 2, "the generic's and the clone's lambda");
+    for f in locals {
+        assert_eq!(fun_elems(f, Prim::ArrayGet), [Elem::Any], "{}", f.name);
+    }
+}
+
+/// P4 §4.3: without `specialize`, nothing is cloned.
+#[test]
+fn without_specialize_nothing_is_cloned() {
+    let p = lowered_with(PG, PG_USES, false);
+    let pgs = funs_named(&p, "pg");
+    assert_eq!(pgs.len(), 1);
+    assert_eq!(fun_elems(pgs[0].1, Prim::ArrayGet), [Elem::Any]);
 }

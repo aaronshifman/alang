@@ -145,14 +145,14 @@ pub const INTERNAL_PRIMS: &[(&str, Prim, usize)] = &[
 ];
 
 impl Elem {
-    /// The `Elem` of a direct call of `prim` instantiated at `inst` (P3). `array-get` and
-    /// `array-set!` quantify one variable, the element type, so it is `inst[0]`.
-    pub fn of(prim: Prim, inst: &[HTy]) -> Elem {
-        if !matches!(prim, Prim::ArrayGet | Prim::ArraySet) {
-            return Elem::Any;
-        }
-        match inst.first() {
-            Some(HTy::Con(TyRef::Builtin(n), args)) if args.is_empty() => match n.as_str() {
+    /// The class of element type `t` (P4 spec §4.1). `env[i]` is the class of the enclosing
+    /// definition's scheme variable `Gen(i)` in a specialised clone (empty: generic code).
+    /// A body's `Gen(0..n)` are its definition's scheme variables in scheme order; generalised
+    /// local `let`/`letrec` parameters have indices `n..` (alang-types `finalize.rs`), which
+    /// `env` never covers, so they stay `Any`.
+    pub fn class(t: &HTy, env: &[Elem]) -> Elem {
+        match t {
+            HTy::Con(TyRef::Builtin(n), args) if args.is_empty() => match n.as_str() {
                 "Bool" => Elem::Bool,
                 "Char" => Elem::Char,
                 // `Unit` may come from the type finalizer defaulting an unconstrained,
@@ -162,9 +162,20 @@ impl Elem {
                 "Int" | "Unit" => Elem::Imm,
                 _ => Elem::Word,
             },
-            Some(HTy::Con(..) | HTy::Fun(..)) => Elem::Word,
+            HTy::Con(..) | HTy::Fun(..) => Elem::Word,
+            HTy::Gen(i) => env.get(*i as usize).copied().unwrap_or(Elem::Any),
             _ => Elem::Any,
         }
+    }
+
+    /// The `Elem` of a direct call of `prim` instantiated at `inst` (P3), under `env` (see
+    /// `class`). `array-get` and `array-set!` quantify one variable, the element type, so it
+    /// is `inst[0]`.
+    pub fn of(prim: Prim, inst: &[HTy], env: &[Elem]) -> Elem {
+        if !matches!(prim, Prim::ArrayGet | Prim::ArraySet) {
+            return Elem::Any;
+        }
+        inst.first().map_or(Elem::Any, |t| Elem::class(t, env))
     }
 }
 

@@ -13,6 +13,7 @@ mod prims;
 mod quote;
 mod rc;
 mod scalars;
+mod spec;
 mod validate;
 
 pub use collect::{Canonical, Collected, Member, Source, collect};

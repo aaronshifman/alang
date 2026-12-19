@@ -121,6 +121,7 @@ pub fn prepare_with_data(
     ex.resolve(&mut col, entry, true)?;
     let opts = LowerOptions {
         allow_quote: phase == Phase::Eval,
+        specialize: false,
     };
     let prog = lower_collected(&col, entry, opts).map_err(|e| vec![lower_diagnostic(phase, e)])?;
     prog.validate()
@@ -176,8 +177,16 @@ pub fn prepare_extension_in(
     // Before the first substitution, so base splices are not substituted only to be dropped.
     col.terms.retain(|k, _| !ex.skip.contains(k));
     ex.resolve(&mut col, entry, true)?;
-    let prog = lower_extension(base, &col, entry, LowerOptions { allow_quote: true })
-        .map_err(|e| vec![lower_diagnostic(phase, e)])?;
+    let prog = lower_extension(
+        base,
+        &col,
+        entry,
+        LowerOptions {
+            allow_quote: true,
+            specialize: false,
+        },
+    )
+    .map_err(|e| vec![lower_diagnostic(phase, e)])?;
     prog.validate()
         .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
     Ok(prog)
@@ -395,8 +404,15 @@ impl Expander<'_> {
         let blame = |d: Diagnostic| vec![d.at_path(&AstPath::root(name))];
         let mut col = collect(self.src, entry).map_err(|d| vec![d])?;
         self.resolve(&mut col, entry, false)?;
-        let prog = lower_collected(&col, entry, LowerOptions { allow_quote: true })
-            .map_err(|e| blame(lower_diagnostic(self.phase, e)))?;
+        let prog = lower_collected(
+            &col,
+            entry,
+            LowerOptions {
+                allow_quote: true,
+                specialize: false,
+            },
+        )
+        .map_err(|e| blame(lower_diagnostic(self.phase, e)))?;
         prog.validate()
             .map_err(|m| vec![Diagnostic::new("internal", format!("invalid Low IR: {m}"))])?;
         let io = &mut *self.io;

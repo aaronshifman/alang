@@ -579,3 +579,66 @@ fn array_length_is_inline() {
     let or = text.lines().find(|l| l.contains("= or i64 ")).unwrap();
     assert!(or.trim_end().ends_with(", 1"), "{or}");
 }
+
+/// `entry` lowered as a native build lowers it (`prepare` at `Phase::Build`).
+fn build_program(defs: &str, entry: &str) -> Program {
+    use alang_interp::{Budget, CapturedIo, Config, Expansions, Phase, prepare};
+    let mut c = Codebase::open_in_memory().unwrap();
+    c.define(defs).unwrap();
+    let cx = c.eval_context().unwrap();
+    let d = cx
+        .convert(&check_expr(cx.env(), &parse_expr(entry).unwrap()).unwrap())
+        .unwrap();
+    let config = Config::default();
+    let p = prepare(
+        &c,
+        &cx,
+        &d,
+        Phase::Build,
+        &config,
+        &mut Budget::new(&config),
+        &mut CapturedIo::default(),
+        &mut Expansions::default(),
+    )
+    .unwrap();
+    p.validate().unwrap();
+    p
+}
+
+/// P4: a native build clones a polymorphic array function per element class: called at
+/// `(Array Bool)` and `(Array Int)`, `pg` gets a packed-only clone (no flag load, no word path)
+/// and a word clone that copies an Int without `rt_inc`, besides the generic function, whose
+/// site switches on the layout flag. A call in a splice definition's expanded body (`pc`) gets
+/// a clone too: at `(Array Char)`, the code-point path only.
+#[test]
+fn native_builds_specialise_polymorphic_array_code() {
+    let p = build_program(
+        "(def pg : (forall (a) (-> (Array a) Int (! [st exn div] a))) (fn (a i) (array-get i a)))\n\
+         (def pc : (-> (Array Char) Char (! [st exn div] Char)) (splice (quote (fn (a d) (pg a 0)))))",
+        "(let ((b (pg (array-new 2 true) 1)) (n (pg (array-new 2 7) 0)) (c (pc (array-new 1 #\\a) #\\b))) unit)",
+    );
+    let ll = emit(&p).unwrap();
+    let pgs: Vec<&str> = (0..p.funs.len())
+        .filter(|&i| p.funs[i].name == "pg")
+        .map(|i| fun_text(&ll, i))
+        .collect();
+    assert_eq!(pgs.len(), 4, "{ll}");
+    let generic = pgs.iter().filter(|t| t.contains("switch i16")).count();
+    assert_eq!(generic, 1, "{pgs:#?}");
+    let packed = pgs.iter().filter(|t| {
+        !t.contains("load i16")
+            && t.contains("load i8")
+            && !t.contains("getelementptr inbounds i64, ptr")
+    });
+    assert_eq!(packed.count(), 1, "{pgs:#?}");
+    let words = pgs.iter().filter(|t| {
+        !t.contains("load i16")
+            && t.contains("getelementptr inbounds i64, ptr")
+            && !t.contains("@rt_inc(")
+    });
+    assert_eq!(words.count(), 1, "{pgs:#?}");
+    let chars = pgs
+        .iter()
+        .filter(|t| !t.contains("load i16") && t.contains("load i32"));
+    assert_eq!(chars.count(), 1, "{pgs:#?}");
+}

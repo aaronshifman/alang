@@ -56,7 +56,8 @@ impl Expansions {
 
 /// Collects everything `entry` reaches, expands every top-level splice definition (running it in
 /// the interpreter and re-checking the code it generates), and lowers the result. `Phase::Build`
-/// forbids quotes that survive to runtime and uses `build.*` codes.
+/// forbids quotes that survive to runtime, uses `build.*` codes and clones polymorphic array
+/// code per element class (`LowerOptions::specialize`, for native code only).
 ///
 /// Every splice run, and printing the code it generates, draws from the one `budget`, so the
 /// caller can run the program itself on what remains. Splices run under `config.for_splice()`:
@@ -121,7 +122,9 @@ pub fn prepare_with_data(
     ex.resolve(&mut col, entry, true)?;
     let opts = LowerOptions {
         allow_quote: phase == Phase::Eval,
-        specialize: false,
+        // Element-class clones are for native code only (P4 spec §4.3): the interpreter runs
+        // the generic functions.
+        specialize: phase == Phase::Build,
     };
     let prog = lower_collected(&col, entry, opts).map_err(|e| vec![lower_diagnostic(phase, e)])?;
     prog.validate()

@@ -1879,11 +1879,12 @@ fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
 }
 
 /// P3: the same arrays reached by monomorphic sites (one layout, no flag check) and by polymorphic
-/// ones (the flag branch): Bool, Int, Char and String elements, gets and sets, in loops and
+/// ones (the flag branch; since P4 native builds call `pget`/`pset`'s element-class clones
+/// instead, and `polymorphic_array_code_matches_the_interpreter` runs generic code): Bool, Int, Char and String elements, gets and sets, in loops and
 /// across byte boundaries, agree with the interpreter and leak nothing. Out-of-bounds at
 /// monomorphic sites is covered by
 /// `inline_array_bounds_faults_in_try_regions_match_the_interpreter`, whose direct
-/// `array-get`/`array-set!` sites are monomorphic (and its `get-in`/`set-in` polymorphic).
+/// `array-get`/`array-set!` sites are monomorphic (and its `get-in`/`set-in` cloned per class).
 #[test]
 fn monomorphic_and_polymorphic_array_sites_match_the_interpreter() {
     if !have_clang() {
@@ -1902,7 +1903,8 @@ fn monomorphic_and_polymorphic_array_sites_match_the_interpreter() {
     );
 }
 
-/// The P4 helpers: `pget`/`pset` are explicitly polymorphic (their sites switch on the layout),
+/// The P4 helpers: `pget`/`pset` are explicitly polymorphic (natively, a direct call runs their
+/// clone for the array's element class),
 /// `pr` prints `show` and `hash`.
 const CHAR_ARRAY_DEFS: &str = "\
     (data (List a) (Nil) (Cons a (List a)))\n\
@@ -1987,5 +1989,139 @@ fn packed_char_array_show_eq_compare_hash_match_the_interpreter() {
             "(data (Box a) (Box a))\n(def main (fn () (let ({}) unit)))",
             body.join(" ")
         ));
+    }
+}
+
+/// P4's user polymorphic array functions: `aget`/`aset`, an index fold `afold` (over a 2-argument
+/// closure) and `afill`, each calling a polymorphic loop (transitive specialisation), an
+/// unannotated self-recursive fold `ufold`, `pick` (whose site is in a lambda), `pair-at` over
+/// two array type parameters, `sbi`/`sib`, splice definitions calling it at swapped classes, and
+/// `via`/`via-set`, which take a polymorphic function as a value (so its generic version runs).
+/// A splice definition cannot itself be polymorphic: its body is no value, so the value
+/// restriction refuses a polymorphic type, annotated or inferred.
+const POLY_ARRAY_DEFS: &str = "\
+    (data (List a) (Nil) (Cons a (List a)))\n\
+    (def lmap : (forall (a b e) (-> (-> a (! e b)) (List a) (! e (List b)))) (fn (f xs) (match xs ((Nil) (Nil)) ((Cons x r) (let ((y (f x))) (Cons y (lmap f r)))))))\n\
+    (def aget : (forall (a) (-> (Array a) Int (! [st exn div] a))) (fn (a i) (array-get i a)))\n\
+    (def aset : (forall (a) (-> (Array a) Int a (! [st exn] Unit))) (fn (a i x) (array-set! i x a)))\n\
+    (def afold-from : (forall (a b e) (-> (-> b a (! e b)) b (Array a) Int (! [st exn div | e] b))) \
+      (fn (f acc a i) (if (>= i (array-length a)) acc (afold-from f (f acc (array-get i a)) a (+ i 1)))))\n\
+    (def afold : (forall (a b e) (-> (-> b a (! e b)) b (Array a) (! [st exn div | e] b))) (fn (f acc a) (afold-from f acc a 0)))\n\
+    (def afill-from : (forall (a) (-> a (Array a) Int (! [st exn div] Unit))) \
+      (fn (x a i) (if (>= i (array-length a)) unit (let ((u (array-set! i x a))) (afill-from x a (+ i 1))))))\n\
+    (def afill : (forall (a) (-> a (Array a) (! [st exn div] Unit))) (fn (x a) (afill-from x a 0)))\n\
+    (def ufold (fn (f acc a i) (if (>= i (array-length a)) acc (ufold f (f acc (array-get i a)) a (+ i 1)))))\n\
+    (def pick : (forall (a) (-> (Array a) (List Int) (! [st exn div] (List a)))) (fn (a is) (lmap (fn (i) (array-get i a)) is)))\n\
+    (def pair-at : (forall (a b) (-> (Array a) (Array b) Int (! [st exn div] (Pair a b)))) (fn (x y i) (Pair (array-get i x) (array-get i y))))\n\
+    (def sbi : (-> (Array Bool) (Array Int) Int (! [st exn div] (Pair Bool Int))) (splice (quote (fn (x y i) (pair-at x y i)))))\n\
+    (def sib : (-> (Array Int) (Array Bool) Int (! [st exn div] (Pair Int Bool))) (splice (quote (fn (x y i) (pair-at x y i)))))\n\
+    (def via (fn (f a i) (f a i)))\n\
+    (def via-set (fn (f a i x) (f a i x)))\n\
+    (def pr (fn (x) (println (string-append (show x) (string-append \" \" (show (hash x)))))))\n";
+
+/// P4: native builds clone polymorphic array code per element class. User polymorphic functions
+/// on arrays of Bool, Int, Char, String, (Array Bool), (Option Int) and Unit, where the same array
+/// is touched by monomorphic sites, by a clone and by the generic function (through `via`); a
+/// polymorphic function calling another; an unannotated self-recursive fold; a two-parameter
+/// function at 16 class combinations (past the cap of 8); splice definitions whose expanded
+/// bodies call it at swapped classes; and out of bounds inside clones (also in a lambda of one)
+/// and in the generic functions under `catch-fault` all agree with the interpreter and leak
+/// nothing.
+#[test]
+fn polymorphic_array_code_matches_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let elems = [
+        ("(array-new 5 false)", "true", "false"),
+        ("(array-new 5 7)", "-3", "0"),
+        ("(array-new 5 #\\a)", "(int->char 1114111)", "#\\z"),
+        (
+            "(array-new 5 \"s\")",
+            "(string-append \"t\" \"u\")",
+            "\"x\"",
+        ),
+        (
+            "(array-new 5 (array-new 9 true))",
+            "(array-new 2 false)",
+            "(array-new 1 true)",
+        ),
+        ("(array-new 5 (Some 1))", "(None)", "(Some 9)"),
+        ("(array-new 5 unit)", "unit", "unit"),
+    ];
+    let mut lines = Vec::new();
+    for (arr, v, x) in elems {
+        lines.push(format!(
+            "(let ((a {arr}) (u1 (aset a 1 {v})) (u2 (array-set! 2 (aget a 1) a)) \
+               (u3 (via-set aset a 3 (array-get 2 a))) (u4 (aset a 4 (via aget a 0))) \
+               (n (afold (fn (k y) (+ k 1)) 0 a)) (l (afold (fn (acc y) (Cons y acc)) (Nil) a)) \
+               (m (ufold (fn (acc y) (Cons y acc)) (Nil) a 0)) (g (via aget a 3)) \
+               (r1 (catch-fault (fn () (aget a 5)))) (r2 (catch-fault (fn () (aset a -1 {v})))) \
+               (r3 (catch-fault (fn () (pick a (Cons 0 (Cons 9 (Nil))))))) \
+               (r4 (catch-fault (fn () (afold (fn (k y) (+ k (array-length (array-new (- 0 k) 0)))) 1 a)))) \
+               (r5 (catch-fault (fn () (via aget a 7)))) (r6 (catch-fault (fn () (via-set aset a 5 {v}))))) \
+             (do (pr (Pair a (Pair l (Pair m (Pair n g))))) (println (show (Pair r1 (Pair r2 (Pair r3 r4))))) \
+               (println (show (Pair r5 r6))) \
+               (pr (pick a (Cons 4 (Cons 1 (Nil))))) (afill {x} a) (pr a) (pr (array-get 0 a))))"
+        ));
+    }
+    let arrays = [
+        "(array-new 3 true)",
+        "(array-new 3 5)",
+        "(array-new 3 #\\c)",
+        "(array-new 3 \"q\")",
+    ];
+    for x in arrays {
+        for y in arrays {
+            lines.push(format!(
+                "(let ((x {x}) (y {y}) (u (aset x 2 (aget x 0)))) (pr (Pair (pair-at x y 2) (pair-at y x 1))))"
+            ));
+        }
+    }
+    lines.push(
+        "(let ((b (array-new 9 true)) (i (array-new 9 -1)) (u (array-set! 8 false b))) \
+           (pr (Pair (sbi b i 8) (Pair (sib i b 8) (sbi b i 0)))))"
+            .into(),
+    );
+    let body: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("(u{i} {e})"))
+        .collect();
+    same_output(&format!(
+        "{POLY_ARRAY_DEFS}(def main (fn () (let ({}) unit)))",
+        body.join(" ")
+    ));
+}
+
+/// P4: an uncaught out-of-bounds fault inside a clone, in the clone's own body and in a lambda
+/// of it, is reported natively with the interpreter's code, message and definition name (a
+/// clone keeps its definition's name; its lambdas' function names never appear).
+#[test]
+fn out_of_bounds_in_a_clone_faults_like_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    for call in [
+        "(aget (array-new 3 true) 3)",
+        "(aset (array-new 3 #\\a) -1 #\\b)",
+        "(pick (array-new 2 7) (Cons 1 (Cons 2 (Nil))))",
+        "(afold (fn (k y) (+ k 1)) 0 (array-new 2 \"s\"))",
+    ] {
+        let src = format!(
+            "{POLY_ARRAY_DEFS}(def main (fn () (let ((x {call}) (y (pick (array-new 1 false) (Cons 5 (Nil))))) unit)))"
+        );
+        let c = codebase(&src);
+        let ds = eval(&c, "(main unit)", &Config::default()).unwrap_err();
+        let (_, err, status) = native(&c, &[]);
+        assert_eq!(status, 101, "{call}: {err}");
+        let (message, at) = ds[0]
+            .message
+            .split_once(" (in `")
+            .unwrap_or_else(|| panic!("{call}: no location in {:?}", ds[0].message));
+        let def = at.split('`').next().unwrap();
+        let want = format!("error[{}]: {message} (in `{def}`)", ds[0].code);
+        assert_eq!(err.lines().next(), Some(want.as_str()), "{call}\n{err}");
+        assert!(!err.contains("/fn"), "{call}\n{err}");
     }
 }

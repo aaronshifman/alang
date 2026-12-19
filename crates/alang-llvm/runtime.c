@@ -100,11 +100,12 @@ typedef struct { Hdr h; int64_t len; unsigned char b[]; } Byt;
 /* An array (P2). Its layout, fixed when it is made, is in `h.arity` (unused otherwise for an
  * array): ARR_WORDS holds one word per element in `buf`; ARR_BITS, an (Array Bool) made by
  * array-new, holds element i at bit i & 7 of byte i >> 3 of `buf` (1 = true), and so holds no
- * references. `cap` counts elements either way. emit.rs hard-codes `len` at +8, `cap` at +16,
+ * references. ARR_U32 (P4), an (Array Char) made by array-new, holds element i as the uint32_t
+ * code point at buf + 4*i, and so holds no references. `cap` counts elements in every layout. emit.rs hard-codes `len` at +8, `cap` at +16,
  * `buf` at +24 and the layout as the u16 at +6 (tests/rt/arrays.c pins them). Every element
  * access goes through arr_load/arr_store or branches on the layout itself. In the last byte of a
  * packed buffer, the bits at and past `len` are unspecified: nothing may read them. */
-enum { ARR_WORDS = 0, ARR_BITS = 1 };
+enum { ARR_WORDS = 0, ARR_BITS = 1, ARR_U32 = 2 };
 typedef struct { Hdr h; int64_t len, cap; void *buf; } Arr;
 typedef struct { Hdr h; W v; } RefO;
 typedef struct { Hdr h; void *fn; W c[]; } Clo;
@@ -3072,25 +3073,32 @@ static int64_t index_in(int32_t fid, int64_t len, int64_t i) {
     return i;
 }
 static inline int is_bool_word(W w) { return (w & 31) == (W)mk_bool(0); }
+static inline int is_char_word(W w) { return (w & 31) == (W)mk_char(0); }
 /* Element i of `a`, as a word (not counted). */
 static inline W arr_load(Arr *a, int64_t i) {
     if (a->h.arity == ARR_BITS) return mk_bool((((unsigned char *)a->buf)[i >> 3] >> (i & 7)) & 1);
+    if (a->h.arity == ARR_U32) return mk_char(((uint32_t *)a->buf)[i]);
     return ((W *)a->buf)[i];
 }
-/* Stores `v` (not counted) as element i of `a`; in a packed array, `v` must be a Bool. The
- * emitter's inline array-set! (P2) does the same for a scalar value but skips this check: it
- * relies on the scalars pass plus typing to guarantee that a value stored in a packed array is a
- * Bool word. */
+/* Stores `v` (not counted) as element i of `a`; in a bit-packed array `v` must be a Bool, in a
+ * packed Char array (P4) a Char. The emitter's inline array-set! (P2) does the same for a scalar
+ * value but skips this check: it relies on the scalars pass plus typing to guarantee that a value
+ * stored in a packed array is a word of its element type. */
 static inline void arr_store(int32_t fid, Arr *a, int64_t i, W v) {
     if (a->h.arity == ARR_BITS) {
         if (!is_bool_word(v)) INTERNAL(fid, "a non-Bool stored in a packed array");
         unsigned char *b = (unsigned char *)a->buf + (i >> 3), m = (unsigned char)(1u << (i & 7));
         *b = (unsigned char)(imm_payload(v) & 1 ? *b | m : *b & ~m);
+    } else if (a->h.arity == ARR_U32) {
+        if (!is_char_word(v)) INTERNAL(fid, "a non-Char stored in a packed Char array");
+        ((uint32_t *)a->buf)[i] = (uint32_t)imm_payload(v);
     } else ((W *)a->buf)[i] = v;
 }
-/* The bytes (ARR_BITS) or words a buffer of `cap` elements takes. */
+/* The bytes a buffer of `cap` elements takes in `layout`. */
 static size_t arr_bytes(uint16_t layout, int64_t cap) {
-    return layout == ARR_BITS ? ((size_t)cap + 7) / 8 : (size_t)cap * sizeof(W);
+    if (layout == ARR_BITS) return ((size_t)cap + 7) / 8;
+    if (layout == ARR_U32) return (size_t)cap * sizeof(uint32_t);
+    return (size_t)cap * sizeof(W);
 }
 static W mk_array_of(int32_t fid, int64_t n, uint16_t layout) {
     Arr *a = obj_new(fid, T_ARRAY, layout, sizeof(Arr));
@@ -3112,6 +3120,12 @@ W rt_p_array_new(int32_t fid, W n, W x) {
         memset(AS(Arr, a)->buf, imm_payload(x) ? 0xFF : 0, arr_bytes(ARR_BITS, AS(Arr, a)->cap));
         return a;
     }
+    if (is_char_word(x)) { /* every element of the array is a Char, for its whole life (P4) */
+        W a = mk_array_of(fid, k, ARR_U32);
+        uint32_t c = (uint32_t)imm_payload(x);
+        for (int64_t i = 0; i < k; i++) ((uint32_t *)AS(Arr, a)->buf)[i] = c;
+        return a;
+    }
     W a = mk_array(fid, k);
     for (int64_t i = 0; i < k; i++) arr_words(a)[i] = x;
     inc_by(x, (uint64_t)k);
@@ -3127,7 +3141,7 @@ W rt_p_array_get(int32_t fid, W i, W a) {
 W rt_p_array_set(int32_t fid, W i, W v, W a) {
     Arr *x = want_arr(fid, a);
     int64_t k = index_in(fid, x->len, want_int(fid, i));
-    if (x->h.arity == ARR_BITS) { arr_store(fid, x, k, v); return UNIT; } /* a Bool: not counted */
+    if (x->h.arity != ARR_WORDS) { arr_store(fid, x, k, v); return UNIT; } /* a Bool or Char: not counted */
     W old = ((W *)x->buf)[k];
     ((W *)x->buf)[k] = v;
     rt_inc(v); /* before the dec: storing a value over itself must not free it */

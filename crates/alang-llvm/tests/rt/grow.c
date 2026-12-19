@@ -59,8 +59,26 @@ int main(void) {
         CHECK(!"array-push grew a full packed array without realloc");
     }
     fail_realloc = 0;
+    after_fault();
     CHECK(exit_code == 101);
     CHECK(x->buf == buf && x->len == 4 && x->cap == 4 && (*(unsigned char *)buf & 15) == 15);
+    rt_dec(a);
+    CHECK(live_total() == 0);
+    /* P4: likewise for a packed (Array Char), whose buffer holds 32-bit code points */
+    a = rt_p_array_new(0, mk_int(4), mk_char(0x10FFFF));
+    x = AS(Arr, a);
+    buf = x->buf;
+    CHECK(HDR(a)->arity == ARR_U32 && x->len == 4 && x->cap == 4);
+    exit_code = 0;
+    fail_realloc = 1;
+    if (!setjmp(ended)) {
+        rt_p_array_push(0, mk_char('a'), a);
+        CHECK(!"array-push grew a full packed Char array without realloc");
+    }
+    fail_realloc = 0;
+    after_fault();
+    CHECK(exit_code == 101);
+    CHECK(x->buf == buf && x->len == 4 && x->cap == 4 && ((uint32_t *)buf)[3] == 0x10FFFF);
     rt_dec(a);
     CHECK(live_total() == 0);
     printf("ok\n");

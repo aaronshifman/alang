@@ -602,10 +602,11 @@ impl Emitter {
     /// the index, load `len` (runtime.c's Arr: `len` at +8), and one unsigned compare, which
     /// also catches a negative index. A failure goes to rt_array_oob, which raises
     /// `eval.index_out_of_bounds` with its message through the site's landing pad and never
-    /// returns. Then it loads `buf` (+24) and, for `Elem::Any`, branches on the layout (the u16
-    /// at +6: 0 words, 1 bits) to `apk{n}` (packed) or `awd{n}` (words). P3: a known `elem` has
-    /// one layout, so there is no flag load or branch and the caller's body follows `ain{n}`
-    /// straight-line. Returns `(n, index, buf)`.
+    /// returns. Then it loads `buf` (+24) and, for `Elem::Any`, switches on the layout (the u16
+    /// at +6: 0 words, 1 bits, 2 32-bit code points) to `awd{n}` (words, the default and the
+    /// likely arm), `apk{n}` (bits) or `au4{n}` (P4: code points); the caller continues in
+    /// `apk{n}`. P3: a known `elem` has one layout, so there is no flag load or branch and the
+    /// caller's body follows `ain{n}` straight-line. Returns `(n, index, buf)`.
     fn array_access(
         &mut self,
         o: &mut String,
@@ -635,11 +636,11 @@ impl Emitter {
             "  {bp} = getelementptr inbounds i8, ptr {p}, i64 24\n  {buf} = load ptr, ptr {bp}, align 8"
         );
         if elem == Elem::Any {
-            let (fp, fl, pk) = (self.t(), self.t(), self.t());
+            let (fp, fl) = (self.t(), self.t());
             let _ = writeln!(
                 o,
                 "  {fp} = getelementptr inbounds i8, ptr {p}, i64 6\n  {fl} = load i16, ptr {fp}, align 2\n  \
-                 {pk} = icmp ne i16 {fl}, 0\n  br i1 {pk}, label %apk{n}, label %awd{n}\napk{n}:"
+                 switch i16 {fl}, label %awd{n} [ i16 1, label %apk{n}\n    i16 2, label %au4{n} ], !prof !1\napk{n}:"
             );
         }
         (n, ix, buf)
@@ -661,8 +662,10 @@ impl Emitter {
     /// when the scalars pass knows the result is one). Only bits below `len` are read: the rest
     /// of the last byte is unspecified. Ends at the site's label, which the phis after it name.
     ///
-    /// P3: a `Bool` site emits only the packed path and a `Char`/`Imm`/`Word` site only the word
-    /// path, defining the result directly (no phi); a `Char` or `Imm` element is never counted.
+    /// P3: a `Bool` site emits only the packed path and an `Imm`/`Word` site only the word path,
+    /// defining the result directly (no phi); an `Imm` element is never counted. P4: an `Any`
+    /// site has a third path, `au4{n}`, reading a code point; a `Char` site emits only that one
+    /// (never counted).
     fn array_get(
         &mut self,
         o: &mut String,
@@ -679,24 +682,54 @@ impl Emitter {
         let counted = !matches!(elem, Elem::Char | Elem::Imm) && !self.sc.get(fid, v);
         match elem {
             Elem::Any => {
-                let (wp, ww) = (self.t(), self.t());
+                let (wp, ww, wu) = (self.t(), self.t(), self.t());
                 self.get_packed(o, &ix, &buf, &wp);
                 let _ = writeln!(o, "  br label %{fast}\nawd{n}:");
                 self.get_word(o, &ix, &buf, &ww, counted);
+                let _ = writeln!(o, "  br label %{fast}\nau4{n}:");
+                self.get_u32(o, &ix, &buf, &wu);
                 let _ = writeln!(
                     o,
-                    "  br label %{fast}\n{fast}:\n  {dst} = phi i64 [ {wp}, %apk{n} ], [ {ww}, %awd{n} ]"
+                    "  br label %{fast}\n{fast}:\n  \
+                     {dst} = phi i64 [ {wp}, %apk{n} ], [ {ww}, %awd{n} ], [ {wu}, %au4{n} ]"
                 );
             }
             Elem::Bool => {
                 self.get_packed(o, &ix, &buf, &dst);
                 let _ = writeln!(o, "  br label %{fast}\n{fast}:");
             }
-            Elem::Char | Elem::Imm | Elem::Word => {
+            Elem::Char => {
+                self.get_u32(o, &ix, &buf, &dst);
+                let _ = writeln!(o, "  br label %{fast}\n{fast}:");
+            }
+            Elem::Imm | Elem::Word => {
                 self.get_word(o, &ix, &buf, &dst, counted);
                 let _ = writeln!(o, "  br label %{fast}\n{fast}:");
             }
         }
+    }
+
+    /// P4: the packed-Char `array-get` body: the code point at `ix` of `buf` as a Char word
+    /// (`cp << 5 | tag`, runtime.c's `mk_char`), into `dst`. Never counted.
+    fn get_u32(&mut self, o: &mut String, ix: &str, buf: &str, dst: &str) {
+        let (ep, u, z, sh) = (self.t(), self.t(), self.t(), self.t());
+        let tag = const_word(&Const::Char('\0')).expect("a Char is immediate");
+        let _ = writeln!(
+            o,
+            "  {ep} = getelementptr inbounds i32, ptr {buf}, i64 {ix}\n  {u} = load i32, ptr {ep}, align 4\n  \
+             {z} = zext i32 {u} to i64\n  {sh} = shl i64 {z}, 5\n  {dst} = or i64 {sh}, {tag}"
+        );
+    }
+
+    /// P4: the packed-Char `array-set!` body: Char word `x`'s code point (`x >> 5`) into `ix` of
+    /// `buf`.
+    fn set_u32(&mut self, o: &mut String, ix: &str, buf: &str, x: &str) {
+        let (p, t, ep) = (self.t(), self.t(), self.t());
+        let _ = writeln!(
+            o,
+            "  {p} = lshr i64 {x}, 5\n  {t} = trunc i64 {p} to i32\n  \
+             {ep} = getelementptr inbounds i32, ptr {buf}, i64 {ix}\n  store i32 {t}, ptr {ep}, align 4"
+        );
     }
 
     /// The packed `array-get` body: bit `ix` of `buf` as a Bool word, into `dst`.
@@ -727,8 +760,9 @@ impl Emitter {
     /// inline. Packed: rewrite the element's bit of its byte with the value's payload bit
     /// (`v >> 5 & 1`). Words: a plain store (P1 F6: nothing to count). Yields `unit`.
     ///
-    /// P3: a `Bool` site emits only the packed path; a `Char` or `Imm` site, or a `Word` site
-    /// whose value the scalars pass knows is scalar, only the word store.
+    /// P3: a `Bool` site emits only the packed path; an `Imm` site, or a `Word` site whose value
+    /// the scalars pass knows is scalar, only the word store. P4: an `Any` site also has the
+    /// `au4{n}` path storing a code point; a `Char` site emits only that one.
     fn array_set_scalar(
         &mut self,
         o: &mut String,
@@ -746,9 +780,12 @@ impl Emitter {
                 self.set_packed(o, &ix, &buf, &x);
                 let _ = writeln!(o, "  br label %{fast}\nawd{n}:");
                 self.set_word(o, &ix, &buf, &x);
+                let _ = writeln!(o, "  br label %{fast}\nau4{n}:");
+                self.set_u32(o, &ix, &buf, &x);
             }
             Elem::Bool => self.set_packed(o, &ix, &buf, &x),
-            Elem::Char | Elem::Imm | Elem::Word => self.set_word(o, &ix, &buf, &x),
+            Elem::Char => self.set_u32(o, &ix, &buf, &x),
+            Elem::Imm | Elem::Word => self.set_word(o, &ix, &buf, &x),
         }
         let _ = writeln!(
             o,
@@ -1089,6 +1126,8 @@ impl Emitter {
         m.push_str("\nattributes #0 = { uwtable }\n");
         // P2: an inline array bounds check almost never fails.
         m.push_str("\n!0 = !{!\"branch_weights\", i32 1048575, i32 1}\n");
+        // P4: an `Elem::Any` site's layout switch favours words (the default arm).
+        m.push_str("!1 = !{!\"branch_weights\", i32 2000, i32 1, i32 1}\n");
         m
     }
 }

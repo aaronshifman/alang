@@ -461,6 +461,58 @@ fn known_element_types_skip_the_layout_flag() {
     );
 }
 
+/// P4: a `Char` site reads and writes a packed (Array Char)'s 32-bit code points directly (no
+/// flag load, no runtime call, never counted); a polymorphic site switches three ways on the
+/// layout flag: words by default, `1` bits, `2` 32-bit code points.
+#[test]
+fn char_sites_use_the_u32_path_and_any_sites_switch_three_ways() {
+    let p = program(
+        "(def gc (fn (a) (char->int (array-get 0 a))))\n(def sc (fn (a) (array-set! 0 #\\b a)))\n\
+         (def gp (fn (a i) (array-get i a)))\n(def sp (fn (a i x) (array-set! i x a)))",
+        "(let ((c (array-new 2 #\\a)) (x (gc c)) (y (sc c)) (z (gp c 1)) (w (sp c 0 #\\z))) unit)",
+    );
+    let ll = emit(&p).unwrap();
+    let at = |name: &str| fun_text(&ll, p.funs.iter().position(|f| f.name == name).unwrap());
+    let gc = at("gc");
+    assert!(gc.contains("load i32"), "{gc}");
+    for gone in [
+        "load i16",
+        "getelementptr inbounds i64",
+        "@rt_p_array_get(",
+        "@rt_inc(",
+    ] {
+        assert!(!gc.contains(gone), "{gone} in\n{gc}");
+    }
+    assert!(gc.contains("@rt_array_oob(i32 "), "{gc}");
+    let sc = at("sc");
+    assert!(sc.contains("store i32"), "{sc}");
+    for gone in ["load i16", "store i64", "store i8", "@rt_p_array_set"] {
+        assert!(!sc.contains(gone), "{gone} in\n{sc}");
+    }
+    for name in ["gp", "sp"] {
+        let t = at(name);
+        assert!(t.contains("switch i16"), "no switch in {name}\n{t}");
+        assert!(
+            !t.contains("icmp ne i16"),
+            "two-way flag branch in {name}\n{t}"
+        );
+        let sw = &t[t.find("switch i16").unwrap()..];
+        let sw = &sw[..sw.find(']').unwrap()];
+        assert!(
+            sw.contains("i16 1, label %apk") && sw.contains("i16 2, label %au4"),
+            "{sw}"
+        );
+        assert!(sw.contains("label %awd"), "{sw}");
+    }
+    let gp = at("gp");
+    assert!(gp.contains("load i32") && gp.contains("phi i64"), "{gp}");
+    // The default (words) arm is the likely one.
+    assert!(
+        ll.contains("!{!\"branch_weights\", i32 2000, i32 1, i32 1}"),
+        "no switch weights"
+    );
+}
+
 /// P2: inside a try region (a `catch-fault` body) the failed bounds check invokes rt_array_oob,
 /// unwinding through the site's landing pad, which releases what the frame owns there. Both
 /// sites are monomorphic `Elem::Bool` sites, so this is also the emit-level check that a P3

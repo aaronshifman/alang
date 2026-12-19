@@ -1,4 +1,4 @@
-/* P2: the array layout. The field offsets and the layout flag are fixed (emit.rs hard-codes them
+/* P2: the array layout (P4: and packed (Array Char)). The field offsets and the layout flag are fixed (emit.rs hard-codes them
  * for inline array-get/array-set!); an (Array Bool) made by array-new is bit-packed, LSB first,
  * and reads, writes, grows, frees, shows, hashes and compares exactly as a word array of the same
  * Bools does. `_exit` (where a run-ending fault ends) returns here, as in grow.c. */
@@ -44,7 +44,7 @@ int main(void) {
     /* the offsets and the flag that emit.rs hard-codes */
     CHECK(offsetof(Hdr, arity) == 6 && sizeof(((Hdr *)0)->arity) == 2);
     CHECK(offsetof(Arr, len) == 8 && offsetof(Arr, cap) == 16 && offsetof(Arr, buf) == 24);
-    CHECK(ARR_WORDS == 0 && ARR_BITS == 1);
+    CHECK(ARR_WORDS == 0 && ARR_BITS == 1 && ARR_U32 == 2);
     CHECK(mk_bool(0) == 6 && mk_bool(1) == 38);
 
     /* array-new picks the layout from its element */
@@ -117,6 +117,50 @@ int main(void) {
     rt_dec(str);
     CHECK(live_total() == 0);
 
+    /* P4: an (Array Char) made by array-new holds 32-bit code points */
+    W c = rt_p_array_new(0, mk_int(5), mk_char('a'));
+    Arr *cx = AS(Arr, c);
+    CHECK(HDR(c)->arity == ARR_U32 && cx->len == 5 && cx->cap == 5);
+    for (int i = 0; i < 5; i++) CHECK(((uint32_t *)cx->buf)[i] == 'a');
+    CHECK(rt_p_array_get(0, mk_int(4), c) == mk_char('a'));
+    rt_p_array_set(0, mk_int(2), mk_char(0x10FFFF), c);
+    CHECK(((uint32_t *)cx->buf)[2] == 0x10FFFF && ((uint32_t *)cx->buf)[1] == 'a');
+    CHECK(rt_p_array_get(0, mk_int(2), c) == mk_char(0x10FFFF));
+    rt_p_array_set(0, mk_int(0), mk_char(233), c);
+    CHECK(rt_p_array_get(0, mk_int(0), c) == mk_char(233));
+    /* push grows a packed Char array across 4, 8 and 64 elements, keeping every value */
+    W ce = rt_p_array_new(0, mk_int(0), mk_char('x'));
+    CHECK(HDR(ce)->arity == ARR_U32 && AS(Arr, ce)->len == 0 && AS(Arr, ce)->cap == 4);
+    for (int i = 0; i < 65; i++) {
+        uint32_t cp = i % 2 ? 0x10FFFF - (uint32_t)i : 'a' + (uint32_t)i;
+        rt_p_array_push(0, mk_char(cp), ce);
+        CHECK(AS(Arr, ce)->len == i + 1 && AS(Arr, ce)->cap >= i + 1);
+        for (int j = 0; j <= i; j++)
+            CHECK(rt_p_array_get(0, mk_int(j), ce) == mk_char(j % 2 ? 0x10FFFF - (uint32_t)j : 'a' + (uint32_t)j));
+    }
+    CHECK(AS(Arr, ce)->cap == 128);
+    /* show, eq, compare and hash: indistinguishable from a word array of the same Chars */
+    W wc = words_like(c);
+    CHECK(HDR(wc)->arity == ARR_WORDS);
+    CHECK(rt_p_eq(0, c, wc) == mk_bool(1) && rt_p_compare(0, c, wc) == mk_int(0) && rt_p_hash(0, c) == rt_p_hash(0, wc));
+    W wsc = rt_p_show(0, wc);
+    W sc = rt_p_show(0, c);
+    CHECK(rt_p_eq(0, sc, wsc) == mk_bool(1));
+    rt_dec(sc);
+    rt_dec(wsc);
+    W wce = words_like(ce);
+    CHECK(rt_p_eq(0, ce, wce) == mk_bool(1) && rt_p_hash(0, ce) == rt_p_hash(0, wce));
+    W nc = rt_p_array_new(0, mk_int(2), c);
+    CHECK(HDR(nc)->arity == ARR_WORDS);
+    mark_shared(nc);
+    CHECK(HDR(nc)->shared && HDR(c)->shared);
+    rt_dec(nc);
+    rt_dec(c);
+    rt_dec(wc);
+    rt_dec(ce);
+    rt_dec(wce);
+    CHECK(live_total() == 0);
+
     /* out of bounds on a packed array faults as on a word array; rt_array_oob raises it */
     W o = rt_p_array_new(0, mk_int(8), mk_bool(1));
     if (!setjmp(ended)) { rt_p_array_get(0, mk_int(8), o); CHECK(!"get past the end"); }
@@ -127,6 +171,12 @@ int main(void) {
     after_fault();
     CHECK(exit_code == 101 && AS(Arr, o)->buf && ((unsigned char *)AS(Arr, o)->buf)[0] == 0xFF);
     exit_code = 0;
+    W oc = rt_p_array_new(0, mk_int(3), mk_char('q'));
+    if (!setjmp(ended)) { rt_p_array_set(0, mk_int(3), mk_char('z'), oc); CHECK(!"set past the end of a Char array"); }
+    after_fault();
+    CHECK(exit_code == 101 && ((uint32_t *)AS(Arr, oc)->buf)[2] == 'q');
+    exit_code = 0;
+    rt_dec(oc);
     if (!setjmp(ended)) { rt_array_oob(0, 8, 8); CHECK(!"rt_array_oob returned"); }
     after_fault();
     CHECK(exit_code == 101);

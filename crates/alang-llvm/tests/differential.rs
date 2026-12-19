@@ -1810,7 +1810,7 @@ fn inline_array_access_in_loops_and_nested_matches_the_interpreter() {
 /// P2: the inline array-get/array-set! bounds check inside a try region (a `catch-fault` body,
 /// and under a user handler): packed, Int and String arrays at negative, `len` and huge indexes
 /// give the interpreter's code and message, release what the frame holds (the leak check) and
-/// leave the array as it was. In-bounds Int and String reads and writes through the inline paths
+/// leave the array as it was. P4: so does a packed `(Array Char)`. In-bounds Int and String reads and writes through the inline paths
 /// agree too.
 #[test]
 fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
@@ -1822,6 +1822,8 @@ fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
         ("(array-new 9 true)", "false"),
         ("(array-new 3 7)", "-2"),
         ("(array-new 3 \"s\")", "\"t\""),
+        // P4: a packed (Array Char), at monomorphic Char sites and through get-in/set-in
+        ("(array-new 3 #\\a)", "(int->char 1114111)"),
     ] {
         for i in [
             "-1",
@@ -1861,7 +1863,7 @@ fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
             .map(|(i, e)| {
                 format!(
                     "(u{i} (let ((r {e})) (println (string-append \"{label} \" (show r)))))",
-                    label = e.replace('"', "\\\"")
+                    label = e.replace('\\', "\\\\").replace('"', "\\\"")
                 )
             })
             .collect();
@@ -1898,4 +1900,92 @@ fn monomorphic_and_polymorphic_array_sites_match_the_interpreter() {
            (c (array-new 3 #\\a)) (u5 (up c 0)) (u6 (pset c 1 #\\z)) (p3 (println (show c))) \
            (s (array-new 3 \"x\")) (u7 (dup s 0)) (u8 (pset s 0 \"q\")) (p4 (println (show (Pair (pget s 1) s))))) unit)))",
     );
+}
+
+/// The P4 helpers: `pget`/`pset` are explicitly polymorphic (their sites switch on the layout),
+/// `pr` prints `show` and `hash`.
+const CHAR_ARRAY_DEFS: &str = "\
+    (data (List a) (Nil) (Cons a (List a)))\n\
+    (def pget : (forall (a) (-> (Array a) Int (! [st exn div] a))) (fn (a i) (array-get i a)))\n\
+    (def pset : (forall (a) (-> (Array a) Int a (! [st exn] Unit))) (fn (a i x) (array-set! i x a)))\n\
+    (def pr (fn (x) (println (string-append (show x) (string-append \" \" (show (hash x)))))))\n";
+
+/// P4: packed `(Array Char)` made by `array-new` at lengths around the initial capacity and the
+/// 8- and 64-element boundaries, read and written at monomorphic Char sites and through
+/// polymorphic functions on the same array, grown by `array-push!` from empty past 4, 8 and 64,
+/// with high code points (U+10FFFF, U+00E9), agrees with the interpreter and leaks nothing.
+#[test]
+fn packed_char_arrays_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    same_output(&format!(
+        "{CHAR_ARRAY_DEFS}\
+         (def news (fn (ns) (match ns ((Nil) unit) ((Cons n r) (let ((a (array-new n #\\a)) (u (pr a)) \
+           (v (if (> n 0) (pr (Pair (array-get (- n 1) a) (pget a 0))) unit))) (news r))))))\n\
+         (def up (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (int->char (+ 1 (char->int (array-get i a)))) a))) (up a (+ i 2))))))\n\
+         (def pick (fn (i) (if (eq 0 (% i 5)) (int->char 1114111) (if (eq 1 (% i 5)) (int->char 233) (int->char (+ 97 (% i 26)))))))\n\
+         (def grow (fn (a i n) (if (>= i n) unit (let ((u (array-push! (pick i) a)) \
+           (v (if (< i 10) (pr a) (if (if (>= i 62) (<= i 66) false) (pr a) (if (eq i 129) (pr a) unit))))) (grow a (+ i 1) n)))))\n\
+         (def check (fn (a i) (if (>= i (array-length a)) true (if (eq (array-get i a) (pick i)) (if (eq (pget a i) (pick i)) (check a (+ i 1)) false) false))))\n\
+         (def main (fn () (let ((u0 (news (Cons 0 (Cons 1 (Cons 7 (Cons 8 (Cons 9 (Cons 64 (Cons 65 (Nil))))))))))\
+           (c (array-new 9 #\\a)) (u1 (pset c 3 (int->char 1114111))) (u2 (array-set! 4 (int->char 233) c)) \
+           (u3 (up c 0)) (u4 (pset c 8 (pget c 3))) (u5 (array-set! 0 (array-get 4 c) c)) \
+           (p1 (pr (Pair (Pair (array-get 3 c) (pget c 4)) c))) \
+           (b (array-new 3 true)) (i (array-new 3 5)) (s (array-new 2 \"s\")) \
+           (p2 (pr (Pair (pget b 1) (Pair (pget i 2) (pget s 0))))) \
+           (e (array-new 0 #\\a)) (u6 (grow e 0 130)) (p3 (pr (check e 0))) \
+           (u7 (pset e 64 #\\Z)) (u8 (array-set! 65 (int->char 1114111) e)) (p4 (pr (Pair (pget e 65) (array-get 64 e)))) \
+           (d (array-new 4 #\\q)) (u9 (grow d 0 70)) (p5 (pr (array-length d))) \
+           (m (array-new 2 (array-new 3 #\\m))) (u10 (array-set! 1 (array-new 2 #\\n) m)) \
+           (u11 (array-set! 0 (int->char 1114111) (array-get 1 m))) (u12 (pset (pget m 0) 2 #\\o)) \
+           (p6 (pr (Pair (array-get 0 (array-get 1 m)) m)))) unit)))"
+    ));
+}
+
+/// P4: show, eq, compare and hash of packed `(Array Char)`s, alone, nested in arrays and held in
+/// records and constructors, agree with the interpreter (hash values included).
+#[test]
+fn packed_char_array_show_eq_compare_hash_match_the_interpreter() {
+    if !have_clang() {
+        return;
+    }
+    let mut lines = Vec::new();
+    let arrays = [
+        "(array-new 0 #\\a)",
+        "(array-new 1 #\\a)",
+        "(array-new 3 #\\z)",
+        "(let ((a (array-new 3 #\\a))) (do (array-set! 1 (int->char 1114111) a) a))",
+        "(let ((a (array-new 9 #\\b))) (do (array-set! 8 (int->char 233) a) a))",
+        "(let ((a (array-new 3 #\\a))) (do (array-push! #\\a a) a))",
+    ];
+    for x in arrays {
+        lines.push(x.to_string());
+        lines.push(format!("(array-new 2 {x})"));
+        lines.push(format!("(Pair {x} (Some (array-new 2 {x})))"));
+        lines.push(format!("(Box {x})"));
+        for y in arrays {
+            lines.push(format!("(eq {x} {y})"));
+            lines.push(format!("(compare {x} {y})"));
+            lines.push(format!("(compare (array-new 1 {x}) (array-new 1 {y}))"));
+            lines.push(format!("(eq (Box {x}) (Box {y}))"));
+            lines.push(format!("(eq (hash {x}) (hash {y}))"));
+        }
+    }
+    for chunk in lines.chunks(100) {
+        let body: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                format!(
+                    "(u{i} (let ((r {e})) (println (string-append \"{label} \" (string-append (show r) (string-append \" \" (show (hash r))))))))",
+                    label = e.replace('\\', "\\\\").replace('"', "\\\"")
+                )
+            })
+            .collect();
+        same_output(&format!(
+            "(data (Box a) (Box a))\n(def main (fn () (let ({}) unit)))",
+            body.join(" ")
+        ));
+    }
 }

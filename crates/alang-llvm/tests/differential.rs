@@ -1176,8 +1176,8 @@ fn bench_kernels_match_the_interpreter() {
 }
 
 /// P1's benchmarks (spec "Benchmarks"): each kernel is built once with its full-size `main` and
-/// run once untimed. The best of 3 wall-clock runs is then printed. It never fails on time; the
-/// C baselines are in the P1 findings doc. Run with
+/// run once untimed. The best of 3 wall-clock runs is then printed, with the max RSS of one more
+/// run. It never fails on time; the C baselines are in the P1 findings doc. Run with
 /// `cargo test --release -p alang-llvm --test differential -- --ignored --nocapture native_bench_timing`.
 #[test]
 #[ignore]
@@ -1216,10 +1216,38 @@ fn native_bench_timing() {
             .min()
             .unwrap();
         println!(
-            "{:>10.1} ms  {name} (best of 3)",
-            best.as_secs_f64() * 1000.0
+            "{:>10.1} ms  {:>8.1} MB max RSS  {name} (best of 3)",
+            best.as_secs_f64() * 1000.0,
+            max_rss_bytes(&out) as f64 / 1e6
         );
     }
+}
+
+/// The max RSS of one run of `bin`, in bytes, from `/usr/bin/time` (`-l` on macOS, bytes; `-v`
+/// elsewhere, kbytes).
+fn max_rss_bytes(bin: &Path) -> u64 {
+    let (flag, key, scale) = if cfg!(target_os = "macos") {
+        ("-l", "maximum resident set size", 1)
+    } else {
+        ("-v", "Maximum resident set size (kbytes):", 1024)
+    };
+    let o = Command::new("/usr/bin/time")
+        .arg(flag)
+        .arg(bin)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", bin.display());
+    let err = String::from_utf8_lossy(&o.stderr);
+    let line = err
+        .lines()
+        .find(|l| l.contains(key))
+        .unwrap_or_else(|| panic!("no max RSS in: {err}"));
+    let n: u64 = line
+        .replace(key, "")
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("bad max RSS line: {line}"));
+    n * scale
 }
 
 /// Four native seeds are not all equal. Native only: the values can't match the interpreter's.

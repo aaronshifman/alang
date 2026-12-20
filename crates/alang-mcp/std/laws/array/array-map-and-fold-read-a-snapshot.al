@@ -1,0 +1,25 @@
+(namespace array)
+(law array-map-and-fold-read-a-snapshot
+  (fn (x xs)
+    (let ((ys (Cons (Some (the Int x)) (map (fn (v) (Some v)) xs))))
+      (match (array-from-list ys)
+        ((Some a)
+          (match (array-map (fn (z) (let ((u (array-fill (None) a))) z)) a)
+            ((Some b)
+              (if (eq (array-to-list b) ys)
+                (if (eq (array-to-list a) (map (fn (z) (None)) ys))
+                  (match (array-from-list ys)
+                    ((Some c)
+                      (eq
+                        (reverse
+                          (array-fold
+                            (fn (s z)
+                              (let ((u (array-fill (None) c))) (Cons z s)))
+                            (Nil)
+                            c))
+                        ys))
+                    ((None) false))
+                  false)
+                false))
+            ((None) false)))
+        ((None) false)))))

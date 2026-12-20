@@ -1,0 +1,12 @@
+(namespace array)
+(law empty-arrays
+  (fn (x)
+    (let ((a (array-new 0 (the Int x))))
+      (let ((u (array-fill x a)))
+        (if (eq (array-to-list a) (Nil))
+          (if (eq (array-fold (fn (s y) (- s y)) x a) x)
+            (match (array-map (fn (y) (- y 1)) a)
+              ((None) (eq (array-length a) 0))
+              ((Some _) false))
+            false)
+          false)))))

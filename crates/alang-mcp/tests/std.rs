@@ -90,8 +90,16 @@ const DIVERGENT: &[(&str, &str)] = &[
         "reads elements of a type variable out of the heap: one could be a function that calls \
          back into its reader through the array (Landin's knot)",
     ),
-    ("array.array-map", "reads its array through array-to-list"),
-    ("array.array-fold", "reads its array through array-to-list"),
+    (
+        "array.array-map",
+        "reads its array through internal.snapshot and array-get, at a type variable (as \
+         array-to-list)",
+    ),
+    (
+        "array.array-fold",
+        "reads its array through internal.snapshot and array-get, at a type variable (as \
+         array-to-list)",
+    ),
     (
         "fs.walk-dir",
         "recurses on paths, not structure; termination rests on the file system (symlink \
@@ -289,6 +297,21 @@ const DIVERGENT: &[(&str, &str)] = &[
 /// Mutants allowed to survive (plan A14): (subject relative to `lib.std.`, mutant path,
 /// diff as adequacy prints it, reason).
 const SURVIVORS: &[(&str, &str, &str, &str)] = &[
+    (
+        "array.array-map",
+        "lib.std.array.array-map/body/fn-body/let-body/else/let-body/bind[0]/arg[1]/arg[0]/arg[1]",
+        "- s\n+ a",
+        "equivalent: the first element is read before f has ever run, and s is a fresh copy of \
+         a, so (array-get 0 a) and (array-get 0 s) are the same value; reads after f has run \
+         go through internal.map-from, where the snapshot law kills the same swap",
+    ),
+    (
+        "array.internal.snapshot",
+        "lib.std.array.internal.snapshot/body/fn-body/let-body/let-body/bind[0]/arg[2]",
+        "- 1\n+ 0",
+        "equivalent: the copy is made with (array-new n (array-get 0 a)), so index 0 already \
+         holds a's first element and copying from 0 instead of 1 only writes it again",
+    ),
     (
         "bytes.bytes-eq-ct",
         "lib.std.bytes.bytes-eq-ct/body/fn-body/let-body/then/arg[0]/arg[0]/fn-body",
@@ -1000,6 +1023,63 @@ const SURVIVORS: &[(&str, &str, &str, &str)] = &[
 /// behaviour, say) is mutated under both, and a mutant survives when some run left it alive and
 /// no run killed it.
 const LAW_TARGETS: &[(&str, &str)] = &[
+    // std.array (P4): its index loops, under the laws on empty arrays, the snapshot that
+    // array-map and array-fold read, and one call of f per element.
+    ("array.array-map-left-to-right", "array.array-map"),
+    ("array.empty-arrays", "array.array-map"),
+    ("array.empty-arrays", "array.array-fold"),
+    ("array.empty-arrays", "array.array-to-list"),
+    ("array.empty-arrays", "array.array-fill"),
+    ("array.empty-arrays", "array.internal.to-list-from"),
+    ("array.empty-arrays", "array.internal.fill-from"),
+    (
+        "array.array-map-and-fold-read-a-snapshot",
+        "array.array-map",
+    ),
+    (
+        "array.array-map-and-fold-read-a-snapshot",
+        "array.array-fold",
+    ),
+    (
+        "array.array-map-and-fold-read-a-snapshot",
+        "array.internal.snapshot",
+    ),
+    (
+        "array.array-map-and-fold-read-a-snapshot",
+        "array.internal.copy-from",
+    ),
+    (
+        "array.array-map-and-fold-read-a-snapshot",
+        "array.internal.map-from",
+    ),
+    (
+        "array.array-map-and-fold-read-a-snapshot",
+        "array.internal.fold-from",
+    ),
+    (
+        "array.array-map-and-fold-read-a-snapshot",
+        "array.internal.to-list-from",
+    ),
+    (
+        "array.array-map-and-fold-read-a-snapshot",
+        "array.internal.fill-from",
+    ),
+    (
+        "array.array-map-and-fold-call-f-once-per-element",
+        "array.array-map",
+    ),
+    (
+        "array.array-map-and-fold-call-f-once-per-element",
+        "array.array-fold",
+    ),
+    (
+        "array.array-map-and-fold-call-f-once-per-element",
+        "array.internal.map-from",
+    ),
+    (
+        "array.array-map-and-fold-call-f-once-per-element",
+        "array.internal.fold-from",
+    ),
     ("bytes.concat-is-fold", "bytes.internal.concat"),
     ("bytes.concat-is-fold", "bytes.internal.pairs"),
     // with-memory-fs's model, under memory-fs-examples and its conformance rows (which pass
@@ -1858,16 +1938,6 @@ const LAW_TARGETS: &[(&str, &str)] = &[
 /// Subjects, relative to `lib.std.`, where no mutant runs (nothing to mutate), with the reason
 /// (plan A14). Any other subject with no mutant run fails the gate.
 const NO_MUTANTS: &[(&str, &str)] = &[
-    (
-        "array.array-fold",
-        "a fold over array-to-list: no literal, condition or operator, and every variable or \
-         argument swap changes its type; array-to-list and list.fold have specs",
-    ),
-    (
-        "array.array-map",
-        "array-from-list of a map over array-to-list: no literal, condition or operator, and \
-         every variable or argument swap changes its type; all three have specs",
-    ),
     (
         "bytes.bytes-concat",
         "(internal.concat bs): nothing to mutate; the algorithm is internal.concat and \
@@ -4407,9 +4477,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // terms, 19 spec properties on the twelve exports, and 5 laws; no assumption); then 4 for
         // redirect's requires row (the row, internal.redirect-status? and its 2 spec properties);
         // then 15 for N7b's Respond effect (the effect, the internal.RespondStep type, 9 terms and
-        // 4 spec properties); then 7 for its laws; then 7 for P4's std.array index loops (6
+        // 4 spec properties); then 7 for its laws; then 10 for P4's std.array index loops (6
         // internal terms: copy-from, snapshot, to-list-from, map-from, fold-from and fill-from;
-        // and fill-from's assumption).
+        // fill-from's assumption; and 3 laws: empty-arrays, array-map-and-fold-read-a-snapshot
+        // and array-map-and-fold-call-f-once-per-element).
         assert_eq!(
             (
                 u.changed.len(),
@@ -4418,7 +4489,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2622, 0, 1, 0),
+            (1, 2625, 0, 1, 0),
             "{u:?}"
         );
         assert_eq!(c.libs().unwrap()[0].version, "0.13.1");

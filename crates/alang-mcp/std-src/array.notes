@@ -2,13 +2,13 @@
 Returns (None) exactly for an empty list: there is no empty array of a fresh element type (array-new needs an element to fill with). The array is new on every call. O(n) (array-push! per element).
 
 == array.array-map
-(array-map f a) calls f once per element, left to right, and returns a new array ((None) exactly when a is empty); a is not changed. The elements are copied into a flat array first, so f sees them as they were at the call even if it mutates a. Cost: about 310000 elements fit in 10000000 eval steps (with f adding one to an Int).
+(array-map f a) calls f once per element, left to right, and returns a new array ((None) exactly when a is empty); a is not changed. The elements are copied into a flat array first, so f sees them as they were at the call even if it mutates a. Cost: about 310000 elements fit in 10000000 eval steps (with f adding one to an Int). Each count is what 10000000 eval steps allow; more steps allow proportionally more. eval's defaults are a 5-second time limit and 1000000000 steps, so a default run usually stops on time first: pass timeout_ms (up to 60000) or max_steps to change the bound.
 
 == array.array-fold
-Left fold: (array-fold f init a) is (f (... (f init a[0]) ...) a[n-1]). The elements are copied into a flat array first, so f sees them as they were at the call. Cost: about 300000 elements fit in 10000000 eval steps (with f adding Ints); array-to-list fits about 830000, and array-from-list about 340000 (counting the range that builds its list).
+Left fold: (array-fold f init a) is (f (... (f init a[0]) ...) a[n-1]). The elements are copied into a flat array first, so f sees them as they were at the call. Cost: about 300000 elements fit in 10000000 eval steps (with f adding Ints); array-to-list fits about 830000, and array-from-list about 490000 (not counting the steps that build the list it is given). Each count is what 10000000 eval steps allow; more steps allow proportionally more. eval's defaults are a 5-second time limit and 1000000000 steps, so a default run usually stops on time first: pass timeout_ms (up to 60000) or max_steps to change the bound.
 
 == array.internal.fill-from
 total: i rises by one on every call and the recursion stops once i >= n, so there are max(0, n - i) calls.
 
 == array.array-fill
-Sets every element of a to x in place, returning unit. The same x is stored at every index: filling with an Array or Ref shares that one object. Cost: about 990000 elements fit in 10000000 eval steps.
+Sets every element of a to x in place, returning unit. The same x is stored at every index: filling with an Array or Ref shares that one object. Cost: about 990000 elements fit in 10000000 eval steps. Each count is what 10000000 eval steps allow; more steps allow proportionally more. eval's defaults are a 5-second time limit and 1000000000 steps, so a default run usually stops on time first: pass timeout_ms (up to 60000) or max_steps to change the bound.

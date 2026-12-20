@@ -120,3 +120,46 @@
   (fn (x a i n) (if (>= i n) unit (let ((u (array-set! i x a))) (internal.fill-from x a (+ i 1) n)))))
 (assume-total internal.fill-from)
 (def array-fill : (forall (a) (-> a (Array a) (! [st exn] Unit))) (fn (x a) (internal.fill-from x a 0 (array-length a))))
+
+; ---------------------------------------------------------------- laws across the module
+; These laws also put the internal loops under mutation testing (LAW_TARGETS in tests/std.rs).
+
+; An empty array (array-new 0 x): array-map gives (None), array-fold its init, array-to-list
+; (Nil), and array-fill changes nothing and does not fail.
+(law empty-arrays (fn (x) (let ((a (array-new 0 (the Int x))))
+  (let ((u (array-fill x a)))
+    (if (eq (array-to-list a) (Nil))
+      (if (eq (array-fold (fn (s y) (- s y)) x a) x)
+        (match (array-map (fn (y) (- y 1)) a)
+          ((None) (eq (array-length a) 0))
+          ((Some _) false))
+        false)
+      false)))))
+
+; f overwrites every element of a with (None) on each call, yet array-map and array-fold see
+; a's elements as they were at the call; afterwards a holds only (None).
+(law array-map-and-fold-read-a-snapshot (fn (x xs) (let ((ys (Cons (Some (the Int x)) (map (fn (v) (Some v)) xs))))
+  (match (array-from-list ys)
+    ((Some a) (match (array-map (fn (z) (let ((u (array-fill (None) a))) z)) a)
+      ((Some b) (if (eq (array-to-list b) ys)
+        (if (eq (array-to-list a) (map (fn (z) (None)) ys))
+          (match (array-from-list ys)
+            ((Some c) (eq (reverse (array-fold (fn (s z) (let ((u (array-fill (None) c))) (Cons z s))) (Nil) c)) ys))
+            ((None) false))
+          false)
+        false))
+      ((None) false)))
+    ((None) false)))))
+
+; array-map and array-fold call f exactly once per element.
+(law array-map-and-fold-call-f-once-per-element (fn (x xs) (let ((a (internal.of (the Int x) xs)) (calls (ref 0)))
+  (let ((f (fn (z) (let ((u (ref-set! (+ 1 (ref-get calls)) calls))) z))))
+    (match (array-map f a)
+      ((Some b) (if (eq (ref-get calls) (+ 1 (length xs)))
+        (if (eq (array-to-list b) (Cons x xs))
+          (let ((u (ref-set! 0 calls)))
+            (let ((r (array-fold (fn (s z) (f z)) x a)))
+              (eq (ref-get calls) (+ 1 (length xs)))))
+          false)
+        false))
+      ((None) false))))))

@@ -1,2 +1,2 @@
 ## #1 2026-11-25T00:00:00Z @9d4038ffb3a84769eac36a58901c82cf69bce65b642ddba4a0e642fcf16c2a98.0
-Sets every element of a to x in place, returning unit. The same x is stored at every index: filling with an Array or Ref shares that one object. Cost: about 990000 elements fit in 10000000 eval steps.
+Sets every element of a to x in place, returning unit. The same x is stored at every index: filling with an Array or Ref shares that one object. Cost: about 990000 elements fit in 10000000 eval steps. Each count is what 10000000 eval steps allow; more steps allow proportionally more. eval's defaults are a 5-second time limit and 1000000000 steps, so a default run usually stops on time first: pass timeout_ms (up to 60000) or max_steps to change the bound.

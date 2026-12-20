@@ -1919,8 +1919,9 @@ fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
 
 /// P3: the same arrays reached by monomorphic sites (one layout, no flag check) and by polymorphic
 /// ones (since P4, natively, direct `pget`/`pset` calls run their element-class clones and
-/// calls through `vg`/`vs`, a function value, the generic flag branch): Bool, Int, Char and String elements, gets and sets, in loops and
-/// across byte boundaries, agree with the interpreter and leak nothing. Out-of-bounds at
+/// calls through `vg`/`vs`, a function value, the generic flag branch): Bool, Int, Char and
+/// String elements, gets and sets, in loops and across byte boundaries, agree with the
+/// interpreter and leak nothing. Out-of-bounds at
 /// monomorphic sites is covered by
 /// `inline_array_bounds_faults_in_try_regions_match_the_interpreter`, whose direct
 /// `array-get`/`array-set!` sites are monomorphic, its direct `get-in`/`set-in` calls run their
@@ -2155,6 +2156,8 @@ fn out_of_bounds_in_a_clone_faults_like_the_interpreter() {
         "(pick (array-new 2 7) (Cons 1 (Cons 2 (Nil))))",
         "(afold (fn (k y) (+ k 1)) 0 (array-new 2 \"s\"))",
     ] {
+        // `y` never runs (`x` faults first): it is there only so the build has a Bool clone of
+        // `pick` besides the clone `x` calls.
         let src = format!(
             "{POLY_ARRAY_DEFS}(def main (fn () (let ((x {call}) (y (pick (array-new 1 false) (Cons 5 (Nil))))) unit)))"
         );

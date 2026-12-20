@@ -582,7 +582,17 @@ fn array_length_is_inline() {
 
 /// `entry` lowered as a native build lowers it (`prepare` at `Phase::Build`).
 fn build_program(defs: &str, entry: &str) -> Program {
-    use alang_interp::{Budget, CapturedIo, Config, Expansions, Phase, prepare};
+    phase_program(defs, entry, alang_interp::Phase::Build)
+}
+
+/// `entry` lowered as the interpreter lowers it (`prepare` at `Phase::Eval`).
+fn eval_program(defs: &str, entry: &str) -> Program {
+    phase_program(defs, entry, alang_interp::Phase::Eval)
+}
+
+/// `entry` lowered by `prepare` at `phase`.
+fn phase_program(defs: &str, entry: &str, phase: alang_interp::Phase) -> Program {
+    use alang_interp::{Budget, CapturedIo, Config, Expansions, prepare};
     let mut c = Codebase::open_in_memory().unwrap();
     c.define(defs).unwrap();
     let cx = c.eval_context().unwrap();
@@ -594,7 +604,7 @@ fn build_program(defs: &str, entry: &str) -> Program {
         &c,
         &cx,
         &d,
-        Phase::Build,
+        phase,
         &config,
         &mut Budget::new(&config),
         &mut CapturedIo::default(),
@@ -641,4 +651,55 @@ fn native_builds_specialise_polymorphic_array_code() {
         .iter()
         .filter(|t| !t.contains("load i16") && t.contains("load i32"));
     assert_eq!(chars.count(), 1, "{pgs:#?}");
+}
+
+/// P4: the interpreter's lowering (`Phase::Eval`) never specialises: the program
+/// `native_builds_specialise_polymorphic_array_code` builds with four `pg`s has one there.
+#[test]
+fn the_interpreter_does_not_specialise_polymorphic_array_code() {
+    let p = eval_program(
+        "(def pg : (forall (a) (-> (Array a) Int (! [st exn div] a))) (fn (a i) (array-get i a)))\n\
+         (def pc : (-> (Array Char) Char (! [st exn div] Char)) (splice (quote (fn (a d) (pg a 0)))))",
+        "(let ((b (pg (array-new 2 true) 1)) (n (pg (array-new 2 7) 0)) (c (pc (array-new 1 #\\a) #\\b))) unit)",
+    );
+    let pgs = p.funs.iter().filter(|f| f.name == "pg").count();
+    assert_eq!(pgs, 1);
+}
+
+/// P4: the clone counts behind differential.rs's `polymorphic_array_code_matches_the_interpreter`
+/// (a similar program): `pair-at` at 16 class combinations gets the cap of 8 clones besides its
+/// generic function, and the transitively called `afold-from` and the unannotated
+/// self-recursive `ufold` are cloned too.
+#[test]
+fn polymorphic_array_code_is_specialised_up_to_the_cap() {
+    let defs = "\
+        (def afold-from : (forall (a b e) (-> (-> b a (! e b)) b (Array a) Int (! [st exn div | e] b))) \
+          (fn (f acc a i) (if (>= i (array-length a)) acc (afold-from f (f acc (array-get i a)) a (+ i 1)))))\n\
+        (def afold : (forall (a b e) (-> (-> b a (! e b)) b (Array a) (! [st exn div | e] b))) (fn (f acc a) (afold-from f acc a 0)))\n\
+        (def ufold (fn (f acc a i) (if (>= i (array-length a)) acc (ufold f (f acc (array-get i a)) a (+ i 1)))))\n\
+        (def pair-at : (forall (a b) (-> (Array a) (Array b) Int (! [st exn div] (Pair a b)))) (fn (x y i) (Pair (array-get i x) (array-get i y))))\n";
+    let arrays = [
+        "(array-new 3 true)",
+        "(array-new 3 5)",
+        "(array-new 3 #\\c)",
+        "(array-new 3 \"q\")",
+    ];
+    let mut binds = Vec::new();
+    for x in arrays {
+        for y in arrays {
+            binds.push(format!("(pair-at {x} {y} 2)"));
+        }
+        binds.push(format!("(afold (fn (k y) (+ k 1)) 0 {x})"));
+        binds.push(format!("(ufold (fn (k y) (+ k 1)) 0 {x} 0)"));
+    }
+    let body: Vec<String> = binds
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("(u{i} {e})"))
+        .collect();
+    let p = build_program(defs, &format!("(let ({}) unit)", body.join(" ")));
+    let count = |name: &str| p.funs.iter().filter(|f| f.name == name).count();
+    assert_eq!(count("pair-at"), 9);
+    assert!(count("afold-from") > 1, "{}", count("afold-from"));
+    assert!(count("ufold") > 1, "{}", count("ufold"));
 }

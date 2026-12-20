@@ -1122,7 +1122,8 @@ fn environment_matches_the_interpreter() {
 }
 
 /// The native corpus time (V7 H36): each original corpus program built once, then run 20 times
-/// with `ALANG_THREADS=1` from the interpreter crate, after one untimed warm-up run. Run with
+/// with `ALANG_THREADS=1` from the interpreter crate, after one untimed warm-up run. The total
+/// build time is printed first (P4 spec §8). Run with
 /// `cargo test --release -p alang-llvm --test differential -- --ignored --nocapture native_corpus_timing`.
 #[test]
 #[ignore]
@@ -1147,12 +1148,17 @@ fn native_corpus_timing() {
         .tempdir()
         .unwrap();
     let mut bins = Vec::new();
+    let started = std::time::Instant::now();
     for p in &paths {
         let c = codebase(&std::fs::read_to_string(p).unwrap());
         let out = d.path().join(p.file_stem().unwrap());
         build(&c, "main", &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
         bins.push((p.clone(), out));
     }
+    println!(
+        "{:>10.1} ms  native corpus build total",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     let run = |bin: &Path| {
         let o = Command::new(bin)
             .current_dir(interp_dir())
@@ -1180,9 +1186,9 @@ fn native_corpus_timing() {
     );
 }
 
-/// P1's benchmark kernels (tests/bench): (name, kernel, the timed `main`'s expression, what it
-/// prints, a small expression the interpreter runs quickly).
-const BENCHES: [(&str, &str, &str, &str, &str); 3] = [
+/// The benchmark kernels (tests/bench; P1's, plus P4's chars and polyarr): (name, kernel, the
+/// timed `main`'s expression, what it prints, a small expression the interpreter runs quickly).
+const BENCHES: [(&str, &str, &str, &str, &str); 5] = [
     (
         "loop",
         include_str!("bench/loop.alang"),
@@ -1204,6 +1210,20 @@ const BENCHES: [(&str, &str, &str, &str, &str); 3] = [
         "216816",
         "(par-count 5000)",
     ),
+    (
+        "chars",
+        include_str!("bench/chars.alang"),
+        "(chars 20000000)",
+        "2190000060",
+        "(chars 2000)",
+    ),
+    (
+        "polyarr",
+        include_str!("bench/polyarr.alang"),
+        "(polyarr 10000000)",
+        "33333328",
+        "(polyarr 2000)",
+    ),
 ];
 
 /// A `main` printing `expr`.
@@ -1223,9 +1243,10 @@ fn bench_kernels_match_the_interpreter() {
     }
 }
 
-/// P1's benchmarks (spec "Benchmarks"): each kernel is built once with its full-size `main` and
-/// run once untimed. The best of 3 wall-clock runs is then printed, with the max RSS of one more
-/// run. It never fails on time; the C baselines are in the P1 findings doc. Run with
+/// The benchmarks (P1 spec "Benchmarks", P4 spec §8): each kernel is built once with its
+/// full-size `main` and run once untimed. The best of 3 wall-clock runs is then printed, with the
+/// max RSS of one more run. It never fails on time; the C baselines are in the P1 findings doc.
+/// Run with
 /// `cargo test --release -p alang-llvm --test differential -- --ignored --nocapture native_bench_timing`.
 #[test]
 #[ignore]

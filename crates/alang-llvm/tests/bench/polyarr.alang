@@ -1,0 +1,4 @@
+(def pfold : (forall (a) (-> (-> Int a (! [exn] Int)) Int (Array a) Int Int (! [st exn div] Int))) (fn (f s a i n) (if (>= i n) s (pfold f (f s (array-get i a)) a (+ i 1) n))))
+(def pfill : (forall (a) (-> (-> Int (! [exn] a)) (Array a) Int Int (! [st exn div] Unit))) (fn (g a i n) (if (>= i n) unit (let ((u (array-set! i (g i) a))) (pfill g a (+ i 1) n)))))
+(def polyarr (fn (n) (let ((a (array-new n 0)) (b (array-new n false)) (u (pfill (fn (i) (% i 7)) a 0 n)) (v (pfill (fn (i) (eq (% i 3) 0)) b 0 n)))
+  (+ (pfold (fn (s x) (+ s x)) 0 a 0 n) (pfold (fn (s x) (if x (+ s 1) s)) 0 b 0 n)))))

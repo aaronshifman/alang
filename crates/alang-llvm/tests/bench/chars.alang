@@ -1,0 +1,4 @@
+(def cfill (fn (a i n) (if (>= i n) unit (let ((u (array-set! i (int->char (+ 97 (% i 26))) a))) (cfill a (+ i 1) n)))))
+(def cshift (fn (a i n) (if (>= i n) unit (let ((u (array-set! i (int->char (+ 97 (% (- (char->int (array-get i a)) 94) 26))) a))) (cshift a (+ i 1) n)))))
+(def csum (fn (a i n acc) (if (>= i n) acc (csum a (+ i 1) n (+ acc (char->int (array-get i a)))))))
+(def chars (fn (n) (let ((a (array-new n #\a)) (u (cfill a 0 n)) (v (cshift a 0 n)) (w (cshift a 0 n))) (csum a 0 n 0))))

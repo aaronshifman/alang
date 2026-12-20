@@ -958,3 +958,92 @@ fn std_array_matches_the_interpreter() {
         "{out}"
     );
 }
+
+/// P4's std.array benchmark source (spec §8): each `t.main-<w>` runs one std.array function 20
+/// times over a 1,000,000-element array.
+const STD_ARRAY_BENCH: &str = "(use std.array)
+(use std.list)
+(def t.fold-int (fn (a k acc) (if (>= k 20) acc (t.fold-int a (+ k 1) (+ acc (array-fold (fn (s x) (+ s x)) 0 a))))))
+(def t.fold-bool (fn (a k acc) (if (>= k 20) acc (t.fold-bool a (+ k 1) (+ acc (array-fold (fn (s x) (if x (+ s 1) s)) 0 a))))))
+(def t.map-int (fn (a k acc) (if (>= k 20) acc (t.map-int a (+ k 1) (match (array-map (fn (x) (+ x 1)) a) ((Some b) (+ acc (array-get (- (array-length b) 1) b))) ((None) acc))))))
+(def t.map-bool (fn (a k acc) (if (>= k 20) acc (t.map-bool a (+ k 1) (match (array-map (fn (x) (if x false true)) a) ((Some b) (if (array-get 0 b) acc (+ acc 1))) ((None) acc))))))
+(def t.fill-int (fn (a k) (if (>= k 20) (array-get 0 a) (let ((u (array-fill k a))) (t.fill-int a (+ k 1))))))
+(def t.to-list (fn (a k acc) (if (>= k 20) acc (t.to-list a (+ k 1) (+ acc (fold (fn (s x) (+ s 1)) 0 (array-to-list a)))))))
+(def t.main-fold-int (fn () (println (show (t.fold-int (array-new 1000000 3) 0 0)))))
+(def t.main-fold-bool (fn () (println (show (t.fold-bool (array-new 1000000 true) 0 0)))))
+(def t.main-map-int (fn () (println (show (t.map-int (array-new 1000000 3) 0 0)))))
+(def t.main-map-bool (fn () (println (show (t.map-bool (array-new 1000000 true) 0 0)))))
+(def t.main-fill-int (fn () (println (show (t.fill-int (array-new 1000000 3) 0)))))
+(def t.main-to-list (fn () (println (show (t.to-list (array-new 1000000 3) 0 0)))))";
+
+/// The max RSS of one run of `bin`, in bytes, from `/usr/bin/time` (`-l` on macOS, bytes; `-v`
+/// elsewhere, kbytes), or `None` when `/usr/bin/time` can't be run. (A copy of alang-llvm's
+/// differential.rs helper.)
+fn max_rss_bytes(bin: &Path) -> Option<u64> {
+    let (flag, key, scale) = if cfg!(target_os = "macos") {
+        ("-l", "maximum resident set size", 1)
+    } else {
+        ("-v", "Maximum resident set size (kbytes):", 1024)
+    };
+    let o = Command::new("/usr/bin/time")
+        .arg(flag)
+        .arg(bin)
+        .output()
+        .ok()?;
+    assert!(o.status.success(), "{}", bin.display());
+    let err = String::from_utf8_lossy(&o.stderr);
+    let line = err
+        .lines()
+        .find(|l| l.contains(key))
+        .unwrap_or_else(|| panic!("no max RSS in: {err}"));
+    let n: u64 = line
+        .replace(key, "")
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("bad max RSS line: {line}"));
+    Some(n * scale)
+}
+
+/// P4's std.array benchmarks (spec §8): each `t.main-<w>` of `STD_ARRAY_BENCH` is built from
+/// one image and run once untimed; the best of 3 wall-clock runs is then printed, with the max
+/// RSS of one more run. It never fails on time. Run with
+/// `cargo test --release -p alang-mcp --test std_native -- --ignored --nocapture std_array_bench_timing`.
+#[test]
+#[ignore]
+fn std_array_bench_timing() {
+    if alang_llvm::find_clang().is_none() {
+        eprintln!("warning: clang not found; skipping std_array_bench_timing");
+        return;
+    }
+    let c = image(STD_ARRAY_BENCH);
+    let dir = tempfile::Builder::new()
+        .prefix("alang-std-array-bench-")
+        .tempdir()
+        .unwrap();
+    for (w, want) in [
+        ("fold-int", "60000000"),
+        ("fold-bool", "20000000"),
+        ("map-int", "80"),
+        ("map-bool", "20"),
+        ("fill-int", "19"),
+        ("to-list", "20000000"),
+    ] {
+        let out = dir.path().join(w);
+        alang_llvm::build(&c, &format!("t.main-{w}"), &out).unwrap_or_else(|ds| panic!("{ds:#?}"));
+        let (_, got) = timed_run(w, &out);
+        assert_eq!(got, format!("{want}\n"), "{w}");
+        let best = (0..3)
+            .map(|_| {
+                let (t, got) = timed_run(w, &out);
+                assert_eq!(got, format!("{want}\n"), "{w}");
+                t
+            })
+            .min()
+            .unwrap();
+        println!(
+            "{:>10.1} ms  {:>8} MB max RSS  std.array {w} (best of 3)",
+            best.as_secs_f64() * 1000.0,
+            max_rss_bytes(&out).map_or("n/a".to_string(), |b| format!("{:.1}", b as f64 / 1e6))
+        );
+    }
+}

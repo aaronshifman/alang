@@ -1848,12 +1848,29 @@ fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
             lines.push(format!(
                 "(let ((a {arr})) (handle (catch-fault (fn () (let ((k (ask))) (array-get (+ k {i}) a)))) (ask (k) (k 0))))"
             ));
+            // P4: through a function value, the generic get-in/set-in (the flag switch) run,
+            // under catch-fault and under a user handler.
+            lines.push(format!(
+                "(let ((a {arr}) (r (catch-fault (fn () (via3 get-in a (Cons \"held\" (Nil)) {i}))))) (Pair r a))"
+            ));
+            lines.push(format!(
+                "(let ((a {arr}) (r (catch-fault (fn () (via4 set-in a (Cons \"held\" (Nil)) {i} {val}))))) (Pair r a))"
+            ));
+            lines.push(format!(
+                "(let ((a {arr})) (handle (catch-fault (fn () (let ((k (ask))) (via3 get-in a (Cons \"held\" (Nil)) (+ k {i}))))) (ask (k) (k 0))))"
+            ));
+            lines.push(format!(
+                "(let ((a {arr})) (handle (catch-fault (fn () (let ((k (ask))) (via4 set-in a (Cons \"held\" (Nil)) (+ k {i}) {val})))) (ask (k) (k 0))))"
+            ));
         }
         lines.push(format!(
             "(let ((a {arr}) (u (array-set! 1 {val} a)) (x (array-get 1 a)) (y (array-get 0 a))) (Pair (Pair x y) a))"
         ));
         lines.push(format!(
             "(let ((a {arr}) (u (set-in a (Nil) 2 {val})) (v (set-in a (Nil) 0 (get-in a (Nil) 1)))) (Pair (get-in a (Nil) 2) a))"
+        ));
+        lines.push(format!(
+            "(let ((a {arr}) (u (via4 set-in a (Nil) 2 {val})) (v (via4 set-in a (Nil) 0 (via3 get-in a (Nil) 1)))) (Pair (via3 get-in a (Nil) 2) a))"
         ));
     }
     for chunk in lines.chunks(100) {
@@ -1872,6 +1889,7 @@ fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
              (effect Ask (ask : (-> Int)))\n\
              (def get-in (fn (a held i) (let ((x (array-get i a))) (match held ((Nil) x) ((Cons _ _) x)))))\n\
              (def set-in (fn (a held i v) (let ((u (array-set! i v a))) (match held ((Nil) u) ((Cons _ _) u)))))\n\
+             (def via3 (fn (f a b c) (f a b c)))\n(def via4 (fn (f a b c d) (f a b c d)))\n\
              (def main (fn () (let ({}) unit)))",
             body.join(" ")
         ));
@@ -1879,12 +1897,13 @@ fn inline_array_bounds_faults_in_try_regions_match_the_interpreter() {
 }
 
 /// P3: the same arrays reached by monomorphic sites (one layout, no flag check) and by polymorphic
-/// ones (the flag branch; since P4 native builds call `pget`/`pset`'s element-class clones
-/// instead, and `polymorphic_array_code_matches_the_interpreter` runs generic code): Bool, Int, Char and String elements, gets and sets, in loops and
+/// ones (since P4, natively, direct `pget`/`pset` calls run their element-class clones and
+/// calls through `vg`/`vs`, a function value, the generic flag branch): Bool, Int, Char and String elements, gets and sets, in loops and
 /// across byte boundaries, agree with the interpreter and leak nothing. Out-of-bounds at
 /// monomorphic sites is covered by
 /// `inline_array_bounds_faults_in_try_regions_match_the_interpreter`, whose direct
-/// `array-get`/`array-set!` sites are monomorphic (and its `get-in`/`set-in` cloned per class).
+/// `array-get`/`array-set!` sites are monomorphic, its direct `get-in`/`set-in` calls run their
+/// clones (P4) and its calls through `via3`/`via4` the generic flag switch.
 #[test]
 fn monomorphic_and_polymorphic_array_sites_match_the_interpreter() {
     if !have_clang() {
@@ -1896,20 +1915,26 @@ fn monomorphic_and_polymorphic_array_sites_match_the_interpreter() {
          (def bump (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (+ 1 (array-get i a)) a))) (bump a (+ i 1))))))\n\
          (def up (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (int->char (- (char->int (array-get i a)) 32)) a))) (up a (+ i 1))))))\n\
          (def dup (fn (a i) (if (>= i (array-length a)) unit (let ((u (array-set! i (string-append (array-get i a) (array-get i a)) a))) (dup a (+ i 1))))))\n\
+         (def vg (fn (f a i) (f a i)))\n(def vs (fn (f a i x) (f a i x)))\n\
          (def main (fn () (let ((b (array-new 19 false)) (u1 (flip b 0)) (u2 (pset b 9 true)) (p1 (println (show (Pair (pget b 3) b)))) \
+           (g1 (vs pset b 10 (vg pget b 9))) (q1 (println (show (Pair (vg pget b 3) b)))) \
            (i (array-new 5 7)) (u3 (bump i 0)) (u4 (pset i 2 0)) (p2 (println (show (Pair (pget i 4) i)))) \
+           (g2 (vs pset i 3 (vg pget i 2))) (q2 (println (show (Pair (vg pget i 4) i)))) \
            (c (array-new 3 #\\a)) (u5 (up c 0)) (u6 (pset c 1 #\\z)) (p3 (println (show c))) \
-           (s (array-new 3 \"x\")) (u7 (dup s 0)) (u8 (pset s 0 \"q\")) (p4 (println (show (Pair (pget s 1) s))))) unit)))",
+           (g3 (vs pset c 2 (vg pget c 1))) (q3 (println (show (Pair (vg pget c 0) c)))) \
+           (s (array-new 3 \"x\")) (u7 (dup s 0)) (u8 (pset s 0 \"q\")) (p4 (println (show (Pair (pget s 1) s)))) \
+           (g4 (vs pset s 2 (vg pget s 0))) (q4 (println (show (Pair (vg pget s 1) s))))) unit)))",
     );
 }
 
 /// The P4 helpers: `pget`/`pset` are explicitly polymorphic (natively, a direct call runs their
-/// clone for the array's element class),
-/// `pr` prints `show` and `hash`.
+/// clone for the array's element class; a call through `vg`/`vs`, which take the function as a
+/// value, runs the generic flag switch), `pr` prints `show` and `hash`.
 const CHAR_ARRAY_DEFS: &str = "\
     (data (List a) (Nil) (Cons a (List a)))\n\
     (def pget : (forall (a) (-> (Array a) Int (! [st exn div] a))) (fn (a i) (array-get i a)))\n\
     (def pset : (forall (a) (-> (Array a) Int a (! [st exn] Unit))) (fn (a i x) (array-set! i x a)))\n\
+    (def vg (fn (f a i) (f a i)))\n(def vs (fn (f a i x) (f a i x)))\n\
     (def pr (fn (x) (println (string-append (show x) (string-append \" \" (show (hash x)))))))\n";
 
 /// P4: packed `(Array Char)` made by `array-new` at lengths around the initial capacity and the
@@ -1936,6 +1961,7 @@ fn packed_char_arrays_match_the_interpreter() {
            (p1 (pr (Pair (Pair (array-get 3 c) (pget c 4)) c))) \
            (b (array-new 3 true)) (i (array-new 3 5)) (s (array-new 2 \"s\")) \
            (p2 (pr (Pair (pget b 1) (Pair (pget i 2) (pget s 0))))) \
+           (g1 (vs pset c 5 (vg pget c 3))) (q1 (pr (Pair (vg pget c 5) (Pair (vg pget b 1) (Pair (vg pget i 2) (vg pget s 0)))))) \
            (e (array-new 0 #\\a)) (u6 (grow e 0 130)) (p3 (pr (check e 0))) \
            (u7 (pset e 64 #\\Z)) (u8 (array-set! 65 (int->char 1114111) e)) (p4 (pr (Pair (pget e 65) (array-get 64 e)))) \
            (d (array-new 4 #\\q)) (u9 (grow d 0 70)) (p5 (pr (array-length d))) \

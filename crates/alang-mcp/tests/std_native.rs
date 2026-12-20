@@ -901,3 +901,60 @@ fn std_array_over_bool_arrays_matches_natively() {
   unit)))";
     same_output("std_array_over_bool_arrays_matches_natively", src);
 }
+
+/// P4: std.array's index loops over Int, Bool, Char, String and nested arrays agree natively
+/// and in the interpreter, including array-map's and array-fold's snapshot of their input (f
+/// sees the elements as they were at the call even when it changes the array).
+#[test]
+fn std_array_matches_the_interpreter() {
+    let src = "(namespace t)
+(use std.array)
+(use std.list)
+(def pr (fn (x) (println (show x))))
+(def each-array (fn (a f init g x) (let ((u (pr (array-to-list a)))
+    (v (pr (array-fold f init a)))
+    (w (match (array-map g a) ((Some b) (pr (array-to-list b))) ((None) (pr 0))))
+    (y (array-fill x a))
+    (z (pr (array-to-list a))))
+  unit)))
+(def each (fn (n) (let ((is (range 0 n)))
+  (let ((u (match (array-from-list (map (fn (i) (* i 3)) is))
+          ((Some a) (each-array a (fn (s x) (+ s x)) 0 (fn (x) (+ x 1)) 7))
+          ((None) (pr 0))))
+        (v (match (array-from-list (map (fn (i) (eq (% i 3) 0)) is))
+          ((Some a) (each-array a (fn (s b) (if b (+ s 1) s)) 0 (fn (b) (not b)) true))
+          ((None) (pr 0))))
+        (w (match (array-from-list (map (fn (i) (int->char (+ 97 (% i 26)))) is))
+          ((Some a) (each-array a (fn (s c) (Cons c s)) (Nil) (fn (c) (char->int c)) (int->char 122)))
+          ((None) (pr 0))))
+        (x (match (array-from-list (map (fn (i) (show i)) is))
+          ((Some a) (each-array a (fn (s t) (string-append s t)) \"\" (fn (t) (string-length t)) \"z\"))
+          ((None) (pr 0))))
+        (y (match (array-from-list (map (fn (i) (array-new (+ 1 (% i 5)) (eq (% i 2) 0))) is))
+          ((Some a) (each-array a (fn (s b) (+ s (array-length b))) 0 (fn (b) (array-to-list b)) (array-new 2 true)))
+          ((None) (pr 0)))))
+    unit))))
+(def snapshot (fn (u) (match (array-from-list (Cons 1 (Cons 2 (Cons 3 (Nil)))))
+  ((Some a) (let ((m (array-map (fn (x) (let ((v (array-set! 0 99 a))) x)) a))
+                  (p (match m ((Some b) (pr (array-to-list b))) ((None) (pr 0))))
+                  (q (pr (array-to-list a)))
+                  (r (array-set! 0 1 a))
+                  (f (pr (array-fold (fn (s x) (let ((v (array-set! 0 99 a))) (Cons x s))) (Nil) a)))
+                  (g (pr (array-to-list a))))
+              unit))
+  ((None) (pr 0)))))
+(def main (fn () (let ((u (map each (Cons 1 (Cons 8 (Cons 9 (Cons 64 (Cons 65 (Nil))))))))
+                       (v (snapshot unit))
+                       (w (pr (array-from-list (the (List Int) (Nil))))))
+  unit)))";
+    let Some(out) = same_output("std_array_matches_the_interpreter", src) else {
+        return;
+    };
+    assert!(
+        out.ends_with(
+            "(Cons 1 (Cons 2 (Cons 3 (Nil))))\n(Cons 99 (Cons 2 (Cons 3 (Nil))))\n\
+             (Cons 3 (Cons 2 (Cons 1 (Nil))))\n(Cons 99 (Cons 2 (Cons 3 (Nil))))\n(None)\n"
+        ),
+        "{out}"
+    );
+}

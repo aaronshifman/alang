@@ -1,0 +1,6 @@
+(namespace array.internal)
+(def snapshot : (forall (a) (-> (Array a) (! [st exn div] (Array a))))
+  (fn (a)
+    (let ((n (array-length a)))
+      (let ((s (array-new n (array-get 0 a))))
+        (let ((u (copy-from s a 1 n))) s)))))

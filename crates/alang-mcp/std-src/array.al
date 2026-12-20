@@ -21,7 +21,10 @@
   (prop example (fn () (eq (array-to-list (array-new 3 7)) (Cons 7 (Cons 7 (Cons 7 (Nil))))))))
 ; div: array-get reads a value of a type variable out of the heap, which may be a function
 ; that calls back into its reader through the array (Landin's knot).
-(def array-to-list : (forall (a) (-> (Array a) (! [st exn div] (List a)))) (fn (a) (map (fn (i) (array-get i a)) (range 0 (array-length a)))))
+(def internal.to-list-from : (forall (a) (-> (Array a) Int (List a) (! [st exn div] (List a))))
+  (fn (a i acc) (if (< i 0) acc (internal.to-list-from a (- i 1) (Cons (array-get i a) acc)))))
+(def array-to-list : (forall (a) (-> (Array a) (! [st exn div] (List a))))
+  (fn (a) (internal.to-list-from a (- (array-length a) 1) (Nil))))
 
 ; ---------------------------------------------------------------- array-from-list
 
@@ -49,6 +52,16 @@
 
 ; ---------------------------------------------------------------- array-map, array-fold
 
+; Copies every element of a into s from index i on (both of length n).
+(def internal.copy-from : (forall (a) (-> (Array a) (Array a) Int Int (! [st exn div] Unit)))
+  (fn (s a i n) (if (>= i n) unit (let ((u (array-set! i (array-get i a) s))) (internal.copy-from s a (+ i 1) n)))))
+; A fresh flat copy of a, which must not be empty: what array-fold and array-map read, so that f
+; sees the elements as they were at the call even if it changes a.
+(def internal.snapshot : (forall (a) (-> (Array a) (! [st exn div] (Array a))))
+  (fn (a) (let ((n (array-length a)))
+    (let ((s (array-new n (array-get 0 a))))
+      (let ((u (internal.copy-from s a 1 n))) s)))))
+
 (spec array-map : (forall (a b e) (-> (-> a (! e b)) (Array a) (! [st exn div | e] (Option (Array b)))))
   (prop is-list-map (fn (x xs) (match (array-map (fn (y) (- y 1)) (internal.of x xs))
     ((Some b) (eq (array-to-list b) (map (fn (y) (- y 1)) (Cons x xs))))
@@ -60,12 +73,18 @@
   (prop example (fn () (match (array-map (fn (y) (+ y 1)) (array-new 2 5))
     ((Some b) (eq (array-to-list b) (Cons 6 (Cons 6 (Nil)))))
     ((None) false)))))
-; The array is read into a list first, so f sees the elements as they were when array-map
-; was called, even if it changes the array. Annotated with its spec's type: inferred, f would
-; share the [st exn] that array-map itself adds (a spec only checks that the inferred type
-; conforms), and a caller's f need not allow them.
+; The array is copied into a flat array first (internal.snapshot), so f sees the elements as
+; they were when array-map was called, even if it changes the array. Annotated with its spec's
+; type: inferred, f would share the [st exn] that array-map itself adds (a spec only checks that
+; the inferred type conforms), and a caller's f need not allow them.
+(def internal.map-from : (forall (a b e) (-> (-> a (! e b)) (Array a) (Array b) Int Int (! [st exn div | e] Unit)))
+  (fn (f s b i n) (if (>= i n) unit (let ((u (array-set! i (f (array-get i s)) b))) (internal.map-from f s b (+ i 1) n)))))
 (def array-map : (forall (a b e) (-> (-> a (! e b)) (Array a) (! [st exn div | e] (Option (Array b)))))
-  (fn (f a) (array-from-list (map f (array-to-list a)))))
+  (fn (f a) (let ((n (array-length a)))
+    (if (<= n 0) (None)
+      (let ((s (internal.snapshot a)))
+        (let ((b (array-new n (f (array-get 0 s)))))
+          (let ((u (internal.map-from f s b 1 n))) (Some b))))))))
 ; Inside its spec array-map's f is pure and at Int; this law checks the call order with an
 ; effectful f, at another element type.
 (law array-map-left-to-right (fn (x xs) (let ((seen (ref (the (List Int) (Nil)))))
@@ -80,9 +99,13 @@
   (prop is-list-fold (fn (z x xs) (eq (array-fold (fn (acc y) (- acc y)) z (internal.of x xs))
                                       (fold (fn (acc y) (- acc y)) z (Cons x xs)))))
   (prop example (fn () (eq (array-fold (fn (acc y) (- acc y)) 10 (internal.of 1 (Cons 2 (Nil)))) 7))))
-; Annotated with its spec's type, as array-map is.
+(def internal.fold-from : (forall (a b e) (-> (-> b a (! e b)) b (Array a) Int Int (! [st exn div | e] b)))
+  (fn (f acc s i n) (if (>= i n) acc (internal.fold-from f (f acc (array-get i s)) s (+ i 1) n))))
+; Annotated with its spec's type, as array-map is. Like array-map, it reads a flat copy of the
+; array (internal.snapshot), so f sees the elements as they were at the call.
 (def array-fold : (forall (a b e) (-> (-> b a (! e b)) b (Array a) (! [st exn div | e] b)))
-  (fn (f init a) (fold f init (array-to-list a))))
+  (fn (f init a) (let ((n (array-length a)))
+    (if (<= n 0) init (internal.fold-from f init (internal.snapshot a) 0 n)))))
 
 ; ---------------------------------------------------------------- array-fill
 
@@ -92,4 +115,8 @@
       (eq (array-to-list a) (map (fn (z) y) (Cons x xs)))))))
   (prop example (fn () (let ((a (internal.of 1 (Cons 2 (Cons 3 (Nil))))))
     (let ((u (array-fill 9 a))) (eq (array-to-list a) (Cons 9 (Cons 9 (Cons 9 (Nil))))))))))
-(def array-fill : (forall (a) (-> a (Array a) (! [st exn] Unit))) (fn (x a) (fold (fn (u i) (array-set! i x a)) unit (range 0 (array-length a)))))
+; total: i rises by one per call until it reaches n.
+(def internal.fill-from : (forall (a) (-> a (Array a) Int Int (! [st exn div] Unit)))
+  (fn (x a i n) (if (>= i n) unit (let ((u (array-set! i x a))) (internal.fill-from x a (+ i 1) n)))))
+(assume-total internal.fill-from)
+(def array-fill : (forall (a) (-> a (Array a) (! [st exn] Unit))) (fn (x a) (internal.fill-from x a 0 (array-length a))))

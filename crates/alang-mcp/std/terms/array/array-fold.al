@@ -1,4 +1,6 @@
 (namespace array)
 (def array-fold : (forall (a b e)
                     (-> (-> b a (! e b)) b (Array a) (! [st exn div | e] b)))
-  (fn (f init a) (fold f init (array-to-list a))))
+  (fn (f init a)
+    (let ((n (array-length a)))
+      (if (<= n 0) init (fold-from f init (snapshot a) 0 n)))))

@@ -1,0 +1,5 @@
+(namespace array.internal)
+(def to-list-from : (forall (a)
+                      (-> (Array a) Int (List a) (! [st exn div] (List a))))
+  (fn (a i acc)
+    (if (< i 0) acc (to-list-from a (- i 1) (Cons (array-get i a) acc)))))

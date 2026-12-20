@@ -1,2 +1,2 @@
-## #1 2026-11-25T00:00:00Z @bd92d609e2276c3e28535a7df9b9731ae5cd6e04d2658d976f3bc9c6057a16b3.0
-Left fold: (array-fold f init a) is (f (... (f init a[0]) ...) a[n-1]). The elements are read into a list first (array-to-list), so f sees them as they were at the call. Cost: array-fold (like array-to-list and array-from-list) handles about 200000 elements within eval's default budget of 10000000 steps.
+## #1 2026-11-25T00:00:00Z @b0d837831aca801ad0544be96c106f32996b2283305cb46122d2da0c2e1fec01.0
+Left fold: (array-fold f init a) is (f (... (f init a[0]) ...) a[n-1]). The elements are copied into a flat array first, so f sees them as they were at the call. Cost: about 300000 elements fit in 10000000 eval steps (with f adding Ints); array-to-list fits about 830000, and array-from-list about 340000 (counting the range that builds its list).

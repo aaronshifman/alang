@@ -29,6 +29,7 @@ const CREATED: &str = "2026-11-25T00:00:00Z";
 /// Every `(assume-total …)` in std, relative to `lib.std.` (plan A15). Each needs a `total:`
 /// note saying why the function terminates.
 const ASSUMPTIONS: &[&str] = &[
+    "array.internal.fill-from",
     "bytes.internal.concat",
     "bytes.internal.index-from",
     "bytes.internal.map-strided",
@@ -2721,7 +2722,7 @@ fn the_version_is_the_manifests() {
 /// L1 makes Map and Set opaque, which changes std's API (A11).
 #[test]
 fn the_version_is_the_manifest_version() {
-    assert_eq!(std_bundle().manifest.version, "0.13.0");
+    assert_eq!(std_bundle().manifest.version, "0.13.1");
 }
 
 /// Map and Set are opaque, generated through their from-list and compared through their
@@ -4165,7 +4166,7 @@ fn an_image_with_std_0_4_0_upgrades_to_the_opaque_map() {
         assert!(c.todo().unwrap().is_empty());
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.13.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.13.1");
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.map.Map"),
             "{:?}",
@@ -4230,7 +4231,7 @@ fn an_image_with_std_0_6_0_upgrades_to_tls_streams() {
         assert_eq!(c.libs().unwrap()[0].version, "0.6.0");
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.13.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.13.1");
         let changed: BTreeSet<&str> = u.changed.iter().map(|ch| ch.name.as_str()).collect();
         for name in [
             "lib.std.http.url-parse",
@@ -4296,7 +4297,7 @@ fn an_image_with_std_0_9_0_upgrades_to_fs_over_an_effect() {
         let dry = c.upgrade("lib.std", &std_bundle(), BUILTIN, true).unwrap();
         let u = c.upgrade("lib.std", &std_bundle(), BUILTIN, false).unwrap();
         assert_eq!(u, dry);
-        assert_eq!(c.libs().unwrap()[0].version, "0.13.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.13.1");
         assert!(
             u.changed
                 .iter()
@@ -4406,7 +4407,9 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         // terms, 19 spec properties on the twelve exports, and 5 laws; no assumption); then 4 for
         // redirect's requires row (the row, internal.redirect-status? and its 2 spec properties);
         // then 15 for N7b's Respond effect (the effect, the internal.RespondStep type, 9 terms and
-        // 4 spec properties); then 7 for its laws.
+        // 4 spec properties); then 7 for its laws; then 7 for P4's std.array index loops (6
+        // internal terms: copy-from, snapshot, to-list-from, map-from, fold-from and fill-from;
+        // and fill-from's assumption).
         assert_eq!(
             (
                 u.changed.len(),
@@ -4415,10 +4418,10 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
                 u.moved.len(),
                 u.todo.len()
             ),
-            (1, 2615, 0, 1, 0),
+            (1, 2622, 0, 1, 0),
             "{u:?}"
         );
-        assert_eq!(c.libs().unwrap()[0].version, "0.13.0");
+        assert_eq!(c.libs().unwrap()[0].version, "0.13.1");
         assert!(u.removed.is_empty(), "{:?}", u.removed);
         assert!(
             u.changed.iter().any(|ch| ch.name == "lib.std.version"),
@@ -4466,7 +4469,7 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         w.call_blocking(move |st| tools::dispatch(st, "eval", input))
             .unwrap_or_else(|ds| panic!("eval: {ds:#?}"))
     };
-    assert_eq!(eval("banner")["value"], "\"v0.13.0\"");
+    assert_eq!(eval("banner")["value"], "\"v0.13.1\"");
     assert_eq!(eval("three")["value"], "3");
     // Exactly one library, the embedded std: same version and the same content state.
     let libs = w
@@ -4478,13 +4481,13 @@ fn an_image_with_std_0_1_0_upgrades_to_the_embedded_std() {
         json!([{
             "mount": "lib.std",
             "name": "std",
-            "version": "0.13.0",
+            "version": "0.13.1",
             "state": b.manifest.state.to_string(),
             "source": BUILTIN,
         }]),
         "{libs:#}"
     );
-    assert_eq!(b.manifest.version, "0.13.0");
+    assert_eq!(b.manifest.version, "0.13.1");
     drop(w);
 }
 

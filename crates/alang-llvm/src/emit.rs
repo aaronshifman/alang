@@ -605,7 +605,8 @@ impl Emitter {
     /// returns. Then it loads `buf` (+24) and, for `Elem::Any`, switches on the layout (the u16
     /// at +6: 0 words, 1 bits, 2 32-bit code points) to `awd{n}` (words, the default and the
     /// likely arm), `apk{n}` (bits) or `au4{n}` (P4: code points); the caller continues in
-    /// `apk{n}`. P3: a known `elem` has one layout, so there is no flag load or branch and the
+    /// `apk{n}`, and must then write the `awd{n}` and `au4{n}` blocks after it (each path ending
+    /// in a branch to the site's label). P3: a known `elem` has one layout, so there is no flag load or branch and the
     /// caller's body follows `ain{n}` straight-line. Returns `(n, index, buf)`.
     fn array_access(
         &mut self,

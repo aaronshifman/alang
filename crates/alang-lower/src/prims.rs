@@ -150,6 +150,12 @@ impl Elem {
     /// A body's `Gen(0..n)` are its definition's scheme variables in scheme order; generalised
     /// local `let`/`letrec` parameters have indices `n..` (alang-types `finalize.rs`), which
     /// `env` never covers, so they stay `Any`.
+    ///
+    /// Existential (pattern) skolems never reach a stored body today: `finalize.rs` leaves them
+    /// as `Ty::Skolem` and alang-store's convert refuses that (`Unfinalized`). Whoever lifts that
+    /// restriction must map them to `Gen` indices at or above the scheme-variable count (read
+    /// here as `Any`), never to `Unit` or a scheme index: an existential `(Array Bool)` or
+    /// `(Array Char)` classed `Imm` would be misread.
     pub fn class(t: &HTy, env: &[Elem]) -> Elem {
         match t {
             HTy::Con(TyRef::Builtin(n), args) if args.is_empty() => match n.as_str() {
